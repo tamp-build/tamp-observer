@@ -79,6 +79,10 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["dex", "serve", "/etc/dex/config.yaml"]
           env:
+            # Fail at startup if the GitHub connector can't initialise, rather than serve a login page with no
+            # working connector (Dex 2.45+ defaults to continuing). See deploy/dex/Dockerfile.
+            - name: DEX_CONTINUE_ON_CONNECTOR_FAILURE
+              value: "false"
             - name: DEX_GITHUB_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
