@@ -125,7 +125,7 @@ api:
 # ---- Dex: bundled OIDC broker to GitHub ----
 dex:
   enabled: true
-  image: dexidp/dex:v2.41.1
+  image: dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
   issuer: "https://auth.brewingcoder.com/dex"
   github:
     clientId: ""          # GitHub OAuth App client id (secret goes in secrets.dexGithubClientSecret)
