@@ -32,8 +32,8 @@
   </ItemGroup>
 
   <ItemGroup Label="Build (dogfood the tamp ecosystem, rule #3)">
-    <PackageVersion Include="Tamp.Core" Version="1.21.0" />
-    <PackageVersion Include="Tamp.NetCli.V10" Version="1.21.0" />
+    <PackageVersion Include="Tamp.Core" Version="1.21.1" />
+    <PackageVersion Include="Tamp.NetCli.V10" Version="1.21.1" />
     <PackageVersion Include="Tamp.Go" Version="0.2.0" />
     <PackageVersion Include="Tamp.Helm.V3" Version="0.2.0" />
     <PackageVersion Include="Tamp.Npm.V10" Version="0.3.0" />
@@ -57,10 +57,10 @@
   </ItemGroup>
 
   <ItemGroup Label="Test">
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
-    <PackageVersion Include="coverlet.collector" Version="10.1.0" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
+    <PackageVersion Include="coverlet.collector" Version="10.1.1" />
     <PackageVersion Include="Testcontainers.PostgreSql" Version="4.15.0" />
   </ItemGroup>
 
