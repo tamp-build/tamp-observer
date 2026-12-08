@@ -10,31 +10,31 @@ dist:
   description: tamp-observer custom OpenTelemetry Collector distribution (ADR 0003 spike)
   output_path: ./_dist
   version: 0.1.0-spike
-  otelcol_version: 0.162.0
+  otelcol_version: 0.166.0
 
 receivers:
   # The one front door that matters for the OTLP-pure boundary (ADR 0009). This is the GATEWAY role.
-  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.162.0
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.166.0
   # Edge AGENT role (TOBS-41): tail node-level container log files so workloads whose logger has no
   # OTLP/syslog appender (e.g. Sample -> Console -> stdout) still reach the pipeline. Same distro, a
   # second role selected by config; not a second product.
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver v0.162.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver v0.166.0
 
 extensions:
   # Edge AGENT role (TOBS-41): persist filelog read offsets to a host checkpoint dir so an agent pod restart
   # resumes where it left off instead of re-reading (dupes) or skipping (loss). Gateway role ignores it.
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.162.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.166.0
 
 processors:
   # Minimal processor for the gateway role; the collector stays a dumb fast pipe (ADR 0003/0004).
-  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.162.0
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.166.0
   # Edge AGENT role (TOBS-41): enrich tailed logs with pod/namespace/labels, then stamp the resource
   # attributes (tamp.project.key, service.name, deployment.environment) the evaluator keys admit/quarantine on.
-  # k8sattributes has graduated to stable 1.x versioning; v1.1.0 is cut from the same contrib release commit
-  # as the v0.162.0 beta modules (there is no v0.162.0 of this module).
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/k8sattributesprocessor v1.1.0
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor v0.162.0
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor v0.162.0
+  # k8sattributes has graduated to stable 1.x versioning; v1.5.0 is cut from the same contrib release commit
+  # as the v0.166.0 beta modules (there is no v0.166.0 of this module).
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/k8sattributesprocessor v1.5.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor v0.166.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor v0.166.0
 
 exporters:
   # Raw-bucket landing exporters (ADR 0004 section 2): the write-side tier dial. The pipeline config
@@ -43,9 +43,9 @@ exporters:
   - gomod: github.com/tamp-build/tamp-observer/collector/valkeystreamexporter v0.0.0
   # Edge AGENT role (TOBS-41): the agent is a plain OTLP client of the central gateway collector; it does
   # NOT land raw bytes itself. Standard OTLP exporter carries enriched logs agent -> gateway (gRPC :4317).
-  - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.162.0
+  - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.166.0
   # Kept for dev visibility alongside the raw landing.
-  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.162.0
+  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.166.0
 
 # The raw-landing exporters are local modules in this repo (relative to output_path ./_dist).
 replaces:

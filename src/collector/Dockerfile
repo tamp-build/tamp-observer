@@ -5,7 +5,7 @@ FROM golang:1.26-bookworm AS build
 WORKDIR /build
 COPY src/collector/ ./
 # Generate the distribution with ocb (pinned to the manifest's collector version), then build it.
-RUN go run go.opentelemetry.io/collector/cmd/builder@v0.162.0 --config otelcol-builder.yaml
+RUN go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 --config otelcol-builder.yaml
 WORKDIR /build/_dist
 RUN CGO_ENABLED=0 go build -trimpath -o /collector .
 
