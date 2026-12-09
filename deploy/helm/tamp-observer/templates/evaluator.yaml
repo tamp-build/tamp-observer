@@ -49,6 +49,8 @@ spec:
               value: {{ .Values.evaluator.retention.healthEventDays | toString | quote }}
             - name: OBSERVER_ALERT_HISTORY_RETENTION_DAYS
               value: {{ .Values.evaluator.retention.alertDays | toString | quote }}
+            - name: OBSERVER_QUARANTINE_RETENTION_DAYS
+              value: {{ .Values.evaluator.retention.quarantineDays | toString | quote }}
             {{- /* Agent clocks (TOBS-156): the same values go to the api. */}}
             - name: OBSERVER_CLOCK_SKEW_PAST_MINUTES
               value: {{ .Values.clockSkew.pastMinutes | toString | quote }}

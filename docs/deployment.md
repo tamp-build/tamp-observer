@@ -335,8 +335,8 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
-  than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay. To take one out for
-  inspection or replay:
+  than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one
+  out for inspection or replay:
 
   ```
   psql "$DB" -c "\copy (SELECT encode(payload, 'base64') FROM observer.observer_quarantine_payload WHERE id = '<id>') TO 'item.b64'"
@@ -357,6 +357,16 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   ClickHouse server overloaded) is never counted on either tier and is retried for as long as it lasts. The file
   spool keeps its counts in memory: a restart starts them again, and an item that kills the evaluator outright
   is not counted there (Valkey counts that too).
+* **The records are kept for a window too** (TOBS-154), so a misconfigured sender that keeps sending to an
+  unknown project cannot grow the quarantine without bound. The retention pass removes a record once it was
+  quarantined more than `OBSERVER_QUARANTINE_RETENTION_DAYS` ago (default 90, longer than the bytes' 30), with
+  any bytes still kept for it, so a payload never outlives its record. A window under a day is taken as a day,
+  so the **rejected** count of the last 24 hours is never cut short; **quarantined** counts the records held,
+  so it falls as old ones are removed. The delete runs in batches of at most 5,000 records per statement, off
+  the index on the quarantine time, so a first pass over a large backlog holds no long lock. The Storage &
+  health retention inventory lists it as "Quarantine (records + kept bytes)": the records' keep window, the
+  size of both tables, and the oldest record. With the Helm chart, set it as
+  `evaluator.retention.quarantineDays`.
 
 ## One evaluator at a time
 
@@ -433,8 +443,9 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
 | `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
 | `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". |
-| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay. |
+| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay longer (`OBSERVER_QUARANTINE_RETENTION_DAYS`). |
 | `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
+| `OBSERVER_QUARANTINE_RETENTION_DAYS` | evaluator | days (> 0)    | `90`       | How long quarantine records are kept, with any bytes still kept for them. |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |

@@ -57,11 +57,14 @@ var spoolMaxAttempts =
         ? sma
         : FileSpoolRawBucketReader.DefaultMaxAttempts;
 // Quarantined bytes kept for replay (TOBS-133): pruned past this many days, and past this many MB in total (oldest
-// first). The quarantine records themselves are kept.
+// first). The quarantine records themselves have their own, longer window (TOBS-154, default 90 days), and a record's
+// bytes go with it at the latest.
 var quarantinePayloadRetentionDays =
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS"), out var qd) && qd > 0 ? qd : 30;
 var quarantinePayloadMaxMb =
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_MAX_MB"), out var qm) && qm > 0 ? qm : 1024;
+var quarantineRetentionDays =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_RETENTION_DAYS"), out var qr) && qr > 0 ? qr : 90;
 // Retention windows (TOBS-24 raw telemetry + TOBS-25 rollup). Raw spans/logs/metrics default to 30 days; the
 // rollup is kept longer (default 90) so aggregates outlive the raw events. Used by both the ClickHouse TTL and
 // the Postgres prune service below.
@@ -267,15 +270,16 @@ builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
 // Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history + TOBS-133
-// quarantined bytes), pruned hourly. Windows are configured at the top; raw spans/logs/metrics default to 30 days, the
-// rollup to 90, closed health events, the alert history and quarantined bytes to 30 (the bytes also to 1024 MB in
-// total). Issues/entities/auth and quarantine records are never pruned.
+// quarantined bytes + TOBS-154 quarantine records), pruned hourly. Windows are configured at the top; raw
+// spans/logs/metrics default to 30 days, the rollup to 90, closed health events, the alert history and quarantined bytes
+// to 30 (the bytes also to 1024 MB in total), the quarantine records to 90. Issues/entities/auth are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
         TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays), clockSkew,
         QuarantinePayloads: TimeSpan.FromDays(quarantinePayloadRetentionDays),
-        QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L)));
+        QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L,
+        Quarantine: TimeSpan.FromDays(quarantineRetentionDays))));
 
 var host = builder.Build();
 

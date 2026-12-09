@@ -113,6 +113,9 @@ services:
       # Keep window of the alert history (TOBS-99): recorded alerts fired longer ago than this many days are pruned
       # by the hourly retention pass, which also prunes telemetry, the rollup and closed health events.
       OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
+      # Keep window of the quarantine records (TOBS-154): records quarantined longer ago than this many days are pruned
+      # by the same pass, with any bytes still kept for them.
+      OBSERVER_QUARANTINE_RETENTION_DAYS: "${OBSERVER_QUARANTINE_RETENTION_DAYS:-90}"
       # Agent clocks (TOBS-156): an event whose own time is more than this many minutes before (or after) its receipt
       # is charted at its receipt instead. The api must have the same values.
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"

@@ -239,7 +239,8 @@ export interface KpiTile {
  * The KPI tiles (TOBS-147). A tile that describes a tier shows only when the tier is configured: no Valkey tile
  * without Valkey. The ingest-loss figures are defined, not implied: Rejected is what the evaluator quarantined in
  * the last 24 hours, Quarantined is everything it holds, and there is no "dropped" figure, because every event the
- * evaluator reads is stored or quarantined and nothing counts events lost before it. A quarantine record is a whole
+ * evaluator reads is stored or quarantined and nothing counts events lost before it. Quarantine records are kept for
+ * their own window (TOBS-154), never under a day, so Rejected is never cut short and Quarantined counts what is held. A quarantine record is a whole
  * raw item or one rejected resource of an item whose other resources were admitted (TOBS-133), so the Rejected tile
  * also says how many spans, log records and metric points those records hold.
  */
@@ -279,7 +280,7 @@ export function kpiTiles(k: HealthKpisLike, t: StorageTiers, freshnessTargetSec:
       key: "quarantined",
       label: "Quarantined · held",
       value: count(k.deadLetters),
-      note: "every rejected event still held for inspection; the evaluator stores or quarantines each event it reads, none is discarded",
+      note: "every rejected event still held for inspection, inside the quarantine keep window (see Retention); the evaluator stores or quarantines each event it reads, none is discarded on the way",
     },
   );
   return tiles;
