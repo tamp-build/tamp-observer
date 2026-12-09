@@ -223,7 +223,9 @@ so telemetry an exporter queued through an outage or a browser sent after being 
 happened. Outside those bounds the agent's clock is taken to be wrong and the event is charted when it was received:
 an agent a year slow shows up now, not in a bucket that retention deletes on its next pass, and one a day fast shows
 up now, not in the future. Traces, logs and the percentile read (the Overview latency tile) still show each event's
-own timestamp.
+own timestamp. A timestamp that is unset (0), or past the largest the stores can hold (OTLP sends an unsigned 64-bit
+value; anything after the year 2262 is no real time), counts as no timestamp: a log record then takes its observed
+time, and a span, a log record with neither and a metric point are stored and charted when they were received.
 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
@@ -381,16 +383,18 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
 * **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
   from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
   own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`; an empty or blank
-  `service.name` or `tamp.project.key` counts as missing), so a valid project's data is never quarantined because another sender's
-  resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
+  `service.name` or `tamp.project.key` counts as missing, and whitespace around a `tamp.project.key` is ignored),
+  so a valid project's data is never quarantined because another sender's resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
   failing (below). The Storage & health page counts each quarantined resource or item once under **rejected**,
   with the spans, logs and metric points in them beside it.
 * **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
   (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
   as the sender sent it; a quarantined whole item keeps the item. Credential-bearing attributes are gated in the
   kept bytes as in admitted telemetry (TOBS-181): the key stays and the value becomes `[tamp:not-captured]`, in
-  resource, span, span event, log record and number data point attributes. Scope and link attributes, histogram and
-  summary points, and an item that does not parse are kept as sent. They live in the Postgres table
+  every attribute list of the payload (resource, instrumentation scope, span, span event, span link and log record
+  attributes, every kind of metric data point, exemplars and metric metadata), and in key-value lists nested in an
+  attribute value at any depth (TOBS-191). A log record's body is not an attribute and is kept as sent, and so is an
+  item whose bytes do not parse: nothing in it can be found to gate. The payloads live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
   than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one

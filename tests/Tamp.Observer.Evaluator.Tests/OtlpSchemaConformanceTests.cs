@@ -64,6 +64,14 @@ public sealed class OtlpSchemaConformanceTests
         Assert.Contains("ScopeLogs", names);
         Assert.Contains("LogRecord", names);
         Assert.Contains("AnyValue", names);
+        // Declared for the quarantine redaction (TOBS-191).
+        Assert.Contains("KeyValueList", names);
+        Assert.Contains("InstrumentationScope", names);
+        Assert.Contains("Span.Link", names);
+        Assert.Contains("HistogramDataPoint", names);
+        Assert.Contains("ExponentialHistogramDataPoint", names);
+        Assert.Contains("SummaryDataPoint", names);
+        Assert.Contains("Exemplar", names);
     }
 
     // An enum is carried as a varint, so the trimmed schema reads it as int32. Message fields must name the same message.

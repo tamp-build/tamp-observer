@@ -38,4 +38,12 @@ public class Project
 
     /// <summary>When the Project was created.</summary>
     public DateTimeOffset CreatedAtUtc { get; set; }
+
+    /// <summary>
+    /// A project key as sent or configured, made ready to look up (TOBS-192): surrounding whitespace is not part of a
+    /// key, so it is trimmed (a padded <c>tamp.project.key</c> or header names the same project as the bare key), and
+    /// a key that is empty or blank names no project at all, so it is null. Applied wherever a key comes in: the
+    /// evaluator's admit path, the browser front doors and project creation.
+    /// </summary>
+    public static string? NormalizeKey(string? key) => string.IsNullOrWhiteSpace(key) ? null : key.Trim();
 }

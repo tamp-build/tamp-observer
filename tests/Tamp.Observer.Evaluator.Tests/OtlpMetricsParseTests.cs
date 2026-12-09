@@ -163,8 +163,9 @@ public sealed class OtlpMetricsParseTests
     [Fact]
     public void Histograms_and_summaries_are_dropped_without_disturbing_their_neighbours()
     {
-        // Histogram (9), ExponentialHistogram (10) and Summary (11) are deferred (TOBS-43): the trimmed schema does not
-        // declare them, so they parse with no data case and yield nothing, while the gauge beside them is unaffected.
+        // Histogram (9), ExponentialHistogram (10) and Summary (11) are deferred (TOBS-43): the trimmed schema declares
+        // them only for the quarantine redaction (TOBS-191), so they yield nothing, while the gauge beside them is
+        // unaffected.
         var histogram = new Metric
         {
             Name = "latency",
@@ -217,5 +218,21 @@ public sealed class OtlpMetricsParseTests
 
         var only = Assert.Single(parsed[0].Metrics);
         Assert.Equal(("up", 20L, 1.0), (only.Name, only.TimeUnixNano, only.Value));
+    }
+
+    /// <summary>TOBS-193: OTLP times are unsigned. One past <see cref="long.MaxValue"/> is no real time and would turn
+    /// negative as a signed value, so it reads as 0, unset, which the admit path places at the received time
+    /// (TOBS-175). The largest real value is kept as sent.</summary>
+    [Theory]
+    [InlineData(9_223_372_036_854_775_808UL, 0L)]
+    [InlineData(ulong.MaxValue, 0L)]
+    [InlineData(9_223_372_036_854_775_807UL, long.MaxValue)]
+    public void A_point_time_past_the_signed_range_reads_as_unset(ulong time, long expected)
+    {
+        var point = new NumberDataPoint { TimeUnixNano = time, AsDouble = 1 };
+
+        var parsed = Assert.Single(Assert.Single(OtlpParser.Parse("metrics", Payload(GaugeMetric("up", point)))).Metrics);
+
+        Assert.Equal(expected, parsed.TimeUnixNano);
     }
 }
