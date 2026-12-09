@@ -1,7 +1,9 @@
 <script lang="ts">
   // Instance-level top bar (README section 4): logo, project switcher, command palette, spacer, mode badge,
   // user menu. The command palette (Ctrl K) jumps within the current project; cross-type jumping (trace/session
-  // ids) is a follow-up, so today it routes a query into the issue list.
+  // ids) is a follow-up, so today it routes a query into the issue list. At phone width this collapses to the
+  // mobile triage header (README 7.7, TOBS-31): project switcher and mode badge, 44px targets; the palette moves
+  // to the bottom bar's Search tab.
   import { router, link } from "../../router.svelte";
   import ProjectSwitcher from "./ProjectSwitcher.svelte";
   import ModeBadge from "./ModeBadge.svelte";
@@ -80,5 +82,33 @@
   }
   .spacer {
     flex: 1;
+  }
+
+  @media (max-width: 640px) {
+    .top {
+      flex-wrap: nowrap;
+      gap: var(--gap-2);
+      padding: 6px 12px;
+    }
+    .palette,
+    .logo {
+      display: none;
+    }
+    .top :global(.switch) {
+      min-height: 44px;
+      max-width: 62vw;
+      padding: 0 4px;
+      border: 0;
+      background: none;
+      font-size: 16px;
+      font-weight: 650;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .top :global(.pill.enf),
+    .top :global(.trigger) {
+      min-height: 44px;
+    }
   }
 </style>

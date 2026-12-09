@@ -3,11 +3,13 @@
   // Service/Area/Sort controls, bulk actions, and the dense issue table. The query field speaks the server's
   // grammar (TOBS-32: is:/service:/version:/area: + free text), so filtering and sorting run in the store over
   // every issue, not over a loaded page. The Service and Area menus edit that same query string. Bulk Assign and
-  // Tag area stay disabled until per-issue assign/area mutations exist.
+  // Tag area stay disabled until per-issue assign/area mutations exist. At phone width (README 7.7, TOBS-31) rows
+  // are triage cards: tapping one opens the card detail sheet (Resolve / Mute) instead of the desktop page, and
+  // the bottom bar's Search tab lands here with `?search=1`, focusing the query field.
   import { untrack } from "svelte";
   import { api } from "../api/client";
   import type { components } from "../api/schema";
-  import { router, link } from "../router.svelte";
+  import { router } from "../router.svelte";
   import { instance } from "../stores/instance.svelte";
   import { services } from "../stores/services.svelte";
   import { session } from "../stores/session.svelte";
@@ -18,9 +20,11 @@
   import EmptyState from "../components/ui/EmptyState.svelte";
   import ErrorState from "../components/ui/ErrorState.svelte";
   import Icon from "../components/ui/Icon.svelte";
+  import IssueSheet from "../components/IssueSheet.svelte";
   import { filters } from "../stores/filters.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { areasFrom, nextSort, setTerm, tabFor, termValues, type IssueSortKey, type QueryKey } from "../issueQuery";
+  import { PHONE_QUERY, regressionRelease } from "../mobile";
 
   interface Props {
     projectId: string;
@@ -39,6 +43,7 @@
   const PAGE = 100;
 
   type Series = components["schemas"]["IssueSeries"];
+  type Release = components["schemas"]["ReleaseView"];
 
   let activeTab = $state("Unresolved");
   let issues = $state<Issue[]>([]);
@@ -55,6 +60,10 @@
   let menu = $state<"service" | "area" | null>(null);
   let selected = $state<Set<string>>(new Set());
   let bulkBusy = $state(false);
+  let releases = $state<Release[] | null>(null);
+  let sheet = $state<Issue | null>(null);
+  let searching = $state(false);
+  let queryInput = $state<HTMLInputElement | null>(null);
   const canEdit = $derived(session.can("EditCapturePolicy", { project: projectId }));
   const projectName = $derived(instance.project(projectId)?.name ?? "Project");
   const serviceOptions = $derived(services.list(projectId));
@@ -62,6 +71,21 @@
   const activeService = $derived(termValues(applied, "service")[0] ?? null);
   const activeArea = $derived(termValues(applied, "area")[0] ?? null);
   const hasMore = $derived(issues.length >= limit);
+  const regrRelease = $derived(regressionRelease(releases));
+  const SEARCH_HINTS = ["is:regressed", "is:open", "service:", "area:", "version:"];
+
+  // A tap on a card at phone width opens the detail sheet; elsewhere (and with modifier keys) the row is a link.
+  function openRow(e: MouseEvent, issue: Issue) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    if (window.matchMedia(PHONE_QUERY).matches) sheet = issue;
+    else router.navigate(router.projectHref(projectId, `/issues/${issue.id}`), { preserveQuery: true });
+  }
+
+  function hint(term: string) {
+    query = query.trim() ? `${query.trim()} ${term}` : term;
+    queryInput?.focus();
+  }
 
   const SORT_LABEL: Record<IssueSortKey, string> = { last: "last seen", events: "events", first: "first seen" };
 
@@ -165,6 +189,11 @@
       queryError = typeof list.error === "string" && list.error ? list.error : "The query could not be understood.";
     } else error = `${list.response.status} ${list.response.statusText}`;
     if (c.data) counts = c.data;
+    // Name the release behind the regressions in the callout, when one accounts for them.
+    if (counts && int64(counts.regressed) > 0 && releases === null) {
+      const rel = await api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 10 } } });
+      releases = rel.data ?? [];
+    }
     const map: Record<string, Series> = {};
     for (const s of series.data ?? []) map[s.fingerprint] = s;
     seriesMap = map;
@@ -198,6 +227,9 @@
     void router.route;
     untrack(() => {
       const q = urlQuery();
+      releases = null;
+      searching = new URLSearchParams(window.location.search).get("search") === "1";
+      if (searching) queueMicrotask(() => queryInput?.focus());
       query = q;
       applied = q;
       const tab = tabFor(q);
@@ -221,7 +253,11 @@
 {#if counts && int64(counts.regressed) > 0}
   <section class="callout">
     <span class="pill regr"><Icon name="refresh" size={12} />{counts.regressed} regressed</span>
-    <p class="msg">{counts.regressed} issue{counts.regressed === 1 ? "" : "s"} you resolved in an earlier version have come back in a later one.</p>
+    {#if regrRelease}
+      <p class="msg">{regrRelease.regressedIssues} came back in <span class="mono">{regrRelease.version}</span> ({regrRelease.serviceName}), deployed {timeAgo(regrRelease.deployedAtUtc)}.</p>
+    {:else}
+      <p class="msg">{counts.regressed} issue{counts.regressed === 1 ? "" : "s"} you resolved in an earlier version have come back in a later one.</p>
+    {/if}
     <button class="btn" onclick={() => setTab("Regressed")}>Review regressions</button>
   </section>
 {/if}
@@ -236,7 +272,7 @@
     {/each}
   </div>
   <div class="tools">
-    <form class="field q" class:bad={!!queryError} onsubmit={applyQuery}><Icon name="search" size={14} /><input class="mono" bind:value={query} placeholder="service:api area:billing version:1.8.2 text" aria-label="Filter issues" aria-invalid={!!queryError} /></form>
+    <form class="field q" class:bad={!!queryError} onsubmit={applyQuery}><Icon name="search" size={14} /><input class="mono" bind:this={queryInput} bind:value={query} placeholder="service:api area:billing version:1.8.2 text" aria-label="Filter issues" aria-invalid={!!queryError} /></form>
     <div class="menu-wrap">
       <button class="btn" class:set={!!activeService} aria-haspopup="menu" aria-expanded={menu === "service"} onclick={() => (menu = menu === "service" ? null : "service")}>
         Service{activeService ? `: ${activeService}` : ""}<Icon name="chevron-down" size={12} />
@@ -271,9 +307,14 @@
   </div>
 </div>
 {#if queryError}<p class="qerr" role="alert">{queryError}</p>{/if}
+{#if searching}
+  <div class="hints" aria-label="Query terms">
+    {#each SEARCH_HINTS as h (h)}<button class="btn mono" onclick={() => hint(h)}>{h}</button>{/each}
+  </div>
+{/if}
 
 {#if canEdit}
-  <div class="bulk">
+  <div class="bulk mob-hide">
     <span class="muted">{selected.size} selected</span>
     <button class="btn" disabled={selected.size === 0 || bulkBusy} onclick={() => applyBulk("Resolved")}>Resolve</button>
     <button class="btn" disabled title="Assigning issues is not available yet">Assign</button>
@@ -297,11 +338,12 @@
       </div>
       {#each issues as issue (issue.id)}
         {@const label = issueStatusLabel(issue.status)}
-        <a class="tr row" href={router.projectHref(projectId, `/issues/${issue.id}`)} use:link data-keep-filters="true">
-          <input type="checkbox" aria-label="Select issue" checked={!!issue.id && selected.has(issue.id)} disabled={!canEdit} onclick={(e) => { e.preventDefault(); e.stopPropagation(); toggle(issue.id); }} />
+        <a class="tr row" href={router.projectHref(projectId, `/issues/${issue.id}`)} onclick={(e) => openRow(e, issue)}>
+          <input class="mob-hide" type="checkbox" aria-label="Select issue" checked={!!issue.id && selected.has(issue.id)} disabled={!canEdit} onclick={(e) => { e.preventDefault(); e.stopPropagation(); toggle(issue.id); }} />
           <div class="issue">
             <div class="issue-line">
               <StatusPill status={label} />
+              <span class="muted tiny ago mob-only">{timeAgo(issue.lastSeenAtUtc)}</span>
               <strong class="type">{issue.errorType ?? "Error"}</strong>
               <span class="muted msg">{issue.title}</span>
             </div>
@@ -313,7 +355,7 @@
             </div>
           </div>
           <span class="spark mob-hide"><Sparkline values={seriesMap[issue.fingerprint]?.buckets?.map((n) => int64(n)) ?? []} color={sparkColor[label]} /></span>
-          <span class="num mono">{int64(issue.count).toLocaleString()}</span>
+          <span class="num mono">{int64(issue.count).toLocaleString()}<span class="mob-only"> ev</span></span>
           <span class="num mono mob-hide" class:muted={!seriesMap[issue.fingerprint]?.sessions}>{seriesMap[issue.fingerprint]?.sessions ?? "-"}</span>
           <span class="seen mob-hide"><span>{timeAgo(issue.lastSeenAtUtc)}</span><span class="muted tiny">{timeAgo(issue.firstSeenAtUtc)}</span></span>
           <span class="mono vers">{int64(issue.firstSeenVersionSequence)} → {int64(issue.lastSeenVersionSequence)}</span>
@@ -326,6 +368,17 @@
     </div>
   {/if}
 </section>
+
+{#if sheet}
+  <IssueSheet
+    {projectId}
+    issue={sheet}
+    sessions={seriesMap[sheet.fingerprint]?.sessions != null ? int64(seriesMap[sheet.fingerprint].sessions) : null}
+    {canEdit}
+    onclose={() => (sheet = null)}
+    onchanged={load}
+  />
+{/if}
 
 <style>
   .surface-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--gap-4); flex-wrap: wrap; }
@@ -367,11 +420,25 @@
   .item:hover { background: var(--surface-hover); color: var(--text); }
   .item.on { background: var(--surface-sel); color: var(--text); font-weight: 600; }
   .none { margin: 0; padding: var(--gap-2) var(--gap-3); font-size: 12px; }
+  .mob-only { display: none; }
+  .hints { display: flex; flex-wrap: wrap; gap: var(--gap-2); }
+  /* Mobile triage cards (README 7.7): status + last seen, type, two-line message, service and event count. */
   @media (max-width: 640px) {
-    .grid-wrap { min-width: 0; }
-    .tr.th { display: none; }
-    .tr { grid-template-columns: 20px minmax(0, 1fr) 70px; gap: 8px; align-items: start; }
     .mob-hide { display: none; }
-    .vers { grid-column: 2 / 4; }
+    .mob-only { display: inline; }
+    .q { width: 100%; }
+    .tools { width: 100%; }
+    .tools .btn, .hints .btn, .callout .btn { min-height: 44px; }
+    .callout .btn { flex: 1 1 100%; justify-content: center; }
+    .table { background: none; border: 0; }
+    .grid-wrap { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+    .tr.th { display: none; }
+    .tr.row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; align-items: end; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+    .issue-line { flex-wrap: wrap; }
+    .ago { margin-left: auto; }
+    .type { flex-basis: 100%; font-size: 15px; }
+    .msg { flex-basis: 100%; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
+    .vers { display: none; }
+    .foot { border-top: 0; padding: 4px 0; }
   }
 </style>
