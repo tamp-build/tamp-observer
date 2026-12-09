@@ -12,6 +12,13 @@ public interface IScopeCatalog
 
     /// <summary>The project's Service version with this id, or null when the project has none by that id.</summary>
     Task<ServiceVersion?> FindVersionAsync(Guid projectId, Guid versionId, CancellationToken ct = default);
+
+    /// <summary>The name of the project's Service with this id, or null when the project has none by that id.</summary>
+    Task<string?> FindServiceNameAsync(Guid projectId, Guid serviceId, CancellationToken ct = default);
+
+    /// <summary>How many of the project's Services have a version with this version string (TOBS-161: a session's
+    /// version string names one Service's version only when one Service has it).</summary>
+    Task<int> CountServicesWithVersionAsync(Guid projectId, string versionString, CancellationToken ct = default);
 }
 
 /// <summary>The Marten-backed catalog (the Postgres floor, where discovery writes the entities).</summary>
@@ -29,6 +36,23 @@ public sealed class MartenScopeCatalog(IDocumentStore docs) : IScopeCatalog
         await using var s = docs.QuerySession();
         return await s.Query<ServiceVersion>()
             .FirstOrDefaultAsync(v => v.ProjectId == projectId && v.Id == versionId, ct);
+    }
+
+    public async Task<string?> FindServiceNameAsync(Guid projectId, Guid serviceId, CancellationToken ct = default)
+    {
+        await using var s = docs.QuerySession();
+        var service = await s.Query<Service>().FirstOrDefaultAsync(x => x.ProjectId == projectId && x.Id == serviceId, ct);
+        return service?.ServiceName;
+    }
+
+    public async Task<int> CountServicesWithVersionAsync(Guid projectId, string versionString, CancellationToken ct = default)
+    {
+        await using var s = docs.QuerySession();
+        var services = await s.Query<ServiceVersion>()
+            .Where(v => v.ProjectId == projectId && v.VersionString == versionString)
+            .Select(v => v.ServiceId)
+            .ToListAsync(ct);
+        return services.Distinct().Count();
     }
 }
 
@@ -74,30 +98,5 @@ public sealed record ReadScope(DeploymentEnvironment? Environment, ServiceVersio
                 check.Error(VersionParameter, "version is not a version of this project");
         }
         return env is null && ver is null ? All : new ReadScope(env, ver);
-    }
-}
-
-/// <summary>
-/// The reads that cannot be narrowed to an Environment or Version (TOBS-141): the ones served from the materialized
-/// rollup, which is keyed by (project, service, bucket) and carries neither. Such a read refuses an
-/// <c>environment</c> or <c>version</c> parameter with a 400 validation problem naming it, so a caller cannot take an
-/// all-environments answer for a scoped one. Applied per endpoint; the parameters stay out of its contract.
-/// </summary>
-public static class UnscopedRead
-{
-    public static RouteHandlerBuilder RefusesReadScope(this RouteHandlerBuilder builder)
-    {
-        builder.AddEndpointFilter(async (invocation, next) =>
-        {
-            var query = invocation.HttpContext.Request.Query;
-            var check = ReadQuery.Check();
-            foreach (var name in new[] { ReadScope.EnvironmentParameter, ReadScope.VersionParameter })
-            {
-                if (query.ContainsKey(name))
-                    check.Error(name, $"this read cannot be narrowed by {name}: it is served from the rollup, which has no {name} dimension");
-            }
-            return check.Problem ?? await next(invocation);
-        });
-        return builder.ProducesValidationProblem();
     }
 }

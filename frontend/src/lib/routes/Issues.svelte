@@ -8,8 +8,8 @@
   // (BulkActions) resolves, assigns, tags and mutes the selection through the per-issue endpoints. At phone width
   // (README 7.7, TOBS-31) rows are triage cards: tapping one opens the card detail sheet (Resolve / Mute / Assign)
   // instead of the desktop page, and the bottom bar's Search tab lands here with `?search=1`, focusing the query
-  // field. The filter bar's environment and version narrow the list and the tab counts on the server (TOBS-141); the
-  // per-issue trend and sessions come from the rollup, which cannot be narrowed, and say so while a scope is set.
+  // field. The filter bar's environment and version narrow the list and the tab counts on the server (TOBS-141), and
+  // (TOBS-161) the per-issue trend and the release callout too, the rollup being keyed by the environment and version.
   import { untrack } from "svelte";
   import { api } from "../api/client";
   import type { components } from "../api/schema";
@@ -27,7 +27,6 @@
   import IssueSheet from "../components/IssueSheet.svelte";
   import BulkActions from "../components/issue/BulkActions.svelte";
   import IssueKey from "../components/issue/IssueKey.svelte";
-  import UnscopedTag from "../components/ui/UnscopedTag.svelte";
   import { issuePath } from "../issueKey";
   import { filters } from "../stores/filters.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
@@ -190,7 +189,7 @@
     const [list, c, series] = await Promise.all([
       api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { status, limit, q, sort: sortBy, ...scope } } }),
       api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId }, query: { ...scope } } }),
-      api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24 } } }),
+      api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24, ...scope } } }),
     ]);
     if (list.data) issues = list.data;
     else if (list.response.status === 400) {
@@ -199,10 +198,9 @@
       queryError = problemMessage(list.error) ?? "The query could not be understood.";
     } else error = `${list.response.status} ${list.response.statusText}`;
     if (c.data) counts = c.data;
-    // Name the release behind the regressions in the callout, when one accounts for them. Releases are counted over
-    // every environment, so a scoped list does not name one beside its own count.
-    if (counts && int64(counts.regressed) > 0 && releases === null && !filters.scoped) {
-      const rel = await api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 10 } } });
+    // Name the release behind the regressions in the callout, when one accounts for them, in the same scope.
+    if (counts && int64(counts.regressed) > 0 && releases === null) {
+      const rel = await api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 10, ...scope } } });
       releases = rel.data ?? [];
     }
     const map: Record<string, Series> = {};
@@ -234,6 +232,7 @@
       }
       limit = PAGE;
       selected = new Set();
+      releases = null;
       load();
     });
   });
@@ -355,7 +354,7 @@
   {:else}
     <div class="scroll-x"><div class="grid-wrap">
       <div class="tr th">
-        <span></span><span>Issue</span><span>Last 24h <UnscopedTag /></span><span class="num">Events</span>
+        <span></span><span>Issue</span><span>Last 24h</span><span class="num">Events</span>
         <span class="num">Sessions</span><span>Last / first seen</span><span>Versions</span>
       </div>
       {#each issues as issue (issue.id)}

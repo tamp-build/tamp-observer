@@ -106,12 +106,12 @@ export function currentSessionId(): string | null {
 }
 
 /// Start recording the current page as one session. The project key comes from runtime config so one build
-/// reports to the right project. `context` is what the caller knows about where this runs (environment,
+/// reports to the right project. `context` is what the caller knows about where this runs (service, environment,
 /// version); the recorder adds what it did itself (masking, identity mode, viewport). Returns the session id
 /// (the correlation key) at once and a stop handle; rrweb itself starts once the masking floor is known (`ready`).
 export function startRecording(
   projectKey: string,
-  context: Pick<CaptureContext, "environment" | "version"> = {},
+  context: Pick<CaptureContext, "serviceName" | "environment" | "version"> = {},
   options: RecorderOptions = {},
 ): Recording {
   const sessionId = options.sessionId ?? crypto.randomUUID();

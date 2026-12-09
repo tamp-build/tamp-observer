@@ -129,9 +129,14 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         return Task.FromResult<IReadOnlyList<SeriesBucket>>(SpanSeries);
     }
 
-    public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
+    /// <summary>The Environment and Version the last issue series or issue session count was narrowed by (TOBS-161).</summary>
+    public (Guid? Environment, Guid? Version) LastIssueScope { get; private set; }
+
+    public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(
+        Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         LastWindow = window;
+        LastIssueScope = (environmentId, versionId);
         LastBuckets = buckets;
         return Task.FromResult<IReadOnlyList<IssueSeries>>(IssueSeriesRows);
     }
@@ -139,9 +144,11 @@ public sealed class FakeObservabilityStore : IObservabilityStore
     /// <summary>What <see cref="GetIssueSessionCountAsync"/> answers; null is a tier that cannot.</summary>
     public long? IssueSessions { get; set; }
 
-    public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    public Task<long?> GetIssueSessionCountAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         LastWindow = window;
+        LastIssueScope = (environmentId, versionId);
         return Task.FromResult(IssueSessions);
     }
 
@@ -193,7 +200,8 @@ public sealed class FakeObservabilityStore : IObservabilityStore
 
     public List<OperationIssue> OperationIssueRows { get; } = [];
 
-    /// <summary>The fingerprints with an occurrence in each Environment, for GetEnvironmentFingerprintsAsync.</summary>
+    /// <summary>The fingerprints of the occurrences in each Environment, one entry per occurrence, for
+    /// GetEnvironmentFingerprintCountsAsync.</summary>
     public Dictionary<Guid, List<string>> EnvironmentFingerprints { get; } = new();
 
     /// <summary>The query the last GetOperationIssuesAsync call received.</summary>
@@ -216,13 +224,14 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         return Task.FromResult<IReadOnlyList<OperationIssue>>(OperationIssueRows);
     }
 
-    public Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
-        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<string>>(environmentIds
-            .SelectMany(e => EnvironmentFingerprints.GetValueOrDefault(e) ?? [])
-            .Distinct(StringComparer.Ordinal)
-            .Order(StringComparer.Ordinal)
-            .ToList());
+    public Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
+    {
+        var counts = new EnvironmentFingerprintCounts();
+        foreach (var fp in environmentIds.Distinct().SelectMany(e => EnvironmentFingerprints.GetValueOrDefault(e) ?? []))
+            counts.Tally(fp, 1);
+        return Task.FromResult<IReadOnlyDictionary<string, long>>(counts);
+    }
 
     public Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
         Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default) =>
@@ -310,11 +319,14 @@ public sealed class FakeIssueStore : IIssueStore
     public Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default)
     {
         LastFilter = filter;
-        return Task.FromResult<IReadOnlyList<Issue>>(Issues
+        var matching = Issues
             .Where(i => i.ProjectId == filter.ProjectId && (filter.Statuses is null || filter.Statuses.Contains(i.Status)))
             .Where(i => filter.ShortIds is null || (i.ShortId is { } n && filter.ShortIds.Contains(n)))
-            .Take(filter.Limit)
-            .ToList());
+            .Where(i => filter.Fingerprints is null || filter.Fingerprints.Contains(i.Fingerprint));
+        // Ranked by the all-environment total, as the store ranks an Events sort.
+        if (filter.Sort == IssueSort.Events)
+            matching = matching.OrderByDescending(i => i.Count).ThenByDescending(i => i.LastSeenAtUtc);
+        return Task.FromResult<IReadOnlyList<Issue>>(matching.Take(filter.Limit).ToList());
     }
 
     public Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default) =>
@@ -394,6 +406,16 @@ public sealed class FakeScopeCatalog : IScopeCatalog
 
     public Task<ServiceVersion?> FindVersionAsync(Guid projectId, Guid versionId, CancellationToken ct = default) =>
         Task.FromResult(Versions.FirstOrDefault(v => v.ProjectId == projectId && v.Id == versionId));
+
+    /// <summary>The Service names by id, for FindServiceNameAsync.</summary>
+    public Dictionary<Guid, string> ServiceNames { get; } = new();
+
+    public Task<string?> FindServiceNameAsync(Guid projectId, Guid serviceId, CancellationToken ct = default) =>
+        Task.FromResult(ServiceNames.GetValueOrDefault(serviceId));
+
+    public Task<int> CountServicesWithVersionAsync(Guid projectId, string versionString, CancellationToken ct = default) =>
+        Task.FromResult(Versions.Where(v => v.ProjectId == projectId && v.VersionString == versionString)
+            .Select(v => v.ServiceId).Distinct().Count());
 }
 
 /// <summary>In-memory replay session metadata (ADR 0010), keyed by (project, session).</summary>

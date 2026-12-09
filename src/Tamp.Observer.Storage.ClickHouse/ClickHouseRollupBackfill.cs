@@ -97,7 +97,7 @@ SELECT DISTINCT d FROM (
     {
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
-SELECT project_id, service_id, name, start_unix_nano, duration_nano, status_code, fingerprint,
+SELECT project_id, service_id, environment_id, version_id, name, start_unix_nano, duration_nano, status_code, fingerprint,
        JSONExtractString(attributes, 'tamp.session.id') AS sid, received_at
 FROM {ClickHouseSchema.SpansTable}
 WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
@@ -111,6 +111,8 @@ WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
             {
                 ProjectId = (Guid)r["project_id"],
                 ServiceId = (Guid)r["service_id"],
+                EnvironmentId = r["environment_id"] as Guid?,
+                VersionId = (Guid)r["version_id"],
                 Name = (string)r["name"],
                 TraceId = "",
                 SpanId = "",
@@ -132,7 +134,7 @@ WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
     {
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
-SELECT project_id, service_id, time_unix_nano, severity_number, fingerprint,
+SELECT project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, fingerprint,
        JSONExtractString(attributes, 'tamp.session.id') AS sid, received_at
 FROM {ClickHouseSchema.LogsTable}
 WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
@@ -146,6 +148,8 @@ WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
             {
                 ProjectId = (Guid)r["project_id"],
                 ServiceId = (Guid)r["service_id"],
+                EnvironmentId = r["environment_id"] as Guid?,
+                VersionId = (Guid)r["version_id"],
                 TimeUnixNano = Convert.ToInt64(r["time_unix_nano"]),
                 SeverityNumber = Convert.ToInt32(r["severity_number"]),
                 Fingerprint = r["fingerprint"] as string,
@@ -168,22 +172,27 @@ WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
     private static async Task<long> WriteAsync(ClickHouseConnection conn, RollupDelta delta, CancellationToken ct)
     {
         await BulkAsync(conn, ClickHouseRollupSchema.SignalTable,
-            ["project_id", "service_id", "signal", "bucket_start", "event_count", "error_count", "bytes", "lat_hist", "fresh_hist", "lat_max"],
+            ["project_id", "service_id", "environment_id", "version_id", "signal", "bucket_start", "event_count", "error_count", "bytes",
+             "lat_hist", "fresh_hist", "lat_max"],
             delta.Signals.Select(r => new object?[]
-                { r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist, r.LatMaxNano }),
+            {
+                r.ProjectId, r.ServiceId, r.EnvironmentId, r.VersionId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes,
+                r.LatHist, r.FreshHist, r.LatMaxNano,
+            }),
             delta.Signals.Count, ct);
         await BulkAsync(conn, ClickHouseRollupSchema.OperationTable,
-            ["project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist", "lat_max"],
+            ["project_id", "service_id", "environment_id", "version_id", "operation", "bucket_start", "count", "error_count", "lat_hist", "lat_max"],
             delta.Operations.Select(o => new object?[]
-                { o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano }),
+                { o.ProjectId, o.ServiceId, o.EnvironmentId, o.VersionId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano }),
             delta.Operations.Count, ct);
         await BulkAsync(conn, ClickHouseRollupSchema.IssueTable,
-            ["project_id", "service_id", "fingerprint", "bucket_start", "count"],
-            delta.Issues.Select(i => new object?[] { i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count }),
+            ["project_id", "service_id", "environment_id", "version_id", "fingerprint", "bucket_start", "count"],
+            delta.Issues.Select(i => new object?[] { i.ProjectId, i.ServiceId, i.EnvironmentId, i.VersionId, i.Fingerprint, i.BucketStart, i.Count }),
             delta.Issues.Count, ct);
         await BulkAsync(conn, ClickHouseRollupSchema.SessionTable,
-            ["project_id", "service_id", "fingerprint", "session_id", "last_seen_nano"],
-            delta.Sessions.Select(se => new object?[] { se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano }),
+            ["project_id", "service_id", "environment_id", "version_id", "fingerprint", "session_id", "last_seen_nano"],
+            delta.Sessions.Select(se => new object?[]
+                { se.ProjectId, se.ServiceId, se.EnvironmentId, se.VersionId, se.Fingerprint, se.SessionId, se.LastSeenNano }),
             delta.Sessions.Count, ct);
         return delta.Signals.Count + delta.Operations.Count + delta.Issues.Count + delta.Sessions.Count;
     }

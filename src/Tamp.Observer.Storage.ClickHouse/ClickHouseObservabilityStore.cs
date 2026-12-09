@@ -177,10 +177,9 @@ FROM (
     {
         // Served from the operation rollup and its backfill twin, as the operation series is and as the floor serves it
         // (TOBS-172): raw spans are kept for the telemetry retention only, the rollup longer, so a read of the raw rows
-        // came back empty for a window the operation series still charted. The rollup has no environment or version
-        // dimension (TOBS-141). Summed and ranked by the order every tier shares.
-        query.RequireUnscoped(nameof(GetTopOperationsAsync));
-        var where = RollupWhere(query.ServiceId is not null);
+        // came back empty for a window the operation series still charted. Narrowed by the Environment and Version the
+        // rollup is keyed by (TOBS-161). Summed and ranked by the order every tier shares.
+        var where = RollupWhere(query);
         string Sql(bool withBackfill) => $@"
 SELECT operation, sum(count) AS c, sum(error_count) AS e
 FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation"
@@ -189,8 +188,8 @@ UNION ALL
 SELECT operation, sum(count) AS c, sum(error_count) AS e
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation");
         var rows = new List<(string, long, long)>();
-        await ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId),
-            reader => rows.Add(((string)reader["operation"], Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"]))), ct);
+        await ScopedAsync(query.IsScoped, () => ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query),
+            reader => rows.Add(((string)reader["operation"], Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"]))), ct));
         return OperationStat.Top(rows, limit);
     }
 
@@ -376,8 +375,7 @@ ORDER BY received_us ASC, toString(id) ASC LIMIT {{limit:UInt32}}";
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
-        query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // the rollup has no environment or version (TOBS-141)
-        var where = $"{RollupWhere(query.ServiceId is not null)} AND signal = 'span'";
+        var where = $"{RollupWhere(query)} AND signal = 'span'";
         string Sql(string latMax, bool withBackfill) => $@"
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat,
        {latMax} AS mx
@@ -388,16 +386,15 @@ SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS
        {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start");
         var fold = new SeriesFold(query.Window, buckets);
-        await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+        await ScopedAsync(query.IsScoped, () => ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query), reader =>
             fold.Add(Convert.ToInt64(reader["bucket_start"]), Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"]),
-                Histogram(reader["lat"]), Convert.ToInt64(reader["mx"]), bytes: Convert.ToInt64(reader["b"])), ct);
+                Histogram(reader["lat"]), Convert.ToInt64(reader["mx"]), bytes: Convert.ToInt64(reader["b"])), ct));
         return fold.Series();
     }
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
-        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // the rollup has no environment or version (TOBS-141)
-        var where = RollupWhere(query.ServiceId is not null);
+        var where = RollupWhere(query);
         string Sql(string latMax, bool withBackfill) => $@"
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat, {latMax} AS mx
 FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, bucket_start"
@@ -406,20 +403,24 @@ UNION ALL
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat, {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start");
         var fold = new OperationSeriesFold(query.Window, buckets);
-        await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+        await ScopedAsync(query.IsScoped, () => ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query), reader =>
             fold.Add((string)reader["operation"], Convert.ToInt64(reader["bucket_start"]), Convert.ToInt64(reader["c"]),
-                Convert.ToInt64(reader["e"]), Histogram(reader["lat"]), Convert.ToInt64(reader["mx"])), ct);
+                Convert.ToInt64(reader["e"]), Histogram(reader["lat"]), Convert.ToInt64(reader["mx"])), ct));
         return fold.Top(limit);
     }
 
     /// <summary>
     /// Per-Issue occurrence series over the window from the issue rollup, plus the distinct-session count from
     /// the issue-session set: a session counts when the LATEST time it hit the Issue (per service) falls inside
-    /// the window, the Postgres floor's semantics.
+    /// the window, the Postgres floor's semantics. The Environment and Version narrow both (TOBS-161).
     /// </summary>
-    public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
+    public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(
+        Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);
+        var scoped = environmentId is not null || versionId is not null;
+        var dims = DimensionWhere(environmentId, versionId);
+        void Bind(ClickHouseCommand cmd) => BindRollupScope(cmd, projectId, window, null, environmentId, versionId);
         var width = BucketWidth(window, buckets);
         var byFp = new Dictionary<string, long[]>(StringComparer.Ordinal);
         var sessions = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -427,19 +428,19 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WH
         string Occurrences(bool withBackfill) => $@"
 SELECT fingerprint, bucket_start, sum(count) AS c
 FROM (
-    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.IssueTable} WHERE {RollupWhere(hasService: false)}"
+    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.IssueTable} WHERE {RollupWhere(hasService: false)}{dims}"
             + (!withBackfill ? "" : $@"
     UNION ALL
-    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.IssueTable)} WHERE {RollupWhere(hasService: false)}")
+    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.IssueTable)} WHERE {RollupWhere(hasService: false)}{dims}")
             + @"
 )
 GROUP BY fingerprint, bucket_start";
-        await ReadRollupAsync(Occurrences, cmd => BindRollupScope(cmd, projectId, window, null), reader =>
+        await ScopedAsync(scoped, () => ReadRollupAsync(Occurrences, Bind, reader =>
         {
             var fp = (string)reader["fingerprint"];
             if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
             arr[BucketIndex(Convert.ToInt64(reader["bucket_start"]), window.StartUnixNano, width, buckets)] += Convert.ToInt64(reader["c"]);
-        }, ct);
+        }, ct));
 
         string DistinctSessions(bool withBackfill) => $@"
 SELECT fingerprint, uniqExact(session_id) AS n
@@ -447,19 +448,19 @@ FROM (
     SELECT fingerprint, service_id, session_id, max(last_seen_nano) AS last_seen
     FROM (
         SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.SessionTable}
-        WHERE project_id = {{projectId:UUID}}"
+        WHERE project_id = {{projectId:UUID}}{dims}"
             + (!withBackfill ? "" : $@"
         UNION ALL
         SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SessionTable)}
-        WHERE project_id = {{projectId:UUID}}")
+        WHERE project_id = {{projectId:UUID}}{dims}")
             + $@"
     )
     GROUP BY fingerprint, service_id, session_id
     HAVING last_seen >= {{start:Int64}} AND last_seen < {{end:Int64}}
 )
 GROUP BY fingerprint";
-        await ReadRollupAsync(DistinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
-            reader => sessions[(string)reader["fingerprint"]] = Convert.ToInt32(reader["n"]), ct);
+        await ScopedAsync(scoped, () => ReadRollupAsync(DistinctSessions, Bind,
+            reader => sessions[(string)reader["fingerprint"]] = Convert.ToInt32(reader["n"]), ct));
 
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
     }
@@ -467,29 +468,32 @@ GROUP BY fingerprint";
     /// <summary>
     /// Distinct sessions across every Issue over the window (TOBS-140), from the issue-session set with the windowing
     /// of <see cref="GetIssueSeriesAsync"/> (a pair counts when its latest hit falls in the window), each session
-    /// counted once however many Issues it hit.
+    /// counted once however many Issues it hit. The Environment and Version narrow the sightings first (TOBS-161).
     /// </summary>
-    public async Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    public async Task<long?> GetIssueSessionCountAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         long count = 0;
+        var dims = DimensionWhere(environmentId, versionId);
         string DistinctSessions(bool withBackfill) => $@"
 SELECT uniqExact(session_id) AS n
 FROM (
     SELECT fingerprint, service_id, session_id, max(last_seen_nano) AS last_seen
     FROM (
         SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.SessionTable}
-        WHERE project_id = {{projectId:UUID}}"
+        WHERE project_id = {{projectId:UUID}}{dims}"
             + (!withBackfill ? "" : $@"
         UNION ALL
         SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SessionTable)}
-        WHERE project_id = {{projectId:UUID}}")
+        WHERE project_id = {{projectId:UUID}}{dims}")
             + @"
     )
     GROUP BY fingerprint, service_id, session_id
     HAVING last_seen >= {start:Int64} AND last_seen < {end:Int64}
 )";
-        await ReadRollupAsync(DistinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
-            reader => count = Convert.ToInt64(reader["n"]), ct);
+        await ScopedAsync(environmentId is not null || versionId is not null, () => ReadRollupAsync(DistinctSessions,
+            cmd => BindRollupScope(cmd, projectId, window, null, environmentId, versionId),
+            reader => count = Convert.ToInt64(reader["n"]), ct));
         return count;
     }
 
@@ -497,11 +501,37 @@ FROM (
         "project_id = {projectId:UUID} AND bucket_start >= {start:Int64} AND bucket_start < {end:Int64}"
         + (hasService ? " AND service_id = {serviceId:UUID}" : "");
 
-    private static void BindRollupScope(ClickHouseCommand cmd, Guid projectId, TimeWindow window, Guid? serviceId)
+    // A span query's rollup scope: project, window, and its optional Service, Environment and Version (TOBS-161).
+    private static string RollupWhere(SpanQuery q) => RollupWhere(q.ServiceId is not null) + DimensionWhere(q.EnvironmentId, q.VersionId);
+
+    // The Environment and Version narrowing of a rollup read (TOBS-161). A row the rollup wrote before it carried them
+    // holds the all-zero id, which no filter names.
+    private static string DimensionWhere(Guid? environmentId, Guid? versionId) =>
+        (environmentId is not null ? " AND environment_id = {environmentId:UUID}" : "")
+        + (versionId is not null ? " AND version_id = {versionId:UUID}" : "");
+
+    private static void BindRollupScope(ClickHouseCommand cmd, SpanQuery q) =>
+        BindRollupScope(cmd, q.ProjectId, q.Window, q.ServiceId, q.EnvironmentId, q.VersionId);
+
+    private static void BindRollupScope(
+        ClickHouseCommand cmd, Guid projectId, TimeWindow window, Guid? serviceId, Guid? environmentId = null, Guid? versionId = null)
     {
         BindWindow(cmd, projectId, window);
         if (serviceId is Guid svc)
             cmd.AddParameter("serviceId", "UUID", svc);
+        if (environmentId is Guid env)
+            cmd.AddParameter("environmentId", "UUID", env);
+        if (versionId is Guid ver)
+            cmd.AddParameter("versionId", "UUID", ver);
+    }
+
+    /// <summary>A rollup read narrowed by an Environment or Version reads as empty while the rollup does not carry them
+    /// yet (TOBS-161: an API upgraded before the evaluator's schema ensure added the columns), as a missing table does:
+    /// nothing admitted under them has been rolled up.</summary>
+    private static async Task ScopedAsync(bool scoped, Func<Task> read)
+    {
+        try { await read(); }
+        catch (ClickHouseServerException ex) when (scoped && ex.ErrorCode == UnknownIdentifier) { }
     }
 
     /// <summary>Run a rollup read, handing each row to <paramref name="onRow"/>. A rollup table that does not
@@ -607,34 +637,36 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
             (Guid)reader["version_id"]);
     }
 
-    /// <summary>The distinct Issue fingerprints with an error occurrence (span or log) in any of the Environments
-    /// (TOBS-141), the same set the Postgres and DuckDB tiers answer. An empty fingerprint belongs to no Issue.</summary>
-    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+    /// <summary>The Issue fingerprints with an error occurrence (span or log) in any of the Environments, each with its
+    /// occurrence count there (TOBS-141, TOBS-161), as the Postgres and DuckDB tiers answer. An empty fingerprint
+    /// belongs to no Issue.</summary>
+    public async Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(
         Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
     {
+        var counts = new EnvironmentFingerprintCounts();
         if (environmentIds.Count == 0)
-            return [];
+            return counts;
         var envs = environmentIds.Distinct().ToList();
         var inList = string.Join(", ", envs.Select((_, i) => $"{{env{i}:UUID}}"));
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
-SELECT DISTINCT fp FROM (
+SELECT fp, count() AS c FROM (
     SELECT assumeNotNull(fingerprint) AS fp FROM {ClickHouseSchema.SpansTable}
     WHERE project_id = {{projectId:UUID}} AND environment_id IN ({inList}) AND {HasIssueFingerprint}
     UNION ALL
     SELECT assumeNotNull(fingerprint) AS fp FROM {ClickHouseSchema.LogsTable}
     WHERE project_id = {{projectId:UUID}} AND environment_id IN ({inList}) AND {HasIssueFingerprint}
-)";
+)
+GROUP BY fp";
         cmd.AddParameter("projectId", "UUID", projectId);
         for (var i = 0; i < envs.Count; i++)
             cmd.AddParameter($"env{i}", "UUID", envs[i]);
-        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-            fingerprints.Add((string)reader["fp"]);
-        return fingerprints.ToList();
+            counts.Tally((string)reader["fp"], Convert.ToInt64(reader["c"]));
+        return counts;
     }
 
     /// <summary>Occurrences (error spans + error logs) stamped with the Issue fingerprint over the window, counted

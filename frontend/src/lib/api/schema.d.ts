@@ -2572,6 +2572,8 @@ export interface operations {
                 end: number | string;
                 service?: string;
                 buckets?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2623,6 +2625,8 @@ export interface operations {
                 start: number | string;
                 end: number | string;
                 buckets?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2673,6 +2677,8 @@ export interface operations {
             query: {
                 start: number | string;
                 end: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2725,6 +2731,8 @@ export interface operations {
                 end: number | string;
                 service?: string;
                 limit?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2785,6 +2793,8 @@ export interface operations {
                 service?: string;
                 buckets?: number | string;
                 limit?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -3242,6 +3252,8 @@ export interface operations {
             query?: {
                 limit?: number | string;
                 hours?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {

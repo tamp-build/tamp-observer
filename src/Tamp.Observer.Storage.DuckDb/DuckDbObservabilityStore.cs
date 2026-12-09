@@ -96,9 +96,8 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // The operation rollup on the floor, as every tier reads its own (TOBS-172), so it refuses what the rollup cannot
-        // narrow (TOBS-141). Summed and ranked by the order every tier shares.
-        query.RequireUnscoped(nameof(GetTopOperationsAsync));
+        // The operation rollup on the floor, as every tier reads its own (TOBS-172), narrowed by the Environment and
+        // Version it is keyed by (TOBS-161). Summed and ranked by the order every tier shares.
         var rows = new List<(string, long, long)>();
         await ReadOperationRollupAsync(query, "operation, count, error_count", latMax: false,
             r => rows.Add(((string)r["operation"], Convert.ToInt64(r["count"]), Convert.ToInt64(r["error_count"]))), ct);
@@ -124,6 +123,18 @@ FROM (
             where += " AND service_id = CAST($serviceId AS UUID)";
             bind.Add(("serviceId", serviceId.ToString()));
         }
+        // The Environment and Version (TOBS-161). A floor rollup from before them has no such columns, and nothing
+        // admitted under them is rolled up there yet, so a scoped read of it reads as empty.
+        if (query.EnvironmentId is Guid envId)
+        {
+            where += " AND environment_id = CAST($envId AS UUID)";
+            bind.Add(("envId", envId.ToString()));
+        }
+        if (query.VersionId is Guid verId)
+        {
+            where += " AND version_id = CAST($verId AS UUID)";
+            bind.Add(("verId", verId.ToString()));
+        }
         string Sql(string max, bool withBackfill)
         {
             var select = columns + (latMax ? ", " + max : "");
@@ -137,7 +148,7 @@ FROM (
             var read = await TryReadRollupAsync(lease.Conn, Sql(max, withBackfill: true), bind.ToArray(), row, ct);
             if (read == RollupRead.MissingTable)
                 read = await TryReadRollupAsync(lease.Conn, Sql(max, withBackfill: false), bind.ToArray(), row, ct);
-            if (read != RollupRead.MissingColumn || !latMax)
+            if (read != RollupRead.MissingColumn || !latMax || query.IsScoped)
                 return;
         }
     }
@@ -549,7 +560,7 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
-        query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // as the rollup tiers must (TOBS-141)
+        // Narrowed by the spans' own Environment and Version, as the rollup tiers' rollup is keyed (TOBS-161).
         var fold = new SeriesFold(query.Window, buckets);
         var (where, spanBind) = SpanWhere(query, onGrid: true);
         var bind = spanBind.Append(("width", (object)fold.WidthNano)).Append(("lastBucket", (object)(long)(fold.Buckets - 1))).ToArray();
@@ -570,7 +581,6 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
-        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // the rollup has no environment or version (TOBS-141)
         // The floor's operation rollup, as the top operations read it (TOBS-172): per (operation, rollup bucket) rows
         // folded by the fold every tier shares (TOBS-165), so the sparkline p95s and the overall p95 are the rollup's
         // estimate (TOBS-159) and the top operations are picked in the order every tier shares.
@@ -851,9 +861,11 @@ FROM (
     private static double ParseDouble(object value) =>
         value is DBNull or null ? 0 : double.TryParse(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0;
 
-    public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
+    public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(
+        Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);
+        var (dims, dimsBind) = DimensionWhere(environmentId, versionId);
         var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
         var byFp = new Dictionary<string, long[]>();
         await using var lease = await OpenAsync(ct);
@@ -870,11 +882,11 @@ FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {HasIssueFingerprint}
   AND {GridStart(timeField)} >= $start
-  AND {GridStart(timeField)} < $end
+  AND {GridStart(timeField)} < $end{dims}
 GROUP BY fp, b";
             await ReadAsync(conn, sql,
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
-                 ("lastBucket", (long)(buckets - 1)), ("grid", RollupBucketNanos)], r =>
+                 ("lastBucket", (long)(buckets - 1)), ("grid", RollupBucketNanos), .. dimsBind], r =>
                 {
                     var fp = (string)r["fp"];
                     if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
@@ -885,7 +897,7 @@ GROUP BY fp, b";
         await Bucketize(_spans, "StartUnixNano");
         await Bucketize(_logs, "TimeUnixNano");
 
-        var sessions = (await SessionsInWindowAsync(conn, projectId, window, ct))
+        var sessions = (await SessionsInWindowAsync(conn, projectId, window, environmentId, versionId, ct))
             .GroupBy(k => k.Fp, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Select(k => k.Sid).Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
@@ -893,18 +905,21 @@ GROUP BY fp, b";
 
     /// <summary>Distinct sessions across every Issue (TOBS-140): the (fingerprint, service, session) set that
     /// <see cref="GetIssueSeriesAsync"/> counts per fingerprint, with each session counted once.</summary>
-    public async Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    public async Task<long?> GetIssueSessionCountAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         await using var lease = await OpenAsync(ct);
-        return (await SessionsInWindowAsync(lease.Conn, projectId, window, ct))
+        return (await SessionsInWindowAsync(lease.Conn, projectId, window, environmentId, versionId, ct))
             .Select(k => k.Sid).Distinct(StringComparer.Ordinal).LongCount();
     }
 
     /// <summary>The (fingerprint, service, session) triples whose LAST occurrence (spans and logs together) falls in
-    /// the window: the windowing of the Postgres provider's session dedup set.</summary>
+    /// the window: the windowing of the Postgres provider's session dedup set. Only the occurrences in the Environment
+    /// and Version, when given, are seen (TOBS-161), as the rollup tiers' session set is keyed by them.</summary>
     private async Task<List<(string Fp, string Svc, string Sid)>> SessionsInWindowAsync(
-        DuckDBConnection conn, Guid projectId, TimeWindow window, CancellationToken ct)
+        DuckDBConnection conn, Guid projectId, TimeWindow window, Guid? environmentId, Guid? versionId, CancellationToken ct)
     {
+        var (dims, dimsBind) = DimensionWhere(environmentId, versionId);
         var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
 
         async Task LastSeen(string table, string timeField)
@@ -917,9 +932,9 @@ SELECT json_extract_string(data,'$.Fingerprint') AS fp,
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {HasIssueFingerprint}
-  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') <> ''
+  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') <> ''{dims}
 GROUP BY fp, svc, sid";
-            await ReadAsync(conn, sql, [("projectId", projectId.ToString())], r =>
+            await ReadAsync(conn, sql, [("projectId", projectId.ToString()), .. dimsBind], r =>
             {
                 var key = ((string)r["fp"], (string)r["svc"], (string)r["sid"]);
                 var t = Convert.ToInt64(r["last_seen"]);
@@ -959,29 +974,48 @@ GROUP BY fp, svc, sid";
         return span.Value.At >= log.Value.At ? span.Value.Detail : log.Value.Detail;
     }
 
-    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+    // The Environment and Version narrowing of a raw issue read (TOBS-161), for the rollup tiers' keyed issue rollup.
+    private static (string Where, (string, object)[] Bind) DimensionWhere(Guid? environmentId, Guid? versionId)
+    {
+        var where = "";
+        var bind = new List<(string, object)>();
+        if (environmentId is Guid env)
+        {
+            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
+            bind.Add(("envId", env.ToString()));
+        }
+        if (versionId is Guid ver)
+        {
+            where += " AND json_extract_string(data,'$.VersionId') = $verId";
+            bind.Add(("verId", ver.ToString()));
+        }
+        return (where, bind.ToArray());
+    }
+
+    public async Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(
         Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
     {
+        var counts = new EnvironmentFingerprintCounts();
         if (environmentIds.Count == 0)
-            return [];
+            return counts;
         var envs = environmentIds.Distinct().ToList();
         var inList = string.Join(", ", envs.Select((_, i) => $"$env{i}"));
         var bind = envs.Select((e, i) => ($"env{i}", (object)e.ToString()))
             .Prepend(("projectId", projectId.ToString()))
             .ToArray();
-        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
         await using var lease = await OpenAsync(ct);
         // One read per signal, so a table not written yet reads as no rows without hiding the other (ReadAsync).
         foreach (var table in new[] { _spans, _logs })
         {
             var sql = $@"
-SELECT DISTINCT json_extract_string(data,'$.Fingerprint') AS fp FROM {table}
+SELECT json_extract_string(data,'$.Fingerprint') AS fp, count(*) AS c FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND json_extract_string(data,'$.EnvironmentId') IN ({inList})
-  AND {HasIssueFingerprint}";
-            await ReadAsync(lease.Conn, sql, bind, r => fingerprints.Add((string)r["fp"]), ct);
+  AND {HasIssueFingerprint}
+GROUP BY fp";
+            await ReadAsync(lease.Conn, sql, bind, r => counts.Tally((string)r["fp"], Convert.ToInt64(r["c"])), ct);
         }
-        return fingerprints.ToList();
+        return counts;
     }
 
     public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(

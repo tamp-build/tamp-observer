@@ -18,11 +18,17 @@ public sealed record ReplaySessionSummary(
 
 /// <summary>
 /// The filter bar's scope over the session list (TOBS-141). A session carries no Environment or Version entity, only
-/// the labels its capture stamped (<c>deployment.environment</c>, <c>service.version</c>), so the scope is those labels:
-/// a session matches when it stamped exactly this value. A session that stamped none matches no scope. Null means no
-/// constraint.
+/// the labels its capture stamped (<c>deployment.environment</c>, <c>service.version</c>, <c>service.name</c>), so the
+/// scope is those labels: a session matches when it stamped exactly this value. A session that stamped none matches no
+/// scope. Null means no constraint.
+/// <para>A Version is one Service's version, and two Services can share a version string, so the Version matches by
+/// the string AND the Service it belongs to (TOBS-161): <see cref="Service"/> is that Service's name, which a session
+/// that stamped a <c>service.name</c> must have stamped. A session from a capture that did not state its Service
+/// matches on the string alone only when <see cref="UnstampedServiceMatches"/>: the API sets it when no other Service
+/// of the project has a version with that string, so the string cannot mean another Service's version.</para>
 /// </summary>
-public sealed record ReplaySessionFilter(string? Environment = null, string? Version = null)
+public sealed record ReplaySessionFilter(
+    string? Environment = null, string? Version = null, string? Service = null, bool UnstampedServiceMatches = true)
 {
     /// <summary>The session attribute the Environment label is read from.</summary>
     public const string EnvironmentAttribute = "deployment.environment";
@@ -30,10 +36,14 @@ public sealed record ReplaySessionFilter(string? Environment = null, string? Ver
     /// <summary>The session attribute the Version label is read from.</summary>
     public const string VersionAttribute = "service.version";
 
+    /// <summary>The session attribute the Service name is read from (TOBS-161).</summary>
+    public const string ServiceAttribute = "service.name";
+
     /// <summary>True when the session's stamped labels satisfy the filter. The rule each store applies.</summary>
     public bool Matches(IReadOnlyDictionary<string, string>? attributes) =>
         (Environment is null || (attributes?.TryGetValue(EnvironmentAttribute, out var e) == true && e == Environment))
-        && (Version is null || (attributes?.TryGetValue(VersionAttribute, out var v) == true && v == Version));
+        && (Version is null || (attributes?.TryGetValue(VersionAttribute, out var v) == true && v == Version
+            && (Service is null || (attributes.TryGetValue(ServiceAttribute, out var s) ? s == Service : UnstampedServiceMatches))));
 }
 
 /// <summary>

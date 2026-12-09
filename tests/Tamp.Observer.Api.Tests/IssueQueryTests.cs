@@ -423,6 +423,26 @@ public sealed class IssueQueryTests
     }
 
     [Fact]
+    public async Task The_scoped_events_are_the_filter_bar_environments_or_else_the_env_terms_together()
+    {
+        // TOBS-161: the counts the scoped list shows in place of each Issue's all-environment total.
+        var store = Occurrences();
+        store.EnvironmentFingerprints[Prod.Id].Add("fp-b");
+
+        var terms = await IssueQueryResolver.ScopeWithCountsAsync(Resolve(""), [Staging.Id, Prod.Id], ReadScope.All, store, default);
+        Assert.Equal("fp-a=1,fp-b=3,fp-c=1", Flat(terms.Counts));
+
+        var bar = await IssueQueryResolver.ScopeWithCountsAsync(Resolve(""), [Staging.Id, Prod.Id], new ReadScope(Prod, null), store, default);
+        Assert.Equal("fp-b=2,fp-c=1", Flat(bar.Counts));
+        Assert.Equal(["fp-b", "fp-c"], bar.Filter.Fingerprints);
+
+        Assert.Null((await IssueQueryResolver.ScopeWithCountsAsync(Resolve(""), null, ReadScope.All, store, default)).Counts);
+    }
+
+    private static string Flat(IReadOnlyDictionary<string, long>? counts) =>
+        string.Join(",", counts!.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
+
+    [Fact]
     public async Task An_env_term_that_matched_nothing_keeps_the_list_empty()
     {
         var scoped = await IssueQueryResolver.ScopeAsync(Resolve(""), [], new ReadScope(Staging, null), Occurrences(), default);

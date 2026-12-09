@@ -196,7 +196,7 @@ public sealed class SessionViewsTests
             return Task.FromResult(Occurrences);
         }
 
-        public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
         {
             AskedFor = [.. sessionIds];
@@ -210,7 +210,7 @@ public sealed class SessionViewsTests
         public Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) => throw new NotSupportedException();
@@ -220,7 +220,7 @@ public sealed class SessionViewsTests
         public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default) => throw new NotSupportedException();
     }
 

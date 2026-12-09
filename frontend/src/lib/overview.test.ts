@@ -60,18 +60,15 @@ describe("overviewTotals", () => {
   ];
   const latency = { count: 4, errorCount: 1 };
 
-  it("sums the chart's series when the Overview is not scoped", () => {
+  it("sums the chart's series, scoped or not (the rollup is keyed by the environment and version, TOBS-161)", () => {
     expect(seriesTotals(series)).toEqual({ count: 10, errorCount: 3 });
-    expect(overviewTotals(false, latency, series)).toEqual({ requests: 10, errors: 3, ratePct: 30 });
-  });
-  it("takes the latency read when scoped, which the rollup cannot narrow", () => {
-    expect(overviewTotals(true, latency, series)).toEqual({ requests: 4, errors: 1, ratePct: 25 });
+    expect(overviewTotals(latency, series)).toEqual({ requests: 10, errors: 3, ratePct: 30 });
   });
   it("takes the latency read when the series read failed", () => {
-    expect(overviewTotals(false, latency, null)).toEqual({ requests: 4, errors: 1, ratePct: 25 });
+    expect(overviewTotals(latency, null)).toEqual({ requests: 4, errors: 1, ratePct: 25 });
   });
   it("is zero for an empty series", () => {
-    expect(overviewTotals(false, latency, [])).toEqual({ requests: 0, errors: 0, ratePct: 0 });
+    expect(overviewTotals(latency, [])).toEqual({ requests: 0, errors: 0, ratePct: 0 });
   });
 });
 

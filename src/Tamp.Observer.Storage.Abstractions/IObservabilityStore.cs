@@ -29,23 +29,26 @@ public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
 /// <summary>
 /// Scope for an analytical span query: a Project, a window, and optional Service, Environment and Version filters
-/// (TOBS-141). The Environment and Version narrow only the reads that scan the stored spans (latency percentiles and
-/// the top issue per operation). The reads served from the materialized rollup (span series, top operations, operation
-/// series) cannot honour them, because the rollup is keyed by (project, service, bucket) with no environment or
-/// version dimension: those reads refuse a scoped query (<see cref="RequireUnscoped"/>) on every tier rather than
-/// answer for all environments as if the filter had been applied.
+/// (TOBS-141). Every span read honours all three: the reads that scan the stored spans (latency percentiles, the top
+/// issue per operation) by the spans' own ids, and the reads served from the materialized rollup (span series, top
+/// operations, operation series) by the Environment and Version the rollup is keyed by (TOBS-161,
+/// <see cref="RollupDimensions"/>). Rollup rows written before the rollup carried them match no Environment or Version,
+/// so a scoped rollup read covers only what was admitted since (docs/deployment.md).
 /// </summary>
 public sealed record SpanQuery(
     Guid ProjectId, TimeWindow Window, Guid? ServiceId = null, Guid? EnvironmentId = null, Guid? VersionId = null)
 {
     /// <summary>True when an Environment or Version narrows the query.</summary>
     public bool IsScoped => EnvironmentId is not null || VersionId is not null;
+}
 
-    /// <summary>Refuse an Environment or Version filter in a read that cannot apply it (a rollup read, TOBS-141).
-    /// </summary>
-    public SpanQuery RequireUnscoped(string read) => IsScoped
-        ? throw new NotSupportedException($"{read} is served from the rollup, which has no environment or version dimension.")
-        : this;
+/// <summary>The error occurrences (spans and logs carrying an Issue fingerprint) in a set of Environments, counted per
+/// fingerprint (TOBS-141, TOBS-161), in ordinal fingerprint order. The keys are the Issues with an occurrence there;
+/// the counts are their events there, which the issue list shows in place of an Issue's all-environment total.</summary>
+public sealed class EnvironmentFingerprintCounts() : SortedDictionary<string, long>(StringComparer.Ordinal)
+{
+    /// <summary>Add <paramref name="count"/> occurrences of <paramref name="fingerprint"/>.</summary>
+    public void Tally(string fingerprint, long count) => this[fingerprint] = this.GetValueOrDefault(fingerprint) + count;
 }
 
 /// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
@@ -329,8 +332,8 @@ public interface IObservabilityStore
     /// <summary>Top operations (span names) by frequency over the window, with their error counts. Served from the
     /// operation rollup on every tier (TOBS-172), the same source as <see cref="GetOperationSeriesAsync"/>, so it sees
     /// as far back as the rollup is kept rather than only as far as raw spans are, ranked by
-    /// <see cref="OperationStat.Rank{T}"/> and limited by <see cref="OperationStat.Limit"/>. A rollup read: a query
-    /// scoped to an Environment or Version is refused (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
+    /// <see cref="OperationStat.Rank{T}"/> and limited by <see cref="OperationStat.Limit"/>. Narrowed by the query's
+    /// Service, Environment and Version (TOBS-161).</summary>
     Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default);
 
     /// <summary>All spans and logs for a trace within a Project (the error-to-trace-to-log walk).</summary>
@@ -348,35 +351,40 @@ public interface IObservabilityStore
     Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default);
 
     /// <summary>A dense time series of span volume + error count over the window, split into <paramref name="buckets"/>
-    /// equal buckets (TOBS-25). Drives the overview error-rate chart and request/error sparklines. A rollup read: a
-    /// query scoped to an Environment or Version is refused (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
+    /// equal buckets (TOBS-25). Drives the overview error-rate chart and request/error sparklines. Narrowed by the
+    /// query's Service, Environment and Version (TOBS-161).</summary>
     Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default);
 
     /// <summary>Per-Issue occurrence series over the window: for each fingerprint, a dense bucket count plus the
-    /// number of distinct sessions that hit it (TOBS-25). Drives the per-issue sparkline and session counts.</summary>
-    Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default);
+    /// number of distinct sessions that hit it (TOBS-25). Drives the per-issue sparkline and session counts. Optionally
+    /// only over the occurrences stamped with one Environment and/or Version (TOBS-161): the counts and the sessions
+    /// are then those of the occurrences there.</summary>
+    Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(
+        Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);
 
     /// <summary>The number of distinct sessions that hit any Issue over the window (TOBS-140). The same membership as
     /// <see cref="IssueSeries.Sessions"/> (a session counts for an Issue when its latest hit of it, per service, falls
     /// in the window), but a session that hit several Issues counts once, so it is not the sum of the per-Issue
-    /// counts. Drives the Overview's "sessions hit an error". Null when the provider cannot answer.</summary>
-    Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
+    /// counts. Drives the Overview's "sessions hit an error". Null when the provider cannot answer. Optionally only over
+    /// the occurrences stamped with one Environment and/or Version (TOBS-161).</summary>
+    Task<long?> GetIssueSessionCountAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);
 
     /// <summary>Top operations over the window with calls/errors, p95 latency, and a dense call-volume series each
-    /// (TOBS-25). Every tier backs this from its operation rollup (TOBS-172), ranked and limited as
-    /// <see cref="GetTopOperationsAsync"/> is, so a query scoped to an Environment or Version is refused
-    /// (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
+    /// (TOBS-25). Every tier backs this from its operation rollup (TOBS-172), ranked, limited and narrowed as
+    /// <see cref="GetTopOperationsAsync"/> is.</summary>
     Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default);
 
     /// <summary>For each operation (span name) with error occurrences in the window, the Issue fingerprint it hit
     /// most often (TOBS-32). Narrowed by the query's Environment and Version (TOBS-141).</summary>
     Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>The distinct Issue fingerprints with at least one error occurrence (span or log) in any of the given
-    /// Environments, over everything stored (TOBS-141). Scopes the issue list and its counts to an Environment: an
-    /// Issue has no environment of its own, its occurrences do. A fingerprint is unique within the project (it hashes
-    /// the Service in), so the set identifies Issues. Empty when <paramref name="environmentIds"/> is empty.</summary>
-    Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+    /// <summary>The Issue fingerprints with at least one error occurrence (span or log) in any of the given
+    /// Environments, over everything stored, each with how many occurrences it has there (TOBS-141, TOBS-161). Scopes
+    /// the issue list and its counts to an Environment: an Issue has no environment of its own, its occurrences do. A
+    /// fingerprint is unique within the project (it hashes the Service in), so the keys identify Issues, and the counts
+    /// are the Events the scoped list shows. Empty when <paramref name="environmentIds"/> is empty.</summary>
+    Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(
         Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default);
 
     /// <summary>Latest reading per (metric name, service) over the window (TOBS-43), combined as

@@ -9,8 +9,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// <summary>
 /// TOBS-141: the filter bar's Environment and Version narrow the same reads the same way on the Postgres floor and on
 /// DuckDB. The span reads (latency, the top issue per operation), the metric reads and the environment's Issue
-/// fingerprints honour the scope; the rollup reads refuse a scoped query on both tiers rather than answer for every
-/// environment.
+/// fingerprints honour the scope, and (TOBS-161) so do the rollup reads: the floor's rollup is keyed by the Environment
+/// and Version, and DuckDB groups its raw minute grid by them (and reads the floor's operation rollup by them).
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class EnvironmentScopeParityTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -99,7 +99,7 @@ public sealed class EnvironmentScopeParityTests(DuckDbPostgresFixture db) : ICla
     }
 
     [Fact]
-    public async Task An_environments_issue_fingerprints_agree_on_every_tier()
+    public async Task An_environments_issue_fingerprints_and_their_counts_agree_on_every_tier()
     {
         var (project, svc, v) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var (staging, prod, qa) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
@@ -117,10 +117,11 @@ public sealed class EnvironmentScopeParityTests(DuckDbPostgresFixture db) : ICla
         foreach (var (tier, store) in Tiers())
         {
             async Task<string> Fps(params Guid[] envs) =>
-                string.Join(",", await store.GetEnvironmentFingerprintsAsync(project, envs));
-            Assert.True(await Fps(staging) == "fp-both,fp-log-staging,fp-span-staging", $"{tier}: staging was {await Fps(staging)}");
-            Assert.True(await Fps(prod) == "fp-both,fp-log-prod", $"{tier}: prod was {await Fps(prod)}");
-            Assert.True(await Fps(staging, prod) == "fp-both,fp-log-prod,fp-log-staging,fp-span-staging", $"{tier}: both");
+                string.Join(",", (await store.GetEnvironmentFingerprintCountsAsync(project, envs)).Select(kv => $"{kv.Key}={kv.Value}"));
+            Assert.True(await Fps(staging) == "fp-both=1,fp-log-staging=1,fp-span-staging=1", $"{tier}: staging was {await Fps(staging)}");
+            Assert.True(await Fps(prod) == "fp-both=1,fp-log-prod=1", $"{tier}: prod was {await Fps(prod)}");
+            // The Events a scoped issue list shows (TOBS-161): each fingerprint's occurrences in the Environments.
+            Assert.True(await Fps(staging, prod) == "fp-both=2,fp-log-prod=1,fp-log-staging=1,fp-span-staging=1", $"{tier}: both");
             Assert.True(await Fps(qa) == "", $"{tier}: an environment with no occurrences");
             Assert.True(await Fps() == "", $"{tier}: no environments");
         }
@@ -160,20 +161,55 @@ public sealed class EnvironmentScopeParityTests(DuckDbPostgresFixture db) : ICla
     }
 
     [Fact]
-    public async Task Rollup_reads_refuse_a_scoped_query_on_every_tier()
+    public async Task Rollup_reads_are_narrowed_by_environment_and_version_on_every_tier()
     {
-        var scoped = new SpanQuery(Guid.NewGuid(), new TimeWindow(0, 1000), null, Guid.NewGuid());
-        var versioned = new SpanQuery(Guid.NewGuid(), new TimeWindow(0, 1000), null, null, Guid.NewGuid());
-        foreach (var (_, store) in Tiers())
+        // TOBS-161: they refused a scope before (TOBS-141), the rollup having no environment or version dimension.
+        var (project, svc) = (Guid.NewGuid(), Guid.NewGuid());
+        var (staging, prod) = (Guid.NewGuid(), Guid.NewGuid());
+        var (v1, v2) = (Guid.NewGuid(), Guid.NewGuid());
+        Dictionary<string, string> Session(string id) => new() { ["tamp.session.id"] = id };
+        await db.SaveRolledUp(
+            At(Span(project, svc, "checkout", 100, 10, status: 2, fingerprint: "fp-a", attrs: Session("s-1")), staging, v1),
+            At(Span(project, svc, "checkout", 150, 20), staging, v2),
+            At(Span(project, svc, "search", 300, 30, status: 2, fingerprint: "fp-a", attrs: Session("s-2")), prod, v1),
+            At(Span(project, svc, "checkout", 350, 40, status: 2, fingerprint: "fp-b", attrs: Session("s-2")), prod, v2),
+            At(Span(project, svc, "search", 600, 50), null, v2),
+            At(Log(project, svc, 700, "boom", severity: 17, fingerprint: "fp-log", attrs: Session("s-3")), staging, v2));
+
+        var window = new TimeWindow(0, 1000);
+        var scopes = new (Guid? Env, Guid? Ver)[]
+            { (null, null), (staging, null), (prod, null), (null, v1), (null, v2), (prod, v2), (staging, v2), (Guid.NewGuid(), null) };
+        var floor = new MartenObservabilityStore(db.Store, db.ConnectionString);
+        foreach (var (env, ver) in scopes)
+        foreach (var service in new Guid?[] { null, svc })
         {
-            foreach (var q in new[] { scoped, versioned })
-            {
-                await Assert.ThrowsAsync<NotSupportedException>(() => store.GetSpanSeriesAsync(q, 4));
-                await Assert.ThrowsAsync<NotSupportedException>(() => store.GetTopOperationsAsync(q));
-                await Assert.ThrowsAsync<NotSupportedException>(() => store.GetOperationSeriesAsync(q, 4));
-            }
-            // Unscoped, they answer as before.
-            Assert.Equal(4, (await store.GetSpanSeriesAsync(scoped with { EnvironmentId = null }, 4)).Count);
+            var q = new SpanQuery(project, window, service, env, ver);
+            var label = $"env {env}, version {ver}, service {service}";
+            Assert.True((await floor.GetSpanSeriesAsync(q, 4)).SequenceEqual(await db.Reads.GetSpanSeriesAsync(q, 4)), $"span series, {label}");
+            Assert.True((await floor.GetTopOperationsAsync(q)).SequenceEqual(await db.Reads.GetTopOperationsAsync(q)), $"top operations, {label}");
+            Assert.Equal(Ops(await floor.GetOperationSeriesAsync(q, 4)), Ops(await db.Reads.GetOperationSeriesAsync(q, 4)));
+            Assert.Equal(Issues(await floor.GetIssueSeriesAsync(project, window, 4, env, ver)), Issues(await db.Reads.GetIssueSeriesAsync(project, window, 4, env, ver)));
+            Assert.True(await floor.GetIssueSessionCountAsync(project, window, env, ver) == await db.Reads.GetIssueSessionCountAsync(project, window, env, ver),
+                $"issue sessions, {label}");
+        }
+
+        // Not vacuous: the scopes really narrow, on both tiers alike.
+        foreach (var (tier, store) in Tiers())
+        {
+            Assert.True((await store.GetSpanSeriesAsync(new SpanQuery(project, window, null, staging), 1))[0].Count == 2, $"{tier}: staging");
+            Assert.True((await store.GetSpanSeriesAsync(new SpanQuery(project, window, null, prod, v2), 1))[0].Count == 1, $"{tier}: prod v2");
+            Assert.True((await store.GetTopOperationsAsync(new SpanQuery(project, window, null, null, v2))).Sum(o => o.Count) == 3, $"{tier}: v2");
+            Assert.True(Issues(await store.GetIssueSeriesAsync(project, window, 1, staging)).SequenceEqual(["fp-a|1|1", "fp-log|1|1"]), $"{tier}: staging issues");
+            Assert.True(await store.GetIssueSessionCountAsync(project, window, prod) == 1, $"{tier}: prod sessions");
+            Assert.True(await store.GetIssueSessionCountAsync(project, window) == 3, $"{tier}: all sessions");
+            Assert.True((await store.GetSpanSeriesAsync(new SpanQuery(project, window, null, Guid.NewGuid()), 1))[0].Count == 0, $"{tier}: nowhere");
         }
     }
+
+    private static List<string> Ops(IEnumerable<OperationSeries> series) =>
+        series.Select(o => $"{o.Operation}|{o.Count}|{o.ErrorCount}|{o.P95Nano}|{string.Join(",", o.Buckets)}").ToList();
+
+    private static List<string> Issues(IEnumerable<IssueSeries> series) =>
+        series.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)
+            .Select(i => $"{i.Fingerprint}|{i.Sessions}|{string.Join(",", i.Buckets)}").ToList();
 }

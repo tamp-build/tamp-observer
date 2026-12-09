@@ -788,112 +788,127 @@ api.MapGet("/projects/{projectId:guid}/latency", async (
     .Produces(StatusCodes.Status403Forbidden);
 
 // Span volume + error time series over the window, bucketed (TOBS-25). Drives the overview error-rate chart
-// and request/error sparklines. ViewTraces.
+// and request/error sparklines. Narrowed by the filter bar's environment and version, which the rollup is keyed by
+// (TOBS-161). ViewTraces.
 api.MapGet("/projects/{projectId:guid}/series", async (
-        Guid projectId, long start, long end, Guid? service, int? buckets,
-        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+        Guid projectId, long start, long end, Guid? service, int? buckets, Guid? environment, Guid? version,
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Problem is { } invalid)
+        var check = ReadQuery.Check().Window(start, end).Buckets(buckets);
+        var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+        if (check.Problem is { } invalid)
             return invalid;
         var series = await store.GetSpanSeriesAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 48, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service, scope.EnvironmentId, scope.VersionId), buckets ?? 48, ct);
         return Results.Ok(series);
     })
     .WithName("ProjectSeries")
-    .RefusesReadScope()
     .Produces<IReadOnlyList<SeriesBucket>>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Per-Issue occurrence series + session counts over the window (TOBS-25). Drives per-issue sparklines and
-// session counts on the Issues list and Overview. ViewErrors.
+// session counts on the Issues list and Overview. Narrowed by the filter bar's environment and version: the occurrences
+// and sessions there (TOBS-161). ViewErrors.
 api.MapGet("/projects/{projectId:guid}/issues/series", async (
-        Guid projectId, long start, long end, int? buckets,
-        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+        Guid projectId, long start, long end, int? buckets, Guid? environment, Guid? version,
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Problem is { } invalid)
+        var check = ReadQuery.Check().Window(start, end).Buckets(buckets);
+        var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+        if (check.Problem is { } invalid)
             return invalid;
-        var series = await store.GetIssueSeriesAsync(projectId, new TimeWindow(start, end), buckets ?? 24, ct);
+        var series = await store.GetIssueSeriesAsync(
+            projectId, new TimeWindow(start, end), buckets ?? 24, scope.EnvironmentId, scope.VersionId, ct);
         return Results.Ok(series);
     })
     .WithName("IssueSeries")
-    .RefusesReadScope()
     .Produces<IReadOnlyList<IssueSeries>>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Distinct sessions that hit any Issue over the window (TOBS-140): the Overview's "sessions hit an error". Not the sum
 // of the per-Issue session counts above, which counts a session once per Issue it hit. Sessions is null when the
-// storage tier cannot answer. ViewErrors.
+// storage tier cannot answer. Narrowed by the filter bar's environment and version (TOBS-161). ViewErrors.
 api.MapGet("/projects/{projectId:guid}/issues/sessions", async (
-        Guid projectId, long start, long end,
-        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+        Guid projectId, long start, long end, Guid? environment, Guid? version,
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+        var check = ReadQuery.Check().Window(start, end);
+        var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+        if (check.Problem is { } invalid)
             return invalid;
-        return Results.Ok(new IssueSessionCount(await store.GetIssueSessionCountAsync(projectId, new TimeWindow(start, end), ct)));
+        return Results.Ok(new IssueSessionCount(await store.GetIssueSessionCountAsync(
+            projectId, new TimeWindow(start, end), scope.EnvironmentId, scope.VersionId, ct)));
     })
     .WithName("IssueSessionCount")
-    .RefusesReadScope()
     .Produces<IssueSessionCount>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Top operations by frequency with error counts over the window (read interface, ADR 0006).
+// Top operations by frequency with error counts over the window (read interface, ADR 0006). Narrowed by the filter
+// bar's environment and version (TOBS-161).
 api.MapGet("/projects/{projectId:guid}/operations", async (
         Guid projectId,
         long start,
         long end,
         Guid? service,
         int? limit,
+        Guid? environment,
+        Guid? version,
         HttpContext http,
         IAllowedIdentityStore allow,
         IObservabilityStore store,
+        IScopeCatalog catalog,
         CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Window(start, end).Positive("limit", limit).Problem is { } invalid)
+        var check = ReadQuery.Check().Window(start, end).Positive("limit", limit);
+        var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+        if (check.Problem is { } invalid)
             return invalid;
 
         var result = await store.GetTopOperationsAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), limit ?? 10, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service, scope.EnvironmentId, scope.VersionId), limit ?? 10, ct);
         return Results.Ok(result);
     })
     .WithName("ProjectOperations")
-    .RefusesReadScope()
     .Produces<IReadOnlyList<OperationStat>>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
 // Top operations with p95 latency and a per-operation call-volume series over the window (TOBS-25). Drives the
-// Overview operations table's p95 column and per-op calls sparkline. ViewTraces.
+// Overview operations table's p95 column and per-op calls sparkline. Narrowed by the filter bar's environment and
+// version (TOBS-161). ViewTraces.
 api.MapGet("/projects/{projectId:guid}/operations/series", async (
-        Guid projectId, long start, long end, Guid? service, int? buckets, int? limit,
-        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+        Guid projectId, long start, long end, Guid? service, int? buckets, int? limit, Guid? environment, Guid? version,
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Positive("limit", limit).Problem is { } invalid)
+        var check = ReadQuery.Check().Window(start, end).Buckets(buckets).Positive("limit", limit);
+        var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+        if (check.Problem is { } invalid)
             return invalid;
         var result = await store.GetOperationSeriesAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 24, limit ?? 10, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service, scope.EnvironmentId, scope.VersionId),
+            buckets ?? 24, limit ?? 10, ct);
         return Results.Ok(result);
     })
     .WithName("ProjectOperationSeries")
-    .RefusesReadScope()
     .Produces<IReadOnlyList<OperationSeries>>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
@@ -990,7 +1005,8 @@ api.MapGet("/projects/{projectId:guid}/sessions", async (
         if (check.Problem is { } invalid)
             return invalid;
 
-        return Results.Ok(await SessionViews.ListAsync(projectId, limit ?? 50, sessions, store, SessionViews.FilterFor(scope), ct));
+        return Results.Ok(await SessionViews.ListAsync(
+            projectId, limit ?? 50, sessions, store, await SessionViews.FilterForAsync(scope, projectId, catalog, ct), ct));
     })
     .WithName("ListReplaySessions")
     .Produces<IReadOnlyList<SessionListItem>>()
@@ -1067,7 +1083,8 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
 // is:/service:/version:/area:/env:/id: + ISS-n + free text, see IssueQueryParser; area: matches triage tags, falling back to the
 // service namespace for untagged issues, TOBS-72), evaluated in the store so it reaches every issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
 // `environment` and `version` are the filter bar's scope by id (TOBS-141): an issue with an occurrence in that environment,
-// affected by that version. They AND with the query's env: and version: terms.
+// affected by that version. They AND with the query's env: and version: terms. In an Environment scope an issue's count
+// is its events there, and sort=events ranks by those (TOBS-161).
 api.MapGet("/projects/{projectId:guid}/issues", async (
         Guid projectId, string? status, Guid? service, int? limit, string? q, string? sort, Guid? environment, Guid? version,
         HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, IDocumentStore docs, IObservabilityStore store,
@@ -1086,12 +1103,13 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
         if (check.Problem is { } invalid)
             return invalid;
         var catalogTerms = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
-        var filter = await IssueQueryResolver.ScopeAsync(
+        var scoped = await IssueQueryResolver.ScopeWithCountsAsync(
             IssueQueryResolver.Resolve(
                 projectId, terms, catalogTerms.Services, catalogTerms.Versions, st, service, order, limit ?? 100, catalogTerms.Areas),
             IssueQueryResolver.EnvironmentIds(terms, catalogTerms.Environments), scope, store, ct);
         // With the version strings (TOBS-147), so the list shows 1.3.0 rather than the version's sequence number.
-        return Results.Ok(await IssueListItems.WithVersionsAsync(projectId, await issues.QueryAsync(filter, ct), docs, ct));
+        return Results.Ok(await IssueListItems.WithVersionsAsync(
+            projectId, await IssueQueryResolver.QueryAsync(scoped, issues, ct), docs, ct, scoped.Counts));
     })
     .WithName("ListIssues")
     .Produces<IReadOnlyList<IssueListItem>>()

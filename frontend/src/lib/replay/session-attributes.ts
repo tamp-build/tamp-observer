@@ -1,5 +1,5 @@
 // The session attributes the replay recorder states about itself (TOBS-63): what it actually did (masking level,
-// identity mode) and where it ran (environment, version, viewport). It states only what it knows; anything
+// identity mode) and where it ran (service, environment, version, viewport). It states only what it knows; anything
 // unknown is left out so the server and the UI report it as unknown. Keys match the server's
 // ReplaySessionAttributes, which validates them again at the front door.
 
@@ -11,6 +11,10 @@ export const IDENTITY_MODE = "off";
 export interface CaptureContext {
   /** The masking level rrweb was actually configured with (masking.ts): the stated claim must match it. */
   maskingLevel: MaskingLevel;
+  /** The service the page belongs to (service.name), when the host configured one. With it the session's version
+   *  names one Service's version, so the filter bar's Version matches it by that version, not its string alone
+   *  (TOBS-161). */
+  serviceName?: string | null;
   /** The deployment environment, only when the server actually told us (null when unknown). */
   environment?: string | null;
   /** The SPA build version, when known. */
@@ -25,8 +29,10 @@ export function captureAttributes(ctx: CaptureContext): Record<string, string> {
     "tamp.masking.level": ctx.maskingLevel,
     "tamp.identity.mode": IDENTITY_MODE,
   };
+  const service = ctx.serviceName?.trim();
   const env = ctx.environment?.trim();
   const ver = ctx.version?.trim();
+  if (service) attrs["service.name"] = service;
   if (env) attrs["deployment.environment"] = env;
   if (ver) attrs["service.version"] = ver;
   const w = Math.round(ctx.viewportWidth ?? 0);

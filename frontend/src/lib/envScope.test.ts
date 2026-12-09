@@ -3,8 +3,9 @@ import { flushSync, mount, unmount, type Component } from "svelte";
 
 // The filter bar's environment and version (TOBS-141). It used to offer a fixed prod/staging/qa/dev and a free-text
 // version, and no read used either: switching to staging showed identical numbers. It now offers the project's
-// discovered environments and versions, and every read that can be scoped sends them; the rollup-backed reads are
-// sent unscoped and their panels say "all environments". The typed client is a fake keyed on the OpenAPI path.
+// discovered environments and versions, and every read sends them: the rollup-backed reads too, since the rollup is
+// keyed by the environment and version (TOBS-161), so no panel says "all environments" any more. The typed client is a
+// fake keyed on the OpenAPI path.
 
 const { GET } = vi.hoisted(() => ({ GET: vi.fn() }));
 vi.mock("./api/client", () => ({ api: { GET } }));
@@ -134,26 +135,26 @@ describe("filter bar", () => {
 });
 
 describe("scoped pages", () => {
-  it("overview sends the scope to the reads that take it and labels the rollup panels", async () => {
+  it("overview sends the scope to every read, the rollup-backed ones included, and labels nothing", async () => {
     await open(`/p/${PROJECT}?env=${STAGING}&version=${V2}`, async () => (await import("./routes/Overview.svelte")).default, { projectId: PROJECT });
     const scope = { environment: STAGING, version: V2 };
 
-    for (const path of ["latency", "issues", "issues/counts", "sessions", "metrics"])
-      expect(await lastQuery(`/api/projects/{projectId}/${path}`)).toMatchObject(scope);
-    // The rollup reads are refused a scope by the API, so they are sent without one.
-    for (const path of ["operations", "series", "issues/series", "operations/series", "operations/issues", "releases", "issues/sessions"]) {
-      const q = await lastQuery(`/api/projects/{projectId}/${path}`);
-      expect(q.environment, path).toBeUndefined();
-      expect(q.version, path).toBeUndefined();
-    }
+    for (const path of [
+      "latency", "issues", "issues/counts", "sessions", "metrics",
+      "operations", "series", "issues/series", "operations/series", "operations/issues", "releases", "issues/sessions",
+    ])
+      expect(await lastQuery(`/api/projects/{projectId}/${path}`), path).toMatchObject(scope);
     await vi.waitFor(() => {
       flushSync();
-      if (host.querySelectorAll("[data-unscoped]").length === 0) throw new Error("not rendered yet");
+      if (!host.querySelector(".tiles")) throw new Error("not rendered yet");
     });
-    expect([...host.querySelectorAll("[data-unscoped]")].some((e) => e.textContent?.includes("all environments"))).toBe(true);
+    // Every tile draws its trend, scoped (TOBS-161), and no panel calls itself unscoped.
+    expect(host.textContent).not.toContain("all environments");
+    expect(host.textContent).not.toContain("no trend");
+    expect(host.querySelector("[data-unscoped]")).toBeNull();
   });
 
-  it("overview sends nothing and labels nothing when no scope is picked", async () => {
+  it("overview sends nothing when no scope is picked", async () => {
     await open(`/p/${PROJECT}`, async () => (await import("./routes/Overview.svelte")).default, { projectId: PROJECT });
 
     const q = await lastQuery("/api/projects/{projectId}/latency");
@@ -171,12 +172,22 @@ describe("scoped pages", () => {
 
     expect(await lastQuery("/api/projects/{projectId}/issues")).toMatchObject({ environment: STAGING });
     expect(await lastQuery("/api/projects/{projectId}/issues/counts")).toEqual({ environment: STAGING });
-    expect((await lastQuery("/api/projects/{projectId}/issues/series")).environment).toBeUndefined();
+    expect(await lastQuery("/api/projects/{projectId}/issues/series")).toMatchObject({ environment: STAGING });
 
     filters.setEnv(PROD);
     await vi.waitFor(async () => {
       expect(await lastQuery("/api/projects/{projectId}/issues")).toMatchObject({ environment: PROD });
     });
+  });
+
+  it("issues names the release behind its regressions from the same scope", async () => {
+    replies["/api/projects/{projectId}/issues/counts"] = { unresolved: 1, regressed: 1, resolved: 0, muted: 0 };
+    try {
+      await open(`/p/${PROJECT}/issues?env=${PROD}&version=${V2}`, async () => (await import("./routes/Issues.svelte")).default, { projectId: PROJECT });
+      expect(await lastQuery("/api/projects/{projectId}/releases")).toMatchObject({ environment: PROD, version: V2 });
+    } finally {
+      delete replies["/api/projects/{projectId}/issues/counts"];
+    }
   });
 
   it("logs sends the scope with the window read", async () => {

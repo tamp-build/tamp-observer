@@ -22,10 +22,3 @@ export function versionLabel(v: VersionOption, serviceName: string): string {
 export function isStale(selected: string | null, options: { id: string }[] | null): boolean {
   return !!selected && options !== null && !options.some((o) => o.id === selected);
 }
-
-/** The label a panel shows when it cannot be narrowed to the selected environment or version: its reads come from
- *  the rollup, which has no environment or version dimension (the API refuses to scope them). */
-export const UNSCOPED_LABEL = "all environments";
-
-export const UNSCOPED_TITLE =
-  "Served from the rollup, which has no environment or version dimension yet: this panel covers every environment and version.";

@@ -242,19 +242,19 @@ public sealed class IssueTriageApiTests
         public Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default) => _inner.TailLogsAsync(query, ct);
         public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => _inner.GetLatestOccurrenceAsync(projectId, fingerprint, ct);
         public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) => _inner.GetSpanSeriesAsync(query, buckets, ct);
-        public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) => _inner.GetIssueSeriesAsync(projectId, window, buckets, ct);
+        public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => _inner.GetIssueSeriesAsync(projectId, window, buckets, environmentId, versionId, ct);
         public Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => _inner.GetLatestExceptionAsync(projectId, fingerprint, ct);
         public Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) => _inner.GetLatestOccurrenceBySessionAsync(projectId, sessionId, ct);
         public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) => _inner.GetLatestOccurrenceByTraceAsync(projectId, traceId, ct);
         public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default) => _inner.GetOperationSeriesAsync(query, buckets, limit, ct);
         public Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default) => _inner.GetOperationIssuesAsync(query, ct);
-        public Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) => _inner.GetEnvironmentFingerprintsAsync(projectId, environmentIds, ct);
+        public Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) => _inner.GetEnvironmentFingerprintCountsAsync(projectId, environmentIds, ct);
         public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => _inner.GetLatestMetricsAsync(projectId, window, environmentId, versionId, ct);
         public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => _inner.GetMetricSeriesAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct);
         public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) => _inner.GetIngestHealthSeriesAsync(window, buckets, ct);
         public Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default) => _inner.GetExceptionStacktracesAsync(projectId, versionId, limit, ct);
         public Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default) => _inner.GetOccurrencesBySessionAsync(projectId, sessionId, limit, ct);
-        public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) => _inner.GetIssueSessionCountAsync(projectId, window, ct);
+        public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => _inner.GetIssueSessionCountAsync(projectId, window, environmentId, versionId, ct);
         public Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default) => _inner.GetSessionIssueCountsAsync(projectId, sessionIds, ct);
     }
 

@@ -436,7 +436,8 @@ public sealed partial class IngestEvaluator(
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
                 rollup.AddSpan(project.Id, service.Id, s.Name, s.StartUnixNano, duration,
-                    s.StatusCode == 2, fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
+                    s.StatusCode == 2, fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano,
+                    environmentId, version.Id);
             }
 
             foreach (var l in res.Logs)
@@ -468,7 +469,8 @@ public sealed partial class IngestEvaluator(
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
                 rollup.AddLog(project.Id, service.Id, eventTime, l.SeverityNumber >= 17,
-                    fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
+                    fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano,
+                    environmentId, version.Id);
             }
 
             foreach (var mp in res.Metrics)
@@ -491,7 +493,7 @@ public sealed partial class IngestEvaluator(
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
-                rollup.AddMetric(project.Id, service.Id, mp.TimeUnixNano, receivedAtNano, admittedAtNano);
+                rollup.AddMetric(project.Id, service.Id, mp.TimeUnixNano, receivedAtNano, admittedAtNano, environmentId, version.Id);
             }
 
             // Project error signals into Issues (ADR 0015): ERROR-status spans and error-severity logs. Not on a

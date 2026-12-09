@@ -8,7 +8,7 @@ namespace Tamp.Observer.Api;
 
 /// <summary>
 /// The session attributes a capture may state about itself (TOBS-63): what masking it applied, which identity
-/// mode it ran under, and where it ran. They drive the replay header's privacy pills and tags, so the front door
+/// mode it ran under, and where it ran (the Service, Environment and Version). They drive the replay header's privacy pills and tags, so the front door
 /// only keeps values it can vouch for the shape of. Anything else is dropped, and a key that is absent stays
 /// unknown: the server never fills in a privacy claim on the capture's behalf.
 /// </summary>
@@ -16,6 +16,7 @@ public static partial class ReplaySessionAttributes
 {
     public const string Masking = "tamp.masking.level";
     public const string Identity = "tamp.identity.mode";
+    public const string Service = ReplaySessionFilter.ServiceAttribute;
     public const string Environment = "deployment.environment";
     public const string Version = "service.version";
     public const string Viewport = "browser.viewport";
@@ -61,6 +62,11 @@ public static partial class ReplaySessionAttributes
                     break;
                 case Environment or Version when IsLabel(v):
                     kept[key] = v;
+                    break;
+                // The Service the capture ran as (TOBS-161), so its Version names one Service's version. The rule
+                // the client relay applies to a batch's service.name.
+                case Service when ClientAttribution.ServiceName(v) is { } service:
+                    kept[key] = service;
                     break;
                 case Viewport when ViewportPattern().IsMatch(v):
                     kept[key] = v;
