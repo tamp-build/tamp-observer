@@ -14,7 +14,8 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// read-only attribute, a lock or an unwritable directory behave differently on each). File ages are set on the
 /// files themselves, relative to the test clock. TOBS-123: malformed envelopes are reported and then removed as
 /// orphans, a spool directory that cannot be listed is reported without failing the read, a full hold still runs
-/// the pass, and a payload path outside the spool is never read or deleted.
+/// the pass, and a payload path outside the spool is never read or deleted. TOBS-168: a read opens only the payloads
+/// it hands out, and each envelope once for the whole drain.
 /// </summary>
 public sealed class FileSpoolRawBucketReaderTests : IDisposable
 {
@@ -749,6 +750,105 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
         Land("r1", 1);
         Assert.Null(Assert.Single(await reader.ReadReadyAsync(10)).QuarantineReason);
     }
+
+    // ----- TOBS-168: a backlog is never loaded whole -----
+
+    /// <summary>TOBS-168: with far more events waiting than one read takes, a read opens only the payloads it hands out,
+    /// each envelope is read once for the whole drain (not once per batch), and the events still come out in arrival
+    /// order (received-at), which here is the reverse of their file names.</summary>
+    [Fact]
+    public async Task A_backlog_larger_than_the_batch_reads_only_the_batch_payloads_and_drains_in_arrival_order()
+    {
+        const int events = 60, batch = 7;
+        var expected = new List<string>();
+        for (var i = 0; i < events; i++)
+        {
+            var receipt = $"e{events - 1 - i:D2}"; // landed later sorts earlier by name
+            Land(receipt, i);
+            expected.Add(receipt);
+        }
+        var reader = Reader();
+
+        var first = await reader.ReadReadyAsync(batch);
+        Assert.Equal(expected.Take(batch), first.Select(i => i.Envelope.ReceiptId));
+        Assert.Equal(first.Select(i => Path.Combine(_dir, $"{i.Envelope.ReceiptId}.traces.otlp")), PayloadReads());
+        Assert.Equal(events, EnvelopeReads().Count);
+
+        var drained = first.Select(i => i.Envelope.ReceiptId).ToList();
+        foreach (var item in first)
+            await reader.AcknowledgeAsync(item);
+        while (await reader.ReadReadyAsync(batch) is { Count: > 0 } items)
+        {
+            Assert.True(items.Count <= batch);
+            drained.AddRange(items.Select(i => i.Envelope.ReceiptId));
+            foreach (var item in items)
+                await reader.AcknowledgeAsync(item);
+        }
+
+        Assert.Equal(expected, drained);
+        Assert.Equal(events, PayloadReads().Distinct().Count());
+        Assert.Equal(events, PayloadReads().Count); // each payload once
+        Assert.Equal(events, EnvelopeReads().Count); // each envelope once, across every batch
+        Assert.Empty(Directory.GetFiles(_dir));
+        Assert.Null(reader.CurrentFault);
+    }
+
+    /// <summary>TOBS-168: an envelope rewritten in place (a different length) is read again rather than trusted from
+    /// memory.</summary>
+    [Fact]
+    public async Task An_envelope_rewritten_in_place_is_read_again()
+    {
+        var (envelope, _) = Land("r1", 5);
+        Land("r2", 2);
+        var reader = Reader();
+        var first = await reader.ReadReadyAsync(10);
+        Assert.Equal(["r2", "r1"], first.Select(i => i.Envelope.ReceiptId));
+
+        // r1 now arrived first, by an envelope of another length.
+        File.WriteAllBytes(envelope, JsonSerializer.SerializeToUtf8Bytes(new RawEnvelope
+        {
+            ReceiptId = "r1",
+            ReceivedAt = _time.GetUtcNow(),
+            Signal = "traces",
+            Source = "rewritten",
+            PayloadFile = "r1.traces.otlp",
+            PayloadBytes = 3,
+        }));
+        File.SetLastWriteTimeUtc(envelope, _time.GetUtcNow().UtcDateTime);
+        var second = await reader.ReadReadyAsync(10);
+        Assert.Equal(["r1", "r2"], second.Select(i => i.Envelope.ReceiptId));
+        Assert.Equal(3, EnvelopeReads().Count);
+    }
+
+    /// <summary>TOBS-168: a payload is only read when its event comes up, so one that failed stays reported as
+    /// unreadable on a read that did not reach it (here, an earlier event is waiting out its backoff).</summary>
+    [Fact]
+    public async Task An_unreadable_payload_not_reached_by_a_read_stays_reported()
+    {
+        Land("r1", 1);
+        var (_, p2) = Land("r2", 2);
+        _readFailures[p2] = path => new IOException("locked");
+        var reader = Reader();
+
+        var first = Assert.Single(await reader.ReadReadyAsync(10));
+        Assert.Equal("r1", first.Envelope.ReceiptId);
+        Assert.Equal(1, reader.CurrentFault?.UnreadableItems);
+        await reader.RecordFailureAsync(first, new InvalidOperationException("boom"), transient: false);
+
+        var readsBefore = PayloadReads().Count;
+        Assert.Empty(await reader.ReadReadyAsync(10)); // r1 waits out its backoff, and holds r2 back
+        Assert.Equal(readsBefore + 1, PayloadReads().Count); // r1's payload only
+        Assert.Equal(1, reader.CurrentFault?.UnreadableItems);
+
+        _readFailures.Clear();
+        _time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(["r1", "r2"], await DrainPassAsync(reader));
+        Assert.Null(reader.CurrentFault);
+    }
+
+    private List<string> PayloadReads() => _reads.Where(p => p.EndsWith(".otlp", StringComparison.Ordinal)).ToList();
+
+    private List<string> EnvelopeReads() => _reads.Where(p => p.EndsWith(".json", StringComparison.Ordinal)).ToList();
 
     private void Deny(params string[] paths)
     {

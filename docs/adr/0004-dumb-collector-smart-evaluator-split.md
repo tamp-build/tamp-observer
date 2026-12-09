@@ -183,6 +183,51 @@ already been told was accepted. So:
 
 Invariant 1 still holds: every resource of every item ends in exactly one of {store, quarantine}.
 
+### 8. Delivery is at least once; admission is idempotent by receipt (TOBS-134)
+
+Every raw-bucket tier delivers at least once: an item leaves the bucket only when the evaluator acknowledges it, and
+it acknowledges only after the admission committed. A crash, a lost connection or a failed acknowledgement in that
+gap delivers the item again: on the next drain (a failed acknowledgement, a Valkey entry still pending), or after the
+next start (a spool file the evaluator could not delete, TOBS-116). Before this decision the second delivery was
+admitted again: its spans and logs were stored twice under fresh ids, and its Issue counts and rollup rows counted it
+twice. On the ClickHouse telemetry tier the same happened on every transient ClickHouse error, because the composite
+sink commits the Postgres part first and the retry re-projected it.
+
+So admission is made idempotent by receipt, with a processed-receipt ledger in the system of record:
+
+* **The ledger is written in the admission's own transaction.** `observer.observer_admitted_receipt` holds one row
+  per raw item admitted, keyed by the envelope's receipt id (the landing exporter gives every item its own random
+  128-bit id, the same on every delivery of that item). The system-of-record sink queues the row into the same
+  Postgres transaction as the entities, the Issues, the rollup, the alerts and the item's quarantined resources, so
+  the ledger holds a receipt exactly when its projection committed. An item's resources are admitted or quarantined
+  in that one write (section 7), so one row per item is enough; nothing commits per resource.
+* **It is checked before projecting.** The evaluator looks up each batch it reads in one query. An item the ledger
+  holds is acknowledged and nothing else; no Issue is read or projected. The ledger's primary key is the backstop: a
+  second admission of the same receipt fails its whole transaction, so even a lookup that missed it cannot count it
+  twice.
+* **On the ClickHouse tier only the ClickHouse write is retried.** The Postgres part of a tiered write records its
+  receipt as still owing the telemetry write, and the mark is cleared once ClickHouse has taken it. An item delivered
+  again while the mark is set is rebuilt from its bytes on the entities that already exist and written to ClickHouse
+  alone: no Issue, Postgres rollup row, alert or entity is written again. ClickHouse drops whatever part of the first
+  write did land by its deduplication tokens, which derive from the receipt (TOBS-85). Clearing the mark costs one
+  small Postgres update per item on that tier; without it a redelivery long after the write (past ClickHouse's
+  deduplication window) would duplicate the telemetry there. A ClickHouse failure that is not transient is retried this
+  way up to the poison limit (section 7) and the item is then not quarantined whole, which would record its rejected
+  resources twice and claim its admitted ones were never stored: each admitted resource gets one quarantine record,
+  with its bytes, saying its telemetry never reached the tier.
+* **It is pruned by the retention pass**, by admission time, after `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS`
+  (default 7). That window has to outlast every way an admitted item can be delivered again: the next drain after a
+  failed acknowledgement takes seconds; a spool file the evaluator cannot delete is held and retried in process
+  (TOBS-116), and only an evaluator restart reads it again, while the Storage and health page shows the fault. A
+  receipt delivered again after its row is gone is admitted again. The row is small (the receipt, a timestamp and a
+  flag) and there is one per raw item, not per span, so the window can be raised where a fault may go unattended for
+  longer.
+
+Rejected alternatives: deduplicating spans and logs by their content or by OTLP span id (a span id is the sender's
+and is not unique across senders or retries, logs have no id at all, and neither covers the Issue counts or the
+rollup, which are the real damage); making every write an upsert (it would still re-increment counters, the rollup
+and Issue counts are sums by design); and acknowledging before committing (it turns a crash into a lost item).
+
 ## Consequences
 
 ### Positive
@@ -205,6 +250,9 @@ Invariant 1 still holds: every resource of every item ends in exactly one of {st
   evaluator owns. Accepted: the per-event round-trip alternative does not survive ingest volume.
 * **One evaluator per database.** A second evaluator is a hot standby, not extra throughput (section 6). Accepted:
   the evaluator batches and is not the scaling bottleneck, and failover is what a second instance is useful for.
+* **Idempotency is bounded by the ledger's window** (section 8). A receipt delivered again after the retention pass
+  forgot it is admitted again. Accepted: every redelivery path is seconds long except a spool file the evaluator
+  cannot delete, which is reported as a fault, and the window is a setting.
 
 ### Neutral / future-facing
 
@@ -225,3 +273,5 @@ Invariant 1 still holds: every resource of every item ends in exactly one of {st
 * Originating design note: `docs/holdfast-architecture.md`, "Pipeline", "Raw bucket", "Evaluator",
   "Quarantine / archive".
 * The single-writer lock and how to run a standby: `docs/deployment.md`, "One evaluator at a time" (TOBS-136).
+* What a redelivery does and the ledger's keep window: `docs/deployment.md`, "Redelivery and the admission ledger"
+  (TOBS-134).
