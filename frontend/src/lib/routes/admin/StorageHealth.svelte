@@ -4,13 +4,16 @@
   // API, and from TOBS-33 the throughput, freshness and raw-bucket lag history from the rollup plus the retention
   // schedule the evaluator reports, and the persisted health-event log the API's health watcher keeps). What has
   // no honest source yet (volume capacity, replay throughput) shows "not collected" rather than fabricated
-  // numbers. Polls every 15s while visible.
+  // numbers. Polls every 15s while visible. Each logged event that raised an alert shows what every channel did with
+  // it (TOBS-101), rendered as the Alerts page renders issue alerts.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
   import LoadingState from "../../components/ui/LoadingState.svelte";
   import ErrorState from "../../components/ui/ErrorState.svelte";
   import Icon from "../../components/ui/Icon.svelte";
   import HealthChart from "../../components/ui/HealthChart.svelte";
+  import DeliveryList from "../../components/alerts/DeliveryList.svelte";
+  import { healthAlertLabel } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
   import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, until, valkeyConfigured } from "../../health";
 
@@ -383,7 +386,15 @@
             <span class="mono">{eventTime(e.startedAt, Date.now())}</span>
             <span><span class="pill {st.pill}">{st.label}</span></span>
             <span>{e.component}</span>
-            <span class="evrule"><span>{e.ruleLabel}</span><span class="muted tiny">{e.message}</span></span>
+            <span class="evrule">
+              <span>{e.ruleLabel}</span><span class="muted tiny">{e.message}</span>
+              {#each e.alerts as a (a.id)}
+                <span class="evalert" data-alert-id={a.id}>
+                  <span class="muted tiny" title={new Date(a.atUtc).toLocaleString()}>{healthAlertLabel(a)} · {eventTime(a.atUtc, Date.now())}</span>
+                  <DeliveryList deliveries={a.deliveries} />
+                </span>
+              {/each}
+            </span>
             <span>{severityName(e.severity)}</span>
             <span class="mono">{e.severity === "info" ? "" : e.ongoing ? "ongoing" : eventTime(e.endedAt, Date.now())}</span>
             <span class="num mono">{eventDuration(e.durationSec)}{e.ongoing ? " so far" : ""}</span>
@@ -511,6 +522,7 @@
   .ev { display: grid; grid-template-columns: 96px 92px minmax(100px, 0.8fr) minmax(220px, 2fr) 80px 96px 96px minmax(150px, 1fr); gap: var(--gap-3); align-items: center; padding: 9px 14px; border-top: 1px solid var(--divider); }
   .ev.th { padding: 8px 14px; font-size: var(--fs-label); color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
   .evrule { display: flex; flex-direction: column; min-width: 0; }
+  .evalert { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--gap-2); margin-top: 4px; }
   .critrow { background: var(--err-bg); }
   .send { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .btn.small { padding: 2px 8px; font-size: var(--fs-label); }

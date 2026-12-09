@@ -3668,6 +3668,45 @@
           }
         }
       },
+      "HealthEventAlertView": {
+        "required": [
+          "id",
+          "atUtc",
+          "resolved",
+          "severity",
+          "deliveries"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "atUtc": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resolved": {
+            "type": "boolean"
+          },
+          "severity": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertDeliveryView"
+            }
+          }
+        }
+      },
       "HealthEventsView": {
         "required": [
           "watcherEnabled",
@@ -3733,7 +3772,8 @@
           "startedAt",
           "endedAt",
           "ongoing",
-          "durationSec"
+          "durationSec",
+          "alerts"
         ],
         "type": "object",
         "properties": {
@@ -3782,6 +3822,12 @@
               "string"
             ],
             "format": "double"
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HealthEventAlertView"
+            }
           }
         }
       },

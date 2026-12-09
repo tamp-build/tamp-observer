@@ -14,7 +14,9 @@ public sealed record AlertDeliveryRow(string Channel, string Outcome, string? Re
 /// One row of the alert history (TOBS-99): an alert the dispatcher fanned out, when, and what each enabled channel
 /// did with it. Issue alerts carry the project, service, Issue (and its short number), version and occurrence count;
 /// a health alert is instance-wide, so those are null and the health fields are set. <see cref="Kind"/> is the
-/// <see cref="AlertKind"/> name.
+/// <see cref="AlertKind"/> name. <see cref="HealthEventId"/> is the logged health event that raised a health alert
+/// (TOBS-101); it is read only by <see cref="AlertHistory.ForHealthEventsAsync"/>, and null elsewhere and for alerts
+/// recorded before it was kept.
 /// </summary>
 public sealed record AlertHistoryRow(
     long Id,
@@ -32,7 +34,8 @@ public sealed record AlertHistoryRow(
     string? HealthRule,
     string? HealthSeverity,
     bool? HealthResolved,
-    IReadOnlyList<AlertDeliveryRow> Deliveries);
+    IReadOnlyList<AlertDeliveryRow> Deliveries,
+    long? HealthEventId = null);
 
 /// <summary>A page of history, newest first, and the cursor for the next (older) page; null when this is the last.</summary>
 public sealed record AlertHistoryPage(IReadOnlyList<AlertHistoryRow> Rows, string? NextCursor);
@@ -53,6 +56,7 @@ public static class AlertHistorySchema
 
     // The evaluator ensures the table at startup and both writers ensure it before their first write. A
     // transaction-scoped advisory lock serializes the DDL, since concurrent CREATE ... IF NOT EXISTS can collide.
+    // The health event id (TOBS-101) came after the table did, so a table made before it gains the column here.
     private const long DdlLockKey = 0x746F62735F616C31; // "tobs_al1"
 
     private static readonly string Create = $@"
@@ -73,11 +77,14 @@ CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     health_rule      text        NULL,
     health_severity  text        NULL,
     health_resolved  boolean     NULL,
-    deliveries       jsonb       NOT NULL DEFAULT '[]'::jsonb
+    deliveries       jsonb       NOT NULL DEFAULT '[]'::jsonb,
+    health_event_id  bigint      NULL
 );
+ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS health_event_id bigint NULL;
 CREATE INDEX IF NOT EXISTS {Table}_project ON {Schema}.{Table} (project_id, fired_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS {Table}_issue ON {Schema}.{Table} (issue_id, fired_at DESC, id DESC) WHERE issue_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);";
+CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);
+CREATE INDEX IF NOT EXISTS {Table}_health_event ON {Schema}.{Table} (health_event_id, fired_at DESC, id DESC) WHERE health_event_id IS NOT NULL;";
 
     /// <summary>Create the table and its indexes if they do not exist (idempotent, safe to race).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
@@ -114,6 +121,17 @@ CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);";
         cmd.Parameters.AddWithValue("t", $"{Schema}.{Table}");
         return await cmd.ExecuteScalarAsync(ct) is true;
     }
+
+    /// <summary>True when the table exists and has the health event id column (TOBS-101). A table made before the
+    /// column was added gains it when a writer next ensures the schema; until then there is nothing to read.</summary>
+    internal static async Task<bool> HasHealthEventIdAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(@t) AND attname = 'health_event_id' AND NOT attisdropped)",
+            conn);
+        cmd.Parameters.AddWithValue("t", $"{Schema}.{Table}");
+        return await cmd.ExecuteScalarAsync(ct) is true;
+    }
 }
 
 /// <summary>Reads and writes of the alert history (TOBS-99).</summary>
@@ -126,6 +144,10 @@ public static class AlertHistory
 
     /// <summary>The largest page a read returns.</summary>
     public const int MaxPage = 200;
+
+    /// <summary>The most alerts <see cref="ForHealthEventsAsync"/> returns for one health event (the newest). The
+    /// watcher sends two per event, one when it opens and one when it resolves; the slack only bounds the read.</summary>
+    public const int MaxAlertsPerHealthEvent = 4;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -153,9 +175,10 @@ public static class AlertHistory
             var health = a.Health;
             var cmd = new NpgsqlBatchCommand(
                 $@"INSERT INTO {T} (fired_at, kind, project_id, service_id, issue_id, issue_short_id, version_sequence, title,
-                       error_type, occurrences, health_component, health_rule, health_severity, health_resolved, deliveries)
+                       error_type, occurrences, health_component, health_rule, health_severity, health_resolved, deliveries,
+                       health_event_id)
                    VALUES (@at, @kind, @project, @service, @issue, @short, @version, @title,
-                       @etype, @count, @hc, @hr, @hs, @hres, @deliveries)");
+                       @etype, @count, @hc, @hr, @hs, @hres, @deliveries, @hevent)");
             cmd.Parameters.AddWithValue("at", d.FiredAt.ToUniversalTime());
             cmd.Parameters.AddWithValue("kind", a.Kind.ToString());
             cmd.Parameters.Add(Nullable("project", NpgsqlDbType.Uuid, health is null ? a.ProjectId : null));
@@ -170,6 +193,7 @@ public static class AlertHistory
             cmd.Parameters.Add(Nullable("hr", NpgsqlDbType.Text, health?.Rule));
             cmd.Parameters.Add(Nullable("hs", NpgsqlDbType.Text, health?.Severity));
             cmd.Parameters.Add(Nullable("hres", NpgsqlDbType.Boolean, health?.Resolved));
+            cmd.Parameters.Add(Nullable("hevent", NpgsqlDbType.Bigint, health?.EventId));
             var deliveries = d.Deliveries.Select(x => new AlertDeliveryRow(x.Channel, OutcomeName(x.Outcome), x.Reason)).ToList();
             cmd.Parameters.Add(new NpgsqlParameter("deliveries", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(deliveries, Json) });
             batch.BatchCommands.Add(cmd);
@@ -247,6 +271,35 @@ public static class AlertHistory
         return await ReadAsync(cmd, ct);
     }
 
+    /// <summary>
+    /// The health alerts raised by the logged health events <paramref name="eventIds"/> (TOBS-101), oldest first, at
+    /// most <see cref="MaxAlertsPerHealthEvent"/> (the newest) per event, each with its
+    /// <see cref="AlertHistoryRow.HealthEventId"/> set. One indexed lookup per event, so the read is bounded by the
+    /// ids asked for. Empty, not an error, before the table or its event id column exists.
+    /// </summary>
+    public static async Task<IReadOnlyList<AlertHistoryRow>> ForHealthEventsAsync(
+        string connectionString, IReadOnlyCollection<long> eventIds, CancellationToken ct = default)
+    {
+        if (eventIds.Count == 0)
+            return [];
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        if (!await AlertHistorySchema.HasHealthEventIdAsync(conn, ct))
+            return [];
+        await using var cmd = new NpgsqlCommand(
+            $@"SELECT {Columns}, health_event_id
+               FROM unnest(@ids) AS e(event_id)
+               CROSS JOIN LATERAL (
+                   SELECT {Columns}, health_event_id FROM {T}
+                   WHERE health_event_id = e.event_id AND kind = @kind
+                   ORDER BY fired_at DESC, id DESC LIMIT @per) a
+               ORDER BY fired_at, id", conn);
+        cmd.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = eventIds.Distinct().ToArray() });
+        cmd.Parameters.AddWithValue("kind", nameof(AlertKind.Health));
+        cmd.Parameters.AddWithValue("per", MaxAlertsPerHealthEvent);
+        return await ReadAsync(cmd, ct);
+    }
+
     /// <summary>The opaque cursor that resumes after <paramref name="row"/>: its fired-at in Unix microseconds (the
     /// column's precision) and its id.</summary>
     public static string Cursor(AlertHistoryRow row)
@@ -301,7 +354,8 @@ public static class AlertHistory
                 r.IsDBNull(12) ? null : r.GetString(12),
                 r.IsDBNull(13) ? null : r.GetString(13),
                 r.IsDBNull(14) ? null : r.GetBoolean(14),
-                JsonSerializer.Deserialize<List<AlertDeliveryRow>>(r.GetString(15), Json) ?? []));
+                JsonSerializer.Deserialize<List<AlertDeliveryRow>>(r.GetString(15), Json) ?? [],
+                r.FieldCount > 16 && !r.IsDBNull(16) ? r.GetInt64(16) : null));
         }
         return rows;
     }

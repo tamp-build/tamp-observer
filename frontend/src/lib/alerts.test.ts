@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alertKindLabel, deliverySummary, deliveryTitle, outcomeLabel, outcomeTone } from "./alerts";
+import { alertKindLabel, deliverySummary, deliveryTitle, healthAlertLabel, outcomeLabel, outcomeTone } from "./alerts";
 
 describe("alertKindLabel", () => {
   it("names the kinds the history records and passes anything else through", () => {
@@ -49,5 +49,15 @@ describe("deliverySummary", () => {
 
   it("says so when the routing matrix sent the alert nowhere", () => {
     expect(deliverySummary([{ channel: "smtp", outcome: "not-routed" }])).toEqual({ text: "Not routed to any channel", tone: "muted" });
+  });
+});
+
+describe("healthAlertLabel", () => {
+  it("names the opening alert by its severity and the closing one as resolved", () => {
+    expect(healthAlertLabel({ resolved: false, severity: "crit" })).toBe("Critical alert");
+    expect(healthAlertLabel({ resolved: false, severity: "warn" })).toBe("Warning alert");
+    expect(healthAlertLabel({ resolved: true, severity: "crit" })).toBe("Resolved alert");
+    expect(healthAlertLabel({ resolved: false, severity: null })).toBe("Alert");
+    expect(healthAlertLabel({ resolved: false })).toBe("Alert");
   });
 });

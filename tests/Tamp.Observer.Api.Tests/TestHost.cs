@@ -321,6 +321,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
     public FakeReplayBlobStore Blobs { get; } = new();
     public FakeAllowedIdentityStore Allowlist { get; } = new(allowlisted, role);
     public FakeAlertHistoryReader AlertHistory { get; } = new();
+    public FakeHealthEventReader HealthEvents { get; } = new();
 
     /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
     public HttpClient CreateAuthedClient(string subject = "user-123")
@@ -347,6 +348,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
             services.AddSingleton<IReplaySessionStore>(Replays);
             services.AddSingleton<IReplayBlobStore>(Blobs);
             services.AddSingleton<IAlertHistoryReader>(AlertHistory);
+            services.AddSingleton<IHealthEventReader>(HealthEvents);
         });
     }
 }
@@ -367,4 +369,22 @@ public sealed class FakeAlertHistoryReader : IAlertHistoryReader
 
     public Task<AlertEventView?> LatestForIssueAsync(Guid projectId, Guid issueId, CancellationToken ct) =>
         Task.FromResult(History.Where(h => h.IssueId == issueId).OrderByDescending(h => h.AtUtc).FirstOrDefault());
+}
+
+/// <summary>A canned health-event log (TOBS-101): serves the events and alerts a test seeded and records which event
+/// ids the endpoint asked the alert history about.</summary>
+public sealed class FakeHealthEventReader : IHealthEventReader
+{
+    public List<HealthEventRow> Events { get; } = [];
+    public List<AlertHistoryRow> Alerts { get; } = [];
+    public IReadOnlyCollection<long>? AskedFor { get; private set; }
+
+    public Task<IReadOnlyList<HealthEventRow>> RecentAsync(DateTimeOffset since, int limit, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<HealthEventRow>>([.. Events]);
+
+    public Task<IReadOnlyList<AlertHistoryRow>> AlertsAsync(IReadOnlyCollection<long> eventIds, CancellationToken ct)
+    {
+        AskedFor = [.. eventIds];
+        return Task.FromResult<IReadOnlyList<AlertHistoryRow>>([.. Alerts.Where(a => a.HealthEventId is { } id && eventIds.Contains(id))]);
+    }
 }

@@ -75,3 +75,18 @@ export function deliverySummary(deliveries: readonly DeliveryLike[] | null | und
   const tone: DeliveryTone = by("failed").length > 0 ? "err" : by("sent").length > 0 ? "ok" : "warn";
   return { text: parts.join(" · "), tone };
 }
+
+/** A health alert as GET /api/health/events returns it beside its event (TOBS-101). */
+export interface HealthAlertLike {
+  resolved: boolean;
+  severity?: string | null;
+}
+
+/** Which of a health event's alerts this is: the one sent when the warning opened (naming its severity) or the one
+ *  sent when it resolved. */
+export function healthAlertLabel(a: HealthAlertLike): string {
+  if (a.resolved) return "Resolved alert";
+  if (a.severity === "crit") return "Critical alert";
+  if (a.severity === "warn") return "Warning alert";
+  return "Alert";
+}

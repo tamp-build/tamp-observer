@@ -171,6 +171,8 @@ if (healthWatch.Enabled && !generatingOpenApi)
 // whatever the telemetry tier; the Alerts page and issue detail read it here.
 builder.Services.AddSingleton<IAlertHistoryReader>(sp =>
     new PostgresAlertHistoryReader(connectionString, sp.GetRequiredService<IDocumentStore>()));
+// The health-event log with the alerts each event raised (TOBS-101), for the Storage and health page.
+builder.Services.AddSingleton<IHealthEventReader>(new PostgresHealthEventReader(connectionString));
 
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
@@ -538,16 +540,21 @@ api.MapGet("/health/overview", async (
     .Produces(StatusCodes.Status403Forbidden);
 
 // The persisted health-event log (TOBS-33, design 7.8): warnings with start and end, and retention purges, newest
-// first. AdministerInstance only. hours = the window (default 24, at most 720); open events always show.
-api.MapGet("/health/events", async (HttpContext http, IAllowedIdentityStore allow, int? hours, CancellationToken ct) =>
+// first. AdministerInstance only. hours = the window (default 24, at most 720); open events always show. Each event
+// carries the alerts it raised with every channel's outcome (TOBS-101), read for exactly the events served, so the
+// response stays bounded by the event cap.
+api.MapGet("/health/events", async (
+        HttpContext http, IAllowedIdentityStore allow, IHealthEventReader log, int? hours, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
         var h = HealthEventViews.Hours(hours);
         var now = DateTimeOffset.UtcNow;
-        var rows = await HealthEventLog.RecentAsync(connectionString, now.AddHours(-h), HealthEventViews.MaxEvents, ct);
-        return Results.Ok(HealthEventViews.Build(rows, healthWatch, h, now));
+        var rows = await log.RecentAsync(now.AddHours(-h), HealthEventViews.MaxEvents, ct);
+        var warnings = rows.Where(r => r.Severity != "info").Select(r => r.Id).ToList();
+        var alerts = await log.AlertsAsync(warnings, ct);
+        return Results.Ok(HealthEventViews.Build(rows, healthWatch, h, now, alerts));
     })
     .WithName("HealthEvents")
     .Produces<HealthEventsView>()
