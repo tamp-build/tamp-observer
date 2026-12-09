@@ -1,4 +1,5 @@
 using Marten;
+using Npgsql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Tests.Shared;
@@ -70,6 +71,50 @@ public sealed class QuarantinePayloadTests(PostgresFixture pg) : IClassFixture<P
         Assert.NotNull(await QuarantinePayloads.ReadAsync(_conn, newest.Record.Id));
         await using var q = _store.QuerySession();
         Assert.Equal(4, await q.Query<QuarantinedEvent>().CountAsync()); // every record stays
+    }
+
+    [Fact]
+    public async Task The_age_delete_runs_in_bounded_batches_oldest_first_and_keeps_the_records()
+    {
+        // TOBS-154: seven expired payloads and two inside the window, at most 3 a statement: 3 + 3 + 1.
+        var now = DateTimeOffset.UtcNow;
+        var expired = Enumerable.Range(0, 7).Select(i => Quarantined(Guid.NewGuid(), now.AddDays(-40).AddMinutes(i), [1, 2])).ToArray();
+        var fresh = new[] { Quarantined(Guid.NewGuid(), now.AddDays(-29), [3]), Quarantined(Guid.NewGuid(), now.AddHours(-1), [4]) };
+        await new MartenEventSink(_store).WriteAsync(new AdmittedBatch([], [], [], [], [], [], Quarantined: [.. expired, .. fresh]));
+
+        Assert.Equal(7, await QuarantinePayloadSchema.PruneAsync(_conn, now.AddDays(-30), long.MaxValue, batchSize: 3));
+
+        foreach (var e in expired)
+            Assert.Null(await QuarantinePayloads.ReadAsync(_conn, e.Record.Id));
+        foreach (var f in fresh)
+            Assert.NotNull(await QuarantinePayloads.ReadAsync(_conn, f.Record.Id));
+        await using (var q = _store.QuerySession())
+            Assert.Equal(9, await q.Query<QuarantinedEvent>().CountAsync()); // every record stays
+
+        // An exact multiple of the batch ends the loop too, and a second pass finds nothing.
+        var two = Enumerable.Range(0, 2).Select(i => Quarantined(Guid.NewGuid(), now.AddDays(-50).AddSeconds(i), [5])).ToArray();
+        await new MartenEventSink(_store).WriteAsync(new AdmittedBatch([], [], [], [], [], [], Quarantined: two));
+        Assert.Equal(2, await QuarantinePayloadSchema.PruneAsync(_conn, now.AddDays(-30), long.MaxValue, batchSize: 2));
+        Assert.Equal(0, await QuarantinePayloadSchema.PruneAsync(_conn, now.AddDays(-30), long.MaxValue, batchSize: 2));
+    }
+
+    [Fact]
+    public async Task The_age_delete_batch_is_served_by_the_quarantined_at_index()
+    {
+        await ObserverSchema.ApplyAsync(_store, _conn);
+        await using var conn = new NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        // With sequential scans priced out, the planner picks the batch off the index.
+        await using (var off = new NpgsqlCommand("SET enable_seqscan = off", conn))
+            await off.ExecuteNonQueryAsync();
+        await using var cmd = new NpgsqlCommand("EXPLAIN " + QuarantinePayloadSchema.PruneByAgeBatchSql, conn);
+        cmd.Parameters.AddWithValue("cutoff", DateTimeOffset.UtcNow);
+        cmd.Parameters.AddWithValue("batch", QuarantinePayloadSchema.DefaultBatchSize);
+        var plan = new List<string>();
+        await using (var r = await cmd.ExecuteReaderAsync())
+            while (await r.ReadAsync())
+                plan.Add(r.GetString(0));
+        Assert.Contains(QuarantinePayloadSchema.AtIndex, string.Join("\n", plan));
     }
 
     [Fact]

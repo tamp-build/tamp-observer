@@ -113,9 +113,9 @@ public static class RetentionRunner
         {
             try
             {
-                // The bytes kept for replay (TOBS-133), by age and then by total size. Bookkeeping: the quarantine
+                // The bytes kept for replay (TOBS-133), by age in bounded batches (TOBS-154) and then by total size. Bookkeeping: the quarantine
                 // records stay, so not counted as removed rows.
-                await QuarantinePayloadSchema.PruneAsync(connectionString, now - keepPayloads, policy.QuarantinePayloadMaxBytes, ct);
+                await QuarantinePayloadSchema.PruneAsync(connectionString, now - keepPayloads, policy.QuarantinePayloadMaxBytes, ct: ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

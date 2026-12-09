@@ -366,7 +366,9 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   the index on the quarantine time, so a first pass over a large backlog holds no long lock. The Storage &
   health retention inventory lists it as "Quarantine (records + kept bytes)": the records' keep window, the
   size of both tables, and the oldest record. With the Helm chart, set it as
-  `evaluator.retention.quarantineDays`.
+  `evaluator.retention.quarantineDays`, and the bytes' window and cap as
+  `evaluator.retention.quarantinePayloadDays` and `evaluator.retention.quarantinePayloadMaxMb`. The bytes' age
+  delete is batched the same way, off the index on their quarantine time.
 
 ## One evaluator at a time
 

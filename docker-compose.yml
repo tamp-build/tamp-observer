@@ -116,6 +116,10 @@ services:
       # Keep window of the quarantine records (TOBS-154): records quarantined longer ago than this many days are pruned
       # by the same pass, with any bytes still kept for them.
       OBSERVER_QUARANTINE_RETENTION_DAYS: "${OBSERVER_QUARANTINE_RETENTION_DAYS:-90}"
+      # The bytes kept with quarantined items for replay (TOBS-133): removed after this many days, and then, oldest
+      # first, while they hold more than this many MB.
+      OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS: "${OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS:-30}"
+      OBSERVER_QUARANTINE_PAYLOAD_MAX_MB: "${OBSERVER_QUARANTINE_PAYLOAD_MAX_MB:-1024}"
       # Agent clocks (TOBS-156): an event whose own time is more than this many minutes before (or after) its receipt
       # is charted at its receipt instead. The api must have the same values.
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
