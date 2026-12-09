@@ -31,6 +31,35 @@ docker compose run --rm evaluator create-project spa-demo "SPA Demo"
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
 (a filesystem path by default). Consent and smart-capture (ADR 0011) are not wired yet.
 
+#### Browser ingest limits
+
+The two browser front doors have explicit caps (TOBS-125). Each is read once at startup; a missing or invalid value
+falls back to the default, so a typo never fails startup.
+
+* **Replay chunks** (`POST /ingest/replay`): `OBSERVER_REPLAY_MAX_CHUNK_MB` (default 16, 1 to 256). A chunk over the
+  cap is refused with **413** and a problem body that states the limit, before anything is stored; one that
+  declares its length is refused before the body is read, and one sent without a length as soon as it passes the
+  cap. The largest chunks are the first ones of a page (rrweb's full snapshot), so raise the cap rather than lower it
+  if pages with large inline styles or many nodes are refused. The recorder does not retry a 413: it drops that
+  chunk and counts it.
+* **Browser telemetry** (`POST /ingest/client`): the batch body is capped by `OBSERVER_CLIENT_MAX_BATCH_KB` (default
+  1024) and the number of events in it by `OBSERVER_CLIENT_MAX_EVENTS` (default 100); either over the cap is refused
+  with **413**. The SPA and the Blazor connector send at most 25 events a batch. A string in a batch longer than
+  `OBSERVER_CLIENT_MAX_FIELD_CHARS` (default 16384: an event's message, stack, URL, kind or level, and the batch's
+  session id and user agent) is cut to the cap, ending in an ellipsis, and the batch is still accepted, so one long
+  stack never costs the errors around it.
+
+A proxy or ingress in front of the API needs a body limit at least as large as the replay cap; the chart's nginx
+ingress follows the larger of the replay and source-map caps (see "Source-map limits"). In the chart these are
+`api.ingest.replayMaxChunkMb`, `api.ingest.clientMaxBatchKb`, `api.ingest.clientMaxEvents` and
+`api.ingest.clientMaxFieldChars`; in compose, set the variables in `.env`.
+
+Concurrent chunks of one session are each counted once: the session's metadata is versioned and a chunk that loses
+a race is recounted on top of the winner. If a session stays contended past the retry bound, the chunk is refused
+with **503** and `Retry-After: 1`, and nothing is kept for it. The recorder retries network failures, `408`, `429`
+and `5xx` with capped exponential backoff (honouring `Retry-After`), sends one chunk at a time in capture order, and
+keeps at most two minutes of undelivered chunks while delivery fails, dropping the oldest and counting them.
+
 The floor is Postgres-only: no Valkey, no ClickHouse. The collector lands OTLP to a file spool, the evaluator
 drains it to Postgres, and the API serves both the read interface and the built Svelte SPA (ADR 0014) from one
 container.
@@ -256,6 +285,10 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
 | `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". |
 | `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. |
+| `OBSERVER_REPLAY_MAX_CHUNK_MB`   | api | MB (1 to 256)            | `16`       | Largest replay chunk `/ingest/replay` accepts; larger gets 413. See "Browser ingest limits". |
+| `OBSERVER_CLIENT_MAX_BATCH_KB`   | api | KB (1 to 65536)          | `1024`     | Largest browser-telemetry batch `/ingest/client` accepts; larger gets 413. |
+| `OBSERVER_CLIENT_MAX_EVENTS`     | api | events (1 to 10000)      | `100`      | Most events in one browser-telemetry batch; more gets 413. |
+| `OBSERVER_CLIENT_MAX_FIELD_CHARS`| api | characters (256 to 1048576) | `16384` | Longest string kept in a browser-telemetry event; longer is cut, not refused. |
 | `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
@@ -639,8 +672,9 @@ ingress in front of the API has its own body limit, which must be at least as la
 1 MB, raised with the `nginx.ingress.kubernetes.io/proxy-body-size` annotation.
 
 The chart sets that annotation for you when `ingress.className` is `nginx` (or, with no class name, when
-`ingress.annotations` carries `kubernetes.io/ingress.class: nginx`): it follows `api.symbols.maxUploadMb`, so the
-default cap renders `proxy-body-size: "20m"`, and an out-of-range cap renders the same 20 MB fallback the API uses.
+`ingress.annotations` carries `kubernetes.io/ingress.class: nginx`): it follows the larger of
+`api.symbols.maxUploadMb` and the replay chunk cap `api.ingest.replayMaxChunkMb`, so the defaults render
+`proxy-body-size: "20m"`, and an out-of-range cap counts as the same fallback the API uses (20 and 16 MB).
 The chart has a single ingress for the API, sign-in and OTLP/HTTP hosts, so the limit applies to all three. A
 `nginx.ingress.kubernetes.io/proxy-body-size` you set yourself in `ingress.annotations` always wins, for example to
 allow larger OTLP batches:

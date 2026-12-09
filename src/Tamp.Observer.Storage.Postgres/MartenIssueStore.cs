@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using Marten;
+using Marten.Linq.MatchesSql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 
@@ -93,40 +94,38 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         return i => i.ServiceId == svc && i.AffectedVersionSequences.Contains(seq);
     }
 
-    // area: (TOBS-72). The tags live on the triage documents, apart from the Issue (see IssueTriage), so they are read
-    // first and the match goes into the Issue query as id sets: issues tagged with a wanted Area, plus, for issues with
-    // no tag at all, those on a Service in a wanted namespace. A tag whose Area has left the vocabulary does not count
-    // as a tag, the same rule the triage view applies when it drops such ids.
+    // area: (TOBS-72). The tags live on the triage documents, apart from the Issue (see IssueTriage): an issue matches
+    // when it is tagged with a wanted Area, or, having no tag at all, sits on a Service in a wanted namespace. A tag
+    // whose Area has left the vocabulary does not count as a tag, the same rule the triage view applies when it drops
+    // such ids.
+    //
+    // The triage documents stay in the database (TOBS-124): each test is an EXISTS over the Issue's own triage row
+    // inside the Issue query, served by the GIN index on AreaIds (see ObserverStoreConfiguration). Only the Area
+    // vocabulary is read up front, a small human-managed list, so the tests can name the live Areas.
     private static async Task<Expression<Func<Issue, bool>>> AreaMatchAsync(
         IQuerySession s, Guid projectId, IssueAreaFilter areas, CancellationToken ct)
     {
-        var wanted = areas.AreaIds.ToHashSet();
-        var known = (await s.Query<Area>().Where(a => a.ProjectId == projectId).Select(a => a.Id).ToListAsync(ct)).ToHashSet();
-        var triaged = await s.Query<IssueTriage>().Where(t => t.ProjectId == projectId).ToListAsync(ct);
+        var known = await s.Query<Area>().Where(a => a.ProjectId == projectId).Select(a => a.Id).ToListAsync(ct);
+        var options = s.DocumentStore.Options;
+        var serializer = options.Serializer();
+        // One single-element JSON array per Area, each a containment probe for the AreaIds array.
+        string[] Probes(IEnumerable<Guid> ids) => ids.Distinct().Select(id => serializer.ToCleanJson(new[] { id })).ToArray();
 
-        var tagged = new List<Guid>();
-        var matched = new List<Guid>();
-        foreach (var t in triaged)
-        {
-            var live = t.AreaIds.Where(known.Contains).ToList();
-            if (live.Count == 0)
-                continue;
-            tagged.Add(t.Id);
-            if (live.Exists(wanted.Contains))
-                matched.Add(t.Id);
-        }
+        // Each is the whole parameter list of its fragment: the array binds as one text[] parameter.
+        object[] wanted = [Probes(known.Intersect(areas.AreaIds))];
+        object[] live = [Probes(known)];
+        var triage = options.FindOrResolveDocumentType(typeof(IssueTriage)).TableName.QualifiedName;
+        var taggedWith = $"EXISTS (SELECT 1 FROM {triage} t WHERE t.id = d.id AND (t.data -> 'AreaIds') @> ANY(^::jsonb[]))";
 
-        var hit = matched.ToArray();
-        var anyTag = tagged.ToArray();
         var namespaced = areas.NamespaceServiceIds.Distinct().ToArray();
         if (namespaced.Length == 0)
-            return i => hit.Contains(i.Id);
-        if (anyTag.Length == 0)
-            return i => hit.Contains(i.Id) || namespaced.Contains(i.ServiceId);
-        return i => hit.Contains(i.Id) || (!anyTag.Contains(i.Id) && namespaced.Contains(i.ServiceId));
+            return i => i.MatchesSql('^', taggedWith, wanted);
+        return i => i.MatchesSql('^', taggedWith, wanted)
+            || (namespaced.Contains(i.ServiceId) && !i.MatchesSql('^', taggedWith, live));
     }
 
-    // Free text: a case-insensitive substring of the title or error type, or a fingerprint prefix.
+    // Free text: a case-insensitive substring of the title or error type, or a fingerprint prefix. The term is literal
+    // (TOBS-124): Marten escapes '\', '%' and '_' in the LIKE pattern it builds, so they match only themselves.
     private static Expression<Func<Issue, bool>> TextMatch(string term) =>
         i => i.Title.ToLower().Contains(term)
             || (i.ErrorType != null && i.ErrorType.ToLower().Contains(term))

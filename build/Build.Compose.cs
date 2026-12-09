@@ -55,10 +55,11 @@ partial class Build
                 using var config = JsonDocument.Parse(output.ToString());
                 var services = config.RootElement.GetProperty("services");
                 var problems = SpoolPermissionProblems(services);
+                problems.AddRange(RawBucketWiringProblems(services));
                 failures.AddRange(problems.Select(p => $"{name}: {p}"));
                 Console.WriteLine(problems.Count == 0
-                    ? $"  {name}: spool permissions wired"
-                    : $"  {name}: {problems.Count} spool permission problem(s)");
+                    ? $"  {name}: spool permissions and raw bucket wired"
+                    : $"  {name}: {problems.Count} problem(s)");
 
                 if (!services.TryGetProperty(ValkeyService, out var valkey))
                     continue;
@@ -71,6 +72,30 @@ partial class Build
             if (failures.Count > 0)
                 throw new InvalidOperationException("ComposeLint:\n  " + string.Join("\n  ", failures));
         });
+
+    /// <summary>
+    /// TOBS-145: when the evaluator drains Valkey, the API must be given the same Valkey address, or Storage and
+    /// health reports the raw bucket as the file spool and stream lag can never raise the degraded banner.
+    /// </summary>
+    static List<string> RawBucketWiringProblems(JsonElement services)
+    {
+        var problems = new List<string>();
+        if (!services.TryGetProperty("evaluator", out var evaluator) || Env(evaluator, "OBSERVER_RAWBUCKET") != "valkey")
+            return problems;
+        var evaluatorValkey = Env(evaluator, "OBSERVER_VALKEY");
+        if (!services.TryGetProperty("api", out var api))
+            return problems;
+        var apiValkey = Env(api, "OBSERVER_VALKEY");
+        if (string.IsNullOrEmpty(apiValkey))
+            problems.Add("the evaluator drains Valkey but the api has no OBSERVER_VALKEY, so Storage and health reports the file spool.");
+        else if (apiValkey != evaluatorValkey)
+            problems.Add($"the api reads Valkey at '{apiValkey}' but the evaluator drains '{evaluatorValkey}'.");
+        return problems;
+    }
+
+    static string? Env(JsonElement service, string name) =>
+        service.TryGetProperty("environment", out var env) && env.ValueKind == JsonValueKind.Object
+            && env.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     /// <summary>
     /// What would stop a non-root service from using the shared spool in one resolved compose config. Docker creates

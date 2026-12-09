@@ -48,5 +48,14 @@ services:
       valkey:
         condition: service_healthy
 
+  # The API reads the stream's length and lag for Storage & health and the health rules (TOBS-145). Without the
+  # address it reports the raw bucket as the file spool while Valkey is in use.
+  api:
+    environment:
+      OBSERVER_VALKEY: "valkey:6379"
+    depends_on:
+      valkey:
+        condition: service_healthy
+
 volumes:
   observer-valkey:

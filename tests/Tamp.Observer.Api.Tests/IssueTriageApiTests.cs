@@ -168,7 +168,7 @@ public sealed class IssueTriageApiTests
     }
 
     /// <summary>The real pipeline with the triage-facing stores replaced by in-memory doubles.</summary>
-    private sealed class TriageApiFactory(Role role) : WebApplicationFactory<Program>
+    internal sealed class TriageApiFactory(Role role) : WebApplicationFactory<Program>
     {
         public static readonly IReadOnlyList<EnvironmentCount> Breakdown =
             [new EnvironmentCount(Guid.NewGuid(), 7), new EnvironmentCount(null, 2)];
@@ -177,10 +177,12 @@ public sealed class IssueTriageApiTests
 
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
         {
+            builder.UseSetting(HealthWatchSettings.EnabledKey, "0"); // TOBS-131: no background database work
             builder.ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)
                     .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
+                services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
                 services.AddSingleton<IObservabilityStore>(new BreakdownStore(Breakdown));
                 services.AddSingleton<IAllowedIdentityStore>(new Admitted(Role));
                 services.AddSingleton<IIssueStore>(new OneIssueStore());
