@@ -27,6 +27,16 @@ export interface Recording {
   stop: () => void;
 }
 
+/** What an embedder (the Blazor connector, TOBS-22) overrides; the SPA uses the defaults. */
+export interface RecorderOptions {
+  /** The session id to record under. Default: a fresh UUID. The Blazor connector keeps one per tab. */
+  sessionId?: string;
+  /** Where chunks are posted. Default: the SPA's own API, `${VITE_API_BASE}/ingest/replay`. */
+  ingestUrl?: string;
+  /** Extra URLs never recorded as network rows (the embedder's other telemetry endpoints). */
+  unrecorded?: readonly string[];
+}
+
 // The active session id, shared so the client error sink can stamp tamp.session.id on captured errors and tie
 // them to this replay (ADR 0010 section 4).
 let activeSessionId: string | null = null;
@@ -38,8 +48,13 @@ export function currentSessionId(): string | null {
 /// reports to the right project. `context` is what the caller knows about where this runs (environment,
 /// version); the recorder adds what it did itself (masking, identity mode, viewport). Returns the session id
 /// (the correlation key) and a stop handle.
-export function startRecording(projectKey: string, context: Pick<CaptureContext, "environment" | "version"> = {}): Recording {
-  const sessionId = crypto.randomUUID();
+export function startRecording(
+  projectKey: string,
+  context: Pick<CaptureContext, "environment" | "version"> = {},
+  options: RecorderOptions = {},
+): Recording {
+  const sessionId = options.sessionId ?? crypto.randomUUID();
+  const url = options.ingestUrl ?? ingestUrl;
   activeSessionId = sessionId;
   let buffer: unknown[] = [];
   // Stated once, sent with every chunk: the front door keeps the first claim, so a lost first chunk loses nothing.
@@ -61,7 +76,7 @@ export function startRecording(projectKey: string, context: Pick<CaptureContext,
       events,
     });
     try {
-      await fetch(ingestUrl, {
+      await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": projectKey },
         body,
@@ -86,6 +101,7 @@ export function startRecording(projectKey: string, context: Pick<CaptureContext,
     hookFetch(globalThis as unknown as FetchHolder, (r) => record.addCustomEvent(NETWORK_TAG, r), {
       origin: location.origin,
       base: location.href,
+      unrecorded: [url, ...(options.unrecorded ?? [])],
     }),
     hookConsole(console as unknown as ConsoleTarget, (level, message) => record.addCustomEvent(CONSOLE_TAG, { level, message })),
   ];

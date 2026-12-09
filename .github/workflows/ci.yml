@@ -98,3 +98,8 @@ jobs:
       # Compile (emits the OpenAPI doc) -> npm ci -> regen typed client -> svelte-check -> vite build.
       - name: Build frontend (dogfood Tamp.Npm)
         run: dotnet run --project build -- FrontendBuild
+
+      # The Blazor connector's browser module is bundled from the frontend sources and committed (the .NET lanes
+      # pack it without Node). Rebuild it and fail if the committed copy is stale.
+      - name: Check the Blazor connector bundle
+        run: dotnet run --project build -- ConnectorBundleCheck

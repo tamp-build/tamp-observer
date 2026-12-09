@@ -1,0 +1,191 @@
+# Tamp.Observer.Connector.Blazor
+
+The tamp-observer connector for Blazor: the browser archetype. It adds, in either render mode (Interactive Server or
+WebAssembly, and static SSR pages):
+
+- **Session replay**: the same rrweb recorder the tamp-observer UI records itself with. The DOM is captured as a
+  structured event log, input values are masked in the browser before anything is sent, and console and network
+  breadcrumbs (method, path, status, duration; never bodies, headers or query strings) are interleaved.
+- **Error capture**: uncaught script errors, failed resource loads and unhandled promise rejections, plus, in
+  WebAssembly, .NET exceptions logged at Error or above (which never reach `window.onerror`). Messages and stacks are
+  scrubbed of secret-shaped values, emails and query strings.
+- **Session correlation**: one opaque session id per browser tab, carried to your server so its spans and logs are
+  stamped `tamp.session.id`. In tamp-observer a server error then links to the exact replay of the session that hit
+  it.
+
+Replay and errors go to the tamp-observer session front door (`POST /ingest/replay` and `POST /ingest/client`).
+Server-side telemetry is not this package's job: the ASP.NET Core connector
+(`Tamp.Observer.Connector.AspNetCore`) exports it over OTLP and does
+the server half of the correlation.
+
+## Install
+
+```sh
+dotnet add package Tamp.Observer.Connector.Blazor
+```
+
+In a Blazor Web App, add it to the server project, and also to the client project if any component runs in
+WebAssembly. A standalone WebAssembly app only has the one project.
+
+## Blazor Web App (Interactive Server, Interactive WebAssembly, Auto)
+
+Server `Program.cs`:
+
+```csharp
+using Tamp.Observer.Connector.AspNetCore;
+using Tamp.Observer.Connector.Blazor;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// Server telemetry over OTLP, plus the server half of the session correlation (on by default).
+builder.AddTampObserver(o =>
+{
+    o.ProjectKey = "my-project";
+    o.CollectorEndpoint = "https://collector:4317";
+    o.ServiceName = "shop-web";
+});
+
+// The browser half: replay, browser errors and the session id.
+builder.AddTampObserverBlazor(o =>
+{
+    o.ProjectKey = "my-project";
+    o.IngestEndpoint = "https://observer.example.com";   // the tamp-observer API, see "Ingest endpoint" below
+    o.ServiceVersion = "1.4.2";
+    o.DeploymentEnvironment = "production";
+});
+```
+
+`Components/App.razor`, in the `<head>`:
+
+```razor
+<head>
+    ...
+    <TampObserverCapture />
+    <HeadOutlet @rendermode="InteractiveServer" />
+</head>
+```
+
+with `@using Tamp.Observer.Connector.Blazor` in `_Imports.razor`. That is all. The component renders the connector's
+configuration into the page, and the package's JS initializer (`Tamp.Observer.Connector.Blazor.lib.module.js`,
+loaded by Blazor automatically) starts capture from it **before Blazor starts**. The order matters: the session
+cookie is set before the browser opens the Interactive Server circuit or makes its first WebAssembly `HttpClient`
+call, so those requests already carry the session.
+
+If components run in WebAssembly, register the connector in the client project too (see the next section), so the
+.NET exception forwarding and the `HttpClient` header are available there.
+
+## Standalone Blazor WebAssembly
+
+Client `Program.cs`:
+
+```csharp
+using Tamp.Observer.Connector.Blazor;
+
+var builder = WebAssemblyHostBuilder.CreateDefault(args);
+builder.RootComponents.Add<App>("#app");
+
+builder.Services.AddTampObserverBlazor(builder.Configuration, o =>
+{
+    o.ProjectKey = "my-project";
+    o.IngestEndpoint = "https://observer.example.com";
+});
+
+// Send the session id on calls to your API (see "How the session id travels").
+builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.example.com/"))
+    .AddTampObserverSession();
+builder.Services.AddScoped(sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("api"));
+
+await builder.Build().RunAsync();
+```
+
+`App.razor`:
+
+```razor
+<TampObserverCapture />
+<Router AppAssembly="@typeof(App).Assembly">
+    ...
+</Router>
+```
+
+There is no prerendered page here, so the component starts capture through JS interop after its first render
+instead. Anything before that (the runtime download) is not recorded.
+
+## How the session id travels
+
+The browser module mints the id (a UUID) once per tab and keeps it in `sessionStorage`, so a full page load in the
+same tab continues the same session. It then sends it two ways:
+
+| Carrier | Set by | Reaches | Read by |
+|---|---|---|---|
+| Cookie `tamp_session_id` (session cookie, `Path=/`, `SameSite=Lax`, `Secure` over https) | the browser module, at start and whenever the tab regains focus | every same-origin request: page loads, enhanced navigation, the Blazor Server circuit's connection, WebAssembly `HttpClient` calls to the same origin | the ASP.NET Core connector |
+| Header `X-Tamp-Session-Id` | `TampObserverSessionHandler`, on clients registered with `.AddTampObserverSession()` | the API those clients call, on any origin | the ASP.NET Core connector (the header wins over the cookie) |
+
+On the server, the ASP.NET Core connector (`CaptureSessionId`, on by default) stamps `tamp.session.id` on the request
+span and on every span and log record written while the request runs.
+
+**Interactive Server.** The circuit's connection request carried the cookie when it connected, and the circuit's
+work (event handlers, rendering, the logging of an unhandled circuit exception) runs in that request's async flow, so
+the spans and logs it produces inherit the session with no code in your components. Telemetry produced outside that
+flow, such as a background service the circuit merely signals, does not.
+
+**WebAssembly.** `HttpClient` runs in the browser. Same-origin calls carry the cookie with no setup. For an API on
+another origin, add `.AddTampObserverSession()` to its client; that API's CORS policy must allow the
+`X-Tamp-Session-Id` header. To stamp the id on something of your own, inject `TampObserverSession` and call
+`GetSessionIdAsync()`.
+
+Limits worth knowing: the cookie is per site, not per tab, so with two tabs open a cookie-only request carries the id of
+the tab that last had focus (the header is exact). On the server, `TampObserverSession` answers only inside a
+circuit's interactive scope, not during prerendering or in an `IHttpClientFactory` handler scope.
+
+## Options
+
+Every option is optional in code; the environment (or, in WebAssembly, `wwwroot/appsettings.json` through
+`builder.Configuration`) fills what is unset, and a value set in code always wins.
+
+| Option | Meaning | Fallback | Default |
+|---|---|---|---|
+| `ProjectKey` | The project key the front door authenticates (`tamp.project.key`). It is sent to the browser; it is not a secret. | `tamp.project.key` in `OTEL_RESOURCE_ATTRIBUTES` | none (connector off) |
+| `IngestEndpoint` | Base URL of the tamp-observer API serving the session front door. | `TAMP_OBSERVER_INGEST_ENDPOINT` | none (connector off) |
+| `ServiceVersion` | `service.version` stated on each session. | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | none |
+| `DeploymentEnvironment` | `deployment.environment` stated on each session. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none |
+| `CaptureReplay` | Record a session replay. | none | `true` |
+| `CaptureErrors` | Capture browser errors, and .NET exceptions in WebAssembly. | none | `true` |
+
+Registration overloads: `builder.AddTampObserverBlazor(configure?)` on an `IHostApplicationBuilder` reads
+`builder.Configuration`; `services.AddTampObserverBlazor(configuration, configure?)` reads the configuration you
+pass (in WebAssembly, `builder.Configuration`); `services.AddTampObserverBlazor(configure?)` reads the process
+environment.
+
+### Off when unconfigured
+
+With no project key or no ingest endpoint, the connector is a silent no-op: `<TampObserverCapture />` renders
+nothing, the JS initializer finds no configuration and starts nothing, no cookie is written and nothing is sent. It
+is safe to leave the component in place and switch the connector on by configuration.
+
+### Ingest endpoint
+
+`IngestEndpoint` is either an absolute `http(s)` URL of the tamp-observer API, or a path on your app's own origin
+(e.g. `/observer`) that a reverse proxy forwards to it. The browser posts to `{IngestEndpoint}/ingest/replay` and
+`{IngestEndpoint}/ingest/client` with an `X-Tamp-Project-Key` header and a JSON body, so a cross-origin endpoint needs
+the tamp-observer API to allow your app's origin in CORS. A same-origin path behind your reverse proxy avoids that
+entirely and is the simplest setup.
+
+## Privacy
+
+- Input values are masked in the browser before anything is sent (`tamp.masking.level = inputs`). Page text and
+  images are not masked; mark sensitive regions with rrweb's `rr-mask` (text masked), `rr-block` (element replaced by
+  a placeholder) or `rr-ignore` (input events not recorded) classes.
+- No user identity is attached to a session (`tamp.identity.mode = off`), only the opaque session id.
+- Network breadcrumbs keep the method, path, status, duration and trace id; never bodies, headers or query strings.
+  Page URLs lose their query string too.
+- Console breadcrumbs and error messages are scrubbed of secret-shaped values (`password=`, bearer tokens, JWTs,
+  emails, long numbers, long tokens) and truncated.
+- The session cookie holds only the opaque id. Whether it needs consent where you operate is your call; switch the
+  connector off by configuration if it does and you have none.
+
+## How the browser module is built
+
+`wwwroot/Tamp.Observer.Connector.Blazor.lib.module.js` is generated from the tamp-observer frontend's own sources
+(`frontend/src/lib/connector`, which reuses `frontend/src/lib/replay`), so the connector and the tamp-observer UI ship
+the same recorder and the same scrubbing rules. Regenerate it with `dotnet run --project build -- ConnectorBundle`
+after changing either; `ConnectorBundleCheck` fails the frontend CI lane when the committed copy is stale.

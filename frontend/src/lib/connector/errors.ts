@@ -1,0 +1,191 @@
+// Browser error capture for an embedded connector (TOBS-22): uncaught script errors, failed resource loads and
+// unhandled promise rejections, plus errors the host reports itself (the Blazor connector forwards .NET exceptions
+// from WebAssembly here). Batched to the session front door's client relay (POST /ingest/client) in the wire shape
+// the observer SPA's own sink uses, stamped with the session id so each error links to its replay.
+//
+// Messages and stacks go through the replay capture's scrubbing (secret-shaped values, emails, long numbers,
+// query strings) and are bounded, because this runs inside someone else's application.
+import type { ClientEventPayload } from "../sink";
+import { scrubText, scrubUrl } from "../replay/capture";
+
+export const ERROR_FLUSH_MS = 5000;
+export const MAX_BATCH = 25;
+export const MAX_QUEUE = 100;
+export const MAX_MESSAGE = 1000;
+export const MAX_STACK = 8000;
+
+/** One error as the host or a browser hook reports it, before scrubbing. */
+export interface ReportedError {
+  /** "script", "unhandled", "dotnet", ...; becomes the client.kind attribute. Default "script". */
+  kind?: string;
+  /** "warn" or "error" (the default). */
+  level?: string;
+  message: string;
+  stack?: string | null;
+  url?: string | null;
+}
+
+function clip(s: string, max: number): string {
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+function describe(value: unknown): string {
+  if (value instanceof Error) return value.message || value.name;
+  if (typeof value === "string") return value;
+  if (value === undefined) return "undefined";
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** The wire event for one error: scrubbed, bounded, timestamped. */
+export function toClientEvent(e: ReportedError, origin: string, now: number): ClientEventPayload {
+  const event: ClientEventPayload = {
+    kind: e.kind?.trim() || "script",
+    level: e.level === "warn" ? "warn" : "error",
+    message: clip(scrubText(e.message || "Unknown error"), MAX_MESSAGE),
+    atUnixMs: now,
+  };
+  if (e.stack) event.stack = clip(scrubText(e.stack), MAX_STACK);
+  if (e.url) event.url = scrubUrl(e.url, origin);
+  return event;
+}
+
+/** The parts of an `error` event read here (an ErrorEvent, or a plain Event whose target is a failed element). */
+export interface ErrorEventLike {
+  message?: string;
+  filename?: string;
+  error?: unknown;
+  target?: unknown;
+}
+
+/** An `error` event as a reported error, or null for one not worth sending (no message and no error). */
+export function fromErrorEvent(e: ErrorEventLike, globalTarget: unknown): ReportedError | null {
+  // A resource that failed to load raises a non-bubbling error event whose target is the element.
+  const el = e.target as { src?: unknown; href?: unknown; tagName?: unknown } | null | undefined;
+  if (el && el !== globalTarget) {
+    const src = typeof el.src === "string" && el.src ? el.src : typeof el.href === "string" && el.href ? el.href : null;
+    if (src) {
+      const tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : "resource";
+      return { kind: "script", message: `Failed to load ${tag}`, url: src };
+    }
+  }
+  if (e.error === undefined && !e.message) return null;
+  const err = e.error;
+  return {
+    kind: "script",
+    message: err instanceof Error ? describe(err) : e.message || describe(err),
+    stack: err instanceof Error ? (err.stack ?? null) : null,
+    url: e.filename || null,
+  };
+}
+
+/** An unhandled rejection's reason as a reported error. */
+export function fromRejection(reason: unknown): ReportedError {
+  return { kind: "unhandled", message: describe(reason), stack: reason instanceof Error ? (reason.stack ?? null) : null };
+}
+
+/** Where listeners are added: the window for errors, the document for visibility. */
+export interface ListenerTarget {
+  addEventListener(type: string, listener: (e: never) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (e: never) => void, capture?: boolean): void;
+}
+
+export interface ErrorCaptureOptions {
+  /** The window: `error`, `unhandledrejection` and `pagehide` are hooked here. */
+  target: ListenerTarget;
+  /** The document, for a flush when the page is hidden. Optional. */
+  doc?: ListenerTarget & { visibilityState?: string };
+  ingestUrl: string;
+  projectKey: string;
+  sessionId: () => string | null;
+  origin: string;
+  userAgent: string;
+  /** Default: the global fetch at send time (so the replay recorder's hook and its exclusions apply). */
+  send?: (url: string, init: RequestInit) => Promise<unknown>;
+  now?: () => number;
+  setInterval?: (fn: () => void, ms: number) => unknown;
+  clearInterval?: (handle: unknown) => void;
+}
+
+export interface ErrorCapture {
+  /** Queue one error (scrubbed now, sent on the next flush). */
+  report(e: ReportedError): void;
+  /** Send up to one batch now. A failed send requeues it (bounded) and is never itself reported. */
+  flush(keepalive?: boolean): Promise<void>;
+  /** Number of queued events. */
+  pending(): number;
+  /** Unhook everything; queued events are flushed once, best effort. */
+  stop(): void;
+}
+
+export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
+  const now = opts.now ?? (() => Date.now());
+  const send = opts.send ?? ((url: string, init: RequestInit) => globalThis.fetch(url, init));
+  let queue: ClientEventPayload[] = [];
+  let stopped = false;
+
+  function report(e: ReportedError): void {
+    if (stopped) return;
+    try {
+      queue.push(toClientEvent(e, opts.origin, now()));
+    } catch {
+      return; // Capturing must never throw into the page.
+    }
+    if (queue.length > MAX_QUEUE) queue = queue.slice(-MAX_QUEUE);
+    if (queue.length >= MAX_BATCH) void flush();
+  }
+
+  async function flush(keepalive = false): Promise<void> {
+    if (queue.length === 0) return;
+    const batch = queue.slice(0, MAX_BATCH);
+    queue = queue.slice(MAX_BATCH);
+    try {
+      await send(opts.ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": opts.projectKey },
+        body: JSON.stringify({ sessionId: opts.sessionId(), userAgent: opts.userAgent, events: batch }),
+        keepalive,
+      });
+    } catch {
+      // Network blip: requeue for the next flush. Never report this failure (it would feed itself).
+      queue = batch.concat(queue).slice(0, MAX_QUEUE);
+    }
+  }
+
+  const onError = (e: ErrorEventLike) => {
+    const r = fromErrorEvent(e, opts.target);
+    if (r) report(r);
+  };
+  const onRejection = (e: { reason?: unknown }) => report(fromRejection(e.reason));
+  const onHide = () => void flush(true);
+  const onVisibility = () => {
+    if (opts.doc?.visibilityState === "hidden") void flush(true);
+  };
+
+  opts.target.addEventListener("error", onError, true); // capture phase: resource errors do not bubble
+  opts.target.addEventListener("unhandledrejection", onRejection);
+  opts.target.addEventListener("pagehide", onHide);
+  opts.doc?.addEventListener("visibilitychange", onVisibility);
+  const setTimer = opts.setInterval ?? ((fn: () => void, ms: number) => globalThis.setInterval(fn, ms));
+  const clearTimer = opts.clearInterval ?? ((h: unknown) => globalThis.clearInterval(h as ReturnType<typeof setInterval>));
+  const timer = setTimer(() => void flush(), ERROR_FLUSH_MS);
+
+  return {
+    report,
+    flush,
+    pending: () => queue.length,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearTimer(timer);
+      opts.target.removeEventListener("error", onError, true);
+      opts.target.removeEventListener("unhandledrejection", onRejection);
+      opts.target.removeEventListener("pagehide", onHide);
+      opts.doc?.removeEventListener("visibilitychange", onVisibility);
+      void flush(true);
+    },
+  };
+}

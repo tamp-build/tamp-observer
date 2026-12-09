@@ -28,6 +28,12 @@
     <InternalsVisibleTo Include="Tamp.Observer.Connector.AspNetCore.Tests" />
   </ItemGroup>
 
+  <!-- Shared with the Blazor connector: the OTel environment fallback and the session correlation names. -->
+  <ItemGroup>
+    <Compile Include="..\Shared\OtelEnvironment.cs" Link="Shared\OtelEnvironment.cs" />
+    <Compile Include="..\Shared\SessionCorrelationNames.cs" Link="Shared\SessionCorrelationNames.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
     <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />

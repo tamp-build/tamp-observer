@@ -1,0 +1,249 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ERROR_FLUSH_MS,
+  MAX_BATCH,
+  MAX_MESSAGE,
+  MAX_QUEUE,
+  fromErrorEvent,
+  fromRejection,
+  installErrorCapture,
+  toClientEvent,
+  type ErrorCaptureOptions,
+  type ListenerTarget,
+} from "./errors";
+
+const ORIGIN = "https://app.example";
+
+/** A listener target that keeps its listeners so a test can fire events. */
+function target(): ListenerTarget & { fire: (type: string, e: unknown) => void; count: () => number; visibilityState?: string } {
+  const listeners = new Map<string, Set<(e: never) => void>>();
+  return {
+    addEventListener: (type, l) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(l);
+    },
+    removeEventListener: (type, l) => listeners.get(type)?.delete(l),
+    fire: (type, e) => listeners.get(type)?.forEach((l) => l(e as never)),
+    count: () => [...listeners.values()].reduce((n, s) => n + s.size, 0),
+  };
+}
+
+describe("toClientEvent", () => {
+  it("scrubs and bounds the message, scrubs the stack and strips the url", () => {
+    const e = toClientEvent(
+      { kind: "dotnet", message: "failed for someone@example.com", stack: "at https://app.example/x.js?token=abc:1:2", url: `${ORIGIN}/page?q=1` },
+      ORIGIN,
+      1234,
+    );
+    expect(e).toEqual({
+      kind: "dotnet",
+      level: "error",
+      message: "failed for [email]",
+      stack: "at https://app.example/x.js?[query]",
+      url: "/page",
+      atUnixMs: 1234,
+    });
+  });
+
+  it("defaults the kind, keeps warn, and clips long messages", () => {
+    const e = toClientEvent({ message: "word ".repeat(MAX_MESSAGE), level: "warn", kind: "  " }, ORIGIN, 1);
+    expect(e.kind).toBe("script");
+    expect(e.level).toBe("warn");
+    expect(e.message).toHaveLength(MAX_MESSAGE);
+    expect(toClientEvent({ message: "" }, ORIGIN, 1).message).toBe("Unknown error");
+  });
+});
+
+describe("fromErrorEvent", () => {
+  const win = {};
+
+  it("reads a script error with its stack and file", () => {
+    const err = new TypeError("x is undefined");
+    expect(fromErrorEvent({ message: "Uncaught TypeError", filename: `${ORIGIN}/app.js`, error: err, target: win }, win)).toEqual({
+      kind: "script",
+      message: "x is undefined",
+      stack: err.stack,
+      url: `${ORIGIN}/app.js`,
+    });
+  });
+
+  it("reads a thrown non-error and a message-only event", () => {
+    expect(fromErrorEvent({ error: { code: 7 }, target: win }, win)).toMatchObject({ message: '{"code":7}', stack: null });
+    expect(fromErrorEvent({ message: "Script error.", target: win }, win)).toMatchObject({ message: "Script error.", url: null });
+  });
+
+  it("reads a failed resource load from its element", () => {
+    expect(fromErrorEvent({ target: { tagName: "IMG", src: `${ORIGIN}/logo.png` } }, win)).toEqual({
+      kind: "script",
+      message: "Failed to load img",
+      url: `${ORIGIN}/logo.png`,
+    });
+    expect(fromErrorEvent({ target: { href: `${ORIGIN}/site.css` } }, win)).toMatchObject({ message: "Failed to load resource" });
+  });
+
+  it("ignores an event with nothing to report", () => {
+    expect(fromErrorEvent({ target: win }, win)).toBeNull();
+    expect(fromErrorEvent({ target: { tagName: "DIV" } }, win)).toBeNull();
+  });
+});
+
+describe("fromRejection", () => {
+  it("reads errors and other reasons", () => {
+    const err = new Error("nope");
+    expect(fromRejection(err)).toEqual({ kind: "unhandled", message: "nope", stack: err.stack });
+    expect(fromRejection("plain")).toEqual({ kind: "unhandled", message: "plain", stack: null });
+    expect(fromRejection(undefined).message).toBe("undefined");
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(fromRejection(cyclic).message).toBe("[object Object]");
+    expect(fromRejection(Object.assign(new Error(""), { name: "AbortError" })).message).toBe("AbortError");
+  });
+});
+
+describe("installErrorCapture", () => {
+  afterEach(() => vi.useRealTimers());
+
+  function setup(overrides: Partial<ErrorCaptureOptions> = {}) {
+    const win = target();
+    const doc = target();
+    const sent: { url: string; init: RequestInit; body: { sessionId: string | null; userAgent: string; events: { kind: string; message: string }[] } }[] = [];
+    let timer: (() => void) | null = null;
+    const capture = installErrorCapture({
+      target: win,
+      doc,
+      ingestUrl: "https://observer.example/ingest/client",
+      projectKey: "blazor",
+      sessionId: () => "session-1234",
+      origin: ORIGIN,
+      userAgent: "test-agent",
+      now: () => 1000,
+      send: async (url, init) => {
+        sent.push({ url, init, body: JSON.parse(String(init.body)) });
+      },
+      setInterval: (fn, ms) => {
+        expect(ms).toBe(ERROR_FLUSH_MS);
+        timer = fn;
+        return 7;
+      },
+      clearInterval: vi.fn(),
+      ...overrides,
+    });
+    return { win, doc, sent, capture, tick: () => timer?.() };
+  }
+
+  it("captures script errors and rejections and posts them with the session id", async () => {
+    const { win, sent, capture, tick } = setup();
+    win.fire("error", { message: "boom", error: new Error("boom"), target: win });
+    win.fire("unhandledrejection", { reason: new Error("rejected") });
+    expect(capture.pending()).toBe(2);
+
+    tick();
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].url).toBe("https://observer.example/ingest/client");
+    expect(sent[0].init.method).toBe("POST");
+    expect(sent[0].init.headers).toEqual({ "Content-Type": "application/json", "X-Tamp-Project-Key": "blazor" });
+    expect(sent[0].body.sessionId).toBe("session-1234");
+    expect(sent[0].body.userAgent).toBe("test-agent");
+    expect(sent[0].body.events.map((e) => [e.kind, e.message])).toEqual([
+      ["script", "boom"],
+      ["unhandled", "rejected"],
+    ]);
+    expect(capture.pending()).toBe(0);
+  });
+
+  it("accepts reported errors, ignores an error event with nothing in it, and does not post an empty queue", async () => {
+    const { win, sent, capture } = setup();
+    win.fire("error", { target: win });
+    await capture.flush();
+    expect(sent).toHaveLength(0);
+
+    capture.report({ kind: "dotnet", message: "System.InvalidOperationException: bad" });
+    await capture.flush();
+    expect(sent[0].body.events[0]).toMatchObject({ kind: "dotnet", message: "System.InvalidOperationException: bad" });
+  });
+
+  it("sends a full batch at once and keeps the queue bounded", async () => {
+    let fail = true;
+    const sent: unknown[] = [];
+    const { capture } = setup({
+      send: async (_u, init) => {
+        if (fail) throw new Error("offline");
+        sent.push(JSON.parse(String(init.body)));
+      },
+    });
+    for (let i = 0; i < MAX_QUEUE + 30; i++) capture.report({ message: `e${i}` });
+    await vi.waitFor(() => expect(capture.pending()).toBe(MAX_QUEUE));
+
+    fail = false;
+    await capture.flush();
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as { events: unknown[] }).events).toHaveLength(MAX_BATCH);
+    expect(capture.pending()).toBe(MAX_QUEUE - MAX_BATCH);
+  });
+
+  it("requeues a failed send for the next flush", async () => {
+    let calls = 0;
+    const { capture } = setup({
+      send: async () => {
+        calls++;
+        if (calls === 1) throw new Error("offline");
+      },
+    });
+    capture.report({ message: "kept" });
+    await capture.flush();
+    expect(capture.pending()).toBe(1);
+    await capture.flush();
+    expect(capture.pending()).toBe(0);
+  });
+
+  it("flushes with keepalive when the page hides", async () => {
+    const { win, doc, sent, capture } = setup();
+    capture.report({ message: "a" });
+    win.fire("pagehide", {});
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].init.keepalive).toBe(true);
+
+    capture.report({ message: "b" });
+    doc.visibilityState = "visible";
+    doc.fire("visibilitychange", {});
+    expect(capture.pending()).toBe(1);
+    doc.visibilityState = "hidden";
+    doc.fire("visibilitychange", {});
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+  });
+
+  it("unhooks on stop, flushes once and ignores later reports", async () => {
+    const { win, doc, sent, capture } = setup();
+    expect(win.count()).toBe(3);
+    expect(doc.count()).toBe(1);
+    capture.report({ message: "last" });
+    capture.stop();
+    capture.stop();
+    expect(win.count()).toBe(0);
+    expect(doc.count()).toBe(0);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    capture.report({ message: "after" });
+    win.fire("error", { message: "after", target: win });
+    expect(capture.pending()).toBe(0);
+  });
+
+  it("uses the global fetch and timers by default", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => new Response(null, { status: 202 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const win = target();
+    const capture = installErrorCapture({
+      target: win,
+      ingestUrl: "/ingest/client",
+      projectKey: "k",
+      sessionId: () => null,
+      origin: ORIGIN,
+      userAgent: "ua",
+    });
+    capture.report({ message: "via fetch" });
+    await vi.advanceTimersByTimeAsync(ERROR_FLUSH_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    capture.stop();
+  });
+});

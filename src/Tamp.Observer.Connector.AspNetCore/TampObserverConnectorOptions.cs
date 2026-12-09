@@ -99,6 +99,14 @@ public sealed class TampObserverConnectorOptions
     public bool CaptureUnhandledExceptions { get; set; } = true;
 
     /// <summary>
+    /// Correlate server telemetry to browser sessions (ADR 0010 section 4): when a request carries a session id (the
+    /// <c>X-Tamp-Session-Id</c> header, else the <c>tamp_session_id</c> cookie the Blazor connector's browser module
+    /// sets), stamp it as <c>tamp.session.id</c> on the request span and on the spans and log records written while
+    /// the request runs, so a server error links to the session's replay. On by default.
+    /// </summary>
+    public bool CaptureSessionId { get; set; } = true;
+
+    /// <summary>
     /// Export the rendered log message (template arguments substituted) as the log body. Off by default: the body
     /// is the message template, e.g. <c>Order {OrderId} placed</c>, so values are not baked into free text. The
     /// template arguments are still exported as structured attributes either way.

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Configuration;
 using OpenTelemetry.Exporter;
+using static Tamp.Observer.Connector.OtelEnvironment;
 
 namespace Tamp.Observer.Connector.AspNetCore;
 
@@ -22,9 +23,9 @@ internal sealed class ConnectorSettings
     internal const string HeadersKey = "OTEL_EXPORTER_OTLP_HEADERS";
     internal const string ProtocolKey = "OTEL_EXPORTER_OTLP_PROTOCOL";
     internal const string ServiceNameKey = "OTEL_SERVICE_NAME";
-    internal const string ResourceAttributesKey = "OTEL_RESOURCE_ATTRIBUTES";
+    internal const string ResourceAttributesKey = OtelEnvironment.ResourceAttributesKey;
 
-    internal const string ProjectKeyAttribute = "tamp.project.key";
+    internal const string ProjectKeyAttribute = OtelEnvironment.ProjectKeyAttribute;
     internal const string DefaultServiceName = "unknown-service";
 
     public Uri? Endpoint { get; private init; }
@@ -174,53 +175,5 @@ internal sealed class ConnectorSettings
             Put("Authorization", options.Authorization);
 
         return order.Select(n => new KeyValuePair<string, ConnectorSecret>(n, merged[n])).ToList();
-    }
-
-    /// <summary>
-    /// Parses the OTel environment list format <c>key1=value1,key2=value2</c> (OTEL_RESOURCE_ATTRIBUTES and
-    /// OTEL_EXPORTER_OTLP_HEADERS). Keys and values are trimmed and percent-decoded; the first '=' splits a pair.
-    /// An entry with no key is skipped, as the OTel SDK's own parsers do.
-    /// </summary>
-    internal static List<KeyValuePair<string, string>> ParseKeyValueList(string? value)
-    {
-        var result = new List<KeyValuePair<string, string>>();
-        if (string.IsNullOrWhiteSpace(value))
-            return result;
-
-        foreach (var pair in value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var eq = pair.IndexOf('=');
-            if (eq <= 0)
-                continue;
-            var key = Uri.UnescapeDataString(pair[..eq].Trim());
-            var val = Uri.UnescapeDataString(pair[(eq + 1)..].Trim());
-            result.Add(new(key, val));
-        }
-
-        return result;
-    }
-
-    private static string? Get(List<KeyValuePair<string, string>> pairs, string key)
-    {
-        // Last one wins, as for repeated keys in the OTel SDK's own resource detector.
-        string? found = null;
-        foreach (var (k, v) in pairs)
-        {
-            if (k == key)
-                found = v;
-        }
-
-        return found;
-    }
-
-    private static string? FirstNonBlank(params string?[] values)
-    {
-        foreach (var v in values)
-        {
-            if (!string.IsNullOrWhiteSpace(v))
-                return v.Trim();
-        }
-
-        return null;
     }
 }

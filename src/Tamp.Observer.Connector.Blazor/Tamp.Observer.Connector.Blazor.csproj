@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Tamp.Observer.Connector.Blazor</RootNamespace>
+  </PropertyGroup>
+
+  <!-- The browser archetype connector (TOBS-22, ADR 0010 / 0018). A Razor class library, so its browser module ships
+       as a static web asset and Blazor loads it as a JS initializer. It references only what runs in the browser, so
+       one package serves a server project and a WebAssembly client project alike. -->
+  <PropertyGroup Label="NuGet package">
+    <IsPackable>true</IsPackable>
+    <PackageId>Tamp.Observer.Connector.Blazor</PackageId>
+    <Description>tamp-observer connector for Blazor (Interactive Server and WebAssembly): session replay with rrweb, browser and WebAssembly error capture, and the session-id correlation that links server errors to the exact replay.</Description>
+    <PackageTags>tamp;tamp-observer;observability;blazor;webassembly;session-replay;rrweb;error-tracking</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <SupportedPlatform Include="browser" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tamp.Observer.Connector.Blazor.Tests" />
+  </ItemGroup>
+
+  <!-- Shared with the ASP.NET Core connector: the OTel environment fallback and the session correlation names. -->
+  <ItemGroup>
+    <Compile Include="..\Shared\OtelEnvironment.cs" Link="Shared\OtelEnvironment.cs" />
+    <Compile Include="..\Shared\SessionCorrelationNames.cs" Link="Shared\SessionCorrelationNames.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.Web" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.EnvironmentVariables" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Http" />
+  </ItemGroup>
+
+</Project>

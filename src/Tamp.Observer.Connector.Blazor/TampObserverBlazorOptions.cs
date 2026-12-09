@@ -1,0 +1,44 @@
+namespace Tamp.Observer.Connector.Blazor;
+
+/// <summary>
+/// Configuration for the Blazor connector (TOBS-22): where the browser sends session replay and errors (the
+/// tamp-observer session front door, ADR 0009 / 0010) and the identity it states. Every value left unset falls back to
+/// the environment (see each property); a value set here always wins. With no project key or no ingest endpoint after
+/// that fallback, the connector is off: nothing is rendered into the page and nothing runs in the browser.
+/// </summary>
+public sealed class TampObserverBlazorOptions
+{
+    /// <summary>
+    /// The project key the session front door authenticates (<c>tamp.project.key</c>). Falls back to
+    /// <c>tamp.project.key</c> in <c>OTEL_RESOURCE_ATTRIBUTES</c>, so a server that already configures the ASP.NET Core
+    /// connector from the environment shares it. Without one the connector is off.
+    /// </summary>
+    /// <remarks>The project key travels to the browser by design (the front door is keyed on it); it is not a secret.</remarks>
+    public string? ProjectKey { get; set; }
+
+    /// <summary>
+    /// Base URL of the tamp-observer API that serves the session front door (<c>/ingest/replay</c> and
+    /// <c>/ingest/client</c>): an absolute http(s) URL, e.g. <c>https://observer.example.com</c>, or a path on the
+    /// app's own origin, e.g. <c>/observer</c>, that a reverse proxy forwards to it. Falls back to
+    /// <c>TAMP_OBSERVER_INGEST_ENDPOINT</c>. Without one the connector is off.
+    /// </summary>
+    public string? IngestEndpoint { get; set; }
+
+    /// <summary>The app version stated on each session (<c>service.version</c>). Falls back to <c>service.version</c> in <c>OTEL_RESOURCE_ATTRIBUTES</c>.</summary>
+    public string? ServiceVersion { get; set; }
+
+    /// <summary>
+    /// The deployment environment stated on each session (<c>deployment.environment</c>). Falls back to
+    /// <c>deployment.environment</c> (or <c>deployment.environment.name</c>) in <c>OTEL_RESOURCE_ATTRIBUTES</c>.
+    /// </summary>
+    public string? DeploymentEnvironment { get; set; }
+
+    /// <summary>Record a session replay (rrweb, input values masked in the browser). On by default.</summary>
+    public bool CaptureReplay { get; set; } = true;
+
+    /// <summary>
+    /// Capture browser errors (uncaught script errors, failed resource loads, unhandled promise rejections) and, in
+    /// WebAssembly, .NET exceptions logged at Error or above. On by default.
+    /// </summary>
+    public bool CaptureErrors { get; set; } = true;
+}
