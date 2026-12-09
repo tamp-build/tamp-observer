@@ -194,33 +194,36 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         var byTrace = await _reads.GetLogsAsync(new LogQuery(project, window, TraceId: "trace-1"));
         Assert.Equal(1000, Assert.Single(byTrace).TimeUnixNano);
 
-        var older = await _reads.GetLogsAsync(new LogQuery(project, window, BeforeUnixNano: 4000));
+        var older = await _reads.GetLogsAsync(new LogQuery(project, window, Before: new LogKey(4000, Guid.Empty)));
         Assert.Equal(3, older.Count);
         Assert.Equal(3000, older[0].TimeUnixNano); // newest-first among the older rows
     }
 
     [Fact]
-    public async Task Log_tail_returns_strictly_newer_rows_oldest_first()
+    public async Task Log_tail_returns_rows_received_after_the_cursor_oldest_received_first()
     {
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
         var version = Guid.NewGuid();
+        var at = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+        IngestedLog Received(IngestedLog log, DateTimeOffset when)
+        {
+            log.ReceivedAt = when;
+            return log;
+        }
         await _sink.WriteAsync(new AdmittedBatch([], [], [], [],
         [
-            Log(project, service, version, null, "first", 1000),
-            Log(project, service, version, null, "second", 2000),
-            Log(project, service, version, null, "third", 3000),
+            Received(Log(project, service, version, null, "first", 3000), at),
+            Received(Log(project, service, version, null, "second", 1000), at.AddSeconds(1)),
+            Received(Log(project, service, version, null, "third", 2000), at.AddSeconds(2)),
         ], []));
 
-        var tail = await _reads.GetLogsAsync(new LogQuery(
-            project, new TimeWindow(1000, long.MaxValue), AfterUnixNano: 1000, Ascending: true));
-        Assert.Equal(2, tail.Count);
-        Assert.Equal(2000, tail[0].TimeUnixNano);
-        Assert.Equal(3000, tail[1].TimeUnixNano);
+        // Received order, not event time: the second row arrived after the first though its time is older.
+        var tail = await _reads.TailLogsAsync(new LogTailQuery(project, LogReceipt.StartingAt(at.AddSeconds(1))));
+        Assert.Equal(["second", "third"], tail.Logs.Select(l => l.Body));
 
-        var caughtUp = await _reads.GetLogsAsync(new LogQuery(
-            project, new TimeWindow(3000, long.MaxValue), AfterUnixNano: 3000, Ascending: true));
-        Assert.Empty(caughtUp);
+        var caughtUp = await _reads.TailLogsAsync(new LogTailQuery(project, tail.Last!.Value));
+        Assert.Empty(caughtUp.Logs);
     }
 
     /// <summary>

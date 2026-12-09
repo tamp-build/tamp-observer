@@ -84,7 +84,8 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     receipt_id String,
     received_at DateTime64(9, 'UTC'),
     INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4,
-    INDEX idx_id id TYPE minmax GRANULARITY 1
+    INDEX idx_id id TYPE minmax GRANULARITY 1,
+    INDEX idx_received_at received_at TYPE minmax GRANULARITY 1
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, time_unix_nano)
   TTL {Retention(retentionDays)}
   SETTINGS {DedupSetting} = {DedupWindow}";
@@ -144,6 +145,11 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             yield return SchemaStep.AddIndex(table, "idx_fingerprint", "fingerprint TYPE bloom_filter GRANULARITY 4");
             yield return SchemaStep.AddIndex(table, IdIndex, "id TYPE minmax GRANULARITY 1");
         }
+        // Live tail reads logs in received order (TOBS-150). Rows land in received order, so each new part spans a short
+        // stretch of received_at, and a poll's lower bound skips every part and granule wholly before it. Parts written
+        // before the index existed carry none, so it is materialized for them once, as it is added (TOBS-159): until
+        // then each tail poll read them in full.
+        yield return SchemaStep.AddIndex(LogsTable, "idx_received_at", "received_at TYPE minmax GRANULARITY 1");
     }
 
     /// <summary>Create the telemetry tables if they do not exist, and apply the retention TTL (TOBS-24) when a table

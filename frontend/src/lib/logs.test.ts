@@ -1,38 +1,37 @@
 import { describe, expect, it } from "vitest";
-import { olderCursor, prependTail, tailCursor } from "./logs";
+import { mergeTail } from "./logs";
 
-// TOBS-139: the cursors are the exact decimal strings the API sent, never routed through a Number. Every value here is
-// above 2^53, where Number() would move it by up to a couple of hundred nanoseconds.
-const newest = { id: "c", timeUnixNano: "1796822528155327300" };
-const middle = { id: "b", timeUnixNano: "1796822528155327200" };
-const oldest = { id: "a", timeUnixNano: "1796822528155327100" };
+// TOBS-150: the tail follows received order and may repeat rows near "now", so a page is merged by id.
+const held = [
+  { id: "c", body: "newest held" },
+  { id: "b", body: "middle" },
+  { id: "a", body: "oldest held" },
+];
 
-describe("olderCursor", () => {
-  it("is the oldest row held, exactly", () => {
-    expect(olderCursor([newest, middle, oldest])).toBe("1796822528155327100");
-    // What the old `Number(timeUnixNano)` cursor put on the wire: a different instant.
-    expect(String(Number(oldest.timeUnixNano))).not.toBe("1796822528155327100");
-  });
-  it("is null with nothing loaded", () => {
-    expect(olderCursor([])).toBeNull();
-  });
-});
-
-describe("tailCursor", () => {
-  it("is the newest row held, exactly", () => {
-    expect(tailCursor([newest, middle, oldest], "0")).toBe("1796822528155327300");
-  });
-  it("falls back to the window start", () => {
-    expect(tailCursor([], "1796822528000000000")).toBe("1796822528000000000");
-  });
-});
-
-describe("prependTail", () => {
+describe("mergeTail", () => {
   it("puts an oldest-first page on top of a newest-first list without mutating either", () => {
-    const page = [{ id: "d", timeUnixNano: "1796822528155327400" }, { id: "e", timeUnixNano: "1796822528155327500" }];
-    const rows = [newest, middle, oldest];
-    expect(prependTail(rows, page).map((r) => r.id)).toEqual(["e", "d", "c", "b", "a"]);
+    const page = [{ id: "d" }, { id: "e" }];
+    const rows = [...held];
+    expect(mergeTail(rows, page).map((r) => r.id)).toEqual(["e", "d", "c", "b", "a"]);
     expect(page.map((r) => r.id)).toEqual(["d", "e"]);
     expect(rows).toHaveLength(3);
+  });
+
+  it("drops rows the list already holds, so a repeated poll adds nothing twice", () => {
+    const page = [{ id: "b" }, { id: "c" }, { id: "d" }];
+    expect(mergeTail(held, page).map((r) => r.id)).toEqual(["d", "c", "b", "a"]);
+    // The same poll again: nothing new.
+    const once = mergeTail(held, page);
+    expect(mergeTail(once, page)).toEqual(once);
+  });
+
+  it("drops a repeat within one page", () => {
+    expect(mergeTail([], [{ id: "x" }, { id: "x" }, { id: "y" }]).map((r) => r.id)).toEqual(["y", "x"]);
+  });
+
+  it("keeps a late arrival on top even though its event time is older than every row held", () => {
+    const late = { id: "late", timeUnixNano: "1" };
+    const rows = [{ id: "n", timeUnixNano: "1796822528155327300" }];
+    expect(mergeTail(rows, [late]).map((r) => r.id)).toEqual(["late", "n"]);
   });
 });

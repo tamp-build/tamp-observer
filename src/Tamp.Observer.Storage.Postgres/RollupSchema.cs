@@ -56,7 +56,6 @@ public static class RollupSchema
     }
 
     private static string CreateSignal(string table) => $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
 CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     project_id   uuid   NOT NULL,
     service_id   uuid   NOT NULL,
@@ -77,13 +76,17 @@ CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     // existing installs. admit_hist stays nullable so rows written before it read as "no samples". The
     // instance-wide health reads slice by time alone, which the (project, service, signal, bucket) key cannot serve,
     // so each signal table (the live one and its backfill twin, TOBS-74) gets its own bucket_start index, built
-    // separately and concurrently (TOBS-85, see BucketIndexSql).
-    private static string AddAdmitColumns(string table) => $@"
-ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_hist bigint[];
-ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;";
+    // separately and concurrently (TOBS-85, see BucketIndexSql). Each column is added only when it is missing, since
+    // even ADD COLUMN IF NOT EXISTS takes an ACCESS EXCLUSIVE lock on the table (TOBS-157).
+    private static (string Column, string Sql)[] AdmitColumns(string table) =>
+    [
+        ("admit_hist", $"ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_hist bigint[];"),
+        ("admit_max", $"ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;"),
+    ];
 
     // The longest duration in lat_hist (TOBS-143), which bounds the percentile read back from it. Added in place on
-    // existing installs; rows written before it read 0, "not recorded", which never clamps.
+    // existing installs, only when missing (TOBS-157); rows written before it read 0, "not recorded", which never
+    // clamps.
     private static string AddLatMax(string table) =>
         $"ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS lat_max bigint NOT NULL DEFAULT 0;";
 
@@ -129,9 +132,12 @@ CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     PRIMARY KEY (project_id, service_id, fingerprint, session_id)
 );";
 
-    // Element-wise add of two fixed-length (32) bigint[] histograms, order-preserving.
+    private const string HistAddFnName = "observer_hist_add";
+
+    // Element-wise add of two fixed-length (32) bigint[] histograms, order-preserving. Replaced only when the stored
+    // body differs (TOBS-157), so a restart does not rewrite the catalog row.
     private static readonly string HistAddFn = $@"
-CREATE OR REPLACE FUNCTION {Schema}.observer_hist_add(a bigint[], b bigint[]) RETURNS bigint[] AS $$
+CREATE OR REPLACE FUNCTION {Schema}.{HistAddFnName}(a bigint[], b bigint[]) RETURNS bigint[] AS $$
     SELECT array_agg(COALESCE(a[i], 0) + COALESCE(b[i], 0) ORDER BY i)
     FROM generate_series(1, 32) AS i;
 $$ LANGUAGE sql IMMUTABLE;";
@@ -208,8 +214,8 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
     // session lock, since CREATE INDEX CONCURRENTLY cannot run inside a transaction.
     private const long DdlLockKey = 0x746F62735F727531; // "tobs_ru1"
 
-    /// <summary>Create the rollup schema objects, backfill twins included, if they do not exist (idempotent, safe to
-    /// race).</summary>
+    /// <summary>Create the rollup schema objects, backfill twins included, where they do not exist (idempotent, safe
+    /// to race). On an up-to-date database it only reads the catalog (TOBS-157).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = await SessionAdvisoryLock.OpenUnpooledAsync(connectionString, ct);
@@ -226,17 +232,26 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
 
     private static async Task EnsureLockedAsync(NpgsqlConnection conn, CancellationToken ct)
     {
-        var ddls = new[]
+        var plan = (await SchemaCatalog.ReadAsync(conn, null, ct)).Plan().EnsureSchema();
+        // The live tables, then their backfill twins (TOBS-74): same key and columns, rebuilt by every backfill run.
+        foreach (var backfill in new[] { false, true })
         {
-            CreateSignal(SignalTable), AddAdmitColumns(SignalTable), AddLatMax(SignalTable),
-            CreateOperation(OperationTable), AddLatMax(OperationTable), CreateIssue(IssueTable), CreateIssueSession(SessionTable),
-            // Backfill twins (TOBS-74): same key and columns, rebuilt by every backfill run.
-            CreateSignal(Backfill(SignalTable)), AddAdmitColumns(Backfill(SignalTable)), AddLatMax(Backfill(SignalTable)),
-            CreateOperation(Backfill(OperationTable)), AddLatMax(Backfill(OperationTable)), CreateIssue(Backfill(IssueTable)),
-            CreateIssueSession(Backfill(SessionTable)),
-            HistAddFn,
-        };
-        foreach (var ddl in ddls)
+            string Name(string table) => backfill ? Backfill(table) : table;
+            var signal = Name(SignalTable);
+            var operation = Name(OperationTable);
+            plan.Table(signal, CreateSignal(signal));
+            foreach (var (column, sql) in AdmitColumns(signal))
+                plan.Column(signal, column, sql);
+            plan.Column(signal, "lat_max", AddLatMax(signal))
+                .Table(operation, CreateOperation(operation))
+                .Column(operation, "lat_max", AddLatMax(operation))
+                .Table(Name(IssueTable), CreateIssue(Name(IssueTable)))
+                .Table(Name(SessionTable), CreateIssueSession(Name(SessionTable)));
+        }
+        plan.Function(HistAddFnName, HistAddFn);
+
+        // One statement at a time, outside a transaction, as before: the index builds below cannot run in one.
+        foreach (var ddl in plan.Statements)
         {
             await using var cmd = new NpgsqlCommand(ddl, conn);
             await cmd.ExecuteNonQueryAsync(ct);
@@ -248,25 +263,30 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
 
     /// <summary>Create an index with CREATE INDEX CONCURRENTLY IF NOT EXISTS, as its own statement (TOBS-85). An
     /// interrupted concurrent build leaves an INVALID index that IF NOT EXISTS then skips forever, so an invalid one
-    /// (pg_index.indisvalid false) is dropped, also concurrently, and rebuilt. The connection must not be inside a
-    /// transaction.</summary>
+    /// (pg_index.indisvalid false) is dropped, also concurrently, and rebuilt. A valid one is left alone without
+    /// sending the CREATE at all (TOBS-157): even with IF NOT EXISTS it takes a SHARE UPDATE EXCLUSIVE lock on the
+    /// table before it finds the index. The connection must not be inside a transaction.</summary>
     public static async Task EnsureIndexConcurrentlyAsync(
         NpgsqlConnection conn, string indexName, string createSql, CancellationToken ct = default)
     {
-        const string invalidSql = @"
-SELECT EXISTS (
-    SELECT 1 FROM pg_index i
-    JOIN pg_class c ON c.oid = i.indexrelid
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = @schema AND c.relname = @name AND NOT i.indisvalid)";
-        await using (var check = new NpgsqlCommand(invalidSql, conn))
+        // Null when the index does not exist, else whether it is valid.
+        const string stateSql = @"
+SELECT i.indisvalid FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = @schema AND c.relname = @name";
+        await using (var check = new NpgsqlCommand(stateSql, conn))
         {
             check.Parameters.AddWithValue("schema", Schema);
             check.Parameters.AddWithValue("name", indexName);
-            if ((bool)(await check.ExecuteScalarAsync(ct))!)
+            switch (await check.ExecuteScalarAsync(ct))
             {
-                await using var drop = new NpgsqlCommand($"DROP INDEX CONCURRENTLY IF EXISTS {Schema}.{indexName}", conn);
-                await drop.ExecuteNonQueryAsync(ct);
+                case true:
+                    return;
+                case false:
+                    await using (var drop = new NpgsqlCommand($"DROP INDEX CONCURRENTLY IF EXISTS {Schema}.{indexName}", conn))
+                        await drop.ExecuteNonQueryAsync(ct);
+                    break;
             }
         }
 

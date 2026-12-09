@@ -351,7 +351,7 @@ INSERT INTO observer_logs (project_id, service_id, environment_id, version_id, t
             Assert.Equal(ascending ? byId : Enumerable.Reverse(byId), logs.Select(l => l.Id));
         }
 
-        // Once, and the index on the id is built for the parts written before it.
+        // Once, and the indexes added on upgrade are built for the parts written before them.
         await ClickHouseSchema.EnsureAsync(db);
         await WaitForMutationsAsync(db);
         foreach (var table in new[] { ClickHouseSchema.SpansTable, ClickHouseSchema.LogsTable })
@@ -361,6 +361,12 @@ INSERT INTO observer_logs (project_id, service_id, environment_id, version_id, t
             Assert.Equal(1L, await ScalarAsync(db,
                 $"SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '{table}' AND position(command, 'MATERIALIZE INDEX idx_id') > 0"));
         }
+        // The live tail's received-time index (TOBS-150) is built for the log parts written before it, once, so a
+        // poll no longer reads them in full until a merge rewrites them.
+        Assert.Equal(1L, await ScalarAsync(db,
+            $"SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '{ClickHouseSchema.LogsTable}' AND position(command, 'MATERIALIZE INDEX idx_received_at') > 0"));
+        Assert.Equal(1L, await ScalarAsync(db,
+            $"SELECT count() FROM system.data_skipping_indices WHERE database = currentDatabase() AND table = '{ClickHouseSchema.LogsTable}' AND name = 'idx_received_at'"));
     }
 
     private static async Task WaitForMutationsAsync(string db)

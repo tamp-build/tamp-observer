@@ -247,6 +247,80 @@ GROUP BY name, fp";
             ("start", query.Window.StartUnixNano),
             ("end", query.Window.EndUnixNano),
         };
+        where += NarrowLogs(query, bind);
+        if (query.Before is { } before)
+        {
+            // Keyset on (time, id) (TOBS-150): strictly before the last row served. The id is Marten's lowercase text,
+            // compared as text like the order.
+            where += " AND (CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $before"
+                   + " OR (CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) = $before"
+                   + " AND json_extract_string(data,'$.Id') < $beforeId))";
+            bind.Add(("before", before.TimeUnixNano));
+            bind.Add(("beforeId", before.Id.ToString()));
+        }
+        // Ties on time break on the document id, the same way on every tier (TOBS-143).
+        var order = query.Ascending ? "ASC" : "DESC";
+        var sql = $@"
+SELECT {LogColumns}
+FROM {_logs} WHERE {where}
+ORDER BY time_nano {order}, id {order} LIMIT {LogLimit(query.Limit)}";
+        var logs = new List<IngestedLog>();
+        await ReadAsync(conn, sql, bind.ToArray(), r => logs.Add(MapLog(r)), ct);
+        return logs;
+    }
+
+    public async Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default)
+    {
+        await using var lease = await OpenAsync(ct);
+        var conn = lease.Conn;
+        var bind = new List<(string, object)> { ("after", query.After.ReceivedUnixMicros), ("afterId", query.After.Id.ToString()) };
+        var narrow = NarrowLogs(query.Filters, bind);
+        // The received-time bound runs inside Postgres (postgres_query), where the floor's index on ReceivedAt serves it,
+        // so a poll reads the rows that arrived since the cursor rather than scanning the table. The received time
+        // comes back as Postgres holds it, so the keys match the floor's exactly. The rest is filtered here.
+        var sql = $@"
+SELECT {LogColumns}, epoch_us(received) AS received_us
+FROM postgres_query('pg', '{TailRemoteSql(query).Replace("'", "''")}')
+WHERE (epoch_us(received) > $after OR json_extract_string(data,'$.Id') > $afterId){narrow}
+ORDER BY received_us, id LIMIT {LogLimit(query.Limit)}";
+        var logs = new List<IngestedLog>();
+        LogReceipt? last = null;
+        try
+        {
+            await using var cmd = Command(conn, sql, bind.ToArray());
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var log = MapLog(reader);
+                logs.Add(log);
+                last = new LogReceipt(Convert.ToInt64(reader["received_us"]), log.Id);
+            }
+        }
+        catch (DuckDBException ex) when (ex.Message.Contains("does not exist", StringComparison.Ordinal))
+        {
+            // No log has been stored yet (Marten creates the table on first write): nothing to tail, as on the floor.
+            return new LogTailPage([], null);
+        }
+        return new LogTailPage(logs, last);
+    }
+
+    /// <summary>The Postgres side of a tail poll: the project's logs received at or after the cursor's microsecond,
+    /// bounded through the same expression Marten builds its ReceivedAt index over. Every value in it is formatted
+    /// here from a typed one (a Guid, a timestamp), never caller text. Exposed for the index test.</summary>
+    internal string TailRemoteSql(LogTailQuery query)
+    {
+        var received = $"{schema}.mt_immutable_timestamptz(data ->> 'ReceivedAt')";
+        var from = query.After.ReceivedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture);
+        return $"SELECT data::text AS data, {received} AS received FROM {schema}.mt_doc_ingestedlog"
+             + $" WHERE {received} >= '{from}+00'::timestamptz AND data ->> 'ProjectId' = '{query.ProjectId:D}'";
+    }
+
+    private static int LogLimit(int limit) => limit <= 0 ? 200 : limit;
+
+    // The explorer's narrowing filters as a WHERE suffix, binding each one used. Shared by the window read and the tail.
+    private static string NarrowLogs(LogQuery query, List<(string, object)> bind)
+    {
+        var where = "";
         if (query.ServiceId is Guid serviceId)
         {
             where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
@@ -290,25 +364,7 @@ GROUP BY name, fp";
             where += " AND contains(lower(json_extract_string(data,'$.Body')), lower($search))";
             bind.Add(("search", search));
         }
-        if (query.BeforeUnixNano is long before)
-        {
-            where += " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $before";
-            bind.Add(("before", before));
-        }
-        if (query.AfterUnixNano is long after)
-        {
-            where += " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) > $after";
-            bind.Add(("after", after));
-        }
-        // Ties on time break on the document id, the same way on every tier (TOBS-143).
-        var order = query.Ascending ? "ASC" : "DESC";
-        var sql = $@"
-SELECT {LogColumns}
-FROM {_logs} WHERE {where}
-ORDER BY time_nano {order}, id {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
-        var logs = new List<IngestedLog>();
-        await ReadAsync(conn, sql, bind.ToArray(), r => logs.Add(MapLog(r)), ct);
-        return logs;
+        return where;
     }
 
     public async Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default)

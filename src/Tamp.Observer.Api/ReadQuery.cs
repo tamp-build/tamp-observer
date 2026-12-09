@@ -1,4 +1,5 @@
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
 
 namespace Tamp.Observer.Api;
 
@@ -13,6 +14,7 @@ namespace Tamp.Observer.Api;
 /// - A bucket count must be within 1..<see cref="MaxBuckets"/>: it sets the shape of the response, so a count the
 ///   store would silently clamp is refused instead.
 /// - A named value (an issue status, a sort, a chart window) must be one the endpoint knows.
+/// - A cursor must be one the endpoint handed out.
 /// </summary>
 public sealed class ReadQuery
 {
@@ -63,6 +65,35 @@ public sealed class ReadQuery
             return this;
         }
         return Error("status", "status must be one of: " + string.Join(", ", IssueStatusNames));
+    }
+
+    /// <summary>A logs page cursor (TOBS-150), when given, is one <c>/logs</c> returned (or an old time-only one).
+    /// <paramref name="before"/> is the position to page from, or null when none was given (or it was refused).</summary>
+    public ReadQuery LogPageCursor(string? raw, out LogKey? before)
+    {
+        before = null;
+        if (string.IsNullOrEmpty(raw))
+            return this;
+        if (LogCursors.TryParsePage(raw, out var key))
+        {
+            before = key;
+            return this;
+        }
+        return Error("cursor", "cursor is not one this endpoint returned");
+    }
+
+    /// <summary>A live-tail cursor (TOBS-150), when given, is one <c>/logs/tail</c> returned.</summary>
+    public ReadQuery LogTailCursor(string? raw, out LogReceipt? after)
+    {
+        after = null;
+        if (string.IsNullOrEmpty(raw))
+            return this;
+        if (LogCursors.TryParseTail(raw, out var at))
+        {
+            after = at;
+            return this;
+        }
+        return Error("cursor", "cursor is not one this endpoint returned");
     }
 
     public ReadQuery Error(string name, string message)
