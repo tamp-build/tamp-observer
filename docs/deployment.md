@@ -36,6 +36,36 @@ The floor is Postgres-only: no Valkey, no ClickHouse. The collector lands OTLP t
 drains it to Postgres, and the API serves both the read interface and the built Svelte SPA (ADR 0014) from one
 container.
 
+### Backfilling the rollup
+
+The series charts (sparklines, error-rate series, occurrence histograms) are served from a time-bucketed rollup
+the evaluator maintains as it admits telemetry. Telemetry stored before that rollup existed is folded in by an
+evaluator one-shot:
+
+```
+docker compose run --rm evaluator rollup-backfill
+```
+
+It never touches the live rollup. It writes into separate backfill tables, which every series read adds to the
+live rollup, and it only writes what the live rollup has not already counted, so:
+
+* it is idempotent: each run rebuilds the backfill tables from scratch, so running it twice gives exactly the
+  same series as running it once, and a window that is part backfilled and part live comes out the same as a
+  clean run;
+* it is safe to run while the evaluator is admitting, and telemetry admitted after a run is never counted twice;
+* a run is a single Postgres transaction: one that fails or is interrupted leaves the previous result in place,
+  and a second run started while one is in progress is refused.
+
+It covers events inside the rollup retention (`OBSERVER_ROLLUP_RETENTION_DAYS`, default 90) whose raw spans and
+logs are still stored (`OBSERVER_TELEMETRY_RETENTION_DAYS`, default 30). Because every run rebuilds from the raw
+telemetry, a re-run after raw retention has pruned older events drops the backfilled history for them; run it
+once soon after an upgrade, and re-run it only as needed. On the ClickHouse tier, run it with
+`OBSERVER_SINK=clickhouse` (below).
+
+Releases before this one added the backfill straight into the live rollup. History folded in that way stays as it
+is (including any doubling from running the old one-shot more than once), and the current one-shot adds nothing on
+top of it, since the live rollup already covers those events.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier
@@ -65,9 +95,10 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   series charts is kept in both: Postgres holds the canonical copy, and ClickHouse keeps its own materialized
   copy (AggregatingMergeTree / SummingMergeTree, native TTL from `OBSERVER_ROLLUP_RETENTION_DAYS`) so its
   series reads never fall back to a raw scan. Telemetry stored before the rollup existed is folded in by the
-  evaluator one-shot `rollup-backfill` run with `OBSERVER_SINK=clickhouse`: it is idempotent (each run rebuilds
-  the backfilled history and never refolds what the live rollup already counted) and bounded by the rollup
-  retention, so it is safe to re-run after an upgrade.
+  evaluator one-shot `rollup-backfill` run with `OBSERVER_SINK=clickhouse`: like the floor's (see
+  [Backfilling the rollup](#backfilling-the-rollup)) it is idempotent (each run rebuilds the backfilled history
+  and never refolds what the live rollup already counted) and bounded by the rollup retention, so it is safe to
+  re-run after an upgrade.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install

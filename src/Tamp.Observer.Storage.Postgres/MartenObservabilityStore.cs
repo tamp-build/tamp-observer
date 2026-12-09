@@ -37,11 +37,11 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // Served from the operation rollup (TOBS-25): sum calls/errors per operation over the window.
-        var sql = "SELECT operation, SUM(count), SUM(error_count) FROM observer.observer_rollup_operation "
-            + "WHERE project_id = @p AND bucket_start >= @s AND bucket_start < @e"
-            + (query.ServiceId is not null ? " AND service_id = @svc" : "")
-            + " GROUP BY operation ORDER BY SUM(count) DESC, operation LIMIT @lim";
+        // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): sum calls/errors per
+        // operation over the window.
+        var sql = "SELECT operation, SUM(count), SUM(error_count) FROM "
+            + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, count, error_count", RollupScope(query.ServiceId is not null))
+            + " u GROUP BY operation ORDER BY SUM(count) DESC, operation LIMIT @lim";
         var result = new List<OperationStat>();
         try
         {
@@ -64,9 +64,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         limit = limit <= 0 ? 10 : limit;
 
         // Per (operation, rollup bucket) rows, folded into the requested output buckets; top operations by total calls.
-        var sql = "SELECT operation, bucket_start, count, error_count, lat_hist FROM observer.observer_rollup_operation "
-            + "WHERE project_id = @p AND bucket_start >= @s AND bucket_start < @e"
-            + (query.ServiceId is not null ? " AND service_id = @svc" : "");
+        var sql = "SELECT operation, bucket_start, count, error_count, lat_hist FROM "
+            + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, bucket_start, count, error_count, lat_hist",
+                RollupScope(query.ServiceId is not null))
+            + " u";
         var byOp = new Dictionary<string, (long[] Counts, long[] Errors, long[][] Lat, long Total)>(StringComparer.Ordinal);
         try
         {
@@ -284,11 +285,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         var lat = new long[buckets][];
         for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
 
-        // Served from the materialized rollup (TOBS-25): fold the dense 60s rollup buckets into the requested
-        // output buckets and derive p95 per output bucket from the summed latency histogram.
-        var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist FROM observer.observer_rollup_signal "
-            + "WHERE project_id = @p AND signal = 'span' AND bucket_start >= @s AND bucket_start < @e"
-            + (query.ServiceId is not null ? " AND service_id = @svc" : "");
+        // Served from the materialized rollup (TOBS-25) and its backfill twin (TOBS-74): fold the dense 60s rollup
+        // buckets into the requested output buckets and derive p95 per output bucket from the summed latency histogram.
+        var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist FROM "
+            + RollupSchema.LiveAndBackfill(RollupSchema.SignalTable, "bucket_start, event_count, error_count, bytes, lat_hist",
+                "signal = 'span' AND " + RollupScope(query.ServiceId is not null))
+            + " u";
         try
         {
             await using var conn = new NpgsqlConnection(_connectionString);
@@ -335,10 +337,11 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         try
         {
             await using var conn = await OpenAsync(ct);
-            // Per-fingerprint occurrence buckets from the issue rollup.
+            // Per-fingerprint occurrence buckets from the issue rollup and its backfill twin.
             await using (var cmd = new NpgsqlCommand(
-                "SELECT fingerprint, bucket_start, count FROM observer.observer_rollup_issue "
-                + "WHERE project_id = @p AND bucket_start >= @s AND bucket_start < @e", conn))
+                "SELECT fingerprint, bucket_start, count FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.IssueTable, "fingerprint, bucket_start, count", RollupScope(hasService: false))
+                + " u", conn))
             {
                 cmd.Parameters.AddWithValue("p", projectId);
                 cmd.Parameters.AddWithValue("s", window.StartUnixNano);
@@ -351,10 +354,17 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                     arr[BucketIndex(reader.GetInt64(1), window.StartUnixNano, width, buckets)] += reader.GetInt64(2);
                 }
             }
-            // Distinct sessions per fingerprint from the session dedup set (by last-seen in the window).
+            // Distinct sessions per fingerprint from the session dedup set (by last-seen in the window). A pair can be
+            // in both the live set and the backfill twin: its last-seen is the later of the two, exactly as if the
+            // twin's row had been upserted into the live set. Rows before the window cannot move a pair's latest
+            // sighting into it, so they are skipped before grouping.
             await using (var cmd = new NpgsqlCommand(
-                "SELECT fingerprint, COUNT(DISTINCT session_id) FROM observer.observer_rollup_issue_session "
-                + "WHERE project_id = @p AND last_seen_nano >= @s AND last_seen_nano < @e GROUP BY fingerprint", conn))
+                "SELECT fingerprint, COUNT(DISTINCT session_id) FROM ("
+                + "SELECT fingerprint, service_id, session_id, MAX(last_seen_nano) AS last_seen FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.SessionTable, "fingerprint, service_id, session_id, last_seen_nano",
+                    "project_id = @p AND last_seen_nano >= @s")
+                + " u GROUP BY fingerprint, service_id, session_id) pairs "
+                + "WHERE last_seen < @e GROUP BY fingerprint", conn))
             {
                 cmd.Parameters.AddWithValue("p", projectId);
                 cmd.Parameters.AddWithValue("s", window.StartUnixNano);
@@ -521,6 +531,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         await conn.OpenAsync(ct);
         return conn;
     }
+
+    // The common rollup query scope (project, bucket window, optional service), bound by AddScope.
+    internal static string RollupScope(bool hasService) =>
+        "project_id = @p AND bucket_start >= @s AND bucket_start < @e" + (hasService ? " AND service_id = @svc" : "");
 
     // Bind the common rollup query scope: project, window, and optional service filter.
     private static void AddScope(NpgsqlCommand cmd, SpanQuery q)
