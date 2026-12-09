@@ -59,6 +59,14 @@ var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("
 // Keep window of the alert history (TOBS-99): alerts fired longer ago than this are pruned.
 var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ALERT_HISTORY_RETENTION_DAYS"), out var ad) && ad > 0 ? ad : 30;
 
+// The admin one-shots below apply the schema too, so after an upgrade one of them may be the first process to start
+// and so the one that performs the version sequence repair (TOBS-136): log it as the hosts do (TOBS-157).
+static async Task ApplySchemaAsync(IDocumentStore store, string connectionString)
+{
+    using var loggers = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
+    await ObserverSchemaStartup.ApplyAndLogAsync(store, connectionString, loggers.CreateLogger<ObserverSchemaStartup>());
+}
+
 // Admin one-shot: create the trust-root Project (ADR 0007: a human creates projects; they are never
 // auto-created from telemetry). Usage: create-project <key> [name]
 if (args.Length >= 2 && args[0] == "create-project")
@@ -66,7 +74,7 @@ if (args.Length >= 2 && args[0] == "create-project")
     var key = args[1];
     var name = args.Length >= 3 ? args[2] : key;
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     await using var admin = store.LightweightSession();
     admin.Store(new Project { Key = key, Name = name, CreatedAtUtc = DateTimeOffset.UtcNow });
     await admin.SaveChangesAsync();
@@ -88,7 +96,7 @@ if (args.Length >= 2 && args[0] == "allow-user")
         return;
     }
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
     Console.WriteLine($"allowed '{AllowedIdentity.Normalize(email)}' as {role}");
     return;
@@ -121,7 +129,7 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse"
 if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
@@ -254,7 +262,7 @@ var host = builder.Build();
 // the API's own apply and any other evaluator's by an advisory lock; on an existing schema it creates nothing.
 // It also repairs version sequences that concurrent evaluators duplicated before TOBS-136, before Marten builds the
 // unique (ServiceId, Sequence) index the duplicates would refuse (whichever process applies the schema first does it).
-ObserverSchemaStartup.LogRepair(host.Services.GetRequiredService<ILogger<ObserverSchemaStartup>>(),
-    await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString));
+await ObserverSchemaStartup.ApplyAndLogAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString,
+    host.Services.GetRequiredService<ILogger<ObserverSchemaStartup>>());
 
 await host.RunAsync();

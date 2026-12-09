@@ -42,8 +42,7 @@ public static class VersionSequences
     // Serializes the DDL and the repair between processes that run them at the same time.
     private const long DdlLockKey = 0x746F_6273_5F76_7371; // "tobs_vsq"
 
-    private static readonly string Ddl = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateCounter = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{CounterTable} (
     service_id    uuid   PRIMARY KEY,
     last_sequence bigint NOT NULL
@@ -61,15 +60,12 @@ SELECT @s, COALESCE(MAX(CAST(v.data ->> 'Sequence' AS bigint)), 0) + 1
 ON CONFLICT (service_id) DO UPDATE SET last_sequence = c.last_sequence + 1
 RETURNING c.last_sequence";
 
-    /// <summary>Create the counter table if it does not exist (idempotent, safe to race).</summary>
-    public static async Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default)
+    /// <summary>Create the counter table if it does not exist (idempotent, safe to race). On an up-to-date database
+    /// it only reads the catalog (TOBS-157).</summary>
+    public static Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(conn);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await LockAsync(conn, tx, ct);
-        await using (var cmd = new NpgsqlCommand(Ddl, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+        return SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan => plan.EnsureSchema().Table(CounterTable, CreateCounter), ct);
     }
 
     /// <summary>
@@ -124,6 +120,20 @@ RETURNING c.last_sequence";
 
         if (!await TableExistsAsync(conn, tx, VersionTable, ct))
             return SequenceRepair.None;
+
+        // Look before locking (TOBS-157): this runs at every start, and the EXCLUSIVE lock below would stop every
+        // version write for the length of the read. A database with no duplicate is read and left without it. Once
+        // the unique (ServiceId, Sequence) index exists no new duplicate can be written, and before it exists one
+        // written just after this read makes Marten's index build fail, so the next start repairs it.
+        await using (var any = new NpgsqlCommand($@"
+SELECT EXISTS (
+    SELECT 1 FROM {Schema}.{VersionTable} d
+     GROUP BY CAST(d.data ->> 'ServiceId' AS uuid), CAST(d.data ->> 'Sequence' AS bigint)
+    HAVING COUNT(*) > 1)", conn, tx))
+        {
+            if (await any.ExecuteScalarAsync(ct) is not true)
+                return SequenceRepair.None;
+        }
 
         // No version is written while the repair runs (reads go on), so the duplicates found are the ones fixed.
         await using (var lockTable = new NpgsqlCommand($"LOCK TABLE {Schema}.{VersionTable} IN EXCLUSIVE MODE", conn, tx))
