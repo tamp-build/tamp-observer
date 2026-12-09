@@ -55,8 +55,9 @@ folds that form into the attribute form on admit.
 
 The fingerprint is a stable hash over `ServiceId` plus a **grouping key**, chosen in priority order:
 
-1. `exception.type` (plus a normalized message / top frame when present), else
-2. the span `Name` + status message, or the log's normalized body.
+1. `exception.type` (plus a normalized message / top frame when present), spelled one way per section 7, else
+2. on a span, an `error.type` that names an exception type (section 7), else
+3. the span `Name` + status message, or the log's normalized body.
 
 It is deterministic and language-agnostic (works on OTLP attributes, not per-language SDK internals).
 
@@ -103,11 +104,43 @@ same fingerprint and the same Issue, and the latest-exception read, the stack-tr
 and the per-release stack set (Postgres, DuckDB and ClickHouse alike) read the promoted attributes as they
 already read the attribute form.
 
-`error.type` is **not** used as a fingerprint source. It names a class of error that is often not an
-exception type (an HTTP status code such as `500`, or `timeout`), so promoting it into `exception.type`
-would mislabel the Issue, and adding it to the grouping key would move existing Issues to new
-fingerprints for senders that set it today. Where the tamp connector sets it, the span also carries the
-`exception` event, which this section already reads with message and stack.
+`error.type` is not promoted into `exception.type`: it names a class of error that is often not an
+exception type (an HTTP status code such as `500`, or `timeout`). Section 7 reads it for grouping only,
+and only when it is an exception type.
+
+### 7. One spelling per exception type, and `error.type` (TOBS-114)
+
+The fingerprint hashes the type's name, so every spelling of one exception class must reduce to the same
+string, or one exception shows as several Issues. Senders disagree:
+
+* the tamp connector states the full name, a generic by its open definition (`App.Failure`1`);
+* `Type.FullName` of a closed generic embeds assembly-qualified arguments, versions included
+  (`App.Failure`1[[System.String, System.Private.CoreLib, Version=...]]`), and `Type.ToString()` the
+  argument names (`App.Failure`1[System.String]`);
+* the OTel .NET log exporter writes `exception.type` as the short `Type.Name` (`InvalidOperationException`),
+  with the full name only at the head of `exception.stacktrace` (`Exception.ToString()`);
+* frameworks that fail a span without recording an exception (a Blazor Server circuit's event span) state
+  the full name in OTel `error.type` instead.
+
+So, for spans and logs alike, the grouping name of an `exception.type` is its **open generic** form (a
+closed generic's bracketed arguments removed), and a **short name** (no namespace) takes the full name
+from the head of `exception.stacktrace` when that line names a namespaced type whose own name is exactly
+the short name; any other stack (JavaScript, Python, a custom `ToString`) leaves the value as sent. A span
+with no `exception.type` falls back to `error.type` when, in open generic form, it is a **namespaced type
+name**: identifier segments joined by `.` (at least one), optional enclosing types joined by `+`, the type
+itself starting with an upper-case letter, generic arity allowed, no spaces. HTTP status codes, `_OTHER`
+and lower-case keywords (`timeout`, `name_resolution_error`) never qualify, and keep the name-and-status
+key. The grouping name is also the Issue's `ErrorType` and title for a new Issue. The stored span and log
+attributes are not rewritten.
+
+Logs do not read `error.type`. The rule lives in one place (`IssueGrouping` over the shared
+`ExceptionTypeName`), used for both the fingerprint stamped on an occurrence and the Issue it projects into.
+
+Applying this regroups some existing Issues once, each into a new Issue under the full (open generic)
+type name, while the old Issue keeps its history and stops receiving occurrences: error logs keyed by a
+short .NET type name from the OTel log exporter, spans and logs keyed by a closed generic name from a
+non-connector sender, and error spans with a qualifying `error.type` and no `exception.type`, which were
+keyed by span name and status message. Types the connector states, and non-.NET short names, are unchanged.
 
 ## Consequences
 
