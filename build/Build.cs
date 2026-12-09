@@ -484,7 +484,8 @@ partial class Build : TampBuild
             + "valkey.enabled=false is refused (TOBS-122), and Valkey keeps its stream in an append-only file on a PVC "
             + "unless persistence is turned off, with Valkey and the evaluator one pod at a time (TOBS-132), and the "
             + "evaluator gets its Valkey reader settings with a fixed consumer name, the browser-telemetry relay follows "
-            + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-178).")
+            + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-178), and "
+            + "every log-agent container gets K8S_NODE_NAME from spec.nodeName for its node-scoped pod watch (TOBS-196).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -507,6 +508,7 @@ partial class Build : TampBuild
                 HelmCheckEvaluatorSettings(mode.Name, mode.Values);
                 HelmCheckSelfTelemetryRelay(mode.Name, mode.Values);
                 HelmCheckPullSecretsAndExtraEnv(mode.Name, mode.Values);
+                HelmCheckLogAgentNodeName(mode.Name, mode.Values);
 
                 if (mode.IngressBodySize is not { } expected)
                     continue;
@@ -906,6 +908,46 @@ partial class Build : TampBuild
         var extras = values.Keys.Count(k => k.EndsWith(".extraEnv[0].name", StringComparison.Ordinal));
         Console.WriteLine($"  {mode}: imagePullSecrets [{string.Join(", ", pullSecrets)}] and {extras} extraEnv value(s) on: "
             + string.Join(", ", workloads));
+    }
+
+    // TOBS-196: the log agent's k8sattributes watches only its own node's pods, named by K8S_NODE_NAME, and refuses to
+    // start without it. So every container of the log-agent DaemonSet, init containers included, must get it from the
+    // downward API's spec.nodeName; a literal would pin every agent to one node.
+    void HelmCheckLogAgentNodeName(string mode, Dictionary<string, string> values)
+    {
+        var file = Artifacts / "helm" / mode / "tamp-observer" / "templates" / "log-agent.yaml";
+        var enabled = values.GetValueOrDefault("logAgent.enabled") == "true";
+        if (!enabled)
+        {
+            if (System.IO.File.Exists(file.Value))
+                throw new InvalidOperationException($"HelmLint: {mode}: the log agent is off but log-agent.yaml rendered.");
+            return;
+        }
+        if (!System.IO.File.Exists(file.Value))
+            throw new InvalidOperationException($"HelmLint: {mode}: logAgent.enabled is on but no log-agent.yaml rendered.");
+        var daemonSet = Regex.Split(ReadRendered(file.Value), @"^---\s*$", RegexOptions.Multiline)
+            .FirstOrDefault(doc => Regex.IsMatch(doc, @"^kind:\s*DaemonSet\s*$", RegexOptions.Multiline))
+            ?? throw new InvalidOperationException($"HelmLint: {mode}: log-agent.yaml renders no DaemonSet.");
+        var names = new List<string>();
+        // spec.template.spec.containers and initContainers sit at indent 6; each container's `- name:` at indent 8.
+        foreach (var key in new[] { "initContainers", "containers" })
+        {
+            foreach (var container in Regex.Split(YamlBlocks(daemonSet, 6, key), @"^(?=        - name: )", RegexOptions.Multiline)
+                         .Where(c => c.StartsWith("        - name: ", StringComparison.Ordinal)))
+            {
+                var name = Regex.Match(container, @"^        - name: ""?([^""\n]+)""?").Groups[1].Value.Trim();
+                if (!Regex.IsMatch(container,
+                        @"^\s+- name: K8S_NODE_NAME\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: spec\.nodeName\s*$",
+                        RegexOptions.Multiline))
+                    throw new InvalidOperationException(
+                        $"HelmLint: {mode}: log-agent container '{name}' does not get K8S_NODE_NAME from spec.nodeName, "
+                        + "so its k8sattributes node filter cannot start.");
+                names.Add(name);
+            }
+        }
+        if (names.Count == 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: the log-agent DaemonSet renders no containers.");
+        Console.WriteLine($"  {mode}: log-agent K8S_NODE_NAME from spec.nodeName on: {string.Join(", ", names)}");
     }
 
     // Name, whether the api must get the ingest token, the expected ingress proxy-body-size annotation (null: the
