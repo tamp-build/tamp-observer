@@ -318,6 +318,7 @@ public sealed class ApiCorrectnessTests
     [InlineData("/logs/tail?minSeverity=99", "minSeverity")]
     [InlineData("/logs/tail?cursor=not-a-cursor", "cursor")]
     [InlineData("/sessions?limit=0", "limit")]
+    [InlineData("/sessions?limit=1001", "limit")]
     [InlineData("/alerts?limit=0", "limit")]
     [InlineData("/alerts?cursor=not-a-cursor", "cursor")]
     [InlineData("/releases?limit=0", "limit")]
@@ -340,6 +341,23 @@ public sealed class ApiCorrectnessTests
         Assert.Null(app.Store.LastWindow);
         Assert.Null(app.Issues.LastFilter);
         Assert.Null(app.AlertHistory.LastPage);
+        Assert.Null(app.Replays.LastListLimit);
+    }
+
+    [Theory]
+    [InlineData("", 50)]
+    [InlineData("?limit=1", 1)]
+    [InlineData("?limit=1000", 1000)]
+    public async Task The_session_list_serves_any_limit_up_to_its_cap(string query, int asked)
+    {
+        // TOBS-176: the cap is the most one read returns, so the issue counts are never asked for more ids than that.
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.GetAsync($"/api/projects/{Project}/sessions{query}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(asked, app.Replays.LastListLimit);
     }
 
     [Fact]

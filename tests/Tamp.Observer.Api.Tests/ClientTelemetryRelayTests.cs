@@ -94,4 +94,36 @@ public sealed class ClientTelemetryRelayTests
         Assert.Equal("[redacted]", withToken.Authorization!.ToString());
         Assert.Null(without.Authorization);
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void An_empty_relay_endpoint_falls_back_to_the_self_telemetry_collector(string? relayEndpoint)
+    {
+        // Compose passes a declared but unset OBSERVER_SELF_OTLP_HTTP as an empty string (TOBS-183).
+        var endpoint = ClientTelemetryRelay.ResolveEndpoint(relayEndpoint, "http://collector.test:4317");
+
+        Assert.Equal("http://collector.test:4318", endpoint);
+        Assert.True(new ClientTelemetryRelay(endpoint, CollectorIngestToken.None).Enabled);
+    }
+
+    [Fact]
+    public void An_explicit_relay_endpoint_wins_over_the_default()
+    {
+        Assert.Equal("http://relay.test:9000",
+            ClientTelemetryRelay.ResolveEndpoint(" http://relay.test:9000 ", "http://collector.test:4317"));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", "")]
+    [InlineData(" ", "  ")]
+    public void With_neither_endpoint_set_the_relay_is_off(string? relayEndpoint, string? selfOtlp)
+    {
+        var endpoint = ClientTelemetryRelay.ResolveEndpoint(relayEndpoint, selfOtlp);
+
+        Assert.Null(endpoint);
+        Assert.False(new ClientTelemetryRelay(endpoint, CollectorIngestToken.None).Enabled);
+    }
 }

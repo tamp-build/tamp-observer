@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Marten;
+using Microsoft.Extensions.DependencyInjection;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
@@ -67,6 +69,78 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         Assert.Equal(["prod", "staging"], envs!.Select(e => e.Name));
         Assert.Equal(["1.1.0", "1.0.0"], versions!.Select(v => v.VersionString));
         Assert.All(versions!, v => Assert.Equal(api.Id, v.ServiceId));
+    }
+
+    [Fact]
+    public async Task The_releases_rail_reads_only_what_it_shows_and_matches_the_whole_catalog()
+    {
+        // TOBS-176: the rail picks its versions in the database and reads only their Services and the Issues they
+        // count. The answer must be the one the whole catalog gives, so it is compared with the rail built from every
+        // version, Service and Issue of the project, as the endpoint used to read them.
+        var project = await fx.NewProjectAsync();
+        var other = await fx.NewProjectAsync();
+        var api = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "api" };
+        var web = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "web" };
+        var idle = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "idle" };
+        var t0 = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        ServiceVersion Version(Service svc, long seq, int day, bool synthetic = false) => new()
+        {
+            Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = svc.Id, VersionString = $"{svc.ServiceName}-{seq}",
+            Sequence = seq, IsSynthetic = synthetic, FirstSeenAtUtc = t0.AddDays(day).AddTicks(seq),
+        };
+        Issue On(Service svc, IssueStatus status, long firstSeen, long? resolvedIn = null, params long[] affected) => new()
+        {
+            Id = Guid.NewGuid(), ProjectId = svc.ProjectId, ServiceId = svc.Id, Fingerprint = Guid.NewGuid().ToString("N"),
+            Title = "Boom", Status = status, FirstSeenAtUtc = t0, LastSeenAtUtc = t0, FirstSeenVersionSequence = firstSeen,
+            ResolvedInVersionSequence = resolvedIn, AffectedVersionSequences = [.. affected],
+        };
+        await fx.StoreAsync(
+            api, web, idle,
+            Version(idle, 1, 0),
+            Version(api, 1, 1), Version(api, 2, 2), Version(web, 1, 3), Version(api, 3, 4), Version(web, 2, 5),
+            Version(api, 4, 6), Version(web, 3, 7), Version(api, 5, 8),
+            Version(api, 6, 9, synthetic: true), // newest, but never on the rail
+            On(api, IssueStatus.Unresolved, firstSeen: 5),
+            On(api, IssueStatus.Unresolved, firstSeen: 5),
+            On(api, IssueStatus.Unresolved, firstSeen: 1),
+            On(web, IssueStatus.Unresolved, firstSeen: 3),             // web's 3, not api's
+            On(api, IssueStatus.Resolved, firstSeen: 1, resolvedIn: 4),
+            On(api, IssueStatus.Ignored, firstSeen: 1, resolvedIn: 4),   // not resolved: counts nowhere but first seen
+            On(api, IssueStatus.Regressed, firstSeen: 1, resolvedIn: 2, 1, 2, 4, 5), // regressed in api 4
+            On(web, IssueStatus.Regressed, firstSeen: 1, resolvedIn: 1, 1, 3),       // regressed in web 3
+            On(idle, IssueStatus.Unresolved, firstSeen: 1),
+            new Issue
+            {
+                Id = Guid.NewGuid(), ProjectId = other.Id, ServiceId = api.Id, Fingerprint = "elsewhere", Title = "Boom",
+                FirstSeenVersionSequence = 5, FirstSeenAtUtc = t0, LastSeenAtUtc = t0,
+            });
+
+        await using var q = fx.Docs.QuerySession();
+        var versions = await q.Query<ServiceVersion>().Where(v => v.ProjectId == project.Id).ToListAsync();
+        var services = await q.Query<Service>().Where(s => s.ProjectId == project.Id).ToListAsync();
+        var issues = await q.Query<Issue>().Where(i => i.ProjectId == project.Id).ToListAsync();
+        var store = fx.Services.GetRequiredService<IObservabilityStore>();
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+
+        foreach (var (query, limit) in new[] { ("", 5), ("?limit=1", 1), ("?limit=3", 3), ("?limit=50", 50), ("?limit=500", 500) })
+        {
+            var expected = await OverviewReads.ReleasesAsync(
+                project.Id, versions, services, issues, store, DateTimeOffset.UtcNow, TimeSpan.FromHours(6), limit);
+            var rail = await client.GetFromJsonAsync<List<ReleaseView>>($"/api/projects/{project.Id}/releases{query}");
+            Assert.Equal(expected, rail);
+        }
+
+        // Not vacuous: the full rail shows every real version, newest first, with each kind of count.
+        var full = (await client.GetFromJsonAsync<List<ReleaseView>>($"/api/projects/{project.Id}/releases?limit=50"))!;
+        Assert.Equal(
+            ["api-5", "web-3", "api-4", "web-2", "api-3", "web-1", "api-2", "api-1", "idle-1"],
+            full.Select(r => r.Version));
+        var byVersion = full.ToDictionary(r => r.Version);
+        Assert.Equal((2, 0, 0), (byVersion["api-5"].NewIssues, byVersion["api-5"].RegressedIssues, byVersion["api-5"].ResolvedIssues));
+        Assert.Equal((0, 1, 1), (byVersion["api-4"].NewIssues, byVersion["api-4"].RegressedIssues, byVersion["api-4"].ResolvedIssues));
+        Assert.Equal((1, 1, 0), (byVersion["web-3"].NewIssues, byVersion["web-3"].RegressedIssues, byVersion["web-3"].ResolvedIssues));
+        Assert.Equal(4, byVersion["api-1"].NewIssues);
+        Assert.Equal("api", byVersion["api-5"].ServiceName);
     }
 
     [Fact]
