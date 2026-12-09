@@ -8,8 +8,14 @@ Postgres + the Go collector`; every higher tier is additive and independently om
 
 ```
 docker compose up --build
-docker compose run --rm evaluator create-project my-app    # create a trust-root Project (ADR 0007)
+docker compose run --rm evaluator create-project my-app              # create a trust-root Project (ADR 0007)
+docker compose run --rm evaluator allow-user dev@tamp.local admin    # admit the first user (ADR 0013)
 ```
+
+Sign-in is external (ADR 0013) and admission is an explicit list: a signed-in identity whose email is not on it
+sees "Not on the admission list". `allow-user <email> [viewer|editor|admin]` adds one (the role defaults to
+viewer); the bundled Dex dev user is `dev@tamp.local` (see [Authentication](#authentication)). Admit your first
+admin this way; further users can then be managed under **Users & roles**.
 
 Then point your app's OTLP exporter at `localhost:4317` (gRPC) or `:4318` (HTTP) and open `http://localhost:8080`.
 Telemetry must carry a `tamp.project.key` resource attribute matching the Project key, or it is quarantined,
@@ -20,12 +26,15 @@ accept OTLP from another host, read [Ingest authentication](#ingest-authenticati
 
 ### Session replay (rrweb)
 
-The SPA records its own session with rrweb and ships it to the replay front door, keyed to the project
-`spa-demo` by default (`VITE_REPLAY_PROJECT_KEY`). Create that project so the demo has somewhere to land, then
-open the app, sign in, and use the **Session replay** panel to list and play sessions:
+The observer UI can record its own sessions with rrweb (at the strict masking level) and ship them to the replay
+front door, under the project named by `OBSERVER_SELF_PROJECT` (default `tamp-observer`). It records only when the
+API's own telemetry is turned on (`OBSERVER_SELF_OTLP`, or `OBSERVER_SELF_OTLP_HTTP` for the browser relay alone);
+otherwise the UI records nothing. To try it, create that project, set `OBSERVER_SELF_OTLP` on the api (for example
+`http://collector:4317`), then open the app,
+sign in, and use the **Session replay** panel to list and play sessions:
 
 ```
-docker compose run --rm evaluator create-project spa-demo "SPA Demo"
+docker compose run --rm evaluator create-project tamp-observer "tamp-observer"
 ```
 
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
@@ -371,7 +380,8 @@ requires a valid token, checked through the single RBAC chokepoint.
 
 What that means in practice, for a dev or an IT admin kicking the tires:
 
-* `docker compose up --build`, open `http://localhost:8080`, click **Sign in**. The UI shows a yellow
+* `docker compose up --build`, admit the dev user once (`docker compose run --rm evaluator allow-user dev@tamp.local admin`),
+  open `http://localhost:8080`, click **Sign in**. The UI shows a yellow
   "Development / demo mode" banner so nobody mistakes it for real auth.
 * Log in at the Dex page with the preconfigured dev user: **`dev@tamp.local` / `password`**.
 * You are redirected back signed in; the SPA attaches your token to every `/api` call automatically (browser
