@@ -98,6 +98,8 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
         Assert.Equal(
             pgIssues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal).Select(i => (i.Fingerprint, string.Join(",", i.Buckets), i.Sessions)),
             duckIssues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal).Select(i => (i.Fingerprint, string.Join(",", i.Buckets), i.Sessions)));
+        // The seed carries null and empty fingerprints; the admit path makes neither an issue (TOBS-76).
+        Assert.DoesNotContain(duckIssues, i => string.IsNullOrEmpty(i.Fingerprint));
     }
 
     private static string[] Shape(IEnumerable<SeriesBucket> series) =>
@@ -106,7 +108,8 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
     // Seed spans and logs through the real admit path: the documents DuckDB reads plus the rollup the Postgres
     // provider reads, aggregated by the evaluator's RollupAccumulator. A 1ns rollup bucket keeps every event's exact
     // time, so the Postgres fold applies the same floor-and-clamp rule to the same timestamps. The window does not
-    // divide evenly by most bucket counts, and some events fall outside it on both sides.
+    // divide evenly by most bucket counts, and some events fall outside it on both sides. Fingerprints are null,
+    // empty or real: the rollup skips the first two, so neither may surface as an issue on either tier (TOBS-76).
     private async Task<(TimeWindow Window, Guid[] Services)> SeedThroughTheAdmitPath(Guid project, int seed)
     {
         const long start = 1_000_000;
@@ -114,7 +117,7 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
         var rng = new Random(seed);
         var services = new[] { Guid.NewGuid(), Guid.NewGuid() };
         var ops = new[] { "GET /a", "GET /b", "POST /c", "db.query" };
-        var fps = new[] { "fp-a", "fp-b", "fp-c" };
+        var fps = new[] { "fp-a", "fp-b", "fp-c", "" };
         string? Maybe(string[] pick, int percent) => rng.Next(100) < percent ? pick[rng.Next(pick.Length)] : null;
 
         var acc = new RollupAccumulator(bucketNanos: 1);
@@ -140,6 +143,15 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
             logs.Add(Log(project, svc, t, "log", severity: 17, fingerprint: fp));
             acc.AddLog(project, svc, t, isError: true, fp, sessionId: null, t);
         }
+
+        // Always at least one in-window empty-fingerprint span (with a session) and log, whatever the seed draws.
+        var emptySpan = Span(project, services[0], "GET /a", start + 5, 10, status: 2, fingerprint: "",
+            attrs: new() { ["tamp.session.id"] = "s1" });
+        spans.Add(emptySpan);
+        acc.AddSpan(project, services[0], emptySpan.Name, emptySpan.StartUnixNano, emptySpan.DurationNano, true, "", "s1",
+            emptySpan.StartUnixNano);
+        logs.Add(Log(project, services[1], start + 9_000, "log", severity: 17, fingerprint: ""));
+        acc.AddLog(project, services[1], start + 9_000, isError: true, "", sessionId: null, start + 9_000);
 
         await new MartenEventSink(db.Store).WriteAsync(new AdmittedBatch([], [], [], spans, logs, [], acc.Build()));
         return (window, services);

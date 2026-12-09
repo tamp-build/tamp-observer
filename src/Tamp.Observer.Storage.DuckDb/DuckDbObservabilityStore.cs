@@ -479,7 +479,7 @@ SELECT json_extract_string(data,'$.Fingerprint') AS fp,
        count(*) AS c
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+  AND {HasIssueFingerprint}
   AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) >= $start
   AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) < $end
 GROUP BY fp, b";
@@ -504,7 +504,7 @@ SELECT json_extract_string(data,'$.Fingerprint') AS fp,
        max(CAST(json_extract_string(data,'$.{timeField}') AS BIGINT)) AS last_seen
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+  AND {HasIssueFingerprint}
   AND json_extract_string(data,'$.Attributes.""tamp.session.id""') <> ''
 GROUP BY fp, svc, sid";
             await ReadAsync(conn, sql, [("projectId", projectId.ToString())], r =>
@@ -596,6 +596,11 @@ ORDER BY at_nano DESC LIMIT 1";
                 reader["fingerprint"] as string), ct);
         return found;
     }
+
+    // An occurrence belongs to an issue only when its fingerprint is non-empty: the admit path's rollup skips null
+    // and empty fingerprints, so the Postgres floor never sees them as issues (TOBS-76). "<> ''" is NULL, and so
+    // false, for a missing fingerprint too.
+    private const string HasIssueFingerprint = "json_extract_string(data,'$.Fingerprint') <> ''";
 
     // The bucket a row falls in: floor((t - start) / width), clamped to the last bucket so rows past the final
     // even-width boundary fold into it before aggregation (keeping per-bucket quantiles exact). Same rule as the
