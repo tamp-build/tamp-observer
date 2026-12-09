@@ -4,9 +4,11 @@ using Tamp.Observer.Storage.Abstractions;
 namespace Tamp.Observer.Api;
 
 /// <summary>The issue hit most often on an operation over the window (TOBS-32), resolved to its Issue for the
-/// Overview operations table. Count is the operation's error occurrences carrying that issue's fingerprint.</summary>
+/// Overview operations table. Count is the operation's error occurrences carrying that issue's fingerprint.
+/// IssueShortId is the Issue's per-project number (TOBS-65), null until it has one, so the cell links by it (TOBS-98).</summary>
 public sealed record OperationTopIssue(
-    string Operation, Guid IssueId, string Title, string? ErrorType, IssueStatus Status, long Count);
+    string Operation, Guid IssueId, string Title, string? ErrorType, IssueStatus Status, long Count,
+    long? IssueShortId = null);
 
 /// <summary>Span volume and failures over one side of a release (TOBS-32). Rate is errors / requests, or null when
 /// there were no requests in the window, so "no traffic" is never shown as "0% errors".</summary>
@@ -54,7 +56,7 @@ public static class OverviewReads
             .Select(t =>
             {
                 var issue = byFp[t.Fingerprint];
-                return new OperationTopIssue(t.Operation, issue.Id, issue.Title, issue.ErrorType, issue.Status, t.Count);
+                return new OperationTopIssue(t.Operation, issue.Id, issue.Title, issue.ErrorType, issue.Status, t.Count, issue.ShortId);
             })
             .ToList();
     }

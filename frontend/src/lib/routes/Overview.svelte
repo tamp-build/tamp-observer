@@ -19,7 +19,8 @@
   import Icon from "../components/ui/Icon.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
-  import { issuePath } from "../issueKey";
+  import { issueKey, issuePath } from "../issueKey";
+  import IssueKey from "../components/issue/IssueKey.svelte";
   import { requestFailed, topIssueCell } from "../overview";
   import ErrorState from "../components/ui/ErrorState.svelte";
 
@@ -223,8 +224,9 @@
               <span class="rate"><span class="bar"><span style="width:{opErrorRate(op)}%;background:var(--err)"></span></span><span class="mono pctn">{opErrorRate(op)}%</span></span>
               {#if opP95.get(op.operation)}<span class="num mono">{ms(opP95.get(op.operation))}</span>{:else}<span class="num mono muted">-</span>{/if}
               {#if top}
-                <a class="topiss" href={router.projectHref(projectId, `/issues/${top.issueId}`)} use:link data-keep-filters="true" title={top.title}>
+                <a class="topiss" href={router.projectHref(projectId, issuePath({ id: top.issueId, shortId: top.issueShortId }))} use:link data-keep-filters="true" title={top.title}>
                   <StatusPill status={issueStatusLabel(top.status)} />
+                  {#if issueKey(top.issueShortId)}<IssueKey id={top.issueId} shortId={top.issueShortId} class="muted" />{/if}
                   <span class="msg">{top.errorType ?? top.title}</span>
                   <span class="mono muted">{int64(top.count).toLocaleString()}</span>
                 </a>
@@ -276,8 +278,8 @@
           <div class="pad"><p class="muted small">No alerts fired in this window.</p></div>
         {:else}
           {#each alerts.history.slice(0, 5) as ev (ev.issueId + ev.atUtc)}
-            <a class="srow" href={router.projectHref(projectId, `/issues/${ev.issueId}`)} use:link data-keep-filters="true">
-              <span class="atitle">{ev.title}</span>
+            <a class="srow" href={router.projectHref(projectId, issuePath({ id: ev.issueId, shortId: ev.issueShortId }))} use:link data-keep-filters="true">
+              <span class="atitle">{#if issueKey(ev.issueShortId)}<IssueKey id={ev.issueId} shortId={ev.issueShortId} />{" · "}{/if}{ev.title}</span>
               <span class="muted small">{ev.kind} · {timeAgo(ev.atUtc)}</span>
             </a>
           {/each}

@@ -39,10 +39,11 @@ public sealed record IssueCounts(int Unresolved, int Regressed, int Resolved, in
 // Correlation walk (ADR 0014): the thread linking an error occurrence to its trace, logs and session. Resolvable
 // from any anchor (issue, trace or session), so the same view drives the walk on every surface. Fields are
 // nullable because any leg of the thread may be absent (a client error has no server trace; a worker job has no
-// session).
+// session). IssueShortId is the resolved Issue's per-project number (TOBS-65, shown as ISS-1042), null when there is
+// no Issue or it has no number yet (TOBS-98).
 public sealed record CorrelationView(
     Guid? IssueId, string? ErrorType, long? AtUnixNano, string? TraceId, string? SpanId, string? SessionId,
-    TraceSummary? Trace, LogsOnTrace? Logs, ReplayLink? Replay);
+    TraceSummary? Trace, LogsOnTrace? Logs, ReplayLink? Replay, long? IssueShortId = null);
 
 public sealed record TraceSummary(
     string RootOperation, long DurationNano, int SpanCount, int ServiceCount, int ErrorSpanCount);
@@ -89,8 +90,9 @@ public sealed record IssueStatusRequest(string Status, long? ResolvedInVersionSe
 /// <summary>An alert rule (ADR 0016).</summary>
 public sealed record AlertRuleView(string Id, string Name, bool Enabled);
 
-/// <summary>A fired alert (history; not persisted yet).</summary>
-public sealed record AlertEventView(string Kind, Guid IssueId, string Title, DateTimeOffset AtUtc);
+/// <summary>A fired alert (history; not persisted yet). <see cref="IssueShortId"/> is the Issue's per-project number
+/// (TOBS-65), null until it has one, so the row links to /issues/ISS-n (TOBS-98).</summary>
+public sealed record AlertEventView(string Kind, Guid IssueId, string Title, DateTimeOffset AtUtc, long? IssueShortId = null);
 
 /// <summary>Alert rules + recent history for a project.</summary>
 public sealed record AlertsView(IReadOnlyList<AlertRuleView> Rules, IReadOnlyList<AlertEventView> History);

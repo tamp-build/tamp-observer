@@ -146,6 +146,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
+| `OBSERVER_PUBLIC_URL` | evaluator | absolute http(s) URL         | (unset)    | Where people open the UI; Issue alerts then link to `/p/<project>/issues/ISS-n`. Helm: `evaluator.publicUrl`. |
 
 > `OBSERVER_DB` is an **Npgsql** connection string, not a URL:
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at

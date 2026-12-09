@@ -2849,6 +2849,15 @@
           "atUtc": {
             "type": "string",
             "format": "date-time"
+          },
+          "issueShortId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -3404,6 +3413,15 @@
                 "$ref": "#/components/schemas/ReplayLink"
               }
             ]
+          },
+          "issueShortId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -4628,6 +4646,15 @@
           "count": {
             "pattern": "^-?(?:0|[1-9]\\d*)$",
             "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "issueShortId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
               "integer",
               "string"
             ],

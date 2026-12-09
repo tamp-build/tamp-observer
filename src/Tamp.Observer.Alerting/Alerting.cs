@@ -12,7 +12,10 @@ public enum AlertKind
 }
 
 /// <summary>A channel-agnostic alert produced by the alerting core. Issue alerts fill the issue fields; a
-/// <see cref="AlertKind.Health"/> alert carries <see cref="Health"/> and leaves the issue ids empty.</summary>
+/// <see cref="AlertKind.Health"/> alert carries <see cref="Health"/> and leaves the issue ids empty.
+/// <see cref="ShortId"/> is the Issue's per-project number (TOBS-65), null until it has one; <see cref="Link"/> is the
+/// absolute link to the Issue's page, set by <see cref="AlertLinks.Apply"/> when the installation knows its public
+/// URL (TOBS-98).</summary>
 public sealed record AlertEvent(
     AlertKind Kind,
     Guid ProjectId,
@@ -23,7 +26,9 @@ public sealed record AlertEvent(
     string? ErrorType,
     long Count,
     long VersionSequence,
-    HealthAlert? Health = null)
+    HealthAlert? Health = null,
+    long? ShortId = null,
+    string? Link = null)
 {
     /// <summary>A health alert (TOBS-33): instance-wide, so it has no project, service or issue.</summary>
     public static AlertEvent ForHealth(HealthAlert health) =>
@@ -44,13 +49,25 @@ public sealed record HealthAlert(
 /// <summary>Renders an alert to a short human line shared by all channels.</summary>
 public static class AlertText
 {
+    /// <summary>The whole message: the <see cref="Headline"/>, then the Issue's link when the alert carries one
+    /// (TOBS-98). Chat channels turn a bare URL into a link, so it is appended as plain text.</summary>
     public static string Format(AlertEvent a)
+    {
+        var line = Headline(a);
+        return a.Health is null && !string.IsNullOrEmpty(a.Link) ? $"{line} {a.Link}" : line;
+    }
+
+    /// <summary>The one-line summary, without the link (an email subject). A numbered Issue is named by its short
+    /// id first (TOBS-98, <c>[NEW] ISS-1042 TimeoutException ...</c>), the token the Issues search and URLs accept;
+    /// an Issue with no number yet reads as it always has.</summary>
+    public static string Headline(AlertEvent a)
     {
         if (a.Health is { } h)
             return FormatHealth(h);
         var tag = a.Kind == AlertKind.NewIssue ? "NEW" : "REGRESSED";
         var what = a.ErrorType ?? a.Title;
-        return $"[{tag}] {what} (count {a.Count}, version seq {a.VersionSequence})";
+        var key = a.ShortId is > 0 and var n ? IssueShortId.Format(n) + " " : "";
+        return $"[{tag}] {key}{what} (count {a.Count}, version seq {a.VersionSequence})";
     }
 
     private static string FormatHealth(HealthAlert h)
@@ -73,6 +90,40 @@ public static class AlertText
             { TotalMinutes: >= 1 } => $"{(int)d.TotalMinutes}m {d.Seconds}s",
             _ => $"{(int)d.TotalSeconds}s",
         };
+    }
+}
+
+/// <summary>
+/// The short link an Issue alert carries (TOBS-98): <c>{publicUrl}/p/{projectId}/issues/ISS-1042</c>, the same page
+/// the SPA opens from a pasted short id. Only an Issue with a number gets one, and only when the installation is told
+/// its public URL (<c>OBSERVER_PUBLIC_URL</c>), since the evaluator has no other way to know the address people open
+/// the UI at. Without either, the alert is sent exactly as before.
+/// </summary>
+public static class AlertLinks
+{
+    /// <summary>Parse a configured public URL: an absolute http(s) URL, else null (no links).</summary>
+    public static Uri? ParsePublicUrl(string? value) =>
+        Uri.TryCreate(value?.Trim(), UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
+            ? uri
+            : null;
+
+    /// <summary>The absolute link to a numbered Issue's page under <paramref name="publicUrl"/> (which may carry a
+    /// path prefix).</summary>
+    public static string IssueUrl(Uri publicUrl, Guid projectId, long shortId)
+    {
+        ArgumentNullException.ThrowIfNull(publicUrl);
+        var root = publicUrl.GetLeftPart(UriPartial.Path).TrimEnd('/');
+        return $"{root}/p/{projectId}/issues/{IssueShortId.Format(shortId)}";
+    }
+
+    /// <summary>The alert with its Issue link set, when it is an Issue alert with a number and a public URL is
+    /// known; otherwise the alert unchanged.</summary>
+    public static AlertEvent Apply(AlertEvent alert, Uri? publicUrl)
+    {
+        ArgumentNullException.ThrowIfNull(alert);
+        if (publicUrl is null || alert.Health is not null || alert.ShortId is not > 0 || alert.ProjectId == Guid.Empty)
+            return alert;
+        return alert with { Link = IssueUrl(publicUrl, alert.ProjectId, alert.ShortId.Value) };
     }
 }
 

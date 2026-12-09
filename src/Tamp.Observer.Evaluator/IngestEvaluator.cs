@@ -307,11 +307,12 @@ public sealed partial class IngestEvaluator(
             BatchId: item.Envelope.ReceiptId);
         await _sink.WriteAsync(batch, ct);
 
-        // Fan out alerts (new / regressed Issues) after the write succeeds, off the critical path.
-        if (_alerts is not null && issueProjector.Alerts.Count > 0)
+        // Fan out alerts (new / regressed Issues) after the write succeeds, off the critical path. Built only now, so a
+        // new Issue's alert carries the short number the write just gave it (TOBS-98).
+        if (_alerts is not null && issueProjector.Alerts is { Count: > 0 } raised)
         {
             var instance = await read.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings();
-            await _alerts.DispatchAsync(issueProjector.Alerts, EnforcementGate.Resolve(instance, null), ct);
+            await _alerts.DispatchAsync(raised, EnforcementGate.Resolve(instance, null), ct);
         }
 
         LogAdmitted(item.Envelope.ReceiptId, item.Envelope.Signal);

@@ -90,6 +90,23 @@ public sealed class OverviewReadsTests
         Assert.Equal(7, row.Count);
     }
 
+    /// <summary>TOBS-98: the Overview's top-issue cell links by the Issue's short number, so the row carries it; an
+    /// Issue with no number yet carries null and the cell links by id.</summary>
+    [Fact]
+    public async Task Top_issue_per_operation_carries_the_issue_short_id()
+    {
+        var numbered = NewIssue("fp1");
+        numbered.ShortId = 1042;
+        var unnumbered = NewIssue("fp2");
+        var store = new StubStore(_ => (0, 0), [new OperationIssue("GET /a", "fp1", 3), new OperationIssue("GET /b", "fp2", 1)]);
+
+        var rows = await OverviewReads.TopIssuePerOperationAsync(
+            new SpanQuery(Project, new TimeWindow(0, 10)), store, new IssuesByFingerprint(numbered, unnumbered));
+
+        Assert.Equal(1042, rows.Single(r => r.Operation == "GET /a").IssueShortId);
+        Assert.Null(rows.Single(r => r.Operation == "GET /b").IssueShortId);
+    }
+
     [Fact]
     public async Task Top_issue_per_operation_is_empty_without_error_spans()
     {

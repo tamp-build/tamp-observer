@@ -151,9 +151,13 @@ if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_HOST") is { Length: 
         UseSsl = !string.Equals(Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_NO_TLS"), "1", StringComparison.Ordinal),
     }));
 
+// The address people open the UI at (TOBS-98), so a new / regressed Issue alert can link straight to /issues/ISS-n.
+// Optional: unset or not an absolute http(s) URL, alerts name the Issue by its short id with no link.
+var publicUrl = AlertLinks.ParsePublicUrl(Environment.GetEnvironmentVariable("OBSERVER_PUBLIC_URL"));
+
 builder.Services.AddSingleton(alertHttp);
 builder.Services.AddSingleton<IAlertDispatcher>(sp =>
-    new DbChannelAlertDispatcher(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels));
+    new DbChannelAlertDispatcher(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels, publicUrl));
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 

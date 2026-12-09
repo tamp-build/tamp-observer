@@ -56,7 +56,7 @@ public sealed class SmtpChannel(SmtpChannelOptions options) : INotificationChann
                 "unencrypted connection. Set UseSsl (preferred), or set AllowPlaintextCredentials " +
                 "if the path to this relay is genuinely trusted.");
 
-        using var message = new MailMessage { From = new MailAddress(options.From), Subject = AlertText.Format(alert), Body = AlertText.Format(alert) };
+        using var message = new MailMessage { From = new MailAddress(options.From), Subject = AlertText.Headline(alert), Body = AlertText.Format(alert) };
         foreach (var to in options.To)
             message.To.Add(to);
 

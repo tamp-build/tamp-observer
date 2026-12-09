@@ -20,7 +20,7 @@ namespace Tamp.Observer.Evaluator;
 public sealed class IssueProjector(IQuerySession read)
 {
     private readonly Dictionary<string, Issue> _touched = [];
-    private readonly List<AlertEvent> _alerts = [];
+    private readonly List<PendingAlert> _alerts = [];
     private readonly Dictionary<Guid, Guid> _versions = [];
 
     public IReadOnlyCollection<Issue> Touched => _touched.Values;
@@ -28,8 +28,14 @@ public sealed class IssueProjector(IQuerySession read)
     /// <summary>The stored version each existing touched Issue was read at, by Issue id. New Issues are absent.</summary>
     public IReadOnlyDictionary<Guid, Guid> Versions => _versions;
 
-    /// <summary>Alerts raised this event: a NewIssue on first sight, a RegressedIssue on a resolved-to-regressed flip.</summary>
-    public IReadOnlyList<AlertEvent> Alerts => _alerts;
+    /// <summary>Alerts raised this event: a NewIssue on first sight, a RegressedIssue on a resolved-to-regressed flip.
+    /// Built when read, from the Issue as it is then, so read after the sink has written the batch: the sink numbers a
+    /// new Issue in that write (TOBS-65), and the alert names it by that number (TOBS-98). The count is the one at the
+    /// moment the alert was raised.</summary>
+    public IReadOnlyList<AlertEvent> Alerts =>
+        [.. _alerts.Select(p => new AlertEvent(
+            p.Kind, p.Issue.ProjectId, p.Issue.ServiceId, p.Issue.Id, p.Issue.Fingerprint, p.Issue.Title, p.Issue.ErrorType,
+            p.Count, p.VersionSequence, ShortId: p.Issue.ShortId))];
 
     public async Task ProjectAsync(
         Guid projectId, Guid serviceId, long versionSequence,
@@ -80,11 +86,10 @@ public sealed class IssueProjector(IQuerySession read)
         var regressedNow = issue.RegressIfRecurredAfterResolve(versionSequence);
 
         if (created)
-            _alerts.Add(Alert(AlertKind.NewIssue, issue, versionSequence));
+            _alerts.Add(new PendingAlert(AlertKind.NewIssue, issue, issue.Count, versionSequence));
         else if (regressedNow)
-            _alerts.Add(Alert(AlertKind.RegressedIssue, issue, versionSequence));
+            _alerts.Add(new PendingAlert(AlertKind.RegressedIssue, issue, issue.Count, versionSequence));
     }
 
-    private static AlertEvent Alert(AlertKind kind, Issue issue, long versionSequence) =>
-        new(kind, issue.ProjectId, issue.ServiceId, issue.Id, issue.Fingerprint, issue.Title, issue.ErrorType, issue.Count, versionSequence);
+    private sealed record PendingAlert(AlertKind Kind, Issue Issue, long Count, long VersionSequence);
 }
