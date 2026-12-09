@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { finiteSeries, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "./overview";
+import { finiteSeries, metricCombination, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "./overview";
 
 describe("topIssueCell", () => {
   it("reads not grouped / none on a successful load", () => {
@@ -73,8 +73,23 @@ describe("finiteSeries", () => {
   it("reads each bucket's value as a number", () => {
     expect(finiteSeries([{ value: 1 }, { value: "2.5" }, { value: 0 }])).toEqual([1, 2.5, 0]);
   });
-  it("reads anything non-finite as an empty bucket, so the sparkline never gets NaN", () => {
-    expect(finiteSeries([{ value: "NaN" }, { value: "Infinity" }, { value: 3 }])).toEqual([0, 0, 3]);
+  it("keeps an empty bucket a gap, distinct from a real 0 (TOBS-155)", () => {
+    expect(finiteSeries([{ value: null }, { value: 0 }, { value: undefined }, { value: 4 }])).toEqual([null, 0, null, 4]);
+  });
+  it("reads anything non-finite as a gap, so the sparkline never gets NaN", () => {
+    expect(finiteSeries([{ value: "NaN" }, { value: "Infinity" }, { value: 3 }])).toEqual([null, null, 3]);
     expect(finiteSeries(undefined)).toEqual([]);
+  });
+});
+
+describe("metricCombination", () => {
+  it("names the rule when a reading combined several attribute sets", () => {
+    expect(metricCombination("sum", 3)).toBe("sum of 3 series");
+    expect(metricCombination("gauge", "2")).toBe("mean of 2 series");
+  });
+  it("says nothing for a single point", () => {
+    expect(metricCombination("sum", 1)).toBeNull();
+    expect(metricCombination("gauge", undefined)).toBeNull();
+    expect(metricCombination("gauge", "x")).toBeNull();
   });
 });

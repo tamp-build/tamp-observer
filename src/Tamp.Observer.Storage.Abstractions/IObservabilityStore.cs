@@ -54,24 +54,33 @@ public sealed record OperationIssue(string Operation, string Fingerprint, long C
 }
 
 /// <summary>
-/// The latest value of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
-/// value and per-service up/down tiles. <paramref name="Value"/> is the newest point exactly as reported, so it can be
-/// NaN or +/-Infinity (TOBS-149): on the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and
-/// <c>"-Infinity"</c>, the same representation the stored point uses, and a finite value stays a JSON number.
+/// The latest reading of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
+/// value and per-service up/down tiles. It is taken at the newest timestamp the metric reported in the window, and
+/// when several points share that timestamp (one export carrying several attribute sets of the metric) they are
+/// combined by <see cref="MetricReadings"/> (TOBS-155): a sum adds them, a gauge averages them. <paramref name="Kind"/>
+/// says which rule applied (<c>"sum"</c> or <c>"gauge"</c>) and <paramref name="Points"/> how many points it
+/// combined, so the panel can say "sum of 3" rather than present one attribute set's value as the metric's.
+/// <paramref name="Value"/> can be NaN or +/-Infinity (TOBS-149) when every point at that timestamp was non-finite: on
+/// the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and <c>"-Infinity"</c>, the same
+/// representation the stored point uses, and a finite value stays a JSON number.
 /// </summary>
 public sealed record MetricLatest(
     string Name,
     Guid ServiceId,
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.AllowNamedFloatingPointLiterals)]
     double Value,
-    long TimeUnixNano);
+    long TimeUnixNano,
+    string Kind,
+    int Points);
 
 /// <summary>
-/// One bucket of a metric series: the bucket start (Unix nanos) and the gauge's last finite value in it (TOBS-43).
-/// Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value (TOBS-149), so a
-/// series value is always finite; a bucket with no finite point reads 0, like an empty one.
+/// One bucket of a metric series: the bucket start (Unix nanos) and the metric's reading at the newest instant in the
+/// bucket (TOBS-43), combined across the points that share that instant exactly as <see cref="MetricLatest"/> is
+/// (TOBS-155). Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value
+/// (TOBS-149), so a value is always finite. <paramref name="Value"/> is null when the bucket holds no finite point
+/// (TOBS-155): no data is a gap, never a 0 that reads like a real one.
 /// </summary>
-public sealed record MetricBucket(long StartUnixNano, double Value);
+public sealed record MetricBucket(long StartUnixNano, double? Value);
 
 /// <summary>The exception detail of an Issue's latest occurrence: the OTLP exception.* attributes, when present
 /// (TOBS-27). Stacktrace is the raw string; the API parses it into frames. ServiceId/VersionId identify the
@@ -182,11 +191,12 @@ public interface IObservabilityStore
     /// most often (TOBS-32).</summary>
     Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>Latest value per (metric name, service) over the window (TOBS-43).</summary>
+    /// <summary>Latest reading per (metric name, service) over the window (TOBS-43), combined as
+    /// <see cref="MetricReadings.Latest"/> combines it (TOBS-155).</summary>
     Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
-    /// <summary>Dense per-bucket last value of a named gauge over the window (TOBS-43), optionally for one service.
-    /// </summary>
+    /// <summary>Dense per-bucket reading of a named metric over the window (TOBS-43), optionally for one service, combined
+    /// as <see cref="MetricReadings.Series"/> combines it (TOBS-155); a bucket with no finite point is null.</summary>
     Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default);
 
     /// <summary>Instance-wide ingest-health history over the window (TOBS-33): per-signal event counts, errors,

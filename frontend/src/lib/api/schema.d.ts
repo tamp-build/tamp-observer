@@ -1393,7 +1393,7 @@ export interface components {
             /** Format: int64 */
             startUnixNano: number | string;
             /** Format: double */
-            value: number | string;
+            value: null | number | string;
         };
         MetricLatest: {
             name: string;
@@ -1403,6 +1403,9 @@ export interface components {
             value: (number | string) | ("NaN" | "Infinity" | "-Infinity");
             /** Format: int64 */
             timeUnixNano: number | string;
+            kind: string;
+            /** Format: int32 */
+            points: number | string;
         };
         MissingScriptsView: {
             /** Format: uuid */
