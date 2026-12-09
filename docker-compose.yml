@@ -145,7 +145,12 @@ services:
       # host-gateway alias below, to the same Dex from inside this container, so the token issuer matches both.
       OBSERVER_OIDC_AUTHORITY: "${OBSERVER_OIDC_AUTHORITY:-http://id.localhost:5556/dex}"
       OBSERVER_OIDC_AUDIENCE: "${OBSERVER_OIDC_AUDIENCE:-tamp-observer}"
+      # Plain-HTTP IdP metadata, for the bundled Dex only. The API refuses to start with it once the instance
+      # enforcement mode is enforcing or locked (TOBS-129); serve your IdP over HTTPS and set this to 0 then.
       OBSERVER_OIDC_ALLOW_HTTP: "${OBSERVER_OIDC_ALLOW_HTTP:-1}"
+      # Admission by email requires email_verified true (TOBS-129). The bundled Dex sends it, so the default holds;
+      # set false only for your own IdP if it never sends the claim and only issues addresses it controls.
+      OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED: "${OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED:-true}"
       # CI source-map uploads by IdP machine identity (ADR 0019): clientId=projectKey[,projectKey...], entries
       # separated by ';'. DEV ONLY default: lets the bundled Dex's dev CI client (deploy/dex/config.yaml) upload
       # maps to the "demo" project and nothing else. Set your own (or "") when you point at a real IdP.
@@ -165,6 +170,11 @@ services:
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
       # Replay blobs (TOBS-117) on a named volume, so recordings survive the container being recreated.
       OBSERVER_REPLAY_BLOB: /data/replay
+      # Replay retention (TOBS-126): sessions whose last chunk arrived more than this many days ago are removed hourly,
+      # metadata and blobs. The API runs the pass because the blobs are on its volume. Default 30, the raw telemetry
+      # window; OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off.
+      OBSERVER_REPLAY_RETENTION_DAYS: "${OBSERVER_REPLAY_RETENTION_DAYS:-30}"
+      OBSERVER_REPLAY_RETENTION_ENABLED: "${OBSERVER_REPLAY_RETENTION_ENABLED:-1}"
       # Alert delivery (TOBS-128), for the health watcher's alerts: they go through a transactional outbox and a delivery worker, off the ingest path.
       # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
       # to the cap, for at most the given attempts, then recorded as failed in the alert history.

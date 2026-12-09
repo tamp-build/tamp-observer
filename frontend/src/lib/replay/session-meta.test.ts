@@ -9,6 +9,7 @@ import {
   maskingNote,
   maskingPill,
   sessionUser,
+  sessionDurationMs,
   spanMs,
   summarizeUserAgent,
   viewportOf,
@@ -136,5 +137,29 @@ describe("session list", () => {
   it("labels the issue column honestly", () => {
     expect(rows.map(issueCountLabel)).toEqual(["2 issues", "none", "unknown", "1 issue"]);
     expect(issueCountLabel({ sessionId: "x", issueCount: "nan" })).toBe("unknown");
+  });
+});
+
+// TOBS-147: one session read 0:00 in the list and 0:02 on its detail page. Both now read event time.
+describe("sessionDurationMs", () => {
+  const t0 = Date.parse("2026-12-01T00:00:00Z");
+  const events = [
+    { type: 4, timestamp: t0 },
+    { type: 2, timestamp: t0 + 20 },
+    { type: 3, timestamp: t0 + 2000 },
+  ];
+
+  it("agrees with the list, whose metadata is the first and last event time", () => {
+    const started = new Date(t0).toISOString();
+    const last = new Date(t0 + 2000).toISOString();
+    expect(sessionDurationMs(events, started, last)).toBe(2000);
+    expect(spanMs(started, last)).toBe(2000);
+    expect(fmtClock(sessionDurationMs(events, started, last))).toBe(fmtClock(spanMs(started, last)));
+  });
+
+  it("reads the events in any order, and the metadata when there are too few events", () => {
+    expect(sessionDurationMs([events[2], events[0]])).toBe(2000);
+    expect(sessionDurationMs([events[0]], "2026-12-01T00:00:00Z", "2026-12-01T00:00:05Z")).toBe(5000);
+    expect(sessionDurationMs([])).toBe(0);
   });
 });

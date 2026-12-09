@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, valkeyConfigured } from "./health";
+import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, servingSentence, duckDbCard, clickHouseCard, kpiTiles, bannerLink, type StorageTiers } from "./health";
 
 // The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
 // sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
@@ -210,12 +210,51 @@ describe("stageClass", () => {
   });
 });
 
-describe("valkeyConfigured", () => {
-  it("is false only when the Valkey row reads off", () => {
-    expect(valkeyConfigured([{ name: "Valkey", status: "off" }])).toBe(false);
-    expect(valkeyConfigured([{ name: "Valkey", status: "crit" }])).toBe(true);
-    expect(valkeyConfigured([{ name: "Valkey", status: "ok" }])).toBe(true);
-    expect(valkeyConfigured([])).toBe(true);
-    expect(valkeyConfigured(null)).toBe(true);
+describe("storage tiers (TOBS-147)", () => {
+  const floor: StorageTiers = { valkey: false, readStore: "postgres", duckDb: false, clickHouse: false };
+  const duck: StorageTiers = { valkey: true, readStore: "duckdb", duckDb: true, clickHouse: false };
+  const click: StorageTiers = { valkey: false, readStore: "clickhouse", duckDb: false, clickHouse: true };
+
+  it("says which store serves the queries", () => {
+    expect(servingSentence(floor)).toBe("Postgres is serving every query.");
+    expect(servingSentence(duck)).toBe("DuckDB is serving every query, reading Postgres in-process.");
+    expect(servingSentence(click)).toBe("ClickHouse is serving every query.");
+  });
+
+  it("never calls DuckDB healthy on the Postgres floor, and never says it serves queries there", () => {
+    const card = duckDbCard(floor);
+    expect(card).toMatchObject({ pill: "off", label: "Not configured", dashed: true });
+    expect(card.note).toContain("Postgres is serving every query.");
+    expect(card.note).not.toMatch(/DuckDB is serving/);
+    expect(duckDbCard(duck)).toMatchObject({ pill: "ok", label: "Healthy", dashed: false });
+  });
+
+  it("describes ClickHouse from the same tier record", () => {
+    expect(clickHouseCard(floor).note).toBe("Not needed at this volume. Postgres is serving every query.");
+    expect(clickHouseCard(duck).note).toBe("Not needed at this volume. DuckDB is serving every query, reading Postgres in-process.");
+    expect(clickHouseCard(click)).toMatchObject({ pill: "ok", label: "Configured", note: "ClickHouse is serving every query." });
+    expect(clickHouseCard({ ...floor, clickHouse: true }).note).toBe("Configured, but not the read store. Postgres is serving every query.");
+  });
+
+  it("shows the Valkey tile only with Valkey, and defines rejected and quarantined with no dropped figure", () => {
+    const kpis = { ingestRatePerSec: 2, freshnessP95Sec: 0.4, bufferedPending: "12", dominantStream: "raw", rejected24h: 2, deadLetters: "5", rejectedRecords24h: "7" };
+    const onFloor = kpiTiles(kpis, floor, 10);
+    expect(onFloor.map((t) => t.key)).toEqual(["ingest", "freshness", "rejected", "quarantined"]);
+    expect(onFloor.some((t) => /valkey|dropped/i.test(t.label))).toBe(false);
+    expect(onFloor.find((t) => t.key === "rejected")).toMatchObject({ label: "Rejected · 24h", value: "2" });
+    expect(onFloor.find((t) => t.key === "rejected")?.note).toMatch(/ · 7 records$/);
+    expect(kpiTiles({ ...kpis, rejectedRecords24h: undefined }, floor, 10).find((t) => t.key === "rejected")?.note).toMatch(/ · 0 records$/);
+    expect(onFloor.find((t) => t.key === "quarantined")).toMatchObject({ label: "Quarantined · held", value: "5" });
+    expect(onFloor.find((t) => t.key === "freshness")?.note).toBe("received → queryable · target under 10s");
+
+    const withValkey = kpiTiles(kpis, duck, 10);
+    expect(withValkey.find((t) => t.key === "buffered")).toMatchObject({ label: "Buffered in Valkey", value: "12", note: "in raw" });
+    expect(kpiTiles({ ...kpis, ingestRatePerSec: null }, floor, null)[0].note).toBe("rollup not collected yet");
+  });
+
+  it("points the banner at the streams only when Valkey lags", () => {
+    expect(bannerLink(duck, 1)).toEqual({ href: "#streams", label: "View stream" });
+    expect(bannerLink(duck, 0).href).toBe("#health-events");
+    expect(bannerLink(floor, 1).href).toBe("#health-events");
   });
 });

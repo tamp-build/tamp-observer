@@ -101,6 +101,9 @@ spec:
               value: {{ .Values.api.oidc.clientId | quote }}
             - name: OBSERVER_OIDC_ALLOW_HTTP
               value: {{ ternary "1" "0" .Values.api.oidc.allowHttp | quote }}
+            # Admission by email needs email_verified (TOBS-129); false only for an IdP that never sends it.
+            - name: OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED
+              value: {{ ternary "true" "false" .Values.api.oidc.requireEmailVerified | quote }}
             {{- with .Values.api.symbolUploadClients }}
             # CI source-map uploads by IdP machine identity (ADR 0019). Unset means no machine is admitted.
             - name: OBSERVER_SYMBOL_UPLOAD_CLIENTS
@@ -122,6 +125,12 @@ spec:
               value: {{ .Values.api.ingest.clientMaxFieldChars | toString | quote }}
             - name: OBSERVER_REPLAY_BLOB
               value: /data/replay
+            # Replay retention (TOBS-126): sessions whose last chunk arrived more than this many days ago are removed
+            # hourly, metadata and blobs, by the api (the blobs are on its PVC). Empty days follows the raw telemetry window.
+            - name: OBSERVER_REPLAY_RETENTION_DAYS
+              value: {{ .Values.api.replayBlob.retentionDays | default .Values.evaluator.retention.telemetryDays | toString | quote }}
+            - name: OBSERVER_REPLAY_RETENTION_ENABLED
+              value: {{ ternary "1" "0" .Values.api.replayBlob.retentionEnabled | quote }}
             # Storage & health chart thresholds in seconds (TOBS-33): freshness target and raw-bucket lag threshold.
             - name: OBSERVER_HEALTH_FRESHNESS_TARGET_SEC
               value: {{ .Values.api.health.freshnessTargetSec | toString | quote }}

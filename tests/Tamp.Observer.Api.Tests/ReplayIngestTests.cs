@@ -82,6 +82,49 @@ public sealed class ReplayIngestTests
         Assert.True(s.PayloadBytes > 0);
     }
 
+    // ----- event time, not arrival time (TOBS-147) -----
+
+    private static string Events(params long[] offsetsMs) =>
+        "[" + string.Join(",", offsetsMs.Select(o => $"{{\"type\":3,\"timestamp\":{T0.ToUnixTimeMilliseconds() + o}}}")) + "]";
+
+    [Fact]
+    public async Task A_session_spans_its_first_and_last_event_not_when_its_chunk_arrived()
+    {
+        // One chunk of a 2 s session, received 30 s later: the list showed 0:00 started at the receipt instant
+        // while the player showed 0:02.
+        var s = await ReplayIngest.AcceptAsync(Project, Chunk(events: Events(0, 500, 2000)), new BlobStore(), new SessionStore(),
+            T0.AddSeconds(30), default);
+
+        Assert.Equal((T0, T0.AddSeconds(2)), (s.StartedAtUtc, s.LastEventAtUtc));
+    }
+
+    [Fact]
+    public async Task Chunks_in_any_order_widen_the_span_and_never_shrink_it()
+    {
+        var store = new SessionStore();
+        var blobs = new BlobStore();
+        await ReplayIngest.AcceptAsync(Project, Chunk(events: Events(5000, 9000)), blobs, store, T0.AddSeconds(10), default);
+
+        // A retried earlier chunk arrives last.
+        var s = await ReplayIngest.AcceptAsync(Project, Chunk(events: Events(0, 3000)), blobs, store, T0.AddSeconds(20), default);
+
+        Assert.Equal((T0, T0.AddSeconds(9)), (s.StartedAtUtc, s.LastEventAtUtc));
+    }
+
+    [Fact]
+    public void Event_span_ignores_unusable_timestamps_and_clamps_a_clock_that_runs_ahead()
+    {
+        var now = T0.AddSeconds(10);
+        JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement;
+
+        Assert.Null(ReplayIngest.EventSpan(Parse("[]"), now));
+        Assert.Null(ReplayIngest.EventSpan(Parse("[{\"type\":4},{\"timestamp\":\"soon\"},{\"timestamp\":0},{\"timestamp\":-5},7]"), now));
+        Assert.Null(ReplayIngest.EventSpan(Parse("{}"), now));
+        // A browser clock an hour ahead reads as the arrival time.
+        Assert.Equal((T0, now), ReplayIngest.EventSpan(Parse(Events(0, 3_600_000)), now));
+        Assert.Equal((T0.AddSeconds(1), T0.AddSeconds(2)), ReplayIngest.EventSpan(Parse(Events(2000, 1000)), now));
+    }
+
     [Fact]
     public async Task Without_attributes_nothing_is_defaulted()
     {
@@ -307,5 +350,11 @@ public sealed class ReplayIngestTests
 
         public Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<byte[]>>(Chunks);
+
+        public Task<int> DeleteChunksAsync(Guid projectId, string sessionId, DateTimeOffset receivedBefore, CancellationToken ct = default) =>
+            Task.FromResult(0);
+
+        public IAsyncEnumerable<ReplayBlobSession> ListSessionsAsync(DateTimeOffset receivedBefore, CancellationToken ct = default) =>
+            AsyncEnumerable.Empty<ReplayBlobSession>();
     }
 }

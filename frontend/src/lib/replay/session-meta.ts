@@ -145,6 +145,18 @@ export function spanMs(startIso: string | undefined, endIso: string | undefined)
   return Number.isFinite(a) && Number.isFinite(b) && b > a ? b - a : 0;
 }
 
+/**
+ * A session's duration on the detail page, from its first to its last event (TOBS-147): the loaded events when there
+ * are at least two, else the metadata. The list reads the metadata, which the API keeps in event time too, so a
+ * session shows the same duration on both (it showed 0:00 in the list and 0:02 on the detail when the metadata was
+ * the chunk's arrival time).
+ */
+export function sessionDurationMs(events: RrEvent[], startedAtUtc?: string, lastEventAtUtc?: string): number {
+  const times = events.map((e) => e?.timestamp).filter((t): t is number => typeof t === "number" && Number.isFinite(t));
+  if (times.length < 2) return spanMs(startedAtUtc, lastEventAtUtc);
+  return Math.max(...times) - Math.min(...times);
+}
+
 /** The header's fact line: env, version, browser/OS, viewport, start URL, duration, event count. */
 export function headerFacts(input: {
   attrs: Attributes;

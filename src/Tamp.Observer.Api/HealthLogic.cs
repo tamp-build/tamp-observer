@@ -45,10 +45,20 @@ public static class HealthLogic
     public static string ValkeyStatus(ValkeyHealth? valkey, bool configured) =>
         !configured ? "off" : valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
 
-    /// <summary>The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey
-    /// is not a fault: there is no buffering to read, so it neither degrades nor fails the banner.</summary>
+    /// <summary>The storage tiers this instance runs (TOBS-147), from the startup selection: the one source the
+    /// pipeline, the tier cards and the components derive from.</summary>
+    public static StorageTiers Tiers(bool valkeyConfigured, string storeTier, bool clickHouse) =>
+        new(valkeyConfigured, storeTier, storeTier == "duckdb", clickHouse || storeTier == "clickhouse");
+
+    /// <summary>
+    /// The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey is not a
+    /// fault: there is no buffering to read, so it neither degrades nor fails the banner. A freshness p95 over its
+    /// target degrades it (TOBS-147): events are taking longer than promised to become queryable, which is the same
+    /// condition the health watcher logs as an event. Open health events are folded in by <see cref="WithOpenEvents"/>.
+    /// </summary>
     public static (string Status, string? Message) Overall(
-        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, RawBucketStatus? rawBucket = null)
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, RawBucketStatus? rawBucket = null,
+        double? freshnessP95Sec = null, double? freshnessTargetSec = null)
     {
         var lagging = valkey?.LaggingCount ?? 0;
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
@@ -57,12 +67,51 @@ public static class HealthLogic
             return ("critical", "Valkey is unreachable; ingest buffering cannot be read.");
         if (!postgresOk)
             return ("critical", "Postgres is unreachable.");
+        if (RawBucketFaultStatus(rawBucket) == "crit")
+            return ("critical", RawBucketFaultMessage(rawBucket));
         if (lagging > 0)
             return ("degraded", $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.");
         if (RawBucketFaultMessage(rawBucket) is { } fault)
             return ("degraded", fault);
+        if (freshnessP95Sec is { } fresh && freshnessTargetSec is { } target && fresh > target)
+            return ("degraded", $"Freshness p95 is {Sec(fresh)}, over the {Sec(target)} target: new events are taking longer than that to become queryable.");
         return ("healthy", null);
     }
+
+    /// <summary>
+    /// Fold the open health events into the overall status (TOBS-147): the banner can never read healthy while the
+    /// health-event log below it shows an open warning. An open critical event makes it critical, an open warning
+    /// degraded; a worse state already derived from the live report keeps its own message. Informational events
+    /// and closed ones are ignored. The message names the worst open event and how many others are open.
+    /// </summary>
+    public static (string Status, string? Message) WithOpenEvents(
+        (string Status, string? Message) overall, IReadOnlyList<HealthEventRow> events)
+    {
+        var open = events
+            .Where(e => e.EndedAt is null && e.Severity is "warn" or "crit")
+            .OrderByDescending(e => e.Severity == "crit")
+            .ThenBy(e => e.StartedAt)
+            .ToList();
+        if (open.Count == 0)
+            return overall;
+        var worst = open[0];
+        var eventStatus = worst.Severity == "crit" ? "critical" : "degraded";
+        if (Rank(overall.Status) >= Rank(eventStatus))
+            return overall;
+        var others = open.Count - 1;
+        var more = others == 0 ? "" : $" {others} other open health event{(others == 1 ? "" : "s")}.";
+        var label = HealthRuleKeys.Label(worst.Rule);
+        return (eventStatus, $"Open health event: {worst.Component}, {label.ToLowerInvariant()}. {worst.Message}{more}");
+    }
+
+    private static int Rank(string status) => status switch
+    {
+        "critical" => 2,
+        "degraded" => 1,
+        _ => 0,
+    };
+
+    private static string Sec(double v) => $"{v.ToString("0.##", CultureInfo.InvariantCulture)} s";
 
     /// <summary>
     /// The raw-bucket fault in a sentence or two, or null when there is none. Consumed events the evaluator could not
@@ -147,7 +196,9 @@ public static class HealthLogic
     {
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var lagging = valkey?.LaggingCount ?? 0;
-        var duck = storeTier == "duckdb";
+        // The same tier record the page's KPI tiles, tier cards and components read (TOBS-147).
+        var tiers = Tiers(valkeyConfigured, storeTier, clickHouse);
+        var duck = tiers.DuckDb;
         var valkeyStatus = ValkeyStatus(valkey, valkeyConfigured);
         return
         [
@@ -170,8 +221,8 @@ public static class HealthLogic
                 postgresOk ? null : StageReasons.Unreachable),
             new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read",
                 duck ? null : StageReasons.NotConfigured),
-            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics",
-                clickHouse ? null : StageReasons.NotConfigured),
+            new("ClickHouse", tiers.ClickHouse ? "ok" : "off", [tiers.ClickHouse ? "analytical tier" : "not configured"], "analytics",
+                tiers.ClickHouse ? null : StageReasons.NotConfigured),
         ];
     }
 
@@ -226,7 +277,7 @@ public static class HealthLogic
     /// </summary>
     public static IReadOnlyList<ComponentHealth> Components(
         ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, IReadOnlyList<PodMetrics> pods, DateTimeOffset now,
-        RawBucketStatus? rawBucket = null)
+        RawBucketStatus? rawBucket = null, string storeTier = "postgres")
     {
         var lagging = valkey?.LaggingCount ?? 0;
         // A lagging stream shows on the Evaluator row (it is the one falling behind), not on Valkey.
@@ -239,7 +290,7 @@ public static class HealthLogic
                 with { StatusWithoutRawBucketFault = evaluator.Status };
         return
         [
-            Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
+            Component("API", "api", ApiSubtitle(storeTier), "ok", pods, now),
             Component("Collector", "collector", "Go OTel", "ok", pods, now),
             evaluator,
             Component("Valkey", "valkey", valkeyConfigured ? "streams" : "not configured", valkeyStatus, pods, now),
@@ -247,6 +298,15 @@ public static class HealthLogic
             Component("Dex", "dex", "OIDC broker", "ok", pods, now),
         ];
     }
+
+    /// <summary>What the API row says it does: it serves the UI and the reads of the configured read store, with
+    /// DuckDB in-process only when DuckDB is that store (TOBS-147).</summary>
+    public static string ApiSubtitle(string storeTier) => storeTier switch
+    {
+        "duckdb" => "serves UI + DuckDB in-process",
+        "clickhouse" => "serves UI + reads ClickHouse",
+        _ => "serves UI + reads Postgres",
+    };
 
     /// <summary>The Evaluator's name in the components table: the row a raw-bucket fault degrades.</summary>
     public const string EvaluatorComponent = "Evaluator";
@@ -306,6 +366,10 @@ public static class HealthLogic
         "24h" => new HistoryWindow("24h", TimeSpan.FromHours(24), 60),
         _ => new HistoryWindow("1h", TimeSpan.FromHours(1), 60),
     };
+
+    /// <summary>Whether <paramref name="label"/> names one of the chart windows <see cref="Window"/> knows (TOBS-146):
+    /// anything else is refused rather than silently drawn as the default hour.</summary>
+    public static bool IsWindow(string label) => label.Trim().ToLowerInvariant() is "1h" or "6h" or "24h";
 
     /// <summary>A window of <paramref name="span"/> ending on the last whole rollup bucket before
     /// <paramref name="now"/>, so the in-progress bucket is excluded.</summary>
@@ -377,6 +441,7 @@ public static class HealthLogic
         ["rollup"] = "Rollup (charts, sparklines)",
         ["health-events"] = "Health events",
         ["alerts"] = "Alert history",
+        [RetentionInventory.Replay] = "Session replay (metadata + blobs)",
     };
 
     /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
@@ -396,10 +461,13 @@ public static class HealthLogic
     /// The retention section: per type keep window, size, oldest record and the scheduler's last and next purge.
     /// Keep windows come only from what the scheduler reported (<paramref name="status"/>); with no report they stay
     /// null and the section says so. A type whose oldest record is older than its keep window plus two scheduler
-    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed.
+    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed. Replay is pruned by
+    /// the API, not the evaluator (TOBS-126), so its row takes its keep window, cadence and failures from
+    /// <paramref name="replay"/>, the replay pass's own report.
     /// </summary>
     public static RetentionView Retention(
-        IReadOnlyList<RetentionInventoryRow>? inventory, RetentionStatus? status, DateTimeOffset now)
+        IReadOnlyList<RetentionInventoryRow>? inventory, RetentionStatus? status, DateTimeOffset now,
+        ReplayRetentionStatus? replay = null)
     {
         var interval = status is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
         var next = status?.LastRunAt is { } last && interval is { } iv ? last + iv : (DateTimeOffset?)null;
@@ -407,6 +475,11 @@ public static class HealthLogic
         var rows = new List<RetentionRow>();
         foreach (var inv in inventory ?? [])
         {
+            if (inv.Type == RetentionInventory.Replay)
+            {
+                rows.Add(ReplayRow(inv, replay, now));
+                continue;
+            }
             int? keep = status is null ? null : inv.Type switch
             {
                 "rollup" => status.RollupRetentionDays,
@@ -434,6 +507,26 @@ public static class HealthLogic
             status is null ? null : RetentionRunner.Removed(status),
             rows, VolumeNote);
     }
+
+    // The replay row (TOBS-126): keep window and cadence from the API's replay pass, which reports apart from the
+    // evaluator's scheduler; a failed or missed replay pass flags the row, since the scheduler status above does not
+    // cover it.
+    private static RetentionRow ReplayRow(RetentionInventoryRow inv, ReplayRetentionStatus? replay, DateTimeOffset now)
+    {
+        int? keep = replay is { RetentionDays: > 0 } ? replay.RetentionDays : null;
+        var interval = replay is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(replay.IntervalMinutes) : (TimeSpan?)null;
+        var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
+        var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
+        if (keep is not null && replay!.LastError is { } error)
+            (rowStatus, note) = ("warn", $"The last replay pass failed: {error}");
+        else if (keep is not null && replay!.LastRunAt is { } last && interval is { } iv && now > last + iv + iv)
+            (rowStatus, note) = ("warn", ReplayMissedPassNote);
+        return new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note);
+    }
+
+    /// <summary>The replay row's note when the API's replay pass has missed its passes.</summary>
+    public const string ReplayMissedPassNote =
+        "The replay retention pass has missed its last pass. Is it turned off (OBSERVER_REPLAY_RETENTION_ENABLED)?";
 
     /// <summary>The note for a scheduler that has missed its passes.</summary>
     public const string MissedPassNote = "The retention scheduler has missed its last pass. Is the evaluator running?";

@@ -21,14 +21,23 @@ internal static class TestPostgres
             .WithWaitStrategy(Wait.ForUnixContainer().UntilDatabaseIsAvailable(NpgsqlFactory.Instance));
 
     /// <summary>
-    /// The container's connection string with test timeouts (TOBS-151). Npgsql's defaults (15 s to open, 30 s per
-    /// command) are tuned for a production server, not a container sharing a loaded developer machine with other
-    /// suites: there, a fixture's first open or a burst of parallel tests timed out on different tests each run.
+    /// The container's connection string with test timeouts (TOBS-151) and a small connection footprint (TOBS-152).
+    /// Npgsql's defaults (15 s to open, 30 s per command) are tuned for a production server, not a container sharing a
+    /// loaded developer machine with other suites.
+    /// <para>On the Docker Desktop development host, the published container ports carried only 26 to 34 open
+    /// connections at once, shared by every container (measured: the next open, to this container or another, was
+    /// accepted, never answered, and reset 30 s later). That open fails as "Exception while reading from stream", so a
+    /// test sees a 500 after exactly 30 s, or a lock it could not take. Npgsql's defaults keep an idle pooled connection
+    /// for 5 minutes, so a few suites running at once used the whole allowance between them. Here idle connections close
+    /// after 2 s, and one pool opens at most 10.</para>
     /// </summary>
     public static string ConnectionString(PostgreSqlContainer container) =>
         new NpgsqlConnectionStringBuilder(container.GetConnectionString())
         {
             Timeout = 60,
             CommandTimeout = 120,
+            ConnectionIdleLifetime = 2,
+            ConnectionPruningInterval = 1,
+            MaxPoolSize = 10,
         }.ConnectionString;
 }

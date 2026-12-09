@@ -16,6 +16,8 @@ public sealed class ReadEndpointTests
 {
     private static readonly Guid Project = Guid.NewGuid();
     private static readonly Guid Service = Guid.NewGuid();
+    // Replay session ids are UUIDs (ADR 0010); anything else is a 404 (TOBS-146).
+    private const string StoredSession = "5d3c2b1a-0000-4000-8000-000000000001";
 
     [Fact]
     public async Task Spa_config_is_anonymous_and_names_the_oidc_client()
@@ -141,10 +143,9 @@ public sealed class ReadEndpointTests
     }
 
     [Theory]
-    [InlineData(0, 10)]
-    [InlineData(-3, 10)]
+    [InlineData(1, 1)]
     [InlineData(25, 25)]
-    public async Task Top_operations_falls_back_to_10_for_a_non_positive_limit(int requested, int expected)
+    public async Task Top_operations_honours_an_explicit_limit(int requested, int expected)
     {
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
@@ -172,14 +173,14 @@ public sealed class ReadEndpointTests
     }
 
     [Fact]
-    public async Task Operation_series_defaults_buckets_and_clamps_limit()
+    public async Task Operation_series_defaults_buckets_and_limit()
     {
         using var app = new ApiFactory();
         app.Store.OperationSeriesRows.Add(new OperationSeries("POST /x", 9, 1, 1234, [new SeriesBucket(0, 9, 1)]));
         using var client = app.CreateAuthedClient();
 
         var rows = await client.GetFromJsonAsync<List<OperationSeries>>(
-            $"/api/projects/{Project}/operations/series?start=0&end=10&limit=0&service={Service}");
+            $"/api/projects/{Project}/operations/series?start=0&end=10&service={Service}");
 
         Assert.Equal(24, app.Store.LastBuckets);
         Assert.Equal(10, app.Store.LastLimit);
@@ -393,10 +394,10 @@ public sealed class ReadEndpointTests
     public async Task Session_events_merge_every_chunk_into_one_array_in_order()
     {
         using var app = new ApiFactory();
-        app.Blobs.Seed(Project, "s-1", """[{"n":1}]""", """[{"n":2},{"n":3}]""");
+        app.Blobs.Seed(Project, StoredSession, """[{"n":1}]""", """[{"n":2},{"n":3}]""");
         using var client = app.CreateAuthedClient();
 
-        var response = await client.GetAsync($"/api/projects/{Project}/sessions/s-1/events");
+        var response = await client.GetAsync($"/api/projects/{Project}/sessions/{StoredSession}/events");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("application/json", response.Content.Headers.ContentType!.MediaType);
@@ -405,14 +406,15 @@ public sealed class ReadEndpointTests
     }
 
     [Fact]
-    public async Task Session_events_for_an_unknown_session_is_an_empty_array()
+    public async Task Session_events_for_a_session_with_nothing_stored_is_not_found()
     {
+        // TOBS-146: was an empty array, which the player drew as a session with no events.
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
 
-        var body = await client.GetStringAsync($"/api/projects/{Project}/sessions/none/events");
+        var response = await client.GetAsync($"/api/projects/{Project}/sessions/{Guid.NewGuid()}/events");
 
-        Assert.Equal("[]", body);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
     [Fact]
@@ -453,7 +455,7 @@ public sealed class ReadEndpointTests
     }
 
     [Fact]
-    public async Task Alerts_passes_the_paging_through_and_bounds_the_limit()
+    public async Task Alerts_passes_the_paging_through_and_caps_the_limit()
     {
         using var app = new ApiFactory(role: Role.Viewer);
         using var client = app.CreateAuthedClient();
@@ -463,7 +465,7 @@ public sealed class ReadEndpointTests
         Assert.Equal((Project, 200, "1765274400000000.9", new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero)),
             app.AlertHistory.LastPage!.Value);
 
-        await client.GetFromJsonAsync<AlertsView>($"/api/projects/{Project}/alerts?limit=0");
+        await client.GetFromJsonAsync<AlertsView>($"/api/projects/{Project}/alerts?limit=1");
         Assert.Equal(1, app.AlertHistory.LastPage!.Value.Limit);
     }
 
@@ -534,7 +536,7 @@ public sealed class ReadEndpointTests
         "/metrics/series?start=0&end=1&name=up",
         "/traces/t-1",
         "/sessions",
-        "/sessions/s-1/events",
+        $"/sessions/{StoredSession}/events",
         "/issues",
         "/logs?start=0&end=1",
         "/logs/tail?after=0",
@@ -548,6 +550,9 @@ public sealed class ReadEndpointTests
     public async Task Every_read_is_open_to_a_viewer(string path)
     {
         using var app = new ApiFactory(role: Role.Viewer);
+        // A trace and a session that exist: an empty one is a 404 (TOBS-146).
+        app.Store.Traces["t-1"] = new TraceView([Span("t-1", "s-1", "GET /a", 0, 10, 0)], []);
+        app.Blobs.Seed(Project, StoredSession, "[]");
         using var client = app.CreateAuthedClient();
 
         var response = await client.GetAsync($"/api/projects/{Project}{path}");

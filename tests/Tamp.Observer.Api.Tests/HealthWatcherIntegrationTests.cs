@@ -20,8 +20,18 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
     private static readonly DateTimeOffset T0 = new(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
     private string _conn = null!;
 
-    // A database of its own per test: the tests read the whole event log and contend for its advisory lock.
-    public async Task InitializeAsync() => _conn = await pg.CreateDatabaseAsync();
+    // How long a poll waits for something the test set going in the background. Generous, because it only bounds a
+    // failure: a passing run moves on as soon as the condition holds (TOBS-152).
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(60);
+
+    // A database of its own per test: the tests read the whole event log and contend for its advisory lock. The schema
+    // is applied up front, as the API does before its watcher starts (TOBS-152), so no tick runs DDL.
+    public async Task InitializeAsync()
+    {
+        _conn = await pg.CreateDatabaseAsync();
+        using var docs = ObserverStore.For(_conn);
+        await ObserverSchema.ApplyAsync(docs, _conn);
+    }
 
     public Task DisposeAsync() => pg.DropDatabaseAsync(_conn);
 
@@ -61,7 +71,7 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
     private Task<IReadOnlyList<AlertOutboxRow>> Outbox() => AlertOutbox.ListAsync(_conn, AlertSources.Api);
 
     private static HealthView View(string valkeyStatus) => new(
-        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"), false,
+        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
         [new ComponentHealth("Valkey", "streams", valkeyStatus, null, null, null, null, null)], null,
         new RetentionView("ok", null, null, null, null, null, [], "note"));
 
@@ -151,8 +161,9 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
     {
         await using var a = new Replica(_conn) { ValkeyStatus = "ok" };
         await a.Watcher.StartAsync(CancellationToken.None);
-        for (var i = 0; i < 100 && a.Observations == 0; i++)
-            await Task.Delay(50);
+        var deadline = DateTime.UtcNow + Deadline;
+        while (a.Observations == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
         Assert.True(a.Observations >= 1); // the loop ticked, so it holds the lock
 
         await using var other = new HealthWatcherLock(_conn);

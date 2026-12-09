@@ -93,8 +93,8 @@ public sealed class HealthLogicTests
     {
         // The default compose setup: no Valkey, the Postgres read store, no ClickHouse, not in a cluster (no pods).
         var view = new HealthView(
-            "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0),
-            HealthLogic.Pipeline(null, false, true, "postgres", false, 0), null, null, new DuckTier(false, "postgres"), false,
+            "healthy", null, new HealthKpis(null, null, 0, null, 0, 0),
+            HealthLogic.Pipeline(null, false, true, "postgres", false, 0), null, null, HealthLogic.Tiers(false, "postgres", false),
             HealthLogic.Components(null, valkeyConfigured: false, postgresOk: true, [], Now), null,
             new RetentionView("ok", null, null, null, null, null, [], "note"));
 
@@ -122,8 +122,8 @@ public sealed class HealthLogicTests
             var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 2, report).Single(p => p.Name == "Evaluator");
             Assert.Equal(("ok", 2), (stage.Status, stage.Facts.Count));
             var view = new HealthView(
-                "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-                false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+                "healthy", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+                [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
             Assert.Empty(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
         }
     }
@@ -145,8 +145,8 @@ public sealed class HealthLogicTests
         Assert.Contains("3 consumed not removable from the raw bucket", stage.Facts);
 
         var view = new HealthView(
-            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+            [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
         var condition = Assert.Single(HealthRules.Evaluate(
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
         Assert.Equal(("Raw bucket", HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Component, condition.Rule, condition.Severity, condition.Message));
@@ -177,8 +177,8 @@ public sealed class HealthLogicTests
                 "4 orphaned spool file(s) removed"],
             stage.Facts);
         var view = new HealthView(
-            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+            [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
         var condition = Assert.Single(HealthRules.Evaluate(
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
         Assert.Equal((HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Rule, condition.Severity, condition.Message));
@@ -202,8 +202,8 @@ public sealed class HealthLogicTests
             HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator").Facts);
 
         var view = new HealthView(
-            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+            [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
         Assert.Equal("crit", Assert.Single(HealthRules.Evaluate(
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report)).Severity);
     }
@@ -233,8 +233,8 @@ public sealed class HealthLogicTests
                 "1 spool envelope(s) with a payload outside the spool"],
             stage.Facts);
         var view = new HealthView(
-            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+            [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
         var condition = Assert.Single(HealthRules.Evaluate(
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
         Assert.Equal((HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Rule, condition.Severity, condition.Message));
@@ -251,7 +251,7 @@ public sealed class HealthLogicTests
         Assert.True(report.IsFaulted);
 
         var (status, msg) = HealthLogic.Overall(null, false, true, report);
-        Assert.Equal("degraded", status);
+        Assert.Equal("critical", status);
         Assert.Equal(
             "The evaluator cannot list the spool directory since 2026-12-09 11:30 UTC, so nothing is admitted; check the "
             + "evaluator's read access to the spool directory. Last error: Access to the path is denied.", msg);
@@ -260,8 +260,8 @@ public sealed class HealthLogicTests
         Assert.Contains("spool directory cannot be listed", stage.Facts);
         Assert.Equal("crit", HealthLogic.Components(null, false, true, [], Now, report).Single(c => c.Name == "Evaluator").Status);
         var view = new HealthView(
-            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+            [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
         var condition = Assert.Single(HealthRules.Evaluate(
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
         Assert.Equal((HealthRuleKeys.RawBucketFault, "crit", msg), (condition.Rule, condition.Severity, condition.Message));
@@ -412,8 +412,8 @@ public sealed class HealthLogicTests
     private static IReadOnlyList<HealthCondition> Conditions(ValkeyHealth? valkey, RawBucketStatus? report, IReadOnlyList<PodMetrics>? pods = null)
     {
         var view = new HealthView(
-            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], valkey, null, new DuckTier(false, "postgres"),
-            false, HealthLogic.Components(valkey, valkey is not null, postgresOk: true, pods ?? [], Now, report), null,
+            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0), [], valkey, null, HealthLogic.Tiers(false, "postgres", false),
+            HealthLogic.Components(valkey, valkey is not null, postgresOk: true, pods ?? [], Now, report), null,
             new RetentionView("ok", null, null, null, null, null, [], "note"));
         return HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report);
     }
@@ -469,8 +469,8 @@ public sealed class HealthLogicTests
     {
         // The report and the rules read the fault separately: with no fault at rule time the row's status stands.
         var view = new HealthView(
-            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-            false, HealthLogic.Components(null, false, true, [], Now, RawBucket(3)), null,
+            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+            HealthLogic.Components(null, false, true, [], Now, RawBucket(3)), null,
             new RetentionView("ok", null, null, null, null, null, [], "note"));
         var condition = Assert.Single(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, null));
         Assert.Equal(("Evaluator", HealthRuleKeys.Status), (condition.Component, condition.Rule));
@@ -768,5 +768,155 @@ public sealed class HealthLogicTests
         status.AlertRetentionDays = 0;
         var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
         Assert.Equal(((int?)null, "off"), (old.KeepDays, old.Status));
+    }
+
+    // ----- replay retention (TOBS-126) -----
+
+    private static ReplayRetentionStatus ReplayStatus(DateTimeOffset? lastRun, string? error = null) => new()
+    {
+        RetentionDays = 30,
+        IntervalMinutes = 60,
+        LastRunAt = lastRun,
+        LastSessionsRemoved = 4,
+        LastError = error,
+    };
+
+    [Fact]
+    public void Retention_shows_replay_with_the_replay_pass_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new(RetentionInventory.Replay, 4096, DaysAgo(12))];
+        var r = HealthLogic.Retention(inventory, Status(Now.AddMinutes(-10)), Now, ReplayStatus(Now.AddMinutes(-15)));
+
+        var row = Assert.Single(r.Types);
+        Assert.Equal(("Session replay (metadata + blobs)", 30, 4096L, "ok", (string?)null),
+            (row.Label, row.KeepDays!.Value, row.SizeBytes!.Value, row.Status, row.Note));
+        Assert.Equal(10, r.LastPurgeRemoved); // the evaluator's pass only; replay reports on its own row
+    }
+
+    [Fact]
+    public void Replay_without_its_own_report_invents_no_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new(RetentionInventory.Replay, 4096, DaysAgo(12))];
+        // The evaluator's report says nothing about replay: the API's pass has not reported yet.
+        var row = Assert.Single(HealthLogic.Retention(inventory, Status(Now.AddMinutes(-10)), Now, replay: null).Types);
+        Assert.Equal(((int?)null, "off"), (row.KeepDays, row.Status));
+
+        var zero = ReplayStatus(Now.AddMinutes(-10));
+        zero.RetentionDays = 0;
+        Assert.Equal("off", Assert.Single(HealthLogic.Retention(inventory, null, Now, zero).Types).Status);
+    }
+
+    [Fact]
+    public void Replay_flags_old_records_and_a_failed_or_missed_replay_pass()
+    {
+        RetentionInventoryRow[] stale = [new(RetentionInventory.Replay, 10, DaysAgo(40))];
+        var old = Assert.Single(HealthLogic.Retention(stale, null, Now, ReplayStatus(Now.AddMinutes(-5))).Types);
+        Assert.Equal("warn", old.Status);
+
+        RetentionInventoryRow[] fresh = [new(RetentionInventory.Replay, 10, DaysAgo(2))];
+        var failed = Assert.Single(HealthLogic.Retention(fresh, null, Now, ReplayStatus(Now.AddMinutes(-5), "replay prune failed: disk")).Types);
+        Assert.Equal(("warn", "The last replay pass failed: replay prune failed: disk"), (failed.Status, failed.Note));
+
+        var missed = Assert.Single(HealthLogic.Retention(fresh, null, Now, ReplayStatus(Now.AddHours(-3))).Types);
+        Assert.Equal(("warn", HealthLogic.ReplayMissedPassNote), (missed.Status, missed.Note));
+    }
+
+    [Theory]
+    [InlineData(null, null, true, 30)]
+    [InlineData("0", "7", false, 7)]
+    [InlineData("off", "-3", false, 30)]
+    [InlineData("1", "abc", true, 30)]
+    [InlineData(" true ", "90", true, 90)]
+    public void Replay_retention_settings_default_to_on_and_the_raw_telemetry_window(
+        string? enabled, string? days, bool on, int keep)
+    {
+        var settings = ReplayRetentionSettings.From(key => key switch
+        {
+            ReplayRetentionSettings.EnabledKey => enabled,
+            ReplayRetentionSettings.DaysKey => days,
+            _ => null,
+        });
+        Assert.Equal((on, keep), (settings.Enabled, settings.RetentionDays));
+        Assert.Equal((TimeSpan.FromDays(keep), TimeSpan.FromHours(1), ReplayRetention.DefaultBatchSize),
+            (settings.Policy.Window, settings.Policy.Interval, settings.Policy.BatchSize));
+    }
+
+    // ----- one source of truth for the tiers, and the banner (TOBS-147) -----
+
+    [Theory]
+    [InlineData(false, "postgres", false, false, false)]
+    [InlineData(true, "duckdb", false, true, false)]
+    [InlineData(false, "clickhouse", false, false, true)]
+    [InlineData(false, "postgres", true, false, true)]
+    public void The_pipeline_and_components_agree_with_the_tier_record(
+        bool valkey, string store, bool clickHouse, bool duckOn, bool clickHouseOn)
+    {
+        var tiers = HealthLogic.Tiers(valkey, store, clickHouse);
+        Assert.Equal(new StorageTiers(valkey, store, duckOn, clickHouseOn), tiers);
+
+        var pipeline = HealthLogic.Pipeline(valkey ? Valkey(("raw", 0, "ok")) : null, valkey, true, store, clickHouse, 0);
+        Assert.Equal(tiers.DuckDb ? "ok" : "off", pipeline.Single(p => p.Name == "DuckDB").Status);
+        Assert.Equal(tiers.ClickHouse ? "ok" : "off", pipeline.Single(p => p.Name == "ClickHouse").Status);
+        Assert.Equal(tiers.Valkey ? "ok" : "off", pipeline.Single(p => p.Name == "Valkey streams").Status);
+
+        var components = HealthLogic.Components(valkey ? Valkey(("raw", 0, "ok")) : null, valkey, true, [], Now, null, store);
+        Assert.Equal(tiers.Valkey ? "ok" : "off", components.Single(c => c.Name == "Valkey").Status);
+        // The API row names DuckDB only when DuckDB is the read store.
+        Assert.Equal(tiers.DuckDb, components.Single(c => c.Name == "API").Subtitle.Contains("DuckDB", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void The_api_row_says_which_store_it_reads()
+    {
+        Assert.Equal("serves UI + reads Postgres", HealthLogic.ApiSubtitle("postgres"));
+        Assert.Equal("serves UI + DuckDB in-process", HealthLogic.ApiSubtitle("duckdb"));
+        Assert.Equal("serves UI + reads ClickHouse", HealthLogic.ApiSubtitle("clickhouse"));
+    }
+
+    [Fact]
+    public void A_freshness_p95_over_its_target_degrades_the_banner()
+    {
+        var (status, msg) = HealthLogic.Overall(null, false, true, null, freshnessP95Sec: 42.5, freshnessTargetSec: 10);
+        Assert.Equal("degraded", status);
+        Assert.Equal("Freshness p95 is 42.5 s, over the 10 s target: new events are taking longer than that to become queryable.", msg);
+
+        // At or under the target, or unknown, it does not.
+        Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(null, false, true, null, 10, 10));
+        Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(null, false, true, null, null, 10));
+        // A worse fault keeps its own message.
+        Assert.Equal("Postgres is unreachable.", HealthLogic.Overall(null, false, false, null, 42.5, 10).Message);
+    }
+
+    private static HealthEventRow Event(long id, string severity, DateTimeOffset? ended = null, string component = "Ingest",
+        string rule = HealthRuleKeys.Freshness, string message = "Freshness p95 is 40 s, over the 10 s target.") =>
+        new(id, component, rule, severity, message, Now.AddMinutes(-id), ended);
+
+    [Fact]
+    public void An_open_warning_means_the_banner_cannot_read_healthy()
+    {
+        var (status, msg) = HealthLogic.WithOpenEvents(("healthy", null), [Event(1, "warn")]);
+        Assert.Equal("degraded", status);
+        Assert.Equal("Open health event: Ingest, freshness p95 over target. Freshness p95 is 40 s, over the 10 s target.", msg);
+    }
+
+    [Fact]
+    public void An_open_critical_event_makes_the_banner_critical_and_counts_the_others()
+    {
+        var (status, msg) = HealthLogic.WithOpenEvents(
+            ("degraded", "a stream is backing up"),
+            [Event(1, "warn"), Event(2, "crit", component: "Postgres", rule: HealthRuleKeys.Status, message: "Postgres is down."), Event(3, "warn")]);
+        Assert.Equal("critical", status);
+        Assert.Equal("Open health event: Postgres, component status. Postgres is down. 2 other open health events.", msg);
+    }
+
+    [Fact]
+    public void Closed_and_informational_events_and_a_worse_live_state_leave_the_banner_alone()
+    {
+        Assert.Equal(("healthy", (string?)null),
+            HealthLogic.WithOpenEvents(("healthy", null), [Event(1, "warn", ended: Now), Event(2, "info")]));
+        Assert.Equal(("healthy", (string?)null), HealthLogic.WithOpenEvents(("healthy", null), []));
+        Assert.Equal(("degraded", "lagging"), HealthLogic.WithOpenEvents(("degraded", "lagging"), [Event(1, "warn")]));
+        Assert.Equal(("critical", "Postgres is unreachable."),
+            HealthLogic.WithOpenEvents(("critical", "Postgres is unreachable."), [Event(1, "crit")]));
     }
 }

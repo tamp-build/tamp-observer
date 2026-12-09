@@ -18,12 +18,15 @@ public static class OverviewEndpoints
                 var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
                 if (denied is not null)
                     return denied;
+                if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+                    return invalid;
                 var rows = await OverviewReads.TopIssuePerOperationAsync(
                     new SpanQuery(projectId, new TimeWindow(start, end), service), store, issues, ct);
                 return Results.Ok(rows);
             })
             .WithName("OperationTopIssues")
             .Produces<IReadOnlyList<OperationTopIssue>>()
+            .ProducesValidationProblem()
             .Produces(StatusCodes.Status403Forbidden);
 
         // Recent releases with deploy time (version first seen), issue deltas and the error rate in `hours` either
@@ -35,6 +38,8 @@ public static class OverviewEndpoints
                 var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
                 if (denied is not null)
                     return denied;
+                if (ReadQuery.Check().Positive("limit", limit).Positive("hours", hours).Problem is { } invalid)
+                    return invalid;
                 await using var s = docs.QuerySession();
                 var versions = await s.Query<ServiceVersion>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
                 var services = await s.Query<Service>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
@@ -46,6 +51,7 @@ public static class OverviewEndpoints
             })
             .WithName("ListReleases")
             .Produces<IReadOnlyList<ReleaseView>>()
+            .ProducesValidationProblem()
             .Produces(StatusCodes.Status403Forbidden);
 
         return api;

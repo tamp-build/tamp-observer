@@ -115,6 +115,9 @@ public static class ReplayIngest
         var raw = Encoding.UTF8.GetBytes(body.Events.GetRawText());
         var events = body.Events.GetArrayLength();
         var attributes = ReplaySessionAttributes.Sanitize(body.Attributes);
+        // The session's times are event times (TOBS-147): the first and last event the chunks carry, as the player
+        // measures them, not when the chunks arrived. A chunk with no usable timestamp falls back to its arrival.
+        var (first, last) = EventSpan(body.Events, now) ?? (now, now);
 
         var chunkKey = await blobs.AppendChunkAsync(projectId, body.SessionId, raw, ct);
         try
@@ -127,13 +130,17 @@ public static class ReplayIngest
                     Id = Guid.NewGuid(),
                     SessionId = body.SessionId,
                     ProjectId = projectId,
-                    StartedAtUtc = now,
+                    StartedAtUtc = first,
+                    LastEventAtUtc = last,
                     StartUrl = body.StartUrl,
                     UserAgent = body.UserAgent,
                 };
-                // A chunk that lost a race may carry an earlier arrival time than the one that won: never go back.
-                if (now > session.LastEventAtUtc)
-                    session.LastEventAtUtc = now;
+                // Chunks can arrive in any order (a retried chunk, or one that lost a race): the session spans the
+                // earliest and latest event any of them carried, and never shrinks.
+                if (first < session.StartedAtUtc)
+                    session.StartedAtUtc = first;
+                if (last > session.LastEventAtUtc)
+                    session.LastEventAtUtc = last;
                 session.ChunkCount += 1;
                 session.EventCount += events;
                 session.PayloadBytes += raw.LongLength;
@@ -146,6 +153,36 @@ public static class ReplayIngest
             await TakeBackAsync(blobs, projectId, body.SessionId, chunkKey);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The earliest and latest event time in a chunk (TOBS-147): each rrweb event's <c>timestamp</c>, in epoch
+    /// milliseconds. Null when no event carries a usable one (absent, not a number, not positive). A timestamp after
+    /// <paramref name="now"/> is read as <paramref name="now"/>: an event cannot have happened after it arrived, so a
+    /// browser clock that runs ahead cannot push a session into the future.
+    /// </summary>
+    public static (DateTimeOffset First, DateTimeOffset Last)? EventSpan(JsonElement events, DateTimeOffset now)
+    {
+        if (events.ValueKind != JsonValueKind.Array)
+            return null;
+        var nowMs = now.ToUnixTimeMilliseconds();
+        long? min = null, max = null;
+        foreach (var e in events.EnumerateArray())
+        {
+            if (e.ValueKind != JsonValueKind.Object
+                || !e.TryGetProperty("timestamp", out var ts)
+                || ts.ValueKind != JsonValueKind.Number
+                || !ts.TryGetDouble(out var raw)
+                || !double.IsFinite(raw)
+                || raw <= 0)
+                continue;
+            var ms = (long)Math.Min(raw, nowMs);
+            min = min is { } a ? Math.Min(a, ms) : ms;
+            max = max is { } b ? Math.Max(b, ms) : ms;
+        }
+        return min is { } lo && max is { } hi
+            ? (DateTimeOffset.FromUnixTimeMilliseconds(lo), DateTimeOffset.FromUnixTimeMilliseconds(hi))
+            : null;
     }
 
     // Best effort, and not cancellable: an aborted request is one of the failures this cleans up after. If the delete

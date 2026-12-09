@@ -16,7 +16,7 @@
   import DeliveryList from "../../components/alerts/DeliveryList.svelte";
   import { healthAlertLabel, healthAlertTitle } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, until, valkeyConfigured } from "../../health";
+  import { age, bannerLink, clickHouseCard, componentLabel, duckDbCard, eventDuration, eventStatus, eventTime, keep, kpiTiles, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, until } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
   type HealthEvents = components["schemas"]["HealthEventsView"];
@@ -125,6 +125,11 @@
     win = w;
     load();
   }
+  // Every panel reads the one tier record the API reports (TOBS-147), so none can contradict another.
+  const tiles = $derived(data ? kpiTiles(data.kpis, data.tiers, data.history?.freshnessTargetSec ?? 10) : []);
+  const duck = $derived(data ? duckDbCard(data.tiers) : null);
+  const clickHouse = $derived(data ? clickHouseCard(data.tiers) : null);
+  const link = $derived(data ? bannerLink(data.tiers, int64(data.valkey?.laggingCount ?? 0)) : null);
   function perSec(v: number | string | null | undefined): string {
     return `${rate(v)}/s`;
   }
@@ -157,17 +162,15 @@
     <section class="banner {pill(data.overallStatus)}">
       <span class="pill {pill(data.overallStatus)}"><Icon name="alert" size={12} />{data.overallStatus === "critical" ? "Critical" : "Degraded"}</span>
       <p class="msg">{data.overallMessage}</p>
-      <a class="btn" href="#streams">View stream</a>
+      {#if link}<a class="btn" href={link.href}>{link.label}</a>{/if}
     </section>
   {/if}
 
   <!-- KPI tiles -->
   <div class="tiles">
-    <div class="tile"><span class="h">Ingest rate</span><span class="big">{rate(data.kpis.ingestRatePerSec)}<span class="unit"> events/s</span></span><span class="muted small">{data.kpis.ingestRatePerSec != null ? "all signals · last 15 min" : "rollup not collected yet"}</span></div>
-    <div class="tile"><span class="h">Freshness p95</span><span class="big">{seconds(data.kpis.freshnessP95Sec)}</span><span class="muted small">received → queryable · target under {seconds(data.history?.freshnessTargetSec ?? 10)}</span></div>
-    <div class="tile"><span class="h">Buffered in Valkey</span><span class="big">{int64(data.kpis.bufferedPending).toLocaleString()}<span class="unit"> pending</span></span><span class="small" style="color:var(--muted)">{data.kpis.dominantStream ? `in ${data.kpis.dominantStream}` : "drained"}</span></div>
-    <div class="tile"><span class="h">Dropped · 24h</span><span class="big">{int64(data.kpis.dropped24h)}</span><span class="muted small" title="Each quarantined item, or rejected resource of an item, and the spans, logs and metric points in them">rejected {int64(data.kpis.rejected24h)} · {int64(data.kpis.rejectedRecords24h)} records</span></div>
-    <div class="tile"><span class="h">Dead letters</span><span class="big">{int64(data.kpis.deadLetters)}</span><span class="muted small">quarantined events</span></div>
+    {#each tiles as t (t.key)}
+      <div class="tile" data-kpi={t.key}><span class="h">{t.label}</span><span class="big">{t.value}{#if t.unit}<span class="unit">{t.unit}</span>{/if}</span><span class="muted small">{t.note}</span></div>
+    {/each}
   </div>
 
   <!-- Pipeline -->
@@ -228,7 +231,8 @@
     {/if}
   </section>
 
-  <!-- Valkey -->
+  <!-- Valkey: only when it is configured (on the floor tier the raw bucket is the file spool, as the pipeline says) -->
+  {#if data.tiers.valkey}
   <section id="streams" class="valkey">
     <div class="row-between"><h2 class="section-title">Valkey <span class="muted small">memory streams between the collector and the evaluator</span></h2>{#if data.valkey && int64(data.valkey.laggingCount) > 0}<span class="pill warn">{data.valkey.laggingCount} stream lagging</span>{/if}</div>
     {#if data.valkey}
@@ -264,13 +268,10 @@
         </div>
       </div>
     {:else}
-      {#if valkeyConfigured(data.components)}
-        <div class="panel pad"><p class="muted">Valkey is unreachable from the API.</p></div>
-      {:else}
-        <div class="panel pad"><p class="muted">Valkey is not configured: the raw bucket is the file spool (floor tier). Valkey is optional.</p></div>
-      {/if}
+      <div class="panel pad"><p class="muted">Valkey is unreachable from the API.</p></div>
     {/if}
   </section>
+  {/if}
 
   <!-- Storage tiers -->
   <section class="tiers">
@@ -291,20 +292,28 @@
           {/each}
         {/if}
       </div>
-      <div class="panel pad">
-        <div class="tier-head"><strong>DuckDB</strong><span class="tag">read store · in-process</span><span class="pill ok" style="margin-left:auto">Healthy</span></div>
-        <div class="kvs">
-          <div class="kv"><span class="muted">Mode</span><span class="mono">{data.duck.enabled ? "active (reads Postgres)" : "standby"}</span></div>
-          <div class="kv"><span class="muted">Read store dial</span><span class="mono">{data.duck.store}</span></div>
-          <div class="kv"><span class="muted">Copies</span><span>one per API instance</span></div>
-          <div class="kv"><span class="muted">Query p95 · behind Postgres</span><span class="muted">not collected yet</span></div>
-        </div>
+      {#if duck}
+      <div class="panel pad" class:dashed={duck.dashed} data-tier="duckdb">
+        <div class="tier-head"><strong class:muted2={duck.dashed}>DuckDB</strong><span class="tag">read store · in-process · optional</span><span class="pill {duck.pill}" style="margin-left:auto">{duck.label}</span></div>
+        {#if data.tiers.duckDb}
+          <div class="kvs">
+            <div class="kv"><span class="muted">Mode</span><span class="mono">active (reads Postgres)</span></div>
+            <div class="kv"><span class="muted">Read store dial</span><span class="mono">{data.tiers.readStore}</span></div>
+            <div class="kv"><span class="muted">Copies</span><span>one per API instance</span></div>
+            <div class="kv"><span class="muted">Query p95 · behind Postgres</span><span class="muted">not collected yet</span></div>
+          </div>
+        {:else}
+          <p class="dim">{duck.note}</p>
+        {/if}
       </div>
-      <div class="panel pad dashed">
-        <div class="tier-head"><strong class="muted2">ClickHouse</strong><span class="tag">analytical tier · optional</span><span class="pill {data.clickHouseConfigured ? 'ok' : 'off'}" style="margin-left:auto">{data.clickHouseConfigured ? "Configured" : "Not configured"}</span></div>
-        <p class="dim">Not needed at this volume. Postgres and DuckDB are serving every query.</p>
-        <p class="muted small">Consider it when DuckDB query times or Postgres growth become the bottleneck. It's switched on in deployment configuration, not from this page.</p>
+      {/if}
+      {#if clickHouse}
+      <div class="panel pad" class:dashed={clickHouse.dashed} data-tier="clickhouse">
+        <div class="tier-head"><strong class:muted2={clickHouse.dashed}>ClickHouse</strong><span class="tag">analytical tier · optional</span><span class="pill {clickHouse.pill}" style="margin-left:auto">{clickHouse.label}</span></div>
+        <p class="dim">{clickHouse.note}</p>
+        {#if !data.tiers.clickHouse}<p class="muted small">Consider it when query times or Postgres growth become the bottleneck. It's switched on in deployment configuration, not from this page.</p>{/if}
       </div>
+      {/if}
     </div>
   </section>
 
@@ -365,7 +374,7 @@
   </div>
 
   <!-- Health events (TOBS-33): the persisted log the API's health watcher keeps, newest first -->
-  <section class="panel events">
+  <section id="health-events" class="panel events">
     <div class="pad ev-head">
       <h2 class="h">Health events · last 24h</h2>
       <a class="small" href="/admin/channels">Route health alerts to a channel</a>

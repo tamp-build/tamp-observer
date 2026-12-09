@@ -164,9 +164,131 @@ export function stageClass(status: string): string {
   return status === "warn" ? "w" : status === "crit" ? "c" : status === "off" ? "x" : "";
 }
 
-/** Whether the report says Valkey is configured: its component row reads "off" when it is not. */
-export function valkeyConfigured(components: { name: string; status: string }[] | null | undefined): boolean {
-  return (components ?? []).find((c) => c.name === "Valkey")?.status !== "off";
+// ----- storage tiers (TOBS-147) -----
+
+/** The tiers this instance runs, as the API reports them: the one source every panel of the page derives from, so the
+ *  pipeline, the KPI tiles, the tier cards and the components can never disagree about what is configured. */
+export interface StorageTiers {
+  valkey: boolean;
+  readStore: string;
+  duckDb: boolean;
+  clickHouse: boolean;
+}
+
+/** Which store serves the queries, as a sentence. */
+export function servingSentence(t: StorageTiers): string {
+  if (t.readStore === "clickhouse") return "ClickHouse is serving every query.";
+  if (t.duckDb) return "DuckDB is serving every query, reading Postgres in-process.";
+  return "Postgres is serving every query.";
+}
+
+/** A tier card's state: its status pill, whether it is drawn dashed (not configured), and what it says. */
+export interface TierCard {
+  pill: "ok" | "off";
+  label: string;
+  dashed: boolean;
+  note: string;
+}
+
+/** The DuckDB tier card: active only when DuckDB is the read store; otherwise not configured, never "healthy". */
+export function duckDbCard(t: StorageTiers): TierCard {
+  return t.duckDb
+    ? { pill: "ok", label: "Healthy", dashed: false, note: "Active: the read store, reading Postgres in-process." }
+    : {
+        pill: "off",
+        label: "Not configured",
+        dashed: true,
+        note: `Not configured. ${servingSentence(t)} DuckDB is switched on with the read store setting in deployment configuration.`,
+      };
+}
+
+/** The ClickHouse tier card: configured or not, and who serves the queries either way. */
+export function clickHouseCard(t: StorageTiers): TierCard {
+  if (!t.clickHouse)
+    return { pill: "off", label: "Not configured", dashed: true, note: `Not needed at this volume. ${servingSentence(t)}` };
+  return {
+    pill: "ok",
+    label: "Configured",
+    dashed: false,
+    note: t.readStore === "clickhouse" ? servingSentence(t) : `Configured, but not the read store. ${servingSentence(t)}`,
+  };
+}
+
+/** The KPI figures the API reports (int64/double fields may arrive as strings). */
+export interface HealthKpisLike {
+  ingestRatePerSec?: Num;
+  freshnessP95Sec?: Num;
+  bufferedPending: Num;
+  dominantStream?: string | null;
+  rejected24h: Num;
+  deadLetters: Num;
+  /** The spans, log records and metric points in the last 24 hours' quarantine records (TOBS-133). */
+  rejectedRecords24h?: Num;
+}
+
+/** One KPI tile. */
+export interface KpiTile {
+  key: string;
+  label: string;
+  value: string;
+  unit?: string;
+  note: string;
+}
+
+/**
+ * The KPI tiles (TOBS-147). A tile that describes a tier shows only when the tier is configured: no Valkey tile
+ * without Valkey. The ingest-loss figures are defined, not implied: Rejected is what the evaluator quarantined in
+ * the last 24 hours, Quarantined is everything it holds, and there is no "dropped" figure, because every event the
+ * evaluator reads is stored or quarantined and nothing counts events lost before it. A quarantine record is a whole
+ * raw item or one rejected resource of an item whose other resources were admitted (TOBS-133), so the Rejected tile
+ * also says how many spans, log records and metric points those records hold.
+ */
+export function kpiTiles(k: HealthKpisLike, t: StorageTiers, freshnessTargetSec: Num): KpiTile[] {
+  const count = (v: Num) => (num(v) ?? 0).toLocaleString("en-US");
+  const tiles: KpiTile[] = [
+    {
+      key: "ingest",
+      label: "Ingest rate",
+      value: rate(k.ingestRatePerSec),
+      unit: " events/s",
+      note: num(k.ingestRatePerSec) != null ? "all signals · last 15 min" : "rollup not collected yet",
+    },
+    {
+      key: "freshness",
+      label: "Freshness p95",
+      value: seconds(k.freshnessP95Sec),
+      note: `received → queryable · target under ${seconds(freshnessTargetSec ?? 10)}`,
+    },
+  ];
+  if (t.valkey)
+    tiles.push({
+      key: "buffered",
+      label: "Buffered in Valkey",
+      value: count(k.bufferedPending),
+      unit: " pending",
+      note: k.dominantStream ? `in ${k.dominantStream}` : "drained",
+    });
+  tiles.push(
+    {
+      key: "rejected",
+      label: "Rejected · 24h",
+      value: count(k.rejected24h),
+      note: `quarantined by the evaluator: unknown or missing project key, missing service, unparseable payload, a write that kept failing · ${count(k.rejectedRecords24h)} records`,
+    },
+    {
+      key: "quarantined",
+      label: "Quarantined · held",
+      value: count(k.deadLetters),
+      note: "every rejected event still held for inspection; the evaluator stores or quarantines each event it reads, none is discarded",
+    },
+  );
+  return tiles;
+}
+
+/** Where the banner's link goes: the streams when Valkey is configured and a stream lags, else the health-event log
+ *  (an open event, a freshness breach or a raw-bucket fault is described there). */
+export function bannerLink(t: StorageTiers, laggingStreams: number): { href: string; label: string } {
+  return t.valkey && laggingStreams > 0 ? { href: "#streams", label: "View stream" } : { href: "#health-events", label: "View health events" };
 }
 
 // ----- health-event log (TOBS-33) -----

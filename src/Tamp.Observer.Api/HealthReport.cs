@@ -24,19 +24,23 @@ public sealed record HealthView(
     IReadOnlyList<PipelineStage> Pipeline,
     ValkeyHealth? Valkey,
     PgTier? Postgres,
-    DuckTier Duck,
-    bool ClickHouseConfigured,
+    StorageTiers Tiers,
     IReadOnlyList<ComponentHealth> Components,
     HealthHistory? History,
     RetentionView Retention);
 
-/// <summary>The headline numbers of the Storage and health page. <paramref name="Rejected24h"/> counts quarantine records
-/// written in the last 24 hours: a whole raw item, or one rejected resource of an item whose other resources were
-/// admitted (TOBS-133). <paramref name="RejectedRecords24h"/> counts the spans, log records and metric points in them.
-/// <paramref name="DeadLetters"/> is every quarantine record kept.</summary>
+/// <summary>
+/// The KPI tiles. <see cref="Rejected24h"/> is how many events the evaluator quarantined in the last 24 hours (an
+/// unknown or missing project key, a missing service name, an unparseable payload); <see cref="DeadLetters"/> is
+/// how many quarantined events are held in all, of any age. Every event the evaluator reads is either stored or
+/// quarantined, so rejected events are kept for inspection, not lost; nothing counts events lost before the
+/// evaluator, so no "dropped" figure is reported (TOBS-147). A quarantine record is a whole raw item, or one rejected
+/// resource of an item whose other resources were admitted (TOBS-133); <see cref="RejectedRecords24h"/> counts the
+/// spans, log records and metric points in the records of the last 24 hours.
+/// </summary>
 public sealed record HealthKpis(
     double? IngestRatePerSec, double? FreshnessP95Sec, long BufferedPending, string? DominantStream,
-    long Dropped24h, long Rejected24h, long DeadLetters, long RejectedRecords24h = 0);
+    long Rejected24h, long DeadLetters, long RejectedRecords24h = 0);
 /// <summary>
 /// One ingest pipeline stage. <paramref name="Reason"/> says why the stage is in its state, as one of the
 /// <see cref="StageReasons"/> codes the page maps to its label (TOBS-119): a warn stage is not always lagging.
@@ -95,7 +99,14 @@ public sealed record PgTier(
     int Connections, int MaxConnections, long DbSizeBytes, double CacheHitRatio, string Version,
     IReadOnlyList<TableSize> LargestTables);
 public sealed record TableSize(string Name, long Bytes);
-public sealed record DuckTier(bool Enabled, string Store);
+/// <summary>
+/// Which storage tiers this instance runs (TOBS-147): the one source of truth every panel of the Storage page
+/// derives from (pipeline, KPI tiles, tier cards, components), so no two panels can disagree about what is
+/// configured. <see cref="ReadStore"/> is the read dial (postgres, duckdb or clickhouse); <see cref="DuckDb"/> is
+/// true when DuckDB is that read store; <see cref="ClickHouse"/> when ClickHouse is configured; <see cref="Valkey"/>
+/// when the raw bucket is Valkey rather than the file spool. Postgres is always the write store.
+/// </summary>
+public sealed record StorageTiers(bool Valkey, string ReadStore, bool DuckDb, bool ClickHouse);
 public sealed record ComponentHealth(
     string Name, string Subtitle, string Status, string? RunningDesired,
     double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime)
@@ -168,21 +179,22 @@ public static class HealthReport
         var history = HealthLogic.History(
             await IngestSeriesAsync(store, HealthLogic.CompleteWindow(now, historyWindow.Span), historyWindow.Buckets, ct),
             historyWindow, thresholds);
-        var retention = HealthLogic.Retention(await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now);
+        var retention = HealthLogic.Retention(
+            await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now, await ReplayRetentionStatusAsync(docs, ct));
 
         var kpis = new HealthKpis(
             IngestRatePerSec: ingestRate, FreshnessP95Sec: freshnessP95Sec,
             BufferedPending: buffered, DominantStream: dominant?.Pending > 0 ? dominant.Name : null,
-            Dropped24h: 0, Rejected24h: rejected24h, DeadLetters: quarantineTotal, RejectedRecords24h: rejectedRecords24h);
+            Rejected24h: rejected24h, DeadLetters: quarantineTotal, RejectedRecords24h: rejectedRecords24h);
 
         var pgOk = pg is not null;
+        var tiers = HealthLogic.Tiers(valkeyConfigured, storeTier, clickHouse);
         var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal, rawBucket);
-        var (overall, overallMsg) = HealthLogic.Overall(valkey, valkeyConfigured, pgOk, rawBucket);
-        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now, rawBucket);
+        var (overall, overallMsg) = HealthLogic.Overall(
+            valkey, valkeyConfigured, pgOk, rawBucket, freshnessP95Sec, thresholds.FreshnessTargetSec);
+        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now, rawBucket, storeTier);
 
-        return new HealthView(
-            overall, overallMsg, kpis, pipeline, valkey, pg,
-            new DuckTier(storeTier == "duckdb", storeTier), clickHouse, components, history, retention);
+        return new HealthView(overall, overallMsg, kpis, pipeline, valkey, pg, tiers, components, history, retention);
     }
 
     // The rollup series through the store abstraction. Null (no rollup yet) and any failure both read as "no
@@ -223,6 +235,34 @@ public static class HealthReport
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return null;
+        }
+    }
+
+    /// <summary>The API replay retention pass's last report (TOBS-126), or null when absent or unreadable.</summary>
+    public static async Task<ReplayRetentionStatus?> ReplayRetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
+    {
+        try
+        {
+            await using var s = docs.QuerySession();
+            return await s.LoadAsync<ReplayRetentionStatus>(ReplayRetentionStatus.SingletonId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The open health events (TOBS-147), or none when the log cannot be read: the overview still loads, judged
+    /// on the live report alone.</summary>
+    public static async Task<IReadOnlyList<HealthEventRow>> OpenEventsAsync(IHealthEventReader log, CancellationToken ct)
+    {
+        try
+        {
+            return await log.OpenAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return [];
         }
     }
 

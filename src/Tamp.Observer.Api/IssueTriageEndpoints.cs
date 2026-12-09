@@ -172,6 +172,8 @@ public static class IssueTriageEndpoints
                 var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
                 if (denied is not null)
                     return denied;
+                if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+                    return invalid;
                 var issue = await issues.GetAsync(projectId, issueId, ct);
                 if (issue is null)
                     return Results.NotFound();
@@ -180,6 +182,7 @@ public static class IssueTriageEndpoints
             })
             .WithName("IssueEnvironments")
             .Produces<IReadOnlyList<EnvironmentCount>>()
+            .ProducesValidationProblem()
             .Produces(StatusCodes.Status404NotFound)
             .Produces(StatusCodes.Status403Forbidden);
 
