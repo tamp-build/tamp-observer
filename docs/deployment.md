@@ -373,6 +373,50 @@ ingress:            # only when ingress.enabled
 An existing install that relied on the chart's previous built-in hosts must add these values (in particular
 `dex.allowedOrigins`, which is easy to miss) before upgrading, or sign-in fails on CORS.
 
+### Raw bucket and volumes on Kubernetes
+
+**The raw bucket is Valkey, always.** The file spool is the single-host floor: on Kubernetes the collector and the
+evaluator are separate Deployments, usually on different nodes, with no volume in common, and a ReadWriteMany spool
+(NFS or similar) shared between them is not something the chart supports. So `collector.rawBucket` must be `valkey`
+and `valkey.enabled` must be `true` (both are the defaults). Every component reads the tier from one chart helper, and
+any other combination fails `helm install` / `helm upgrade` / `helm template` with the reason, rather than deploying a
+collector and an evaluator that disagree:
+
+| Values | Result |
+|--------|--------|
+| `collector.rawBucket=valkey`, `valkey.enabled=true` (the defaults) | Valkey raw bucket |
+| `collector.rawBucket=file`, with either `valkey.enabled` | Refused: the file spool is not supported on Kubernetes |
+| `collector.rawBucket=valkey`, `valkey.enabled=false` | Refused: there is no external Valkey setting |
+| any other `collector.rawBucket` | Refused |
+
+Valkey runs with persistence off (ADR 0004): it is a transient buffer, so it has no volume.
+
+**The api's replay volume.** The api runs as the image's non-root user, uid 1654 in group 1654, and writes replay
+chunks to its PersistentVolumeClaim at `/data/replay`. The pod sets `securityContext.fsGroup: 1654` with
+`fsGroupChangePolicy: OnRootMismatch` and `runAsNonRoot: true` (`api.podSecurityContext`), so the kubelet hands the
+volume to group 1654 (group writable, setgid) and the api can write it even on a storage class that provisions volumes
+root-owned. Nothing runs as root. Volume types without ownership management (in-tree NFS, or a CSI driver whose
+`fsGroupPolicy` is `None`) ignore `fsGroup`; there the volume's own permissions must admit uid 1654 or group 1654.
+
+On a platform that assigns pod groups itself and rejects a fixed `fsGroup` (an OpenShift restricted SCC), unset it
+with `api.podSecurityContext: null` in a values file (or `--set api.podSecurityContext=null`), or null single keys the
+same way. An empty `{}` merges with the chart defaults and changes nothing.
+
+The other workloads need nothing: the collector and evaluator have no volume, source maps live in Postgres, Dex keeps its state in memory and reads
+its config from a ConfigMap, the log agent runs as root against host paths, and Postgres is deliberately left without
+`fsGroup` because its official image starts as root, takes ownership of `PGDATA` and sets it `0700` before dropping to
+the `postgres` user. `HelmLint` fails if any rendered pod that mounts a PersistentVolumeClaim sets no `fsGroup`
+(Postgres is the one listed exception), if the collector and evaluator do not both use Valkey, and if any of the
+refused combinations above renders.
+
+**Upgrading an existing install.** Adding the securityContext changes the api's pod template, so `helm upgrade`
+replaces the api pod (it uses the `Recreate` strategy, so there is a short gap). On the first mount, if the replay
+volume's root directory is not already group 1654 with group write, the kubelet changes the group and mode of every
+file in the volume once; that walk is proportional to the number of replay chunks and delays the api's start while it
+runs. `OnRootMismatch` is what keeps it to once: later mounts see a matching root and skip the walk, where the default
+policy (`Always`) would repeat it on every pod start. On volume types that ignore `fsGroup` (above), nothing is
+changed and nothing is walked.
+
 ### Using your own identity provider (production, connected dev, or air-gapped)
 
 Point the API at your IdP and drop the bundled one:

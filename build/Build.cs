@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Tamp;
 using Tamp.Go;
 using Tamp.Helm.V3;
@@ -246,17 +247,17 @@ partial class Build : TampBuild
             .SetOrganization(SonarOrganization)
             .SetHostUrl(SonarHostUrl)
             .SetToken(SonarToken)
-            // build/**            — build tooling (NUKE-style DSL), not shipped product code.
-            // src/*.TestIngestor/** — a synthetic-telemetry generator (IsPackable=false, Exe) used
+            // build/**           : build tooling (NUKE-style DSL), not shipped product code.
+            // src/*.TestIngestor/**: a synthetic-telemetry generator (IsPackable=false, Exe) used
             //                       to put fake spans through the pipeline during development. Its
             //                       findings are noise in every category: csharpsquid:S2245 fires on
             //                       `new Random(1337)`, whose fixed seed is the entire point, since
             //                       generated telemetry has to be reproducible. Excluding the project
             //                       is more honest than suppressing that rule one call at a time.
             .SetProperty("sonar.exclusions",
-                // build/**            — build tooling, not shipped product code.
-                // TestIngestor/**     — a synthetic-telemetry generator; its fixed RNG seed is the point.
-                // design/**           — UI design mockups (19 standalone .html files, nothing references
+                // build/**           : build tooling, not shipped product code.
+                // TestIngestor/**    : a synthetic-telemetry generator; its fixed RNG seed is the point.
+                // design/**          : UI design mockups (19 standalone .html files, nothing references
                 //                       them). They were 12.8% of the project's duplication and the entire
                 //                       reason the gate's duplication condition failed: source/*.dc.html
                 //                       and static/*.html are two renderings of the SAME page, so they
@@ -468,7 +469,9 @@ partial class Build : TampBuild
     Target HelmLint => _ => _
         .DependsOn(nameof(HelmRender))
         .Description("Lint and render the Helm chart per mode, then check the api gets the ingest token exactly when "
-            + "auth is on (TOBS-92) and an nginx ingress's body-size limit follows the upload cap (TOBS-97).")
+            + "auth is on (TOBS-92), an nginx ingress's body-size limit follows the upload cap (TOBS-97), the raw bucket "
+            + "is Valkey on every component, every pod with a writable PVC sets fsGroup, and an unsupported or "
+            + "contradictory raw-bucket choice fails the render with its reason (TOBS-115).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -484,15 +487,17 @@ partial class Build : TampBuild
                         ? $"HelmLint: {mode.Name} turns ingest auth on, but the api has no OBSERVER_OTLP_TOKEN env."
                         : $"HelmLint: {mode.Name} leaves ingest auth off, but the api has an OBSERVER_OTLP_TOKEN env.");
                 Console.WriteLine($"  {mode.Name}: api OBSERVER_OTLP_TOKEN {(sendsToken ? "wired" : "absent")}, as expected");
+                HelmCheckRawBucket(mode.Name);
+                HelmCheckWritableVolumes(mode.Name);
 
                 if (mode.IngressBodySize is not { } expected)
                     continue;
                 var ingress = Artifacts / "helm" / mode.Name / "tamp-observer" / "templates" / "ingress.yaml";
                 if (!System.IO.File.Exists(ingress.Value))
                     throw new InvalidOperationException($"HelmLint: {mode.Name} enables the ingress, but rendered no manifest at {ingress}.");
-                var bodySize = System.Text.RegularExpressions.Regex.Match(System.IO.File.ReadAllText(ingress.Value),
+                var bodySize = Regex.Match(System.IO.File.ReadAllText(ingress.Value),
                     @"^\s+nginx\.ingress\.kubernetes\.io/proxy-body-size:\s*[""']?([^""'\s]+)[""']?\s*$",
-                    System.Text.RegularExpressions.RegexOptions.Multiline);
+                    RegexOptions.Multiline);
                 var actual = bodySize.Success ? bodySize.Groups[1].Value : "";
                 if (actual != expected)
                     throw new InvalidOperationException(
@@ -501,7 +506,126 @@ partial class Build : TampBuild
                         + $"{(actual.Length == 0 ? "absent" : $"'{actual}'")}.");
                 Console.WriteLine($"  {mode.Name}: ingress proxy-body-size {(actual.Length == 0 ? "absent" : actual)}, as expected");
             }
+            HelmCheckRefusals();
         });
+
+    static string ReadRendered(string file) =>
+        System.IO.File.ReadAllText(file).Replace("\r\n", "\n", StringComparison.Ordinal);
+
+    // TOBS-115: Valkey is the only raw bucket on Kubernetes, and the collector, evaluator and Valkey itself must agree.
+    void HelmCheckRawBucket(string mode)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var collector = ReadRendered((templates / "collector.yaml").Value);
+        var evaluator = ReadRendered((templates / "evaluator.yaml").Value);
+        var problems = new List<string>();
+        if (!collector.Contains("- \"/etc/observer/collector.valkey.yaml\"\n", StringComparison.Ordinal))
+            problems.Add("the collector does not run the Valkey config");
+        if (!collector.Contains("- name: OBSERVER_VALKEY_ADDR\n", StringComparison.Ordinal))
+            problems.Add("the collector has no OBSERVER_VALKEY_ADDR");
+        if (!Regex.IsMatch(evaluator, @"- name: OBSERVER_RAWBUCKET\n\s+value: ""valkey""\n"))
+            problems.Add("the evaluator's OBSERVER_RAWBUCKET is not \"valkey\"");
+        if (!evaluator.Contains("- name: OBSERVER_VALKEY\n", StringComparison.Ordinal))
+            problems.Add("the evaluator has no OBSERVER_VALKEY");
+        if (!System.IO.File.Exists((templates / "valkey.yaml").Value))
+            problems.Add("no Valkey is deployed");
+        if (problems.Count > 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: raw bucket is inconsistent: {string.Join("; ", problems)}.");
+        Console.WriteLine($"  {mode}: raw bucket is Valkey on the collector and evaluator, and Valkey is deployed");
+    }
+
+    // Pods allowed to mount a writable PVC without fsGroup, and why. Anything else that mounts one must set it.
+    static readonly Dictionary<string, string> HelmRootStartPods = new()
+    {
+        // The official image's entrypoint starts as root, takes ownership of PGDATA and sets it 0700, then drops to
+        // the postgres user; a kubelet group change would only fight that mode.
+        ["postgres"] = "the image starts as root and owns its own data directory",
+    };
+
+    // TOBS-115: a non-root pod writing a PVC needs fsGroup, or a storage class that provisions root-owned volumes
+    // leaves it unwritable. Checks every rendered workload, so a PVC added later is held to the same rule.
+    void HelmCheckWritableVolumes(string mode)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var checkedPods = new List<string>();
+        foreach (var file in System.IO.Directory.EnumerateFiles(templates.Value, "*.yaml").Order(StringComparer.Ordinal))
+        {
+            foreach (var doc in Regex.Split(ReadRendered(file), @"^---\s*$", RegexOptions.Multiline))
+            {
+                var kind = Regex.Match(doc, @"^kind:\s*(\S+)", RegexOptions.Multiline).Groups[1].Value;
+                if (kind is not ("Deployment" or "StatefulSet" or "DaemonSet" or "Job" or "CronJob"))
+                    continue;
+                if (!Regex.IsMatch(doc, @"^\s+(persistentVolumeClaim|volumeClaimTemplates):", RegexOptions.Multiline))
+                    continue;
+                var component = Regex.Match(doc, @"app\.kubernetes\.io/component:\s*(\S+)").Groups[1].Value;
+                if (HelmRootStartPods.TryGetValue(component, out var reason))
+                {
+                    checkedPods.Add($"{component} (exempt: {reason})");
+                    continue;
+                }
+                if (!Regex.IsMatch(doc, @"^\s+fsGroup:\s*\d+\s*$", RegexOptions.Multiline))
+                    throw new InvalidOperationException(
+                        $"HelmLint: {mode}: the {kind} '{component}' in {System.IO.Path.GetFileName(file)} mounts a PVC but its pod "
+                        + "sets no securityContext.fsGroup, so a root-owned volume is unwritable to its non-root user.");
+                checkedPods.Add($"{component} (fsGroup set)");
+            }
+        }
+
+        // The api writes replay chunks as the image's uid 1654: its group, the bounded ownership change, never root.
+        var api = ReadRendered((templates / "api.yaml").Value);
+        foreach (var line in new[] { "fsGroup: 1654", "fsGroupChangePolicy: OnRootMismatch", "runAsNonRoot: true" })
+            if (!Regex.IsMatch(api, $@"^\s+{Regex.Escape(line)}\s*$", RegexOptions.Multiline))
+                throw new InvalidOperationException($"HelmLint: {mode}: the api pod securityContext is missing '{line}'.");
+        Console.WriteLine($"  {mode}: writable PVCs: {string.Join(", ", checkedPods)}");
+    }
+
+    // TOBS-115: values the chart must refuse at render time, and a phrase the refusal must carry so the reason reaches
+    // the operator. Each is rendered on its own; the render must fail and stderr must name the problem.
+    static readonly (string Name, string ExpectedMessage, Dictionary<string, string> Values)[] HelmRefusals =
+    [
+        // The file spool needs a volume both pods share; on Kubernetes they are separate pods.
+        ("raw-bucket-file", "collector.rawBucket=file is not supported by this chart", new()
+        {
+            ["collector.rawBucket"] = "file",
+        }),
+        // Contradictory: the file spool and no Valkey. The unsupported tier is the reason given.
+        ("raw-bucket-file-no-valkey", "collector.rawBucket=file is not supported by this chart", new()
+        {
+            ["collector.rawBucket"] = "file",
+            ["valkey.enabled"] = "false",
+        }),
+        // Contradictory: the Valkey tier with the bundled Valkey off, and there is no external Valkey setting.
+        ("raw-bucket-valkey-disabled", "collector.rawBucket=valkey needs valkey.enabled=true", new()
+        {
+            ["valkey.enabled"] = "false",
+        }),
+        // A tier the chart has never had.
+        ("raw-bucket-unknown", "collector.rawBucket must be valkey", new()
+        {
+            ["collector.rawBucket"] = "kafka",
+        }),
+    ];
+
+    void HelmCheckRefusals()
+    {
+        foreach (var refusal in HelmRefusals)
+        {
+            var stderr = new StringWriter();
+            var exit = ProcessRunner.Execute(Helm.Template(HelmBin, s =>
+            {
+                s.Release = "lint";
+                s.Chart = Chart.Value;
+                foreach (var (key, value) in refusal.Values)
+                    s.Values[key] = value;
+            }), stdout: TextWriter.Null, stderr: stderr, sourceTargetName: nameof(HelmLint));
+            if (exit == 0)
+                throw new InvalidOperationException($"HelmLint: {refusal.Name} must fail the render, but it rendered.");
+            if (!stderr.ToString().Contains(refusal.ExpectedMessage, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    $"HelmLint: {refusal.Name} failed the render without saying '{refusal.ExpectedMessage}':\n{stderr}");
+            Console.WriteLine($"  {refusal.Name}: render refused, as expected: {refusal.ExpectedMessage}");
+        }
+    }
 
     // Name, whether the api must get the ingest token, the expected ingress proxy-body-size annotation (null: the
     // mode renders no ingress, empty: the ingress must not carry it), and the --set values.

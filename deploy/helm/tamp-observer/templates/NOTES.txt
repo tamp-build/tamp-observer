@@ -2,8 +2,8 @@ tamp-observer {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}"
 
 Components (all pods):
   - postgres   (system of record + what DuckDB reads){{ if not .Values.postgres.enabled }} [DISABLED]{{ end }}
-  - valkey     (raw-bucket buffer){{ if not .Values.valkey.enabled }} [DISABLED]{{ end }}
-  - collector  (OTLP in -> {{ .Values.collector.rawBucket }})
+  - valkey     (raw-bucket buffer)
+  - collector  (OTLP in -> {{ include "tamp-observer.rawBucket" . }})
   - evaluator  (drain -> admit -> sink: {{ .Values.evaluator.sink }})
   - api        (read API + SPA; store: {{ .Values.api.store }}; DuckDB in-process)
   - dex        (OIDC broker to GitHub){{ if not .Values.dex.enabled }} [DISABLED]{{ end }}
@@ -46,6 +46,13 @@ Edge log-agent (TOBS-41) is ENABLED: a DaemonSet tails node container logs and s
 Reminders:
   - The api is intentionally single-replica (replay blobs on a RWO PVC; DuckDB in-process). Do not scale it out
     until an object-storage blob tier exists.
+  {{- with .Values.api.podSecurityContext }}{{ if .fsGroup }}
+  - The replay PVC is given to group {{ .fsGroup }} (api.podSecurityContext.fsGroup) so the non-root api can write it.
+    {{- if eq (toString .fsGroupChangePolicy) "OnRootMismatch" }}
+    The first mount of a volume whose root is not yet in that group changes its ownership recursively; later
+    mounts skip it (fsGroupChangePolicy OnRootMismatch).
+    {{- end }}
+  {{- end }}{{ end }}
   - Telemetry retention (TOBS-24): raw spans/logs/metrics are pruned after {{ .Values.evaluator.retention.telemetryDays }}d, rollup
     aggregates after {{ .Values.evaluator.retention.rollupDays }}d (evaluator, hourly; ClickHouse uses native TTL). Issues/entities are kept.
   - The alert history (TOBS-99) is pruned after {{ .Values.evaluator.retention.alertDays }}d, closed health events after
