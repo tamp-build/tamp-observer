@@ -39,12 +39,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     {
         // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): sum calls/errors per
         // operation over the window.
-        var sql = "SELECT operation, SUM(count), SUM(error_count) FROM "
-            + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, count, error_count", RollupScope(query.ServiceId is not null))
-            + " u GROUP BY operation ORDER BY SUM(count) DESC, operation LIMIT @lim";
         var result = new List<OperationStat>();
-        try
+        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
+            var sql = "SELECT operation, SUM(count), SUM(error_count) FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, count, error_count", RollupScope(query.ServiceId is not null), withBackfill)
+                + " u GROUP BY operation ORDER BY SUM(count) DESC, operation LIMIT @lim";
             await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
             AddScope(cmd, query);
@@ -52,8 +52,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 result.Add(new OperationStat(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
-        }
-        catch (PostgresException ex) when (ex.SqlState == "42P01") { }
+        });
         return result;
     }
 
@@ -64,13 +63,13 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         limit = limit <= 0 ? 10 : limit;
 
         // Per (operation, rollup bucket) rows, folded into the requested output buckets; top operations by total calls.
-        var sql = "SELECT operation, bucket_start, count, error_count, lat_hist FROM "
-            + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, bucket_start, count, error_count, lat_hist",
-                RollupScope(query.ServiceId is not null))
-            + " u";
         var byOp = new Dictionary<string, (long[] Counts, long[] Errors, long[][] Lat, long Total)>(StringComparer.Ordinal);
-        try
+        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
+            var sql = "SELECT operation, bucket_start, count, error_count, lat_hist FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, bucket_start, count, error_count, lat_hist",
+                    RollupScope(query.ServiceId is not null), withBackfill)
+                + " u";
             await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
             AddScope(cmd, query);
@@ -91,8 +90,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 LatencyHistogram.AddInto(agg.Lat[b], reader.GetFieldValue<long[]>(4));
                 byOp[op] = agg with { Total = agg.Total + count };
             }
-        }
-        catch (PostgresException ex) when (ex.SqlState == "42P01") { }
+        });
 
         return byOp
             .OrderByDescending(kv => kv.Value.Total)
@@ -121,18 +119,35 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     {
         // Error occurrences only: the evaluator stamps a fingerprint on exactly the spans it projected into an Issue.
         // An empty fingerprint belongs to no Issue (TOBS-76/77), so "has a fingerprint" means non-empty everywhere.
-        await using var session = _store.QuerySession();
-        var pairs = await WindowedSpans(session, query)
-            .Where(s => s.Fingerprint != null && s.Fingerprint != "")
-            .Select(s => new OperationFingerprint { Name = s.Name, Fingerprint = s.Fingerprint })
-            .ToListAsync(ct);
-        return OperationIssue.TopPerOperation(pairs.Select(p => (p.Name, p.Fingerprint!, 1L)));
-    }
-
-    private sealed class OperationFingerprint
-    {
-        public string Name { get; set; } = "";
-        public string? Fingerprint { get; set; }
+        // Grouped in the database (one row per operation and fingerprint, never one per span), so a long window on a
+        // busy project costs a GROUP BY rather than a large read; the top-per-operation pick is shared with DuckDB.
+        // The time predicate is written as Marten's computed index on the time field is.
+        var sql = "SELECT data ->> 'Name', data ->> 'Fingerprint', COUNT(*) FROM "
+            + $"{ObserverStoreConfiguration.SchemaName}.mt_doc_ingestedspan "
+            + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
+            + "AND data ->> 'ProjectId' = @p "
+            + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
+            + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
+            + "AND data ->> 'Name' IS NOT NULL "
+            + "GROUP BY 1, 2";
+        var rows = new List<(string, string, long)>();
+        try
+        {
+            await using var conn = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("p", query.ProjectId.ToString());
+            cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
+            cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
+            if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // No span documents written yet: nothing to group.
+        }
+        return OperationIssue.TopPerOperation(rows);
     }
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
@@ -288,12 +303,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
         // Served from the materialized rollup (TOBS-25) and its backfill twin (TOBS-74): fold the dense 60s rollup
         // buckets into the requested output buckets and derive p95 per output bucket from the summed latency histogram.
-        var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist FROM "
-            + RollupSchema.LiveAndBackfill(RollupSchema.SignalTable, "bucket_start, event_count, error_count, bytes, lat_hist",
-                "signal = 'span' AND " + RollupScope(query.ServiceId is not null))
-            + " u";
-        try
+        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
+            var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.SignalTable, "bucket_start, event_count, error_count, bytes, lat_hist",
+                    "signal = 'span' AND " + RollupScope(query.ServiceId is not null), withBackfill)
+                + " u";
             await using var conn = new NpgsqlConnection(_connectionString);
             await conn.OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
@@ -311,11 +326,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 bytes[b] += reader.GetInt64(3);
                 LatencyHistogram.AddInto(lat[b], reader.GetFieldValue<long[]>(4));
             }
-        }
-        catch (PostgresException ex) when (ex.SqlState == "42P01")
-        {
-            // Rollup table not created yet (fresh install before the evaluator's first run): empty series.
-        }
+        });
+        // A rollup table not created yet (fresh install before the evaluator's first run) leaves the series empty.
 
         var list = new List<SeriesBucket>(buckets);
         for (var i = 0; i < buckets; i++)
@@ -335,13 +347,13 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         var width = BucketWidth(window, buckets);
         var byFp = new Dictionary<string, long[]>(StringComparer.Ordinal);
         var sessions = new Dictionary<string, int>(StringComparer.Ordinal);
-        try
+        // Per-fingerprint occurrence buckets from the issue rollup and its backfill twin.
+        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
             await using var conn = await OpenAsync(ct);
-            // Per-fingerprint occurrence buckets from the issue rollup and its backfill twin.
             await using (var cmd = new NpgsqlCommand(
                 "SELECT fingerprint, bucket_start, count FROM "
-                + RollupSchema.LiveAndBackfill(RollupSchema.IssueTable, "fingerprint, bucket_start, count", RollupScope(hasService: false))
+                + RollupSchema.LiveAndBackfill(RollupSchema.IssueTable, "fingerprint, bucket_start, count", RollupScope(hasService: false), withBackfill)
                 + " u", conn))
             {
                 cmd.Parameters.AddWithValue("p", projectId);
@@ -355,6 +367,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                     arr[BucketIndex(reader.GetInt64(1), window.StartUnixNano, width, buckets)] += reader.GetInt64(2);
                 }
             }
+        });
+        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
+        {
+            await using var conn = await OpenAsync(ct);
             // Distinct sessions per fingerprint from the session dedup set (by last-seen in the window). A pair can be
             // in both the live set and the backfill twin: its last-seen is the later of the two, exactly as if the
             // twin's row had been upserted into the live set. Rows before the window cannot move a pair's latest
@@ -363,7 +379,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 "SELECT fingerprint, COUNT(DISTINCT session_id) FROM ("
                 + "SELECT fingerprint, service_id, session_id, MAX(last_seen_nano) AS last_seen FROM "
                 + RollupSchema.LiveAndBackfill(RollupSchema.SessionTable, "fingerprint, service_id, session_id, last_seen_nano",
-                    "project_id = @p AND last_seen_nano >= @s")
+                    "project_id = @p AND last_seen_nano >= @s", withBackfill)
                 + " u GROUP BY fingerprint, service_id, session_id) pairs "
                 + "WHERE last_seen < @e GROUP BY fingerprint", conn))
             {
@@ -374,8 +390,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 while (await reader.ReadAsync(ct))
                     sessions[reader.GetString(0)] = (int)reader.GetInt64(1);
             }
-        }
-        catch (PostgresException ex) when (ex.SqlState == "42P01") { }
+        });
 
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
     }

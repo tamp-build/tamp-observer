@@ -90,6 +90,13 @@ export function validTraceId(v: unknown): string | undefined {
   return typeof v === "string" && TRACE_ID.test(v) ? v.toLowerCase() : undefined;
 }
 
+/** The checked pieces of a trace link: the normalized id and its path, or undefined when the id is not a trace id
+ *  (the link is then not rendered). */
+export function traceLink(v: unknown): { id: string; path: string } | undefined {
+  const id = validTraceId(v);
+  return id ? { id, path: `/traces/${id}` } : undefined;
+}
+
 function header(headers: unknown, name: string): string | undefined {
   if (!headers || typeof headers !== "object") return undefined;
   for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {

@@ -24,6 +24,10 @@ public interface IIssueStore
     /// Issue when anchored on a trace or session occurrence.</summary>
     Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default);
 
+    /// <summary>Issue counts per status for a project, computed by the store (a count in the database, never by
+    /// loading the Issues). Statuses with no Issues may be absent.</summary>
+    Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default);
+
     /// <summary>Set an issue's status (resolve/reopen/ignore). Records the resolving version when provided.
     /// Returns false if the issue does not exist.</summary>
     Task<bool> SetStatusAsync(

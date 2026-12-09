@@ -198,13 +198,14 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         var lat = NewHistograms(buckets);
 
         var where = $"{RollupWhere(query.ServiceId is not null)} AND signal = 'span'";
-        var sql = $@"
+        string Sql(bool withBackfill) => $@"
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat
-FROM {ClickHouseRollupSchema.SignalTable} WHERE {where} GROUP BY bucket_start
+FROM {ClickHouseRollupSchema.SignalTable} WHERE {where} GROUP BY bucket_start"
+            + (!withBackfill ? "" : $@"
 UNION ALL
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEach(lat_hist) AS lat
-FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start";
-        await ReadRollupAsync(sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start");
+        await ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
         {
             var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
             counts[b] += Convert.ToInt64(reader["c"]);
@@ -229,13 +230,14 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE
         var byOp = new Dictionary<string, OperationAgg>(StringComparer.Ordinal);
 
         var where = RollupWhere(query.ServiceId is not null);
-        var sql = $@"
+        string Sql(bool withBackfill) => $@"
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat
-FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, bucket_start
+FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, bucket_start"
+            + (!withBackfill ? "" : $@"
 UNION ALL
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat
-FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start";
-        await ReadRollupAsync(sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start");
+        await ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
         {
             var op = (string)reader["operation"];
             if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new OperationAgg(buckets);
@@ -282,37 +284,41 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WH
         var byFp = new Dictionary<string, long[]>(StringComparer.Ordinal);
         var sessions = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        var occurrences = $@"
+        string Occurrences(bool withBackfill) => $@"
 SELECT fingerprint, bucket_start, sum(count) AS c
 FROM (
-    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.IssueTable} WHERE {RollupWhere(hasService: false)}
+    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.IssueTable} WHERE {RollupWhere(hasService: false)}"
+            + (!withBackfill ? "" : $@"
     UNION ALL
-    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.IssueTable)} WHERE {RollupWhere(hasService: false)}
+    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.IssueTable)} WHERE {RollupWhere(hasService: false)}")
+            + @"
 )
 GROUP BY fingerprint, bucket_start";
-        await ReadRollupAsync(occurrences, cmd => BindRollupScope(cmd, projectId, window, null), reader =>
+        await ReadRollupAsync(Occurrences, cmd => BindRollupScope(cmd, projectId, window, null), reader =>
         {
             var fp = (string)reader["fingerprint"];
             if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
             arr[BucketIndex(Convert.ToInt64(reader["bucket_start"]), window.StartUnixNano, width, buckets)] += Convert.ToInt64(reader["c"]);
         }, ct);
 
-        var distinctSessions = $@"
+        string DistinctSessions(bool withBackfill) => $@"
 SELECT fingerprint, uniqExact(session_id) AS n
 FROM (
     SELECT fingerprint, service_id, session_id, max(last_seen_nano) AS last_seen
     FROM (
         SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.SessionTable}
-        WHERE project_id = {{projectId:UUID}}
+        WHERE project_id = {{projectId:UUID}}"
+            + (!withBackfill ? "" : $@"
         UNION ALL
         SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SessionTable)}
-        WHERE project_id = {{projectId:UUID}}
+        WHERE project_id = {{projectId:UUID}}")
+            + $@"
     )
     GROUP BY fingerprint, service_id, session_id
     HAVING last_seen >= {{start:Int64}} AND last_seen < {{end:Int64}}
 )
 GROUP BY fingerprint";
-        await ReadRollupAsync(distinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
+        await ReadRollupAsync(DistinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
             reader => sessions[(string)reader["fingerprint"]] = Convert.ToInt32(reader["n"]), ct);
 
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
@@ -345,24 +351,40 @@ GROUP BY fingerprint";
     }
 
     /// <summary>Run a rollup read, handing each row to <paramref name="onRow"/>. A rollup table that does not
-    /// exist yet (an API pointed at a tier the evaluator has not ensured) reads as empty, as on Postgres.</summary>
-    private async Task ReadRollupAsync(string sql, Action<ClickHouseCommand> bind, Action<DbDataReader> onRow, CancellationToken ct)
+    /// exist yet (an API pointed at a tier the evaluator has not ensured) reads as empty, as on Postgres.
+    /// <paramref name="sql"/> builds the query with or without the backfill twins (TOBS-66). It is tried with them
+    /// first; when a table is missing (TOBS-79: the API upgraded before the evaluator created the twins) it is
+    /// retried over the live rollup alone, and only if that is missing too does the read come back empty. Both
+    /// failures are raised while the query is planned, before any row reaches <paramref name="onRow"/>.</summary>
+    private async Task ReadRollupAsync(Func<bool, string> sql, Action<ClickHouseCommand> bind, Action<DbDataReader> onRow, CancellationToken ct)
     {
         try
         {
-            await using var conn = new ClickHouseConnection(connectionString);
-            await conn.OpenAsync(ct);
-            await using var cmd = (ClickHouseCommand)conn.CreateCommand();
-            cmd.CommandText = sql;
-            bind(cmd);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                onRow(reader);
+            await ReadRollupOnceAsync(sql(true), bind, onRow, ct);
         }
         catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownTable)
         {
-            // Rollup not created yet: an empty series, not an error.
+            try
+            {
+                await ReadRollupOnceAsync(sql(false), bind, onRow, ct);
+            }
+            catch (ClickHouseServerException ex2) when (ex2.ErrorCode == UnknownTable)
+            {
+                // Live rollup not created yet either (fresh install): an empty series, not an error.
+            }
         }
+    }
+
+    private async Task ReadRollupOnceAsync(string sql, Action<ClickHouseCommand> bind, Action<DbDataReader> onRow, CancellationToken ct)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = sql;
+        bind(cmd);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            onRow(reader);
     }
 
     // ClickHouse server error code UNKNOWN_TABLE.

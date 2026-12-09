@@ -47,6 +47,7 @@ public sealed class OverviewReadsTests
         public Task<IReadOnlyList<Issue>> ListAsync(Guid projectId, IssueStatus? status = null, Guid? serviceId = null, int limit = 100, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
