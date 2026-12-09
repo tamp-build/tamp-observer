@@ -22,10 +22,12 @@ const ORIGIN = "https://observer.example";
 
 describe("startRecording", () => {
   let posted: { url: string; body: Record<string, unknown> }[];
+  let sent: Request[];
   let consoleWarn: typeof console.warn;
 
   beforeEach(() => {
     posted = [];
+    sent = [];
     consoleWarn = console.warn;
     console.warn = () => {};
     vi.stubGlobal("window", {
@@ -42,13 +44,15 @@ describe("startRecording", () => {
       const url = input instanceof Request ? input.url : String(input);
       const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
       if (url.endsWith("/ingest/replay")) posted.push({ url, body: JSON.parse(text) });
-      return new Response(null, { status: 200 });
+      else if (input instanceof Request) sent.push(input);
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
     });
   });
 
   afterEach(() => {
     console.warn = consoleWarn;
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it("masks inputs, states its attributes and records console and network until stopped", async () => {
@@ -83,5 +87,30 @@ describe("startRecording", () => {
     expect(custom[1].payload.traceId).toMatch(/^[\da-f]{32}$/);
     expect(rr.state.stopped).toBe(true);
     expect(currentSessionId()).toBeNull();
+  });
+
+  it("records calls made through the typed api client and stamps them with a traceparent", async () => {
+    // The app talks to the backend through `api` (openapi-fetch), not raw fetch. The client is created at module
+    // load, long before recording starts, so this pins that it still goes through the recording wrapper.
+    vi.stubEnv("VITE_API_BASE", ORIGIN);
+    const { api } = await import("../api/client");
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key");
+
+    const { response } = await api.GET("/api/me");
+    rec.stop();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    expect(response.status).toBe(200);
+    const custom = (posted[0].body.events as { data: { tag: string; payload: Record<string, unknown> } }[]).map((e) => e.data);
+    expect(custom).toHaveLength(1);
+    expect(custom[0].tag).toBe("tamp.network");
+    expect(custom[0].payload).toMatchObject({ method: "GET", url: "/api/me", status: 200 });
+    const traceId = custom[0].payload.traceId as string;
+    expect(traceId).toMatch(/^[\da-f]{32}$/);
+    // The request that left carried the same trace context the network row names, plus the session id.
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers.get("traceparent")).toMatch(new RegExp(`^00-${traceId}-[\\da-f]{16}-01$`));
+    expect(sent[0].headers.get("X-Tamp-Session-Id")).toBe(rec.sessionId);
   });
 });
