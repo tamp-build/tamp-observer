@@ -3,6 +3,7 @@
   // the backend refuses anyone else, so a viewer just sees the button disabled.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
+  import { assignFailure } from "../../triage";
   import Icon from "../ui/Icon.svelte";
 
   type Triage = components["schemas"]["IssueTriageView"];
@@ -37,7 +38,7 @@
   async function assign(email: string | null) {
     busy = true;
     error = null;
-    const { data, response } = await api.PUT("/api/projects/{projectId}/issues/{issueId}/assignee", {
+    const { data, error: problem, response } = await api.PUT("/api/projects/{projectId}/issues/{issueId}/assignee", {
       params: { path: { projectId, issueId } },
       body: { email },
     });
@@ -46,7 +47,8 @@
       onchange(data);
       open = false;
     } else {
-      error = `Could not assign (${response.status}).`;
+      // A refused assignee is a validation problem keyed `email` (TOBS-160): say why, not just the status.
+      error = assignFailure(response.status, problem);
     }
   }
 
@@ -77,7 +79,7 @@
         {/each}
         {#if people.length === 0}<p class="muted note">No admitted users to assign.</p>{/if}
       {/if}
-      {#if error}<p class="err note">{error}</p>{/if}
+      {#if error}<p class="err note" role="alert">{error}</p>{/if}
     </div>
   {/if}
 </div>
