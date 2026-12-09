@@ -146,4 +146,43 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
 
         Assert.Equal((2L, 4L, 3L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
     }
+
+    /// <summary>TOBS-154: quarantine records are pruned on their own window by the retention pass. The rejected count
+    /// of the last 24 hours is untouched, the held count is what is left, and the retention section lists quarantine
+    /// with its keep window, size and oldest record.</summary>
+    [Fact]
+    public async Task Report_after_a_quarantine_prune_keeps_the_rejected_and_held_counts_and_lists_the_row()
+    {
+        await ObserverSchema.ApplyAsync(_docs, _conn);
+        var now = DateTimeOffset.UtcNow;
+        QuarantinedResource Rejected(DateTimeOffset at, int records) => new(new QuarantinedEvent
+        {
+            Id = Guid.NewGuid(), ReceiptId = "r1", ReceivedAt = at, QuarantinedAt = at, Signal = "logs",
+            Reason = "unknown project 'ghost'", ResourceIndex = 0, RecordCount = records,
+        }, Payload: [1, 2, 3]);
+        await new MartenEventSink(_docs).WriteAsync(new AdmittedBatch([], [], [], [], [], [], Quarantined:
+        [
+            Rejected(now.AddMinutes(-5), 2),
+            Rejected(now.AddHours(-23), 3),
+            Rejected(now.AddDays(-3), 10),   // held, not recent
+            Rejected(now.AddDays(-20), 10),  // past the 7-day window: pruned
+            Rejected(now.AddDays(-40), 10),  // pruned
+        ]));
+
+        // A window under a day would be taken as a day; seven days here.
+        var status = await RetentionRunner.RunOnceAsync(_conn, _docs,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1),
+                QuarantinePayloads: TimeSpan.FromDays(2), Quarantine: TimeSpan.FromDays(7)), now);
+        Assert.Null(status.LastError);
+        Assert.Equal(2, status.LastQuarantineRemoved);
+
+        var view = await HealthReport.BuildAsync(
+            _conn, valkeyConn: null, "postgres", clickHouse: false, _docs, new FakeObservabilityStore(), "1h", CancellationToken.None);
+
+        Assert.Equal((2L, 5L, 3L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
+        var row = view.Retention.Types.Single(t => t.Type == RetentionInventory.Quarantine);
+        Assert.Equal(("Quarantine (records + kept bytes)", 7, "ok"), (row.Label, row.KeepDays!.Value, row.Status));
+        Assert.True(row.SizeBytes > 0);
+        Assert.InRange(row.Oldest!.Value, now.AddDays(-3).AddSeconds(-1), now.AddDays(-3).AddSeconds(1));
+    }
 }

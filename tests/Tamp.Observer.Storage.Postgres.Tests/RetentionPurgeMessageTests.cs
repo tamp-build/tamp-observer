@@ -10,8 +10,12 @@ public sealed class RetentionPurgeMessageTests
 {
     private static readonly DateTimeOffset Day = new(2026, 12, 9, 0, 0, 0, TimeSpan.Zero);
 
-    private static RetentionStatus Pass(long telemetry = 0, long rollup = 0, long events = 0, long alerts = 0) =>
-        new() { LastTelemetryRemoved = telemetry, LastRollupRemoved = rollup, LastHealthEventsRemoved = events, LastAlertsRemoved = alerts };
+    private static RetentionStatus Pass(long telemetry = 0, long rollup = 0, long events = 0, long alerts = 0, long quarantine = 0) =>
+        new()
+        {
+            LastTelemetryRemoved = telemetry, LastRollupRemoved = rollup, LastHealthEventsRemoved = events, LastAlertsRemoved = alerts,
+            LastQuarantineRemoved = quarantine,
+        };
 
     [Fact]
     public void An_empty_day_is_not_logged()
@@ -62,6 +66,34 @@ public sealed class RetentionPurgeMessageTests
         Assert.Equal((2, 5L), (second.PurgeDayPasses, second.PurgeDayAlertsRemoved));
         Assert.Equal("Retention purges on 2026-12-09 (UTC) removed 2 telemetry rows, 5 alerts in 2 passes.",
             RetentionRunner.PurgeMessage(second));
+    }
+
+    [Fact]
+    public void Quarantine_record_purges_count_and_accumulate_like_the_other_types()
+    {
+        // TOBS-154: the quarantine records' own window.
+        var first = Pass(quarantine: 1_500);
+        RetentionRunner.Accumulate(null, first, Day.AddHours(1));
+        Assert.Equal(1_500, RetentionRunner.Removed(first));
+        var second = Pass(alerts: 1, quarantine: 3);
+        RetentionRunner.Accumulate(first, second, Day.AddHours(2));
+
+        Assert.Equal((2, 1_503L), (second.PurgeDayPasses, second.PurgeDayQuarantineRemoved));
+        Assert.Equal("Retention purges on 2026-12-09 (UTC) removed 1 alerts, 1,503 quarantine records in 2 passes.",
+            RetentionRunner.PurgeMessage(second));
+    }
+
+    [Theory]
+    [InlineData(90.0, 90.0)]
+    [InlineData(1.0, 1.0)]
+    [InlineData(0.25, 1.0)] // under a day: the Rejected (24h) tile counts the last day's records, so none may go
+    [InlineData(0.0, 1.0)]
+    public void The_quarantine_record_window_is_never_under_a_day(double days, double inForce)
+    {
+        var policy = new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1),
+            Quarantine: TimeSpan.FromDays(days));
+        Assert.Equal(TimeSpan.FromDays(inForce), policy.QuarantineWindow);
+        Assert.Null(new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)).QuarantineWindow);
     }
 
     [Fact]

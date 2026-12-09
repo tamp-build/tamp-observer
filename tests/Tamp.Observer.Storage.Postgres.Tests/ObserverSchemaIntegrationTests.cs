@@ -122,6 +122,7 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         Assert.Contains(RollupSchema.SignalTable, tables);
         Assert.Contains("mt_doc_issue", tables);
         Assert.Contains(QuarantinePayloadSchema.Table, tables);
+        Assert.Contains(QuarantineRetention.Table, tables); // its QuarantinedAt index serves the record prune (TOBS-154)
         foreach (var table in tables)
         {
             await using var lockCmd = new NpgsqlCommand(

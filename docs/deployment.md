@@ -222,6 +222,29 @@ two values as the evaluator; Helm sets both from `clockSkew`. A value that is no
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
 events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
 
+### Metric readings and the staleness window
+
+A gauge or sum metric is made of time series: one per service, environment, instance (`service.instance.id`) and
+data point attribute set. A metric reading (the latest value, and each bucket of a metric chart) combines the latest
+point of every series that is still reporting at the moment the reading is taken: a sum adds them, a gauge averages
+them. The moment is the service's newest point in the window for the latest value, and the newest point in the bucket
+for a chart.
+
+A series counts as still reporting for **5 minutes** after its latest point, the lookback Prometheus applies to an
+instant query and five export intervals of the OpenTelemetry SDKs' 60 second default. An instance that stops reporting
+drops out of readings taken more than 5 minutes after its last point, rather than adding its last value forever. A
+sender that exports less often than every 5 minutes only counts in readings taken within 5 minutes of its last point,
+so set its export interval below that. A chart looks back the same 5 minutes before its window, so its first buckets
+count every series that was reporting when the window opened. The window is fixed; it is not a setting.
+
+Senders that do not set `service.instance.id` are all filed under one synthetic `unknown-instance`, so within one
+service, environment and attribute set they are a single series: the reading takes whichever of them reported last
+(their average when they report at the same instant), not their sum. Set `service.instance.id` (the OpenTelemetry
+SDKs' resource detectors usually can) on every process that reports the same metric with the same attributes.
+
+Every tier reads metrics the same way: the database selects only the latest point of each series (per bucket, for a
+chart), so the cost of a reading grows with the number of series and buckets, not with how many points were reported.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier
@@ -335,8 +358,8 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
-  than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay. To take one out for
-  inspection or replay:
+  than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one
+  out for inspection or replay:
 
   ```
   psql "$DB" -c "\copy (SELECT encode(payload, 'base64') FROM observer.observer_quarantine_payload WHERE id = '<id>') TO 'item.b64'"
@@ -357,6 +380,18 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   ClickHouse server overloaded) is never counted on either tier and is retried for as long as it lasts. The file
   spool keeps its counts in memory: a restart starts them again, and an item that kills the evaluator outright
   is not counted there (Valkey counts that too).
+* **The records are kept for a window too** (TOBS-154), so a misconfigured sender that keeps sending to an
+  unknown project cannot grow the quarantine without bound. The retention pass removes a record once it was
+  quarantined more than `OBSERVER_QUARANTINE_RETENTION_DAYS` ago (default 90, longer than the bytes' 30), with
+  any bytes still kept for it, so a payload never outlives its record. A window under a day is taken as a day,
+  so the **rejected** count of the last 24 hours is never cut short; **quarantined** counts the records held,
+  so it falls as old ones are removed. The delete runs in batches of at most 5,000 records per statement, off
+  the index on the quarantine time, so a first pass over a large backlog holds no long lock. The Storage &
+  health retention inventory lists it as "Quarantine (records + kept bytes)": the records' keep window, the
+  size of both tables, and the oldest record. With the Helm chart, set it as
+  `evaluator.retention.quarantineDays`, and the bytes' window and cap as
+  `evaluator.retention.quarantinePayloadDays` and `evaluator.retention.quarantinePayloadMaxMb`. The bytes' age
+  delete is batched the same way, off the index on their quarantine time.
 
 ## One evaluator at a time
 
@@ -433,8 +468,9 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
 | `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
 | `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". |
-| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay. |
+| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay longer (`OBSERVER_QUARANTINE_RETENTION_DAYS`). |
 | `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
+| `OBSERVER_QUARANTINE_RETENTION_DAYS` | evaluator | days (> 0)    | `90`       | How long quarantine records are kept, with any bytes still kept for them. |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |

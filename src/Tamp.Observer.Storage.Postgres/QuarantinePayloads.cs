@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
     payload        bytea       NOT NULL
 );";
 
-    private const string AtIndex = $"{Table}_at";
+    /// <summary>The index on <c>quarantined_at</c> the age delete is served by.</summary>
+    public const string AtIndex = $"{Table}_at";
 
     private static readonly string CreateAtIndex = $"CREATE INDEX IF NOT EXISTS {AtIndex} ON {Qualified} (quarantined_at);";
 
@@ -61,14 +62,30 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
         SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
             plan.EnsureSchema().Table(Table, CreateTable).Index(AtIndex, CreateAtIndex), ct);
 
+    /// <summary>The most payloads one age delete statement removes (TOBS-154).</summary>
+    public const int DefaultBatchSize = QuarantineRetention.DefaultBatchSize;
+
+    /// <summary>One batch of the age delete, with <c>@cutoff</c> (timestamptz) and <c>@batch</c> (int) parameters: the
+    /// oldest payloads quarantined before the cutoff, at most a batch of them, picked off the
+    /// <c>quarantined_at</c> index (TOBS-154).</summary>
+    public static readonly string PruneByAgeBatchSql = $@"
+DELETE FROM {Qualified}
+WHERE id IN (
+    SELECT id FROM {Qualified}
+    WHERE quarantined_at < @cutoff
+    ORDER BY quarantined_at
+    LIMIT @batch)";
+
     /// <summary>
-    /// Remove payloads quarantined before <paramref name="cutoff"/>, then, while the rest hold more than
-    /// <paramref name="maxTotalBytes"/>, the oldest of them. The records stay. Returns the rows removed; 0 when the
-    /// table does not exist yet.
+    /// Remove payloads quarantined before <paramref name="cutoff"/>, at most <paramref name="batchSize"/> per
+    /// statement until none is left (TOBS-154), then, while the rest hold more than <paramref name="maxTotalBytes"/>,
+    /// the oldest of them. The records stay. Returns the rows removed; 0 when the table does not exist yet.
     /// </summary>
     public static async Task<long> PruneAsync(
-        string connectionString, DateTimeOffset cutoff, long maxTotalBytes, CancellationToken ct = default)
+        string connectionString, DateTimeOffset cutoff, long maxTotalBytes, int batchSize = DefaultBatchSize,
+        CancellationToken ct = default)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
         await using (var exists = new NpgsqlCommand("SELECT to_regclass(@t) IS NOT NULL", conn))
@@ -78,11 +95,17 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
                 return 0;
         }
 
-        long removed;
-        await using (var byAge = new NpgsqlCommand($"DELETE FROM {Qualified} WHERE quarantined_at < @cutoff", conn))
+        // By age first, in bounded batches, so a large backlog is never one long transaction over the table.
+        long removed = 0;
+        while (true)
         {
+            await using var byAge = new NpgsqlCommand(PruneByAgeBatchSql, conn);
             byAge.Parameters.AddWithValue("cutoff", cutoff.ToUniversalTime());
-            removed = await byAge.ExecuteNonQueryAsync(ct);
+            byAge.Parameters.AddWithValue("batch", batchSize);
+            var batch = await byAge.ExecuteNonQueryAsync(ct);
+            removed += batch;
+            if (batch < batchSize)
+                break;
         }
 
         // Newest first, keep rows while the running total fits under the cap; the rest go.
