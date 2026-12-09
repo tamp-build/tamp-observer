@@ -74,6 +74,51 @@ public sealed class IssueQueryApiTests
     }
 
     [Fact]
+    public async Task Setting_status_to_regressed_is_refused_and_leaves_the_issue_unchanged()
+    {
+        using var app = new ApiFactory();
+        var issue = new Issue { Id = Guid.NewGuid(), ProjectId = Project, Fingerprint = "fp", Title = "t", Status = IssueStatus.Resolved };
+        app.Issues.Issues.Add(issue);
+        using var client = Client(app);
+
+        var response = await client.PostAsJsonAsync(
+            $"/api/projects/{Project}/issues/{issue.Id}/status", new IssueStatusRequest("Regressed", null));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("evaluator", await response.Content.ReadAsStringAsync());
+        Assert.Equal(IssueStatus.Resolved, issue.Status);
+    }
+
+    [Fact]
+    public async Task Setting_status_to_a_user_settable_value_still_works()
+    {
+        using var app = new ApiFactory();
+        var issue = new Issue { Id = Guid.NewGuid(), ProjectId = Project, Fingerprint = "fp", Title = "t" };
+        app.Issues.Issues.Add(issue);
+        using var client = Client(app);
+
+        var response = await client.PostAsJsonAsync(
+            $"/api/projects/{Project}/issues/{issue.Id}/status", new IssueStatusRequest("resolved", null));
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal(IssueStatus.Resolved, issue.Status);
+    }
+
+    [Fact]
+    public async Task Counts_report_each_status_and_the_total_in_the_same_shape()
+    {
+        using var app = new ApiFactory();
+        foreach (var s in new[] { IssueStatus.Unresolved, IssueStatus.Unresolved, IssueStatus.Regressed, IssueStatus.Resolved, IssueStatus.Ignored })
+            app.Issues.Issues.Add(new Issue { Id = Guid.NewGuid(), ProjectId = Project, Fingerprint = Guid.NewGuid().ToString(), Title = "t", Status = s });
+        app.Issues.Issues.Add(new Issue { Id = Guid.NewGuid(), ProjectId = Guid.NewGuid(), Fingerprint = "other", Title = "t" });
+        using var client = Client(app);
+
+        var counts = await client.GetFromJsonAsync<IssueCounts>($"/api/projects/{Project}/issues/counts");
+
+        Assert.Equal(new IssueCounts(2, 1, 1, 1, 5), counts);
+    }
+
+    [Fact]
     public async Task Operation_top_issues_is_empty_from_an_empty_store()
     {
         using var app = new ApiFactory();
