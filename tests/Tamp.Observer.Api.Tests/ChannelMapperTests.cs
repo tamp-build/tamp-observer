@@ -14,8 +14,9 @@ namespace Tamp.Observer.Api.Tests;
 ///   2. Secret preservation. A config write with a blank secret means "leave it alone", not "clear
 ///      it". Getting that backwards silently de-configures a working channel the next time an admin
 ///      saves the form without re-typing the token.
-///   3. Routing validation. Unknown alert kinds and unknown channel types must be dropped rather than
-///      stored, or the evaluator later tries to dispatch to a channel that does not exist.
+///   3. Routing validation. Unknown alert kinds and unknown channel types are refused by name before
+///      anything is stored (TOBS-153), never stored, or the evaluator later tries to dispatch to a channel
+///      that does not exist, and never silently dropped, or the admin believes a route was saved.
 ///
 /// All pure functions over a settings object, so none of this needs a host.
 /// </summary>
@@ -137,20 +138,47 @@ public sealed class ChannelMapperTests
     // ---- 3. routing validation ----
 
     [Fact]
-    public void Routing_drops_unknown_alert_kinds_and_unknown_channel_types()
+    public void Routing_names_unknown_alert_kinds_and_unknown_channel_types()
     {
-        var s = Configured();
-
-        ChannelMapper.ApplyRouting(s, new RoutingUpdate(
+        var errors = ChannelMapper.ValidateRouting(new RoutingUpdate(
         [
             new RoutingRow("NewIssue", ["smtp", "slack"]),
-            new RoutingRow("NotAKind", ["smtp"]),                 // unknown kind -> dropped
-            new RoutingRow("RegressedIssue", ["smtp", "carrier-pigeon"]), // unknown channel -> dropped
+            new RoutingRow("NotAKind", ["smtp"]),
+            new RoutingRow("RegressedIssue", ["smtp", "carrier-pigeon", "fax"]),
         ]));
 
+        Assert.Equal(["rows[1].kind", "rows[2].channels"], errors.Keys.Order());
+        Assert.Contains("'NotAKind'", Assert.Single(errors["rows[1].kind"]));
+        var channels = Assert.Single(errors["rows[2].channels"]);
+        Assert.Contains("'carrier-pigeon'", channels);
+        Assert.Contains("'fax'", channels);
+        Assert.Contains("smtp, slack, telegram", channels);
+    }
+
+    [Fact]
+    public void Routing_refuses_a_kind_given_twice_and_a_missing_row_list()
+    {
+        var twice = ChannelMapper.ValidateRouting(new RoutingUpdate(
+            [new RoutingRow("NewIssue", ["smtp"]), new RoutingRow("newissue", ["slack"])]));
+        var none = ChannelMapper.ValidateRouting(new RoutingUpdate(null!));
+
+        Assert.Equal(["rows[1].kind"], twice.Keys);
+        Assert.Equal(["rows"], none.Keys);
+    }
+
+    [Fact]
+    public void A_valid_routing_write_has_no_errors_and_is_stored_in_canonical_spelling()
+    {
+        var s = Configured();
+        var update = new RoutingUpdate([new RoutingRow(" newissue ", ["SMTP", "slack"]), new RoutingRow("Health", [])]);
+
+        Assert.Empty(ChannelMapper.ValidateRouting(update));
+        ChannelMapper.ApplyRouting(s, update);
+
+        // Dispatch and the view look kinds and types up by their exact keys.
         Assert.Equal(["smtp", "slack"], s.Routing["NewIssue"]);
-        Assert.False(s.Routing.ContainsKey("NotAKind"));
-        Assert.Equal(["smtp"], s.Routing["RegressedIssue"]);
+        Assert.Empty(s.Routing["Health"]);
+        Assert.Equal(["smtp", "slack"], ChannelMapper.Build(s, EnforcementMode.Advisory).Routing.Single(r => r.Kind == "NewIssue").Channels);
     }
 
     [Fact]

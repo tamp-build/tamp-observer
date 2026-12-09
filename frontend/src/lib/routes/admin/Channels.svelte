@@ -13,7 +13,7 @@
   import { router } from "../../router.svelte";
   import { guard, timeout } from "../../net";
   import { timeAgo } from "../../format";
-  import { errorKey, saveOutcome, type FieldErrors } from "../../channels";
+  import { errorKey, routingOutcome, saveOutcome, type FieldErrors } from "../../channels";
 
   type ChannelsView = components["schemas"]["ChannelsView"];
   type ChannelConfigView = components["schemas"]["ChannelConfigView"];
@@ -32,6 +32,9 @@
 
   let savingConfig = $state(false);
   let savingRouting = $state(false);
+  // The routing save reports beside its own button (TOBS-153), naming any kind or channel the server refused.
+  let routingNotice = $state<string | null>(null);
+  let routingBad = $state(false);
   let testing = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let noticeBad = $state(false);
@@ -100,16 +103,20 @@
 
   async function saveRouting() {
     savingRouting = true;
-    notice = null;
+    routingNotice = null;
     const rows = (view?.alertKinds ?? []).map((k) => ({ kind: k.key, channels: [...(routing[k.key] ?? [])] }));
+    let problem: unknown = undefined;
     const err = await guard("save routing", async () => {
-      const { data, response } = await api.PUT("/api/channels/routing", { body: { rows }, ...timeout() });
+      const { data, error: body, response } = await api.PUT("/api/channels/routing", { body: { rows }, ...timeout() });
+      // Only a saved write re-hydrates; on a refusal the matrix keeps what the admin ticked.
       if (data) hydrate(data);
+      problem = body;
       return response;
     });
     savingRouting = false;
-    notice = err ? `Could not save routing (${err}).` : "Routing saved.";
-    noticeBad = err !== null;
+    const outcome = routingOutcome(err, problem);
+    routingNotice = outcome.notice;
+    routingBad = outcome.bad;
   }
 
   async function sendTest(type: string) {
@@ -296,6 +303,7 @@
     </div>
     <div class="routing-foot">
       <button class="btn pri" disabled={savingRouting} onclick={saveRouting}>{savingRouting ? "Saving…" : "Save routing"}</button>
+      {#if routingNotice}<span class="muted notice routing-notice" class:bad={routingBad} role="status">{routingNotice}</span>{/if}
     </div>
   </section>
 {/if}
@@ -436,6 +444,10 @@
     flex-wrap: wrap;
   }
   .routing-foot {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-3);
+    flex-wrap: wrap;
     padding: var(--gap-3) var(--gap-4);
     border-top: 1px solid var(--divider);
   }
