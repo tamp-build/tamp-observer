@@ -13,15 +13,17 @@ namespace Tamp.Observer.Storage.Abstractions;
 /// on any window; on a window whose ends lie on the rollup grid the two rules are the same. The time those reads bucket
 /// is the event's chart time (TOBS-156, <see cref="ClockSkewTolerance.ChartTime(long, long)"/>): its own time, or its
 /// receipt when its agent's clock is off by more than the tolerance.</para>
-/// <para>Every other read (log search and the live tail's window, trace views, raw percentiles and the Overview tiles
-/// they feed, operation issues, environment counts, occurrence anchors, metrics) windows on the event's own time, on
+/// <para>Every other read (log search and the live tail's window, trace views, raw percentiles and the Overview latency
+/// tile they feed, operation issues, environment counts, occurrence anchors, metrics) windows on the event's own time, on
 /// every tier, deliberately (TOBS-159). Those reads hand back the events themselves: they display, sort and page on the
 /// time each event states ((time, id) log cursors, TOBS-150), and a window on another time would return rows that sort
 /// outside it and break the cursor's boundary. Their range predicates are also what each tier's time index serves (the
 /// ClickHouse sort key, the Postgres time indexes), where a chart-time predicate would read every row whose receipt
 /// could put it in the window. The cost is that an agent whose clock is off by more than the tolerance has its events
 /// charted at receipt in the series but found by a log search or a percentile only at the time the agent stated; the
-/// chart's count for such a window can therefore exceed what a raw read over the same window returns.</para>
+/// chart's count for such a window can therefore exceed what a raw read over the same window returns. The Overview's
+/// requests and error-rate tiles total the span series for that reason (TOBS-166), so they equal the charts beside
+/// them; only a scoped Overview, which the rollup cannot serve, counts them from the raw read.</para>
 /// </summary>
 public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
@@ -47,9 +49,10 @@ public sealed record SpanQuery(
 }
 
 /// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
-/// many of those spans failed (OTLP status code 2). The Overview's requests and error-rate tiles both read Count and
-/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140). The percentiles are
-/// nearest-rank (<see cref="NearestRank"/>) on every tier (TOBS-143).</summary>
+/// many of those spans failed (OTLP status code 2). A scoped Overview's requests and error-rate tiles both read Count
+/// and ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140); unscoped, both total the
+/// span series instead (TOBS-166). The percentiles are nearest-rank (<see cref="NearestRank"/>) on every tier
+/// (TOBS-143), and stay the Overview latency tile's: the rollup holds no p50 or p99, and only an estimated p95.</summary>
 public sealed record LatencyPercentiles(long Count, double P50, double P95, double P99, long ErrorCount = 0);
 
 /// <summary>
