@@ -77,9 +77,10 @@ public sealed class AdminAndIngestEndpointTests
     }
 
     [Theory]
-    [InlineData("superuser")]
     [InlineData(null)]
-    public async Task Allow_user_with_an_unknown_or_missing_role_admits_a_viewer(string? role)
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task Allow_user_with_no_role_admits_a_viewer(string? role)
     {
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
