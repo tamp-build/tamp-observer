@@ -1,6 +1,7 @@
 using Marten;
 using Tamp.Observer.Alerting;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
 
 namespace Tamp.Observer.Evaluator;
 
@@ -28,14 +29,15 @@ public sealed class IssueProjector(IQuerySession read)
     /// <summary>The stored version each existing touched Issue was read at, by Issue id. New Issues are absent.</summary>
     public IReadOnlyDictionary<Guid, Guid> Versions => _versions;
 
-    /// <summary>Alerts raised this event: a NewIssue on first sight, a RegressedIssue on a resolved-to-regressed flip.
-    /// Built when read, from the Issue as it is then, so read after the sink has written the batch: the sink numbers a
-    /// new Issue in that write (TOBS-65), and the alert names it by that number (TOBS-98). The count is the one at the
-    /// moment the alert was raised.</summary>
-    public IReadOnlyList<AlertEvent> Alerts =>
-        [.. _alerts.Select(p => new AlertEvent(
-            p.Kind, p.Issue.ProjectId, p.Issue.ServiceId, p.Issue.Id, p.Issue.Fingerprint, p.Issue.Title, p.Issue.ErrorType,
-            p.Count, p.VersionSequence, ShortId: p.Issue.ShortId))];
+    /// <summary>Alerts raised this event: a NewIssue on first sight, a RegressedIssue on a resolved-to-regressed flip,
+    /// with the count and version at the moment each was raised. They ride in the admit batch, and the sink writes them
+    /// to the alert outbox with the Issues (TOBS-128), filling in the rest from the Issue as written, so a new Issue's
+    /// alert names it by the number that write gives it (TOBS-98). <paramref name="receiptId"/> (the raw item's) makes
+    /// each alert's id deterministic, so a retried write keeps one alert.</summary>
+    public IReadOnlyList<IssueAlertIntent> AlertIntents(string? receiptId) =>
+        [.. _alerts.Select(p => new IssueAlertIntent(
+            AlertIntentIds.ForIssue(receiptId, p.Kind, p.Issue.ProjectId, p.Issue.Fingerprint),
+            p.Kind.ToString(), p.Issue.Id, p.Count, p.VersionSequence))];
 
     public async Task ProjectAsync(
         Guid projectId, Guid serviceId, long versionSequence,

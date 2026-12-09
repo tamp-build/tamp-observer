@@ -146,6 +146,17 @@ logAgent:
     requests: { cpu: 50m, memory: 96Mi }
     limits: { cpu: 300m, memory: 256Mi }
 
+# ---- Alert delivery (TOBS-128): read by both the evaluator (Issue alerts) and the api (health alerts) ----
+# Alerts go through a transactional outbox and are sent by a delivery worker, off the ingest path. Each channel send
+# is cut off after channelTimeoutSec; a failed channel is retried after retryBaseSec, doubling per attempt up to
+# retryMaxSec, for at most maxAttempts attempts in all, then recorded as failed in the alert history. A missing or
+# invalid value falls back to the default shown here. See docs/deployment.md, "Alert delivery".
+alerting:
+  channelTimeoutSec: 10   # > 0, at most 300
+  maxAttempts: 5          # 1 to 100
+  retryBaseSec: 10        # > 0, at most 3600
+  retryMaxSec: 300        # > 0, at most 86400; raised to retryBaseSec if lower
+
 # ---- Evaluator: drains the raw bucket, admits, writes storage ----
 evaluator:
   repository: tamp-observer-evaluator

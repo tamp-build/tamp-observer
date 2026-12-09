@@ -147,6 +147,9 @@ await HealthEventSchema.EnsureAsync(connectionString);
 // The alert history (TOBS-99): the evaluator records issue alerts in it and its retention pass prunes it. The API's
 // health watcher writes it too and ensures it itself before its first write.
 await AlertHistorySchema.EnsureAsync(connectionString);
+// The alert outbox (TOBS-128): the admit transaction writes new / regressed Issue alerts into it with the Issues, and
+// the delivery worker below sends them.
+await AlertOutboxSchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
@@ -164,9 +167,10 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
     },
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
-// admin UI and read by the dispatcher on each dispatch so changes take effect without restarting the evaluator.
-// Env vars remain a fallback for a fresh install with no saved config. Cloud channels are reachback and get gated
-// off under locked/enforcing by the dispatcher's enforcement check.
+// admin UI and read on every delivery attempt so changes take effect without restarting the evaluator. Env vars
+// remain a fallback for a fresh install with no saved config. Cloud channels are reachback and get gated off under
+// locked/enforcing. Delivery runs off the ingest path (TOBS-128): the admit transaction writes each alert to the
+// outbox and the worker below sends it, each channel bounded by OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC.
 var alertHttp = new HttpClient();
 var envChannels = new List<INotificationChannel>();
 if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SLACK_WEBHOOK") is { Length: > 0 } slackUrl)
@@ -192,11 +196,17 @@ if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_HOST") is { Length: 
 var publicUrl = AlertLinks.ParsePublicUrl(Environment.GetEnvironmentVariable("OBSERVER_PUBLIC_URL"));
 
 builder.Services.AddSingleton(alertHttp);
-// Every alert fanned out is recorded with its per-channel outcomes (TOBS-99); a failed recording is logged, never
-// raised into ingest.
-builder.Services.AddSingleton<IAlertDispatcher>(sp =>
-    new DbChannelAlertDispatcher(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels, publicUrl,
-        new PostgresAlertRecorder(connectionString), sp.GetRequiredService<ILogger<DbChannelAlertDispatcher>>()));
+// The outbox delivery worker (TOBS-128): sends the evaluator's alerts with per-channel timeouts, retries a failed
+// channel with a capped backoff, and records each alert once in the alert history (TOBS-99) with every channel's
+// outcome. A hung channel delays only its own alert, never ingest.
+var alertDelivery = AlertDeliveryOptions.From(Environment.GetEnvironmentVariable);
+builder.Services.AddSingleton(sp => new AlertDelivery(
+    new PostgresAlertOutbox(connectionString, AlertSources.Evaluator),
+    AlertChannels.Resolver(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels),
+    alertDelivery,
+    sp.GetRequiredService<ILogger<AlertDelivery>>(),
+    publicUrl));
+builder.Services.AddHostedService<AlertDeliveryWorker>();
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 

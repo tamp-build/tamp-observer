@@ -80,6 +80,48 @@ public sealed class IssueGroupingTests
         Assert.Equal(new IssueKey(null, LogGrouping.Title(log.Body), LogGrouping.Key(log.Body, "db.query")), IssueGrouping.ForLog(log));
     }
 
+    [Theory]
+    [InlineData("payment a1b2c3d4 rejected", "payment 9f8e7d6c rejected")]
+    [InlineData("order 1042 failed after 3 tries", "order 77 failed after 12 tries")]
+    [InlineData("request 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d timed out", "request 0e1f2a3b-4c5d-4e6f-8a7b-9c8d7e6f5a4b timed out")]
+    [InlineData("upstream returned 0x1F at offset 0x40", "upstream returned 0xA0 at offset 0x2")]
+    public void Untyped_spans_whose_status_messages_differ_only_by_ids_share_one_Issue(string first, string second)
+    {
+        var a = IssueGrouping.ForSpan(StatusSpan("POST /api/pay", first));
+        var b = IssueGrouping.ForSpan(StatusSpan("POST /api/pay", second));
+
+        Assert.Null(a.ErrorType);
+        Assert.Equal(a.GroupingKey, b.GroupingKey);
+        Assert.Equal(a.Fingerprint(ServiceId), b.Fingerprint(ServiceId));
+        Assert.Equal("POST /api/pay", a.Title);
+    }
+
+    [Fact]
+    public void Untyped_spans_with_different_status_wording_stay_separate()
+    {
+        var declined = IssueGrouping.ForSpan(StatusSpan("POST /api/pay", "payment a1b2c3d4 declined"));
+        var rejected = IssueGrouping.ForSpan(StatusSpan("POST /api/pay", "payment a1b2c3d4 rejected"));
+
+        Assert.NotEqual(declined.GroupingKey, rejected.GroupingKey);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void A_span_without_a_status_message_keeps_its_old_key(string? message)
+    {
+        Assert.Equal("POST /api/pay|", IssueGrouping.ForSpan(StatusSpan("POST /api/pay", message)).GroupingKey);
+    }
+
+    [Theory]
+    [InlineData("cache deadbeef miss")]
+    [InlineData("facade decade failed")]
+    public void Words_made_only_of_hex_letters_are_not_treated_as_ids(string message)
+    {
+        Assert.Equal(message, LogGrouping.Normalize(message));
+    }
+
     [Fact]
     public void A_log_never_reads_error_type()
     {
@@ -90,6 +132,9 @@ public sealed class IssueGroupingTests
 
     private static ParsedSpan Span(params (string Key, string Value)[] attrs) =>
         new("t", "s", null, "Event onclick", 1, 1000, 1100, 2, "boom", attrs.ToDictionary(a => a.Key, a => a.Value));
+
+    private static ParsedSpan StatusSpan(string name, string? statusMessage) =>
+        new("t", "s", null, name, 1, 1000, 1100, 2, statusMessage, new Dictionary<string, string>());
 
     private static ParsedLog Log(params (string Key, string Value)[] attrs) =>
         new(1000, 17, "Error", "Unhandled exception in circuit 'abc123'.", "t", "s", attrs.ToDictionary(a => a.Key, a => a.Value));

@@ -17,6 +17,9 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
     // them once, the first time a batch needs a number. The evaluator also ensures them at boot.
     private volatile bool _shortIdsReady;
 
+    // The alert outbox (TOBS-128) is plain SQL too, ensured the same way the first time a batch raises an alert.
+    private volatile bool _outboxReady;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
         if (batch.IsEmpty)
@@ -51,6 +54,15 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
                 session.Store(issue);
         }
 
+        // Alerts raised on this batch's Issues go to the outbox in the same transaction (TOBS-128): an alert exists
+        // exactly when its Issue change committed, and the delivery worker sends it later, off the ingest path. Built
+        // after the numbering above, so a new Issue's alert carries its short number (TOBS-98).
+        if (batch.Alerts is { Count: > 0 } alerts)
+        {
+            await EnsureOutboxAsync(ct);
+            AlertOutbox.Enqueue(session, alerts, batch.Issues);
+        }
+
         // Time-bucketed rollup (TOBS-25): fold the per-bucket deltas into the rollup table in the SAME
         // transaction as the documents, so a rollup bucket never drifts from the events that produced it.
         if (batch.Rollups is { IsEmpty: false } rollups)
@@ -81,6 +93,16 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
             throw new IssueWriteConflictException(
                 "An Issue changed after the evaluator read it; the batch was not written.", ex);
         }
+    }
+
+    private async Task EnsureOutboxAsync(CancellationToken ct)
+    {
+        if (_outboxReady)
+            return;
+        await using var conn = _store.Storage.Database.CreateConnection();
+        await conn.OpenAsync(ct);
+        await AlertOutboxSchema.EnsureAsync(conn, ct);
+        _outboxReady = true;
     }
 
     private async Task EnsureShortIdsAsync(CancellationToken ct)

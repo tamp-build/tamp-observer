@@ -8,8 +8,14 @@ Postgres + the Go collector`; every higher tier is additive and independently om
 
 ```
 docker compose up --build
-docker compose run --rm evaluator create-project my-app    # create a trust-root Project (ADR 0007)
+docker compose run --rm evaluator create-project my-app              # create a trust-root Project (ADR 0007)
+docker compose run --rm evaluator allow-user dev@tamp.local admin    # admit the first user (ADR 0013)
 ```
+
+Sign-in is external (ADR 0013) and admission is an explicit list: a signed-in identity whose email is not on it
+sees "Not on the admission list". `allow-user <email> [viewer|editor|admin]` adds one (the role defaults to
+viewer); the bundled Dex dev user is `dev@tamp.local` (see [Authentication](#authentication)). Admit your first
+admin this way; further users can then be managed under **Users & roles**.
 
 Then point your app's OTLP exporter at `localhost:4317` (gRPC) or `:4318` (HTTP) and open `http://localhost:8080`.
 Telemetry must carry a `tamp.project.key` resource attribute matching the Project key, or it is quarantined,
@@ -20,12 +26,15 @@ accept OTLP from another host, read [Ingest authentication](#ingest-authenticati
 
 ### Session replay (rrweb)
 
-The SPA records its own session with rrweb and ships it to the replay front door, keyed to the project
-`spa-demo` by default (`VITE_REPLAY_PROJECT_KEY`). Create that project so the demo has somewhere to land, then
-open the app, sign in, and use the **Session replay** panel to list and play sessions:
+The observer UI can record its own sessions with rrweb (at the strict masking level) and ship them to the replay
+front door, under the project named by `OBSERVER_SELF_PROJECT` (default `tamp-observer`). It records only when the
+API's own telemetry is turned on (`OBSERVER_SELF_OTLP`, or `OBSERVER_SELF_OTLP_HTTP` for the browser relay alone);
+otherwise the UI records nothing. To try it, create that project, set `OBSERVER_SELF_OTLP` on the api (for example
+`http://collector:4317`), then open the app,
+sign in, and use the **Session replay** panel to list and play sessions:
 
 ```
-docker compose run --rm evaluator create-project spa-demo "SPA Demo"
+docker compose run --rm evaluator create-project tamp-observer "tamp-observer"
 ```
 
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
@@ -331,7 +340,8 @@ failed or was missed. An optional component that is not configured (Valkey on th
 ClickHouse read tiers) reads as "not configured", never as down, so it never opens an event. One API replica writes at a time (a Postgres advisory lock; the others skip their tick). A
 warning opens only after it has held for the open delay and closes only after it has been clear for the close
 delay, one event per component and rule, and open events survive an API restart. Opening and resolving an event
-sends a "Health warning" alert through the notification channels' routing matrix. A gracefully stopped replica
+raises a "Health warning" alert, written to the alert outbox with the event and sent through the notification
+channels' routing matrix by the API's delivery worker (see [Alert delivery](#alert-delivery)). A gracefully stopped replica
 releases the lock at once, and a replica that takes the lock starts its restart counts afresh, so restarts from
 before it became the writer are not reported. Retention activity is logged as one informational event per UTC
 day, rewritten after each pass that removed rows with the day's totals and pass count (an hourly schedule would
@@ -362,14 +372,15 @@ tick the "Health warning" row on the Notification channels page to start receivi
 
 ## Alert history
 
-Every alert that is fanned out to the notification channels is recorded (TOBS-99) in a plain Postgres table,
+Every alert that is delivered to the notification channels is recorded (TOBS-99) in a plain Postgres table,
 `observer.observer_alert`, whatever the telemetry tier: new and regressed Issue alerts from the evaluator, and health
 alerts from the API's health watcher. Each row keeps the kind, project, Issue (with its short id), service, version,
 title and when it fired, and for every enabled channel what happened to it: **sent**, **failed** (with the error,
 a timeout included), **skipped** (a reachback channel refused under enforcing mode) or **not routed** (the routing
 matrix leaves that channel out for the kind). An alert raised with no channel enabled is recorded with no
-deliveries. Recording is best-effort like delivery (ADR 0016): a failed write is logged and never fails an ingest
-pass or a health tick, and there is no redelivery. Every replica reads the same table.
+deliveries. An alert is recorded once, when its delivery finishes (TOBS-128, see [Alert delivery](#alert-delivery)):
+with each channel's final outcome, and a failure only after the last retry. Recording never fails an ingest pass or a
+health tick. Every replica reads the same table.
 
 A health event's "Send to a channel" action on the Storage & health event log is recorded too (TOBS-102), as a
 manual alert linked to the event with that one channel's outcome and the email of the administrator who sent it:
@@ -394,6 +405,43 @@ A missing or invalid value falls back to the default. With the Helm chart, set i
 helm upgrade --install observer deploy/helm/tamp-observer --set evaluator.retention.alertDays=90
 ```
 
+### Alert delivery
+
+Alerts are delivered off the ingest path through a transactional outbox (TOBS-128, ADR 0016),
+`observer.observer_alert_outbox`, in Postgres whatever the telemetry tier. A new or regressed Issue alert is written
+in the same transaction as the Issue, and a health alert in the same transaction as its health-event log row, so an
+alert exists exactly when its cause committed, and the evaluator acknowledges each raw-bucket item as soon as its admit
+commits. A delivery worker in each host then sends them. The evaluator's sends Issue alerts, falling back to the
+channels set in its environment (`OBSERVER_ALERT_SMTP_*`, `_SLACK_*` and `_TELEGRAM_*`) when the saved settings enable
+none, and linking to `OBSERVER_PUBLIC_URL`. The API's sends health alerts, through the saved settings only, and runs
+when the health watcher does. Replicas share the work and never claim the same alert.
+
+Each channel send is cut off at the channel timeout, so an unresponsive SMTP relay or webhook delays only its own
+alert, never ingest or a health tick. A channel that fails is retried after a backoff that starts at the retry base and
+doubles per attempt up to the retry cap; a channel that accepted the alert is never sent it again. After the last
+attempt the alert is recorded in the alert history with the failure. An alert whose worker was stopped mid-send is
+picked up again after about the channel timeout times four plus 30 seconds. The worker reads the channel settings,
+routing and enforcement mode on every attempt, so edits apply to the next one. Delivered alerts stay in the outbox for
+the alert history's keep window, then the retention pass removes them; pending ones are never removed.
+
+| Variable                             | Host           | Values                  | Default | Meaning                                                  |
+|--------------------------------------|----------------|-------------------------|---------|----------------------------------------------------------|
+| `OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC` | evaluator, api | seconds (> 0, <= 300)   | `10`    | How long one channel may take to accept one alert.       |
+| `OBSERVER_ALERT_MAX_ATTEMPTS`        | evaluator, api | 1 to 100                | `5`     | Delivery attempts per alert, the first included.         |
+| `OBSERVER_ALERT_RETRY_BASE_SEC`      | evaluator, api | seconds (> 0, <= 3600)  | `10`    | Wait before the first retry; doubled for each later one. |
+| `OBSERVER_ALERT_RETRY_MAX_SEC`       | evaluator, api | seconds (> 0, <= 86400) | `300`   | Longest wait between attempts (at least the base).       |
+
+A missing or invalid value falls back to the default. With the Helm chart, set them as `alerting.channelTimeoutSec`,
+`alerting.maxAttempts`, `alerting.retryBaseSec` and `alerting.retryMaxSec`; both the evaluator and the api read them:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer --set alerting.channelTimeoutSec=5
+```
+
+A channel is sent an alert once with two exceptions, since no channel takes an idempotency key: a channel that
+accepted it just before its worker died, before that was saved, and a channel that ignored the timeout and finished
+anyway. Both are sent it again on the next attempt.
+
 ## Authentication
 
 Authentication is **always external** (ADR 0013): tamp-observer never stores passwords. It validates OIDC
@@ -409,7 +457,8 @@ requires a valid token, checked through the single RBAC chokepoint.
 
 What that means in practice, for a dev or an IT admin kicking the tires:
 
-* `docker compose up --build`, open `http://localhost:8080`, click **Sign in**. The UI shows a yellow
+* `docker compose up --build`, admit the dev user once (`docker compose run --rm evaluator allow-user dev@tamp.local admin`),
+  open `http://localhost:8080`, click **Sign in**. The UI shows a yellow
   "Development / demo mode" banner so nobody mistakes it for real auth.
 * Log in at the Dex page with the preconfigured dev user: **`dev@tamp.local` / `password`**.
 * You are redirected back signed in; the SPA attaches your token to every `/api` call automatically (browser

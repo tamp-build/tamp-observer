@@ -18,7 +18,8 @@ public readonly record struct IssueKey(string? ErrorType, string Title, string G
 /// <remarks>
 /// An exception is grouped by its type, spelled one way whatever the sender (<see cref="ExceptionTypeName"/>): the
 /// <c>exception.type</c> attribute when present, else, on a span, an <c>error.type</c> that names an exception type.
-/// Without either, a span groups by name and status message and a log by category and normalized body (TOBS-42).
+/// Without either, a span groups by name and normalized status message (TOBS-144) and a log by category and
+/// normalized body (TOBS-42).
 /// </remarks>
 public static class IssueGrouping
 {
@@ -28,8 +29,16 @@ public static class IssueGrouping
         ArgumentNullException.ThrowIfNull(span);
         var type = ExceptionType(span.Attributes)
                    ?? ExceptionTypeName.FromErrorType(span.Attributes.GetValueOrDefault(ResourceKeys.ErrorType));
-        return new IssueKey(type, type ?? span.Name, type ?? $"{span.Name}|{span.StatusMessage}");
+        return new IssueKey(type, type ?? span.Name, type ?? $"{span.Name}|{StatusKey(span.StatusMessage)}");
     }
+
+    /// <summary>
+    /// A span's status message with its volatile literals parameterized the way a log body is (TOBS-144), so a
+    /// message carrying a request or payment id does not mint one Issue per occurrence. An empty message stays empty,
+    /// which keeps the key of a span that failed without one unchanged.
+    /// </summary>
+    internal static string StatusKey(string? statusMessage) =>
+        string.IsNullOrWhiteSpace(statusMessage) ? string.Empty : LogGrouping.Normalize(statusMessage);
 
     /// <summary>The Issue key of an error-severity log record.</summary>
     public static IssueKey ForLog(ParsedLog log)
