@@ -48,6 +48,8 @@ that supersedes it. Typo fixes and link repairs are fine.
 | 0019 | [CI source-map uploads as IdP machine identities, not stored upload tokens](0019-ci-symbol-uploads-idp-machine-identity.md) | Proposed | TOBS-71 |
 | 0020 | [OTLP ingest authentication starts as a shared-secret bearer token](0020-otlp-ingest-bearer-token.md) | Proposed | TOBS-86 |
 | 0021 | [Per-project indicators: declared queries over generic OTLP, pre-aggregated, shown before dashboards](0021-per-project-indicators.md) | Proposed | TOBS-93 |
+| 0022 | [Dashboards as arrangements of indicators and indicator-shaped charts; saved views alongside](0022-dashboards.md) | Proposed | TOBS-36 |
+| 0023 | [One filter language across issues, logs, spans and sessions, grown from the issue search grammar](0023-query-language.md) | Proposed | TOBS-37 |
 | 0024 | [Replay chunk-stream ingest: framing, idempotency, limits, retention, and a blob tier that can scale out](0024-replay-chunk-stream-ingest.md) | Proposed | TOBS-39 |
 | 0025 | [Cross-origin browser ingest: per-project origins, preflight, and abuse controls for a public key](0025-cross-origin-browser-ingest.md) | Proposed | TOBS-105 |
 
