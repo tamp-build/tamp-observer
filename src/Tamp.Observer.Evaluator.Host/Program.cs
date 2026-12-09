@@ -98,7 +98,13 @@ static async Task ApplySchemaAsync(IDocumentStore store, string connectionString
 // auto-created from telemetry). Usage: create-project <key> [name]
 if (args.Length >= 2 && args[0] == "create-project")
 {
-    var key = args[1];
+    // Stored trimmed, as every lookup trims the key it is given (TOBS-192); a blank key names no project.
+    if (Project.NormalizeKey(args[1]) is not { } key)
+    {
+        Console.Error.WriteLine("create-project: the project key is empty");
+        Environment.ExitCode = 2;
+        return;
+    }
     var name = args.Length >= 3 ? args[2] : key;
     using var store = ObserverStore.For(connectionString);
     await ApplySchemaAsync(store, connectionString);

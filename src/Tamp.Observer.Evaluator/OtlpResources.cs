@@ -67,7 +67,8 @@ public sealed record ParsedSpan(
 
 /// <summary>A log record extracted from a logs payload. <paramref name="SanitizedChars"/> as on
 /// <see cref="ParsedSpan"/>. <paramref name="TimeUnixNano"/> and <paramref name="ObservedTimeUnixNano"/> are the
-/// record's two OTLP timestamps as sent, 0 when unset; <see cref="EventTimeUnixNano"/> is the one it happened at.</summary>
+/// record's two OTLP timestamps as sent, 0 when unset or past the signed range (TOBS-193);
+/// <see cref="EventTimeUnixNano"/> is the one it happened at.</summary>
 public sealed record ParsedLog(
     long TimeUnixNano, int SeverityNumber, string? SeverityText, string? Body,
     string? TraceId, string? SpanId, IReadOnlyDictionary<string, string> Attributes,
@@ -115,6 +116,13 @@ public static class OtlpParser
     /// <summary>OTLP <c>DataPointFlags.DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK</c>: bit 0 of a data point's flags.</summary>
     public const uint NoRecordedValueFlag = 1;
 
+    /// <summary>
+    /// An OTLP fixed64 time as the signed nanoseconds the stores hold (TOBS-193). A value past
+    /// <see cref="long.MaxValue"/> (after the year 2262) is no real time and would turn negative, so it reads as 0,
+    /// the same as a time that was never sent, and the admit path places it as it places an unset one (TOBS-175).
+    /// </summary>
+    public static long UnixNano(ulong nanos) => nanos > long.MaxValue ? 0 : (long)nanos;
+
     public static IReadOnlyList<ParsedResource> Parse(string signal, byte[] payload) => signal switch
     {
         "traces" => ParseTraces(payload),
@@ -140,7 +148,7 @@ public static class OtlpParser
                     var events = ExceptionEvents(s, ref replaced);
                     spans.Add(new ParsedSpan(
                         Hex(s.TraceId), Hex(s.SpanId), NullableHex(s.ParentSpanId), name, s.Kind,
-                        (long)s.StartTimeUnixNano, (long)s.EndTimeUnixNano,
+                        UnixNano(s.StartTimeUnixNano), UnixNano(s.EndTimeUnixNano),
                         s.Status?.Code ?? 0, statusMessage, attrs, events, replaced));
                 }
             var resourceReplaced = 0;
@@ -164,9 +172,9 @@ public static class OtlpParser
                     var body = TextSanitizer.CleanNullable(BodyString(lr.Body), ref replaced);
                     var attrs = StringAttrs(lr.Attributes, ref replaced);
                     logs.Add(new ParsedLog(
-                        (long)lr.TimeUnixNano, lr.SeverityNumber, severityText,
+                        UnixNano(lr.TimeUnixNano), lr.SeverityNumber, severityText,
                         body, NullableHex(lr.TraceId), NullableHex(lr.SpanId), attrs, replaced,
-                        (long)lr.ObservedTimeUnixNano));
+                        UnixNano(lr.ObservedTimeUnixNano)));
                 }
             var resourceReplaced = 0;
             result.Add(new ParsedResource(Attrs(rl.Resource, ref resourceReplaced), [], logs, [], resourceReplaced, rl));
@@ -184,8 +192,8 @@ public static class OtlpParser
             foreach (var sm in rm.ScopeMetrics)
                 foreach (var m in sm.Metrics)
                 {
-                    // Gauge and Sum carry NumberDataPoints; histograms/summaries are deferred (TOBS-43) and parse
-                    // with no data case set, so they are dropped here.
+                    // Gauge and Sum carry NumberDataPoints; histograms and summaries are deferred (TOBS-43), parsed
+                    // only for the quarantine redaction (TOBS-191), and dropped here.
                     var (dataPoints, kind) = m.DataCase switch
                     {
                         Metric.DataOneofCase.Gauge => (m.Gauge.DataPoints, MetricKinds.Gauge),
@@ -208,7 +216,7 @@ public static class OtlpParser
                         var replaced = 0;
                         var name = TextSanitizer.Clean(m.Name, ref replaced);
                         var attrs = StringAttrs(dp.Attributes, ref replaced);
-                        points.Add(new ParsedMetricPoint(name, (long)dp.TimeUnixNano, value, attrs, kind, replaced));
+                        points.Add(new ParsedMetricPoint(name, UnixNano(dp.TimeUnixNano), value, attrs, kind, replaced));
                     }
                 }
             var resourceReplaced = 0;

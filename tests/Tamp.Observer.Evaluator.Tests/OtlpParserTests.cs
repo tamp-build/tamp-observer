@@ -103,6 +103,86 @@ public sealed class OtlpParserTests
         Assert.Equal(expected, log.EventTimeUnixNano);
     }
 
+    /// <summary>TOBS-193: OTLP times are unsigned 64-bit. A span time past <see cref="long.MaxValue"/> is no real time
+    /// and used to turn negative; it reads as 0, unset, like a time never sent, so a span keeps no negative end and
+    /// one with no valid start is placed at its received time (TOBS-175).</summary>
+    [Theory]
+    [InlineData(1_000UL, 9_223_372_036_854_775_808UL, 1_000L, 0L)]
+    [InlineData(1_000UL, ulong.MaxValue, 1_000L, 0L)]
+    [InlineData(ulong.MaxValue, 2_000UL, 0L, 2_000L)]
+    [InlineData(9_223_372_036_854_775_807UL, 9_223_372_036_854_775_807UL, long.MaxValue, long.MaxValue)]
+    public void A_span_time_past_the_signed_range_reads_as_unset(ulong start, ulong end, long expectedStart, long expectedEnd)
+    {
+        var span = new Span
+        {
+            TraceId = ByteString.CopyFrom(new byte[16]),
+            SpanId = ByteString.CopyFrom(new byte[8]),
+            Name = "op",
+            StartTimeUnixNano = start,
+            EndTimeUnixNano = end,
+        };
+        var data = new TracesData
+        {
+            ResourceSpans = { new ResourceSpans { Resource = new Resource(), ScopeSpans = { new ScopeSpans { Spans = { span } } } } },
+        };
+
+        var parsed = OtlpParser.Parse("traces", data.ToByteArray()).Single().Spans.Single();
+
+        Assert.Equal((expectedStart, expectedEnd), (parsed.StartUnixNano, parsed.EndUnixNano));
+        Assert.True(parsed.DurationNano >= 0);
+    }
+
+    /// <summary>TOBS-193: a log time or observed time past <see cref="long.MaxValue"/> reads as 0, unset, so the
+    /// record falls back to its other time, or to its received time when it has neither (TOBS-175).</summary>
+    [Theory]
+    [InlineData(ulong.MaxValue, 700UL, 0L, 700L, 700L)]
+    [InlineData(500UL, 9_223_372_036_854_775_808UL, 500L, 0L, 500L)]
+    [InlineData(ulong.MaxValue, ulong.MaxValue, 0L, 0L, 0L)]
+    public void A_log_time_past_the_signed_range_reads_as_unset(
+        ulong time, ulong observed, long expectedTime, long expectedObserved, long expectedEvent)
+    {
+        var record = new LogRecord { TimeUnixNano = time, ObservedTimeUnixNano = observed, Body = new AnyValue { StringValue = "x" } };
+        var data = new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { Resource = new Resource(), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        };
+
+        var log = Assert.Single(Assert.Single(OtlpParser.Parse("logs", data.ToByteArray())).Logs);
+
+        Assert.Equal((expectedTime, expectedObserved, expectedEvent), (log.TimeUnixNano, log.ObservedTimeUnixNano, log.EventTimeUnixNano));
+    }
+
+    [Theory]
+    [InlineData(0UL, 0L)]
+    [InlineData(1UL, 1L)]
+    [InlineData(9_223_372_036_854_775_807UL, long.MaxValue)]
+    [InlineData(9_223_372_036_854_775_808UL, 0L)]
+    [InlineData(ulong.MaxValue, 0L)]
+    public void An_otlp_time_maps_to_signed_nanoseconds_or_unset(ulong sent, long expected) =>
+        Assert.Equal(expected, OtlpParser.UnixNano(sent));
+
+    /// <summary>TOBS-195: the admit path keeps a log body only when it is a string, and attributes only with string
+    /// values. A structured body, and a key-value list attribute, are not carried into what is admitted, so a
+    /// sensitive key nested in either never reaches stored telemetry; only the quarantine payload keeps them, and
+    /// that is gated (<see cref="OtlpRedaction"/>).</summary>
+    [Fact]
+    public void A_structured_log_body_and_a_key_value_list_attribute_are_not_admitted()
+    {
+        var nested = new KeyValueList { Values = { Attr("authorization", "Bearer secret"), Attr("accept", "json") } };
+        var record = new LogRecord { TimeUnixNano = 1, Body = new AnyValue { KvlistValue = nested } };
+        record.Attributes.Add(new KeyValue { Key = "http.request", Value = new AnyValue { KvlistValue = nested } });
+        record.Attributes.Add(Attr("user.tier", "gold"));
+        var data = new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { Resource = new Resource(), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        };
+
+        var log = Assert.Single(Assert.Single(OtlpParser.Parse("logs", data.ToByteArray())).Logs);
+
+        Assert.Null(log.Body);
+        Assert.Equal(new Dictionary<string, string> { ["user.tier"] = "gold" }, log.Attributes);
+    }
+
     [Fact]
     public void Unknown_signal_returns_empty()
     {

@@ -329,12 +329,57 @@ public sealed class StartupConfigTests
         return string.Join(" | ", messages);
     }
 
+    [Fact]
+    public void A_startup_refusal_is_reported_even_when_the_host_is_gone_before_the_factory_starts_it()
+    {
+        // TOBS-194: the order a loaded run produced now and then, forced. Program's own start fails and disposes the
+        // host before the factory's thread starts it, which surfaced as "Cannot access a disposed object".
+        using var env = new EnvScope(("OBSERVER_OIDC_AUTHORITY", "http://idp.test/realm"), ("OBSERVER_OIDC_ALLOW_HTTP", "1"));
+        using var app = new BareFactory(
+            instance: new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing }, startAfterTheHostIsDisposed: true);
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        Assert.IsType<InvalidOperationException>(ex);
+        Assert.Contains("OBSERVER_OIDC_ALLOW_HTTP=1 is refused", ex.Message);
+    }
+
     /// <summary>The real host with only the IdP and the admission list swapped, so the storage wiring under
     /// test is exactly what Program.cs built. No endpoint used here touches the database. <paramref name="instance"/>
     /// is the stored enforcement posture the startup checks read (TOBS-129); null leaves the real Marten source, which
-    /// cannot reach the unreachable test database.</summary>
-    internal sealed class BareFactory(InstanceSettings? instance = null) : WebApplicationFactory<Program>
+    /// cannot reach the unreachable test database. <paramref name="startAfterTheHostIsDisposed"/> holds the factory's
+    /// thread back until Program's own start has failed and disposed the host (TOBS-194); only for a host that fails.</summary>
+    internal sealed class BareFactory(InstanceSettings? instance = null, bool startAfterTheHostIsDisposed = false)
+        : WebApplicationFactory<Program>
     {
+        protected override IHost CreateHost(IHostBuilder builder) =>
+            HostStartupFailure.CreateHost(builder, startAfterTheHostIsDisposed ? StartAfterTheHostIsDisposed : base.CreateHost);
+
+        private static IHost StartAfterTheHostIsDisposed(IHostBuilder builder)
+        {
+            using var disposed = new ManualResetEventSlim();
+            builder.ConfigureServices(services => services.AddSingleton(_ => new DisposalSignal(disposed)));
+            var host = builder.Build();
+            try
+            {
+                // Created by the container, so the container disposes it with the host.
+                host.Services.GetRequiredService<DisposalSignal>();
+                if (!disposed.Wait(TimeSpan.FromSeconds(30)))
+                    throw new InvalidOperationException("The host did not fail to start and dispose itself within 30 s.");
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already gone before the signal could be created.
+            }
+            host.Start();
+            return host;
+        }
+
+        private sealed class DisposalSignal(ManualResetEventSlim disposed) : IDisposable
+        {
+            public void Dispose() => disposed.Set();
+        }
+
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0") // TOBS-131: no background database work
                 .UseSetting(ObserverSchemaStartup.EnabledKey, "0") // TOBS-152: no schema apply either

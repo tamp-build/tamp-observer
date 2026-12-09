@@ -91,11 +91,22 @@ processors:
   k8sattributes:
     auth_type: serviceAccount
     passthrough: false
+    # Watch only the pods on this agent's own node (TOBS-196). The agent only tails its node's log files, so pods
+    # elsewhere are never looked up; without this every agent would list and watch every pod in the cluster through
+    # the API server. The processor sends K8S_NODE_NAME as a spec.nodeName field selector on its pod watch.
+    # REQUIRED: K8S_NODE_NAME must be set (the DaemonSet passes it from the downward API, spec.nodeName). When it is
+    # unset the collector refuses the config at startup (node_from_env_var is configured but envvar K8S_NODE_NAME is
+    # not set) rather than silently watching the whole cluster. Set but empty means no filter, so do not blank it.
+    filter:
+      node_from_env_var: K8S_NODE_NAME
     extract:
       metadata:
         - k8s.namespace.name
         - k8s.pod.name
         - k8s.pod.uid
+        # The node the pod runs on (TOBS-184), read from the pod's spec.nodeName: the same value the DaemonSet passes
+        # the agent as K8S_NODE_NAME, so records name the node rather than nothing (or the agent pod's host name).
+        - k8s.node.name
       labels:
         # Sample pods carry app in (service-b,service-a,service-c,service-d,service-e,...).
         # Promote that label straight into service.name so the evaluator's EntityResolver discovers one
