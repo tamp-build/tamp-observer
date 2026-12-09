@@ -2,6 +2,7 @@ using System.Data;
 using DuckDB.NET.Data;
 using Npgsql;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 using static Tamp.Observer.Storage.DuckDb.Tests.DuckDbPostgresFixture;
 
@@ -95,16 +96,100 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
     }
 
     [Fact]
-    public async Task Metric_reads_are_empty_before_the_metric_table_exists()
+    public async Task Every_read_is_empty_before_any_table_exists()
     {
-        // A database Marten has never written to: no observer tables at all.
+        // A database Marten has never written to: no observer schema at all. Like the Postgres provider (Marten
+        // creates a document table on first query, rollup reads tolerate 42P01), every read is empty, not an error.
+        var cold = await CreateDatabase();
+        using var reads = new DuckDbObservabilityStore(cold);
+        var p = Guid.NewGuid();
+        var query = new SpanQuery(p, Window);
+
+        Assert.Equal(new LatencyPercentiles(0, 0, 0, 0), await reads.GetLatencyPercentilesAsync(query));
+        Assert.Empty(await reads.GetTopOperationsAsync(query));
+        var view = await reads.GetTraceAsync(p, "trace");
+        Assert.Empty(view.Spans);
+        Assert.Empty(view.Logs);
+        Assert.Empty(await reads.GetLogsAsync(new LogQuery(p, Window)));
+        Assert.Null(await reads.GetLatestOccurrenceAsync(p, "fp"));
+        Assert.Null(await reads.GetLatestOccurrenceBySessionAsync(p, "sess"));
+        Assert.Null(await reads.GetLatestOccurrenceByTraceAsync(p, "trace"));
+        Assert.Null(await reads.GetLatestExceptionAsync(p, "fp"));
+        Assert.Equal([0L, 0], (await reads.GetSpanSeriesAsync(query, buckets: 2)).Select(b => b.Count));
+        Assert.Empty(await reads.GetOperationSeriesAsync(query, buckets: 2));
+        Assert.Empty(await reads.GetIssueSeriesAsync(p, Window, buckets: 2));
+        Assert.Empty(await reads.GetLatestMetricsAsync(p, Window));
+        Assert.Equal([new MetricBucket(0, 0), new MetricBucket(500, 0)],
+            await reads.GetMetricSeriesAsync(p, "queue.depth", Window, buckets: 2));
+    }
+
+    [Fact]
+    public async Task Metric_reads_surface_an_unreachable_postgres()
+    {
+        // Only a missing table reads as empty; a Postgres outage is an error, not "no metrics".
+        using var reads = new DuckDbObservabilityStore("Host=127.0.0.1;Port=1;Database=none;Username=none;Password=none");
+
+        await Assert.ThrowsAsync<DuckDBException>(() => reads.GetLatestMetricsAsync(Guid.NewGuid(), Window).WaitAsync(Deadlock));
+        await Assert.ThrowsAsync<DuckDBException>(
+            () => reads.GetMetricSeriesAsync(Guid.NewGuid(), "queue.depth", Window, buckets: 2).WaitAsync(Deadlock));
+    }
+
+    [Fact]
+    public async Task A_failed_attach_disposes_the_half_opened_connection()
+    {
+        var created = new List<DuckDBConnection>();
+        using var reads = new DuckDbObservabilityStore("Host=127.0.0.1;Port=1;Database=none;Username=none;Password=none")
+        {
+            ConnectionFactory = () =>
+            {
+                var conn = new DuckDBConnection("DataSource=:memory:");
+                created.Add(conn);
+                return conn;
+            },
+        };
+        var query = new SpanQuery(Guid.NewGuid(), Window);
+
+        await Assert.ThrowsAsync<DuckDBException>(() => reads.GetTopOperationsAsync(query).WaitAsync(Deadlock));
+        await Assert.ThrowsAsync<DuckDBException>(() => reads.GetTopOperationsAsync(query).WaitAsync(Deadlock));
+
+        // Each attempt opened an in-process database, failed to attach, and disposed it; none is kept as shared.
+        Assert.Equal(2, created.Count);
+        Assert.All(created, c => Assert.Equal(ConnectionState.Closed, c.State));
+        Assert.Null(reads.SharedConnection);
+    }
+
+    [Fact]
+    public async Task Reads_see_tables_created_after_the_first_attach()
+    {
+        // Regression for TOBS-59: the long-lived connection attaches an empty database and caches that catalog.
         var cold = await CreateDatabase();
         using var reads = new DuckDbObservabilityStore(cold);
         var project = Guid.NewGuid();
-
+        var svc = Guid.NewGuid();
         Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
-        var series = await reads.GetMetricSeriesAsync(project, "queue.depth", Window, buckets: 2);
-        Assert.Equal([new MetricBucket(0, 0), new MetricBucket(500, 0)], series);
+        Assert.Empty((await reads.GetTraceAsync(project, "trace")).Spans);
+        Assert.Empty(await reads.GetLogsAsync(new LogQuery(project, Window)));
+        var attached = reads.SharedConnection;
+
+        // Marten creates each table on its first write.
+        using (var store = ObserverStore.For(cold))
+        {
+            await using var s = store.LightweightSession();
+            s.Store(Span(project, svc, "op", 100, 5, trace: "trace"));
+            s.Store(Log(project, svc, 200, "hello", trace: "trace"));
+            s.Store(Metric(project, svc, "queue.depth", 4, 300));
+            await s.SaveChangesAsync();
+        }
+
+        // The same connection now sees all three tables, without a restart or a reconnect.
+        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300)], await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Equal([new MetricBucket(0, 4)], await reads.GetMetricSeriesAsync(project, "queue.depth", Window, buckets: 1));
+        var view = await reads.GetTraceAsync(project, "trace");
+        Assert.Equal("op", Assert.Single(view.Spans).Name);
+        Assert.Equal("hello", Assert.Single(view.Logs).Body);
+        Assert.Equal("hello", Assert.Single(await reads.GetLogsAsync(new LogQuery(project, Window))).Body);
+        Assert.Equal(1, (await reads.GetLatencyPercentilesAsync(new SpanQuery(project, Window))).Count);
+        Assert.Same(attached, reads.SharedConnection);
     }
 
     private async Task<string> CreateDatabase()

@@ -158,6 +158,32 @@ public sealed class DuckDbIssueReadTests(DuckDbPostgresFixture db) : IClassFixtu
         Assert.Empty(await Reads.GetIssueSeriesAsync(Guid.NewGuid(), new TimeWindow(0, 1000), buckets: 2));
     }
 
+    [Fact]
+    public async Task Issue_sessions_count_by_last_occurrence_in_the_window()
+    {
+        // Windowed like the Postgres provider's session dedup set: a session counts for an issue when its LAST
+        // occurrence of that issue (spans and logs together, per service) falls inside the window.
+        var project = Guid.NewGuid();
+        var (svc, other) = (Guid.NewGuid(), Guid.NewGuid());
+        await db.Save(
+            Span(project, svc, "op", 100, 1, fingerprint: "fp", attrs: Session("in")),
+            Log(project, svc, 900, "error", fingerprint: "fp", attrs: Session("in")),
+            Span(project, svc, "op", 200, 1, fingerprint: "fp", attrs: Session("before")),
+            Span(project, svc, "op", -50, 1, fingerprint: "fp", attrs: Session("only-before")),
+            Span(project, svc, "op", 300, 1, fingerprint: "fp", attrs: Session("moved-on")),
+            Log(project, svc, 5000, "error", fingerprint: "fp", attrs: Session("moved-on")),
+            Span(project, svc, "op", 400, 1, fingerprint: "fp", attrs: Session("two-services")),
+            Span(project, other, "op", 5000, 1, fingerprint: "fp", attrs: Session("two-services")),
+            Span(project, svc, "op", 500, 1, fingerprint: "fp", attrs: Session("")));
+
+        var fp = Assert.Single(await Reads.GetIssueSeriesAsync(project, new TimeWindow(0, 1000), buckets: 1));
+
+        // "in", "before" and "two-services" (its last sighting on this service is in the window). "only-before" was
+        // never seen in the window, "moved-on" was last seen after it, and an empty session id is not a session.
+        Assert.Equal(3, fp.Sessions);
+        Assert.Equal([6L], fp.Buckets);
+    }
+
     private static (string Source, long At) Pick(IssueOccurrence? o)
     {
         Assert.NotNull(o);
