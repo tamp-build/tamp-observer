@@ -139,13 +139,12 @@ if (healthWatch.Enabled && !generatingOpenApi)
     {
         var docs = sp.GetRequiredService<IDocumentStore>();
         var store = sp.GetRequiredService<IObservabilityStore>();
-        var clickHouseOn = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
         return new HealthWatcher(
             healthWatch,
             new PostgresHealthEventStore(connectionString),
             new PostgresSingleWriterLock(connectionString),
             async ct => new HealthObservation(
-                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseOn, docs, store, "1h", ct),
+                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, "1h", ct),
                 await HealthReport.RetentionStatusAsync(docs, ct)),
             async ct =>
             {
@@ -516,8 +515,8 @@ api.MapGet("/health/overview", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
-        var clickHouse = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
-        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouse, docs, store, window, ct);
+        // The startup selection, not the environment at request time (TOBS-75, as /health/storage does since TOBS-67).
+        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, window, ct);
         return Results.Ok(view);
     })
     .WithName("HealthOverview")
