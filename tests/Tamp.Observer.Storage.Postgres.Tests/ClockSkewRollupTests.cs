@@ -76,7 +76,7 @@ public sealed class ClockSkewRollupTests(PostgresFixture pg) : IClassFixture<Pos
         // Nothing is charted where the skewed agents' own clocks put it: a year back or two days ahead.
         Assert.Equal(0, await SpanCount(project, new TimeWindow(t0 - 366 * Day, t0 - 364 * Day)));
         Assert.Equal(0, await SpanCount(project, new TimeWindow(t0 + Day, t0 + 3 * Day)));
-        Assert.Equal(0, (await _reads.GetIssueSeriesAsync(project, new TimeWindow(t0 - 366 * Day, t0 - 364 * Day), 1)).Count);
+        Assert.Empty(await _reads.GetIssueSeriesAsync(project, new TimeWindow(t0 - 366 * Day, t0 - 364 * Day), 1));
 
         // A retention pass now keeps the year-slow agent's rollup: it was received minutes ago.
         var policy = new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1));
