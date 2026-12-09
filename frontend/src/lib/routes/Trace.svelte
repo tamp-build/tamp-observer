@@ -17,6 +17,7 @@
   import { issueKey, issuePath, type IssueRef } from "../issueKey";
   import { canonicalExceptionType } from "../exceptionType";
   import { int64, nanosToTime, severityLabel, severityClass } from "../format";
+  import { compareNanos, nanosBetween, nanosRange } from "../nanos";
 
   interface Props {
     projectId: string;
@@ -40,11 +41,13 @@
   const NOT_CAPTURED = "[tamp:not-captured]";
 
   const spans = $derived(trace?.spans ?? []);
+  // Exact (TOBS-139): offsets are taken from the earliest start as BigInt, so spans a few hundred nanoseconds
+  // apart keep their order and position.
   const bounds = $derived.by(() => {
-    if (spans.length === 0) return { min: 0, total: 1 };
-    const min = Math.min(...spans.map((s) => int64(s.startUnixNano)));
-    const max = Math.max(...spans.map((s) => int64(s.endUnixNano)));
-    return { min, total: Math.max(1, max - min) };
+    const starts = nanosRange(spans.map((s) => s.startUnixNano));
+    const ends = nanosRange(spans.map((s) => s.endUnixNano));
+    if (!starts || !ends) return { min: 0n, total: 1 };
+    return { min: starts.min, total: Math.max(1, nanosBetween(starts.min, ends.max)) };
   });
   const serviceColor = $derived.by(() => {
     const ids = [...new Set(spans.map((s) => s.serviceId ?? ""))];
@@ -64,7 +67,7 @@
     }
     return Math.min(d, 8);
   }
-  const ordered = $derived([...spans].sort((a, b) => int64(a.startUnixNano) - int64(b.startUnixNano)));
+  const ordered = $derived([...spans].sort((a, b) => compareNanos(a.startUnixNano, b.startUnixNano)));
   const root = $derived(ordered[0]);
   const serviceCount = $derived(new Set(spans.map((s) => s.serviceId)).size);
   const durationMs = $derived((bounds.total / 1_000_000).toFixed(1));
@@ -76,7 +79,7 @@
   const versionName = $derived(root ? entities.versionName(projectId, root.versionId) : null);
 
   function left(s: Span): number {
-    return ((int64(s.startUnixNano) - bounds.min) / bounds.total) * 100;
+    return (nanosBetween(bounds.min, s.startUnixNano) / bounds.total) * 100;
   }
   function width(s: Span): number {
     return Math.max(0.5, (int64(s.durationNano) / bounds.total) * 100);

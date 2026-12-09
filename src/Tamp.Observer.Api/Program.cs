@@ -180,6 +180,9 @@ builder.Services.AddSingleton<IHealthEventReader>(new PostgresHealthEventReader(
 // The API's alert history writer: the health watcher's alerts and the event log's manual sends (TOBS-102).
 builder.Services.AddSingleton<IAlertRecorder>(new PostgresAlertRecorder(connectionString));
 
+// Unix-nanosecond timestamps go out as strings so a browser reads them exactly (TOBS-139); see UnixNanoJson.
+builder.Services.ConfigureHttpJsonOptions(o => UnixNanoJson.Apply(o.SerializerOptions));
+
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
 
