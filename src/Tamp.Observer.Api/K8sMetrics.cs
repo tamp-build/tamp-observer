@@ -1,5 +1,7 @@
 using System.Security.Cryptography.X509Certificates;
+using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Tamp.Observer.Api;
 
@@ -11,7 +13,7 @@ namespace Tamp.Observer.Api;
 public sealed record PodMetrics(
     string Pod, double? CpuMillicores, long? MemoryBytes, int Restarts, DateTimeOffset? StartedAt, bool Ready, bool Running);
 
-public static class K8sMetrics
+public static partial class K8sMetrics
 {
     private const string SaDir = "/var/run/secrets/kubernetes.io/serviceaccount";
 
@@ -70,7 +72,7 @@ public static class K8sMetrics
     {
         // CPU (millicores) and memory (bytes) per pod, summed across containers.
         var cpu = new Dictionary<string, double>(StringComparer.Ordinal);
-        var mem = new Dictionary<string, long>(StringComparer.Ordinal);
+        var mem = new Dictionary<string, long?>(StringComparer.Ordinal);
         if (metricsJson is not null)
         {
             using var m = JsonDocument.Parse(metricsJson);
@@ -78,13 +80,14 @@ public static class K8sMetrics
             {
                 var name = item.GetProperty("metadata").GetProperty("name").GetString() ?? "";
                 double c = 0;
-                long b = 0;
+                long? b = 0; // one unparseable container makes the pod's memory unknown, not under-counted
                 if (item.TryGetProperty("containers", out var containers))
                     foreach (var container in containers.EnumerateArray())
                         if (container.TryGetProperty("usage", out var usage))
                         {
                             c += Millicores(usage.TryGetProperty("cpu", out var cv) ? cv.GetString() : null);
-                            b += MemoryBytes(usage.TryGetProperty("memory", out var mv) ? mv.GetString() : null);
+                            var bytes = MemoryBytes(usage.TryGetProperty("memory", out var mv) ? mv.GetString() : null);
+                            b = b is { } sum && bytes is { } add ? sum + add : null;
                         }
                 cpu[name] = c;
                 mem[name] = b;
@@ -140,19 +143,66 @@ public static class K8sMetrics
         return Num(q) * 1000.0; // whole cores
     }
 
-    // Kubernetes memory quantity -> bytes. Binary (Ki/Mi/Gi/Ti) and decimal (K/M/G/T) suffixes, or plain bytes.
-    internal static long MemoryBytes(string? q)
+    // Kubernetes resource.Quantity grammar: <signedNumber><suffix>, where the suffix is a binary SI unit
+    // (Ki Mi Gi Ti Pi Ei), a decimal SI unit (m, none, k M G T P E) or a decimal exponent (e/E <signedNumber>).
+    // "1E" is exa while "1E3" is an exponent, so the exponent alternative is tried before the single letters.
+    // Uppercase K is not in the grammar but is accepted as kilo, as this parser always has.
+    [GeneratedRegex(@"^(?<num>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?<suffix>Ki|Mi|Gi|Ti|Pi|Ei|[eE][+-]?[0-9]+|[mkKMGTPE])?$")]
+    private static partial Regex Quantity();
+
+    // Kubernetes memory quantity -> bytes, or null when the quantity is missing or not a valid quantity, so the
+    // health page shows an unknown rather than a confident wrong number. Fractional bytes round up, matching
+    // Kubernetes' own Quantity.Value() (e.g. "129m" is 0.129 bytes and reads as 1).
+    internal static long? MemoryBytes(string? q)
     {
-        if (string.IsNullOrWhiteSpace(q)) return 0;
-        (string suffix, double mult)[] units =
-        [
-            ("Ki", 1024), ("Mi", 1024d * 1024), ("Gi", 1024d * 1024 * 1024), ("Ti", 1024d * 1024 * 1024 * 1024),
-            ("K", 1000), ("M", 1_000_000), ("G", 1_000_000_000), ("T", 1_000_000_000_000),
-        ];
-        foreach (var (suffix, mult) in units)
-            if (q.EndsWith(suffix, StringComparison.Ordinal))
-                return (long)(Num(q[..^suffix.Length]) * mult);
-        return (long)Num(q);
+        if (string.IsNullOrWhiteSpace(q)) return null;
+        var m = Quantity().Match(q.Trim());
+        if (!m.Success) return null;
+        try
+        {
+            var value = decimal.Parse(m.Groups["num"].Value, NumberStyles.Float, CultureInfo.InvariantCulture);
+            var suffix = m.Groups["suffix"].Value;
+            value = suffix switch
+            {
+                "" => value,
+                "Ki" => value * (1L << 10),
+                "Mi" => value * (1L << 20),
+                "Gi" => value * (1L << 30),
+                "Ti" => value * (1L << 40),
+                "Pi" => value * (1L << 50),
+                "Ei" => value * (1L << 60),
+                "m" => value / 1000m,
+                "k" or "K" => value * 1e3m,
+                "M" => value * 1e6m,
+                "G" => value * 1e9m,
+                "T" => value * 1e12m,
+                "P" => value * 1e15m,
+                "E" => value * 1e18m,
+                _ => ScaleByPowerOfTen(value, int.Parse(suffix[1..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture)),
+            };
+            var bytes = decimal.Ceiling(value);
+            return bytes is >= long.MinValue and <= long.MaxValue ? (long)bytes : null;
+        }
+        catch (OverflowException)
+        {
+            return null; // e.g. "1e40": a valid quantity, but not a byte count this can represent.
+        }
+    }
+
+    private static decimal ScaleByPowerOfTen(decimal value, int exponent)
+    {
+        if (value == 0) return 0;
+        if (exponent >= 0)
+        {
+            if (exponent > 60) throw new OverflowException(); // far past long.MaxValue whatever the mantissa
+            for (var i = 0; i < exponent; i++) value *= 10;   // throws OverflowException past decimal's range
+            return value;
+        }
+        // Below 10^-28 a decimal mantissa can never reach one byte, so the true value is a sliver either side of
+        // zero; return one that rounds up the way that sliver would (1 byte if positive, 0 if negative).
+        if (exponent < -28) return value > 0 ? 1 : 0;
+        for (var i = 0; i < -exponent; i++) value /= 10;
+        return value;
     }
 
     private static double Num(string q)

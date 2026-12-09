@@ -39,17 +39,39 @@ public sealed class K8sMetricsTests
     // ---- memory quantities ----
 
     [Theory]
+    // no suffix: plain bytes
     [InlineData("1024", 1024L)]
+    [InlineData("+1024", 1024L)]
+    [InlineData("0", 0L)]
+    // binary SI
     [InlineData("1Ki", 1024L)]
     [InlineData("256Mi", 256L * 1024 * 1024)]
     [InlineData("2Gi", 2L * 1024 * 1024 * 1024)]
-    [InlineData("1Ti", 1024L * 1024 * 1024 * 1024)]
+    [InlineData("1Ti", 1L << 40)]
+    [InlineData("1Pi", 1L << 50)]
+    [InlineData("1Ei", 1L << 60)]
+    [InlineData("1.5Gi", 1610612736L)]
+    [InlineData(".5Ki", 512L)]
+    // decimal SI (k is the grammar's kilo; K is accepted as well)
+    [InlineData("1k", 1000L)]
     [InlineData("1K", 1000L)]
     [InlineData("5M", 5_000_000L)]
     [InlineData("3G", 3_000_000_000L)]
     [InlineData("1T", 1_000_000_000_000L)]
-    [InlineData("1.5Gi", 1610612736L)]
-    public void Memory_quantities_convert_to_bytes_honouring_binary_and_decimal_suffixes(string quantity, long expected)
+    [InlineData("2P", 2_000_000_000_000_000L)]
+    [InlineData("1E", 1_000_000_000_000_000_000L)]
+    // decimal exponent, either case, signed
+    [InlineData("1e3", 1000L)]
+    [InlineData("1E3", 1000L)]
+    [InlineData("12e+6", 12_000_000L)]
+    [InlineData("1.5e9", 1_500_000_000L)]
+    [InlineData("5e-1", 1L)]
+    [InlineData("0e40", 0L)]
+    // milli: fractional bytes round up, as Kubernetes' Quantity.Value() does
+    [InlineData("129m", 1L)]
+    [InlineData("1500m", 2L)]
+    [InlineData("2000m", 2L)]
+    public void Memory_quantities_convert_to_bytes_for_every_suffix_in_the_grammar(string quantity, long expected)
     {
         Assert.Equal(expected, K8sMetrics.MemoryBytes(quantity));
     }
@@ -62,13 +84,39 @@ public sealed class K8sMetricsTests
         Assert.Equal(100L * 1024 * 1024, K8sMetrics.MemoryBytes("100Mi"));
     }
 
+    [Fact]
+    public void Milli_is_a_thousandth_of_a_byte_not_a_megabyte_or_a_byte()
+    {
+        // The bug this replaces read "129m" as 129 bytes. 129,000m is 129 bytes.
+        Assert.Equal(129L, K8sMetrics.MemoryBytes("129000m"));
+        Assert.Equal(1L, K8sMetrics.MemoryBytes("129m"));
+    }
+
+    [Fact]
+    public void E_alone_is_exa_but_E_followed_by_a_number_is_an_exponent()
+    {
+        Assert.Equal(3_000_000_000_000_000_000L, K8sMetrics.MemoryBytes("3E"));
+        Assert.Equal(3_000L, K8sMetrics.MemoryBytes("3E3"));
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]
-    [InlineData("Mi")]
-    public void Missing_or_unparseable_memory_reads_as_zero(string? quantity)
+    [InlineData("   ")]
+    [InlineData("Mi")]          // no number
+    [InlineData("garbage")]
+    [InlineData("12Q")]         // unknown suffix
+    [InlineData("12 Mi")]       // space inside the quantity
+    [InlineData("1KiB")]        // not a Kubernetes suffix
+    [InlineData("1.2.3")]
+    [InlineData("1e")]          // exponent with no digits
+    [InlineData("8Ei")]         // valid quantity, but past long.MaxValue bytes
+    [InlineData("1e40")]
+    [InlineData("1e99999999999")]
+    public void Missing_unparseable_or_unrepresentable_memory_is_unknown_not_zero(string? quantity)
     {
-        Assert.Equal(0, K8sMetrics.MemoryBytes(quantity));
+        // Null is shown as unknown; zero would claim the pod uses no memory.
+        Assert.Null(K8sMetrics.MemoryBytes(quantity));
     }
 
     // ---- merge ----
@@ -188,6 +236,22 @@ public sealed class K8sMetricsTests
 
         Assert.Equal(0, worker.CpuMillicores);
         Assert.Equal(0, worker.MemoryBytes);
+    }
+
+    [Fact]
+    public void One_unparseable_container_memory_makes_the_pods_memory_unknown_rather_than_under_counted()
+    {
+        // Summing only the readable containers would report a confident, too-small number.
+        const string metrics = """
+            { "items": [ { "metadata": { "name": "api-0" },
+                           "containers": [ { "usage": { "cpu": "10m", "memory": "64Mi" } },
+                                           { "usage": { "cpu": "5m", "memory": "lots" } } ] } ] }
+            """;
+
+        var api = K8sMetrics.Merge(Pods, metrics).Single(p => p.Pod == "api-0");
+
+        Assert.Null(api.MemoryBytes);
+        Assert.Equal(15, api.CpuMillicores); // CPU is unaffected
     }
 
     [Fact]
