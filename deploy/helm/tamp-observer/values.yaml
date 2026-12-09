@@ -53,6 +53,15 @@ clickhouse:
 # valkey.enabled=false fails the render with that reason (true is accepted and ignored; delete it).
 valkey:
   image: valkey/valkey:8-alpine
+  # Persistence (TOBS-132). The collector acknowledges a sender once its XADD succeeds, so an entry the evaluator has
+  # not drained yet exists only in Valkey. On (the default), Valkey keeps the stream in an append-only file on a
+  # ReadWriteOnce PVC, fsynced every second: a restart or reschedule loses at most the last second of writes. Off, the
+  # buffer is memory only and every Valkey restart drops whatever was not yet drained. Size it for the backlog you
+  # want to survive an evaluator outage: Valkey rewrites the file as it grows, so it stays within about twice that.
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: 500m, memory: 1Gi }
@@ -62,12 +71,17 @@ valkey:
   # valkey.image to one with a different user, set runAsUser/runAsGroup to match. Override like
   # api.podSecurityContext: null the whole map (`podSecurityContext: null` in a values file, or
   # --set valkey.podSecurityContext=null) or single keys; an empty {} merges with these defaults and changes nothing.
+  # fsGroup (TOBS-132) has the kubelet give the data volume to group 1000, so uid 999 can write its append-only file
+  # even when the storage class provisions the volume root-owned; OnRootMismatch limits that to a first mount. It is
+  # harmless with persistence off.
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 999
     runAsGroup: 1000
-  # Container securityContext (TOBS-122). Persistence is off (ADR 0004), so Valkey writes nothing to disk and runs on
-  # a read-only root filesystem. Same null/{} semantics as podSecurityContext.
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+  # Container securityContext (TOBS-122). The root filesystem is read-only: with persistence on, Valkey writes only to
+  # the mounted data volume. Same null/{} semantics as podSecurityContext.
   containerSecurityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
