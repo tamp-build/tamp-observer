@@ -138,7 +138,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
-| `OBSERVER_OTLP_TOKEN` | collector | a random token             | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020). |
+| `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 
@@ -435,9 +435,15 @@ exporters:
       authorization: "Bearer ${env:OBSERVER_OTLP_TOKEN}"
 ```
 
-**Not yet token-aware:** the API's own self-telemetry and its browser-telemetry relay (`OBSERVER_SELF_OTLP`) do not
-send the token, so the collector refuses them while auth is on. Leave auth off on an instance that depends on
-them, or accept losing that self-telemetry until they learn the token.
+### The API's own senders
+
+The API sends OTLP to the collector in two places: its own self-telemetry (`OBSERVER_SELF_OTLP`) and the relay that
+forwards the SPA's browser errors (`/ingest/client`, to `OBSERVER_SELF_OTLP_HTTP`). Both read the current token from
+the same `OBSERVER_OTLP_TOKEN` the collector reads and send it as `Authorization: Bearer <token>`. With no token set
+they send no header, as before. Compose passes `OBSERVER_OTLP_TOKEN` to the api service, and the Helm chart gives the
+api the same Secret key whenever `collector.ingestAuth.enabled` is on, so there is nothing extra to configure. The
+API reads the token at startup and never logs it. If `OBSERVER_SELF_OTLP` points at some other collector, that
+collector receives the same header.
 
 ### Rotating the token
 
@@ -450,6 +456,9 @@ read at startup, so each step that changes it restarts the collector (OTLP sende
    * Helm: set `otlp-token` to the new token and `otlp-token-previous` to the old one in the Secret, then
      `kubectl rollout restart deployment/<release>-tamp-observer-collector` (and the log agent DaemonSet, if
      enabled). A chart-created Secret rolls the pods by itself on `helm upgrade`.
-2. **Move every sender to the new token.** Both are accepted throughout.
+2. **Move every sender to the new token.** Both are accepted throughout. The API reads the token at startup, so
+   restart it too: `docker compose up -d api` (Compose), or
+   `kubectl rollout restart deployment/<release>-tamp-observer-api` (Helm). A chart-created Secret rolls the api with
+   the collector on `helm upgrade`.
 3. **Retire the old token.** Remove `OBSERVER_OTLP_TOKEN_PREVIOUS` (Compose) or the `otlp-token-previous` key
    (Helm) and restart the collector again. The old token is now refused.

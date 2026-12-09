@@ -47,6 +47,13 @@ spec:
     metadata:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "api") | nindent 8 }}
+      {{- with .Values.collector.ingestAuth }}
+      {{- if and .enabled (not .existingSecret) }}
+      annotations:
+        # Roll the api when the chart-created ingest token changes; it reads the token at startup.
+        checksum/ingest-auth: {{ .token | sha256sum }}
+      {{- end }}
+      {{- end }}
     spec:
       {{- if .Values.api.healthMetrics.enabled }}
       serviceAccountName: {{ $apiName }}
@@ -104,6 +111,11 @@ spec:
               value: "tamp-observer"
             - name: OBSERVER_SELF_ENV
               value: {{ .Release.Namespace | quote }}
+            {{- end }}
+            {{- if .Values.collector.ingestAuth.enabled }}
+            # OTLP ingest auth (ADR 0020, TOBS-92): the api's own sends to the collector (self-telemetry and the
+            # browser-telemetry relay) carry the current token as a bearer header.
+            {{- include "tamp-observer.ingestAuthTokenEnv" . | nindent 12 }}
             {{- end }}
             # Health watcher and the persisted health-event log (TOBS-33).
             - name: OBSERVER_HEALTH_WATCH_ENABLED

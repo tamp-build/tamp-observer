@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Marten;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -106,6 +105,9 @@ var selfEnv = Environment.GetEnvironmentVariable("OBSERVER_SELF_ENV") ?? "dev";
 // on the HTTP port (collectors expose both), overridable explicitly.
 var selfOtlpHttp = Environment.GetEnvironmentVariable("OBSERVER_SELF_OTLP_HTTP")
     ?? (!string.IsNullOrWhiteSpace(selfOtlp) ? selfOtlp.Replace(":4317", ":4318") : null);
+// OTLP ingest auth (ADR 0020, TOBS-92): the API's own sends to the collector (self-telemetry and the browser relay)
+// carry the same bearer token the collector requires, read from the collector's own variable. Unset = no header.
+var ingestToken = CollectorIngestToken.FromEnvironment();
 if (!string.IsNullOrWhiteSpace(selfOtlp))
 {
     builder.Services.AddTampObserver(o =>
@@ -116,10 +118,12 @@ if (!string.IsNullOrWhiteSpace(selfOtlp))
         o.ServiceVersion = "0.1.0-alpha";
         o.DeploymentEnvironment = selfEnv;
         o.CollectorEndpoint = selfOtlp;
+        ingestToken.ApplyTo(o);
     });
 }
 
-// HttpClient for the browser-telemetry relay (POST /ingest/client -> collector OTLP/HTTP).
+// The browser-telemetry relay (POST /ingest/client -> collector OTLP/HTTP) and its HttpClient.
+builder.Services.AddSingleton(new ClientTelemetryRelay(selfOtlpHttp, ingestToken));
 builder.Services.AddHttpClient();
 
 // Read-only Valkey address for the Storage & health page (raw-bucket introspection). Absent on the floor tier.
@@ -254,6 +258,7 @@ app.MapPost("/ingest/client", async (
         HttpContext http,
         IDocumentStore docs,
         IHttpClientFactory httpFactory,
+        ClientTelemetryRelay relay,
         CancellationToken ct) =>
     {
         var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
@@ -261,7 +266,7 @@ app.MapPost("/ingest/client", async (
             return Results.Unauthorized();
         if (body.Events is null || body.Events.Length == 0)
             return Results.NoContent();
-        if (selfOtlpHttp is null)
+        if (!relay.Enabled)
             return Results.Accepted(); // relay not configured; drop quietly so the floor is unaffected
 
         await using var qs = docs.QuerySession();
@@ -270,12 +275,11 @@ app.MapPost("/ingest/client", async (
             return Results.Unauthorized();
 
         var payload = ClientTelemetry.BuildOtlpLogs(key, "tamp-observer-web", selfEnv, body);
-        var client = httpFactory.CreateClient();
-        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
         try
         {
-            var res = await client.PostAsync($"{selfOtlpHttp.TrimEnd('/')}/v1/logs", content, ct);
-            return res.IsSuccessStatusCode ? Results.Accepted() : Results.StatusCode(StatusCodes.Status502BadGateway);
+            return await relay.SendLogsAsync(httpFactory.CreateClient(), payload, ct)
+                ? Results.Accepted()
+                : Results.StatusCode(StatusCodes.Status502BadGateway);
         }
         catch
         {

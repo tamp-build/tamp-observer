@@ -75,8 +75,9 @@ options 4 and 5 open as later layers rather than replacing them.
 * Bad: the token is only as private as the transport. The collector speaks plaintext, so anything that leaves the
   host or cluster must go through TLS terminated in front of it.
 * Bad: rotation needs a collector restart, because the token is read from the environment at startup.
-* Neutral: in-stack senders that predate this (the API's own self-telemetry and its browser-telemetry relay) do
-  not send the token yet, so they are refused while auth is on.
+* Neutral: in-stack senders that predate this (the API's own self-telemetry and its browser-telemetry relay) had to
+  learn the token. They read the same `OBSERVER_OTLP_TOKEN` and send it when it is set (TOBS-92); Compose and the
+  Helm chart hand it to the API alongside the collector.
 
 ## Follow-ups (not built)
 
