@@ -104,7 +104,7 @@ public sealed class SymbolsSettingsTests
     {
         var origins = AppOrigins.Parse(" https://App.example.test:443/ , http://x.example.test:8080,, ");
 
-        Assert.Equal(["https://app.example.test", "http://x.example.test:8080"], origins.Configured.Order(StringComparer.Ordinal));
+        Assert.Equal(["http://x.example.test:8080", "https://app.example.test"], origins.Configured.Order(StringComparer.Ordinal));
         Assert.Empty(AppOrigins.Parse(null).Configured);
     }
 
