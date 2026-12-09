@@ -895,6 +895,8 @@ export interface components {
             title: string;
             /** Format: date-time */
             atUtc: string;
+            /** Format: int64 */
+            issueShortId?: null | number | string;
         };
         AlertKindView: {
             key: string;
@@ -1005,6 +1007,8 @@ export interface components {
             trace: null | components["schemas"]["TraceSummary"];
             logs: null | components["schemas"]["LogsOnTrace"];
             replay: null | components["schemas"]["ReplayLink"];
+            /** Format: int64 */
+            issueShortId?: null | number | string;
         };
         CreateAreaRequest: {
             name: string;
@@ -1302,6 +1306,8 @@ export interface components {
             status: components["schemas"]["IssueStatus"];
             /** Format: int64 */
             count: number | string;
+            /** Format: int64 */
+            issueShortId?: null | number | string;
         };
         PgTier: {
             /** Format: int32 */

@@ -34,14 +34,17 @@ sealed class RetentionService(string connectionString, IDocumentStore store, Ret
 /// <summary>Live-config alert dispatcher (ADR 0016, TOBS-29): on each dispatch it reads the persisted
 /// <see cref="ChannelSettings"/> and builds the enabled channels and routing matrix from it, so admin edits in the
 /// UI take effect without restarting the evaluator. Falls back to env-configured channels when the saved config
-/// enables none (a fresh install).</summary>
+/// enables none (a fresh install). With the installation's public URL known, each Issue alert carries the short link
+/// to its Issue (TOBS-98, see <see cref="AlertLinks"/>).</summary>
 sealed class DbChannelAlertDispatcher(
-    IDocumentStore store, HttpClient http, IReadOnlyList<INotificationChannel> envFallback) : IAlertDispatcher
+    IDocumentStore store, HttpClient http, IReadOnlyList<INotificationChannel> envFallback, Uri? publicUrl = null)
+    : IAlertDispatcher
 {
     public async Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
     {
         await using var session = store.QuerySession();
         var settings = await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId, ct);
-        await ChannelFactory.Dispatcher(settings, http, envFallback).DispatchAsync(alerts, gate, ct);
+        var linked = alerts.Select(a => AlertLinks.Apply(a, publicUrl)).ToList();
+        await ChannelFactory.Dispatcher(settings, http, envFallback).DispatchAsync(linked, gate, ct);
     }
 }

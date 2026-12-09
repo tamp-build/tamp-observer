@@ -320,6 +320,47 @@ public sealed class IssueEndpointTests
         Assert.Equal(new ReplayLink("sess-2", false, 0), view.Replay);
     }
 
+    /// <summary>TOBS-98: the walk from every anchor carries the Issue's short number, so the Error card shows and
+    /// links ISS-n; an Issue with no number yet carries null and the card keeps linking by id.</summary>
+    [Fact]
+    public async Task Correlation_from_every_anchor_carries_the_issue_short_id()
+    {
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp-key");
+        issue.ShortId = 1042;
+        app.Issues.Issues.Add(issue);
+        var occ = new IssueOccurrence("span", 5, "t-key", "s-1", "sess-key", Guid.Empty, "fp-key");
+        app.Store.OccurrencesByFingerprint["fp-key"] = occ;
+        app.Store.OccurrencesByTrace["t-key"] = occ;
+        app.Store.OccurrencesBySession["sess-key"] = occ;
+        using var client = app.CreateAuthedClient();
+
+        foreach (var anchor in new[] { $"issues/{issue.Id}", "traces/t-key", "sessions/sess-key" })
+        {
+            var view = await client.GetFromJsonAsync<CorrelationView>($"/api/projects/{Project}/{anchor}/correlation");
+            Assert.Equal(issue.Id, view!.IssueId);
+            Assert.Equal(1042, view.IssueShortId);
+        }
+    }
+
+    [Fact]
+    public async Task Correlation_to_an_unnumbered_issue_has_no_short_id()
+    {
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp-old");
+        app.Issues.Issues.Add(issue);
+        app.Store.OccurrencesByTrace["t-old"] = new IssueOccurrence("span", 5, "t-old", "s-1", null, Guid.Empty, "fp-old");
+        using var client = app.CreateAuthedClient();
+
+        var byTrace = await client.GetFromJsonAsync<CorrelationView>($"/api/projects/{Project}/traces/t-old/correlation");
+        var byIssue = await client.GetFromJsonAsync<CorrelationView>($"/api/projects/{Project}/issues/{issue.Id}/correlation");
+
+        Assert.Equal(issue.Id, byTrace!.IssueId);
+        Assert.Null(byTrace.IssueShortId);
+        Assert.Equal(issue.Id, byIssue!.IssueId);
+        Assert.Null(byIssue.IssueShortId);
+    }
+
     [Fact]
     public async Task Stacktrace_is_404_for_an_unknown_issue()
     {

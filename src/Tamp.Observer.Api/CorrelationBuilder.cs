@@ -20,11 +20,11 @@ namespace Tamp.Observer.Api;
 public static class CorrelationBuilder
 {
     public static async Task<CorrelationView> BuildAsync(
-        Guid projectId, IssueOccurrence? occ, Guid? issueId, string? errorType,
+        Guid projectId, IssueOccurrence? occ, Guid? issueId, string? errorType, long? issueShortId,
         IObservabilityStore store, IReplaySessionStore replays, CancellationToken ct)
     {
         if (occ is null)
-            return new CorrelationView(issueId, errorType, null, null, null, null, null, null, null);
+            return new CorrelationView(issueId, errorType, null, null, null, null, null, null, null, issueShortId);
 
         TraceSummary? trace = null;
         LogsOnTrace? logs = null;
@@ -63,6 +63,6 @@ public static class CorrelationBuilder
         }
 
         return new CorrelationView(
-            issueId, errorType, occ.AtUnixNano, occ.TraceId, occ.SpanId, occ.SessionId, trace, logs, replay);
+            issueId, errorType, occ.AtUnixNano, occ.TraceId, occ.SpanId, occ.SessionId, trace, logs, replay, issueShortId);
     }
 }

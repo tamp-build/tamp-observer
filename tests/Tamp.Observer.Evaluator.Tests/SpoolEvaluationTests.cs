@@ -182,6 +182,9 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         await evaluator.DrainAsync();
         Assert.Single(dispatcher.Alerts);
         Assert.Equal(Tamp.Observer.Alerting.AlertKind.NewIssue, dispatcher.Alerts[0].Kind);
+        // TOBS-98: the alert is built after the write that numbered the new Issue, so it names it ISS-1.
+        Assert.Equal(1, dispatcher.Alerts[0].ShortId);
+        Assert.StartsWith("[NEW] ISS-1 Boom", Tamp.Observer.Alerting.AlertText.Format(dispatcher.Alerts[0]));
 
         await using (var s = _store.LightweightSession())
         {
@@ -196,6 +199,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         await evaluator.DrainAsync();
         Assert.Equal(2, dispatcher.Alerts.Count);
         Assert.Equal(Tamp.Observer.Alerting.AlertKind.RegressedIssue, dispatcher.Alerts[1].Kind);
+        Assert.Equal(1, dispatcher.Alerts[1].ShortId);
     }
 
     [Fact]

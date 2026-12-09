@@ -9,6 +9,8 @@
   import ErrorState from "../components/ui/ErrorState.svelte";
   import Panel from "../components/ui/Panel.svelte";
   import { timeAgo } from "../format";
+  import { issueKey, issuePath } from "../issueKey";
+  import IssueKey from "../components/issue/IssueKey.svelte";
   import { guard, timeout } from "../net";
 
   interface Props {
@@ -64,9 +66,9 @@
       <EmptyState message="No alerts fired in this window." />
     {:else}
       {#each data.history as ev (ev.issueId + ev.atUtc)}
-        <a class="event" href={router.projectHref(projectId, `/issues/${ev.issueId}`)} use:link data-keep-filters="true">
+        <a class="event" href={router.projectHref(projectId, issuePath({ id: ev.issueId, shortId: ev.issueShortId }))} use:link data-keep-filters="true">
           <span class="tag">{ev.kind}</span>
-          <span class="title">{ev.title}</span>
+          <span class="title">{#if issueKey(ev.issueShortId)}<IssueKey id={ev.issueId} shortId={ev.issueShortId} />{" · "}{/if}{ev.title}</span>
           <span class="muted">{timeAgo(ev.atUtc)}</span>
         </a>
       {/each}

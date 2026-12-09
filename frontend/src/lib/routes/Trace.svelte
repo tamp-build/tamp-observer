@@ -13,6 +13,8 @@
   import Panel from "../components/ui/Panel.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import CorrelationWalk from "../components/CorrelationWalk.svelte";
+  import IssueKey from "../components/issue/IssueKey.svelte";
+  import { issueKey, issuePath, type IssueRef } from "../issueKey";
   import { int64, nanosToTime, severityLabel, severityClass } from "../format";
 
   interface Props {
@@ -28,8 +30,9 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let selectedId = $state<string | null>(null);
-  // Resolved Issue id for the selected error span's fingerprint (TOBS-28), for the exception->issue link.
-  let selectedIssueId = $state<string | null>(null);
+  // The Issue resolved from the selected error span's fingerprint (TOBS-28), for the exception->issue link. Its short
+  // id, when it has one, names and addresses it (TOBS-98).
+  let selectedIssue = $state<IssueRef | null>(null);
 
   const SVC_COLORS = ["var(--svc-1)", "var(--svc-2)", "var(--svc-3)", "#B7A0FF", "#7AD0A8"];
   // Sentinel the evaluator stores for privacy-gated attribute values (TOBS-28, AttributeRedaction.NotCaptured).
@@ -102,14 +105,14 @@
   // Resolve the selected error span's fingerprint to its Issue, for the exception->issue link (TOBS-28).
   $effect(() => {
     const fp = selected?.fingerprint;
-    selectedIssueId = null;
+    selectedIssue = null;
     if (!fp) return;
     let stale = false;
     (async () => {
       const { data } = await api.GET("/api/projects/{projectId}/issues/by-fingerprint", {
         params: { path: { projectId }, query: { fingerprint: fp } },
       });
-      if (!stale && data) selectedIssueId = data.id ?? null;
+      if (!stale && data?.id) selectedIssue = { id: data.id, shortId: data.shortId };
     })();
     return () => { stale = true; };
   });
@@ -168,8 +171,8 @@
         <div class="exc">
           <div class="exc-head">
             <span class="exc-type mono">{selected.attributes?.["exception.type"] ?? "Exception"}</span>
-            {#if selectedIssueId}
-              <a class="exc-issue" href={router.projectHref(projectId, `/issues/${selectedIssueId}`)} use:link data-keep-filters="true">View issue</a>
+            {#if selectedIssue}
+              <a class="exc-issue" href={router.projectHref(projectId, issuePath(selectedIssue))} use:link data-keep-filters="true">{#if issueKey(selectedIssue.shortId)}<IssueKey id={selectedIssue.id} shortId={selectedIssue.shortId} />{" · "}{/if}View issue</a>
             {/if}
           </div>
           {#if selected.attributes?.["exception.message"]}

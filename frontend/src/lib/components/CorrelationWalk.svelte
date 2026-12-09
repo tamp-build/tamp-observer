@@ -3,12 +3,15 @@
   // replay for the latest occurrence. Reusable and directional: the `current` card is the surface you are on
   // (highlighted, not a link); the others link across. Resolvable from any anchor (issue, trace or session), so
   // the same component drives the walk on the issue, trace and replay pages. Missing links render disabled with
-  // the reason, never hidden.
+  // the reason, never hidden. The Error card names a numbered Issue by its short id and links by it (TOBS-98); an
+  // Issue with no number yet keeps linking by its id.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
   import LoadingState from "./ui/LoadingState.svelte";
   import Icon from "./ui/Icon.svelte";
+  import IssueKey from "./issue/IssueKey.svelte";
+  import { issueKey, issuePath } from "../issueKey";
 
   type Anchor = "issue" | "trace" | "replay";
 
@@ -62,6 +65,8 @@
   });
 
   const errorLabel = $derived(data?.errorType ?? errorType ?? "Error");
+  // The resolved Issue's short id (ISS-1042), or null when there is no Issue or it has no number yet.
+  const key = $derived(data?.issueId ? issueKey(data.issueShortId) : null);
 </script>
 
 {#if loading}
@@ -70,16 +75,16 @@
   <div class="walk">
     <!-- 1 Error -->
     {#if current !== "issue" && data.issueId}
-      <a class="card linked" class:current={false} href={p(projectId, `/issues/${data.issueId}`)} use:link data-keep-filters="true">
+      <a class="card linked" class:current={false} href={p(projectId, issuePath({ id: data.issueId, shortId: data.issueShortId }))} use:link data-keep-filters="true">
         <div class="step"><span class="n err-n">1</span> Error</div>
         <div class="title">{errorLabel}</div>
-        <div class="muted sub">Open issue</div>
+        <div class="muted sub">{#if key}<IssueKey id={data.issueId} shortId={data.issueShortId} />{" · "}{/if}Open issue</div>
       </a>
     {:else}
       <div class="card error" class:current={current === "issue"}>
         <div class="step"><span class="n err-n">1</span> Error</div>
         <div class="title">{errorLabel}</div>
-        <div class="muted sub">{current === "issue" ? "Latest occurrence" : "No issue linked"}</div>
+        <div class="muted sub">{#if key && current === "issue"}<IssueKey id={data.issueId} shortId={data.issueShortId} />{" · "}{/if}{current === "issue" ? "Latest occurrence" : "No issue linked"}</div>
       </div>
     {/if}
 

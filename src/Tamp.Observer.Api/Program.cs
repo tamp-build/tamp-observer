@@ -917,7 +917,7 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/correlation", async
 
         var occ = await store.GetLatestOccurrenceAsync(projectId, issue.Fingerprint, ct);
         var view = await CorrelationBuilder.BuildAsync(
-            projectId, occ, issue.Id, issue.ErrorType ?? issue.Title, store, replays, ct);
+            projectId, occ, issue.Id, issue.ErrorType ?? issue.Title, issue.ShortId, store, replays, ct);
         return Results.Ok(view);
     })
     .WithName("IssueCorrelation")
@@ -1054,8 +1054,8 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
         if (denied is not null)
             return denied;
         var occ = await store.GetLatestOccurrenceByTraceAsync(projectId, traceId, ct);
-        var (issueId, errorType) = await ResolveIssue(issues, projectId, occ, ct);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, store, replays, ct);
+        var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
+        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
         return Results.Ok(view);
     })
     .WithName("TraceCorrelation")
@@ -1072,23 +1072,24 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async 
         if (denied is not null)
             return denied;
         var occ = await store.GetLatestOccurrenceBySessionAsync(projectId, sessionId, ct);
-        var (issueId, errorType) = await ResolveIssue(issues, projectId, occ, ct);
+        var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
         // Even with no error occurrence, the walk still anchors on the session so the replay card renders.
         occ ??= new IssueOccurrence("session", 0, null, null, sessionId, Guid.Empty, null);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, store, replays, ct);
+        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
         return Results.Ok(view);
     })
     .WithName("SessionCorrelation")
     .Produces<CorrelationView>()
     .Produces(StatusCodes.Status403Forbidden);
 
-static async Task<(Guid? IssueId, string? ErrorType)> ResolveIssue(
+// The occurrence's Issue, with its short number (TOBS-98) so the walk's Error card can show and link ISS-n.
+static async Task<(Guid? IssueId, string? ErrorType, long? IssueShortId)> ResolveIssue(
     IIssueStore issues, Guid projectId, IssueOccurrence? occ, CancellationToken ct)
 {
     if (occ?.Fingerprint is not { } fp)
-        return (null, null);
+        return (null, null, null);
     var issue = await issues.GetByFingerprintAsync(projectId, fp, ct);
-    return issue is null ? (null, null) : (issue.Id, issue.ErrorType ?? issue.Title);
+    return issue is null ? (null, null, null) : (issue.Id, issue.ErrorType ?? issue.Title, issue.ShortId);
 }
 
 // Issue triage (resolve / reopen / ignore). Editor+ (EditCapturePolicy is the Editor-tier verb today). Machine

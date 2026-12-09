@@ -33,7 +33,7 @@ public sealed class CorrelationBuilderTests
     };
 
     private static Task<CorrelationView> Build(IssueOccurrence? occ, TraceStore store, SessionStore replays) =>
-        CorrelationBuilder.BuildAsync(Project, occ, Issue, "InvalidOperationException", store, replays, CancellationToken.None);
+        CorrelationBuilder.BuildAsync(Project, occ, Issue, "InvalidOperationException", null, store, replays, CancellationToken.None);
 
     // ---- empty cases ----
 
@@ -209,7 +209,7 @@ public sealed class CorrelationBuilderTests
         var anchor = new IssueOccurrence("session", 0, null, null, "sess-1", Guid.Empty, null);
         var replays = new SessionStore(new ReplaySession { SessionId = "sess-1", ProjectId = Project, EventCount = 5 });
 
-        var view = await CorrelationBuilder.BuildAsync(Project, anchor, null, null, new TraceStore(), replays, CancellationToken.None);
+        var view = await CorrelationBuilder.BuildAsync(Project, anchor, null, null, null, new TraceStore(), replays, CancellationToken.None);
 
         Assert.Null(view.IssueId);
         Assert.Null(view.Trace);
