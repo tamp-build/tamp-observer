@@ -166,7 +166,7 @@
     <div class="tile"><span class="h">Ingest rate</span><span class="big">{rate(data.kpis.ingestRatePerSec)}<span class="unit"> events/s</span></span><span class="muted small">{data.kpis.ingestRatePerSec != null ? "all signals · last 15 min" : "rollup not collected yet"}</span></div>
     <div class="tile"><span class="h">Freshness p95</span><span class="big">{seconds(data.kpis.freshnessP95Sec)}</span><span class="muted small">received → queryable · target under {seconds(data.history?.freshnessTargetSec ?? 10)}</span></div>
     <div class="tile"><span class="h">Buffered in Valkey</span><span class="big">{int64(data.kpis.bufferedPending).toLocaleString()}<span class="unit"> pending</span></span><span class="small" style="color:var(--muted)">{data.kpis.dominantStream ? `in ${data.kpis.dominantStream}` : "drained"}</span></div>
-    <div class="tile"><span class="h">Dropped · 24h</span><span class="big">{int64(data.kpis.dropped24h)}</span><span class="muted small">rejected {int64(data.kpis.rejected24h)} (bad project key)</span></div>
+    <div class="tile"><span class="h">Dropped · 24h</span><span class="big">{int64(data.kpis.dropped24h)}</span><span class="muted small" title="Each quarantined item, or rejected resource of an item, and the spans, logs and metric points in them">rejected {int64(data.kpis.rejected24h)} · {int64(data.kpis.rejectedRecords24h)} records</span></div>
     <div class="tile"><span class="h">Dead letters</span><span class="big">{int64(data.kpis.deadLetters)}</span><span class="muted small">quarantined events</span></div>
   </div>
 

@@ -35,6 +35,10 @@ public static class ResourceKeys
 
     /// <summary>Logger category on a log record (e.g. Sample's db.query); folded into the Issue grouping key (TOBS-42).</summary>
     public const string LogCategory = "log.category";
+
+    /// <summary>Stamped by the evaluator on a span, log record or metric point whose strings (its own or its
+    /// resource's) held characters the stores cannot hold: the number replaced with U+FFFD (TOBS-133).</summary>
+    public const string SanitizedChars = "tamp.sanitized.chars";
 }
 
 /// <summary>The resource attributes of one resource block within an OTLP payload.</summary>
@@ -45,32 +49,50 @@ public sealed class ResourceAttributes(IReadOnlyDictionary<string, string> attrs
 }
 
 /// <summary>A span extracted from a trace payload. <paramref name="ExceptionEvents"/> holds the string attributes of
-/// the span's OTel <c>exception</c> events in recording order (TOBS-91); every other span event is not read.</summary>
+/// the span's OTel <c>exception</c> events in recording order (TOBS-91); every other span event is not read.
+/// <paramref name="SanitizedChars"/> counts the characters of its strings replaced because no store can hold them
+/// (TOBS-133).</summary>
 public sealed record ParsedSpan(
     string TraceId, string SpanId, string? ParentSpanId, string Name, int Kind,
     long StartUnixNano, long EndUnixNano, int StatusCode, string? StatusMessage,
     IReadOnlyDictionary<string, string> Attributes,
-    IReadOnlyList<IReadOnlyDictionary<string, string>>? ExceptionEvents = null);
+    IReadOnlyList<IReadOnlyDictionary<string, string>>? ExceptionEvents = null,
+    int SanitizedChars = 0);
 
-/// <summary>A log record extracted from a logs payload.</summary>
+/// <summary>A log record extracted from a logs payload. <paramref name="SanitizedChars"/> as on
+/// <see cref="ParsedSpan"/>.</summary>
 public sealed record ParsedLog(
     long TimeUnixNano, int SeverityNumber, string? SeverityText, string? Body,
-    string? TraceId, string? SpanId, IReadOnlyDictionary<string, string> Attributes);
+    string? TraceId, string? SpanId, IReadOnlyDictionary<string, string> Attributes,
+    int SanitizedChars = 0);
 
-/// <summary>A gauge/sum number data point extracted from a metrics payload (TOBS-43).</summary>
+/// <summary>A gauge/sum number data point extracted from a metrics payload (TOBS-43). <paramref name="SanitizedChars"/>
+/// as on <see cref="ParsedSpan"/>.</summary>
 public sealed record ParsedMetricPoint(
-    string Name, long TimeUnixNano, double Value, IReadOnlyDictionary<string, string> Attributes);
+    string Name, long TimeUnixNano, double Value, IReadOnlyDictionary<string, string> Attributes,
+    int SanitizedChars = 0);
 
-/// <summary>One resource block with its resolved attributes and the signal bodies under it.</summary>
+/// <summary>One resource block with its resolved attributes and the signal bodies under it.
+/// <paramref name="SanitizedChars"/> counts the characters replaced in the resource attributes (TOBS-133).
+/// <paramref name="Block"/> is the resource block as parsed, kept so a rejected resource can be quarantined as a
+/// standalone payload (<see cref="OtlpParser.Standalone"/>); null for a resource built by hand.</summary>
 public sealed record ParsedResource(
     ResourceAttributes Attributes,
     IReadOnlyList<ParsedSpan> Spans,
     IReadOnlyList<ParsedLog> Logs,
-    IReadOnlyList<ParsedMetricPoint> Metrics);
+    IReadOnlyList<ParsedMetricPoint> Metrics,
+    int SanitizedChars = 0,
+    IMessage? Block = null)
+{
+    /// <summary>Spans, log records and metric points under this resource.</summary>
+    public int RecordCount => Spans.Count + Logs.Count + Metrics.Count;
+}
 
 /// <summary>
 /// Parses OTLP payload bytes into resources plus the span/log bodies the admit path stores (ADR 0004).
 /// Uses the trimmed wire-compatible schema; metrics resolve to resources only (data points deferred).
+/// Every string read is passed through <see cref="TextSanitizer"/> (TOBS-133), so nothing downstream sees a character
+/// a store cannot hold; how many were replaced is carried on each record.
 /// </summary>
 public static class OtlpParser
 {
@@ -91,11 +113,19 @@ public static class OtlpParser
             var spans = new List<ParsedSpan>();
             foreach (var ss in rs.ScopeSpans)
                 foreach (var s in ss.Spans)
+                {
+                    var replaced = 0;
+                    var name = TextSanitizer.Clean(s.Name, ref replaced);
+                    var statusMessage = TextSanitizer.CleanNullable(s.Status?.Message, ref replaced);
+                    var attrs = StringAttrs(s.Attributes, ref replaced);
+                    var events = ExceptionEvents(s, ref replaced);
                     spans.Add(new ParsedSpan(
-                        Hex(s.TraceId), Hex(s.SpanId), NullableHex(s.ParentSpanId), s.Name, s.Kind,
+                        Hex(s.TraceId), Hex(s.SpanId), NullableHex(s.ParentSpanId), name, s.Kind,
                         (long)s.StartTimeUnixNano, (long)s.EndTimeUnixNano,
-                        s.Status?.Code ?? 0, s.Status?.Message, StringAttrs(s.Attributes), ExceptionEvents(s)));
-            result.Add(new ParsedResource(Attrs(rs.Resource), spans, [], []));
+                        s.Status?.Code ?? 0, statusMessage, attrs, events, replaced));
+                }
+            var resourceReplaced = 0;
+            result.Add(new ParsedResource(Attrs(rs.Resource, ref resourceReplaced), spans, [], [], resourceReplaced, rs));
         }
         return result;
     }
@@ -109,11 +139,17 @@ public static class OtlpParser
             var logs = new List<ParsedLog>();
             foreach (var sl in rl.ScopeLogs)
                 foreach (var lr in sl.LogRecords)
+                {
+                    var replaced = 0;
+                    var severityText = TextSanitizer.CleanNullable(EmptyToNull(lr.SeverityText), ref replaced);
+                    var body = TextSanitizer.CleanNullable(BodyString(lr.Body), ref replaced);
+                    var attrs = StringAttrs(lr.Attributes, ref replaced);
                     logs.Add(new ParsedLog(
-                        (long)lr.TimeUnixNano, lr.SeverityNumber, EmptyToNull(lr.SeverityText),
-                        BodyString(lr.Body), NullableHex(lr.TraceId), NullableHex(lr.SpanId),
-                        StringAttrs(lr.Attributes)));
-            result.Add(new ParsedResource(Attrs(rl.Resource), [], logs, []));
+                        (long)lr.TimeUnixNano, lr.SeverityNumber, severityText,
+                        body, NullableHex(lr.TraceId), NullableHex(lr.SpanId), attrs, replaced));
+                }
+            var resourceReplaced = 0;
+            result.Add(new ParsedResource(Attrs(rl.Resource, ref resourceReplaced), [], logs, [], resourceReplaced, rl));
         }
         return result;
     }
@@ -135,43 +171,57 @@ public static class OtlpParser
                     foreach (var dp in dataPoints)
                     {
                         var value = dp.ValueCase == NumberDataPoint.ValueOneofCase.AsInt ? dp.AsInt : dp.AsDouble;
-                        points.Add(new ParsedMetricPoint(m.Name, (long)dp.TimeUnixNano, value, StringAttrs(dp.Attributes)));
+                        var replaced = 0;
+                        var name = TextSanitizer.Clean(m.Name, ref replaced);
+                        var attrs = StringAttrs(dp.Attributes, ref replaced);
+                        points.Add(new ParsedMetricPoint(name, (long)dp.TimeUnixNano, value, attrs, replaced));
                     }
                 }
-            result.Add(new ParsedResource(Attrs(rm.Resource), [], [], points));
+            var resourceReplaced = 0;
+            result.Add(new ParsedResource(Attrs(rm.Resource, ref resourceReplaced), [], [], points, resourceReplaced, rm));
         }
         return result;
     }
 
     // Only the exception events are kept: they are all the admit path reads (TOBS-91), and a span can carry many
     // other events (messaging, retries) that would otherwise be copied for nothing. Null when there are none.
-    private static List<IReadOnlyDictionary<string, string>>? ExceptionEvents(Span span)
+    private static List<IReadOnlyDictionary<string, string>>? ExceptionEvents(Span span, ref int replaced)
     {
         List<IReadOnlyDictionary<string, string>>? events = null;
         foreach (var e in span.Events)
             if (e.Name == ResourceKeys.ExceptionEventName)
-                (events ??= []).Add(StringAttrs(e.Attributes));
+                (events ??= []).Add(StringAttrs(e.Attributes, ref replaced));
         return events;
     }
 
-    private static ResourceAttributes Attrs(Resource? resource)
-    {
-        var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (resource is not null)
-            foreach (var kv in resource.Attributes)
-                if (kv.Value is { ValueCase: AnyValue.ValueOneofCase.StringValue })
-                    dict[kv.Key] = kv.Value.StringValue;
-        return new ResourceAttributes(dict);
-    }
+    private static ResourceAttributes Attrs(Resource? resource, ref int replaced) =>
+        new(resource is null ? new Dictionary<string, string>(StringComparer.Ordinal) : StringAttrs(resource.Attributes, ref replaced));
 
-    private static Dictionary<string, string> StringAttrs(IEnumerable<KeyValue> attrs)
+    private static Dictionary<string, string> StringAttrs(IEnumerable<KeyValue> attrs, ref int replaced)
     {
         var dict = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var kv in attrs)
             if (kv.Value is { ValueCase: AnyValue.ValueOneofCase.StringValue })
-                dict[kv.Key] = kv.Value.StringValue;
+                dict[TextSanitizer.Clean(kv.Key, ref replaced)] = TextSanitizer.Clean(kv.Value.StringValue, ref replaced);
         return dict;
     }
+
+    /// <summary>
+    /// A standalone payload of <paramref name="signal"/> holding only <paramref name="resource"/>, as the sender sent
+    /// it (TOBS-133): the same message type a landed item holds, so it can be replayed. Fields this schema does not
+    /// model are kept, as the parser preserves unknown fields. Null when the resource was not parsed from a payload.
+    /// </summary>
+    public static byte[]? Standalone(string signal, ParsedResource resource) => resource.Block switch
+    {
+        ResourceSpans rs when signal == "traces" => new TracesData { ResourceSpans = { rs } }.ToByteArray(),
+        ResourceLogs rl when signal == "logs" => new LogsData { ResourceLogs = { rl } }.ToByteArray(),
+        ResourceMetrics rm when signal == "metrics" => new MetricsData { ResourceMetrics = { rm } }.ToByteArray(),
+        _ => null,
+    };
+
+    /// <summary>The encoded size of <paramref name="resource"/>'s block, as it sits in its payload; 0 when it was not
+    /// parsed from one.</summary>
+    public static int EncodedSize(ParsedResource resource) => resource.Block?.CalculateSize() ?? 0;
 
     private static string? BodyString(AnyValue? body) =>
         body is { ValueCase: AnyValue.ValueOneofCase.StringValue } ? body.StringValue : null;

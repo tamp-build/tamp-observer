@@ -152,7 +152,7 @@ public sealed class ValkeyRawBucketTests(ValkeyFixture valkey) : IClassFixture<V
             Assert.Equal(Ids(0, 3), items.Select(i => i.Envelope.ReceiptId));
             Assert.All(items, i => Assert.Null(i.QuarantineReason));
             // The evaluator fails on r0 and stops: nothing in the batch is acknowledged.
-            await reader.RecordFailureAsync(items[0], new InvalidOperationException($"failure {delivery}"));
+            await reader.RecordFailureAsync(items[0], new InvalidOperationException($"failure {delivery}"), transient: false);
         }
 
         var last = await reader.ReadReadyAsync(10);
@@ -170,6 +170,60 @@ public sealed class ValkeyRawBucketTests(ValkeyFixture valkey) : IClassFixture<V
             await reader.AcknowledgeAsync(item);
         Assert.Empty(await reader.ReadReadyAsync(10));
         Assert.False(await Db.KeyExistsAsync($"{stream}:error:{last[0].Handle}"));
+    }
+
+    /// <summary>TOBS-133: a transient failure (the store unreachable or timed out) is redelivered without raising the
+    /// entry's delivery count, so an outage of any length never quarantines it; failures that are not transient still
+    /// count, and the quarantine reason names the last one.</summary>
+    [Fact]
+    public async Task Transient_failures_are_redelivered_without_counting_against_the_entry()
+    {
+        var stream = NewStream();
+        await WriteAsync(stream, 2);
+        await using var reader = new ValkeyRawBucketReader(_conn, streamKey: stream) { MaxDeliveries = 2, RetryBackoff = TimeSpan.Zero };
+
+        for (var outage = 0; outage < 6; outage++)
+        {
+            var items = await reader.ReadReadyAsync(10);
+            Assert.Equal(Ids(0, 2), items.Select(i => i.Envelope.ReceiptId));
+            Assert.All(items, i => Assert.Null(i.QuarantineReason));
+            await reader.RecordFailureAsync(items[0], new TimeoutException("the store did not answer"), transient: true);
+        }
+        var pending = await Db.StreamPendingMessagesAsync(stream, ValkeyStream.DefaultConsumerGroup, 10, ValkeyStream.DefaultConsumerName);
+        Assert.Equal(new[] { 1, 1 }, pending.Select(p => p.DeliveryCount));
+
+        // Two failures that are not transient: the second delivery counts, the third is past the limit.
+        var counted = await reader.ReadReadyAsync(10);
+        await reader.RecordFailureAsync(counted[0], new InvalidOperationException("refused 1"), transient: false);
+        counted = await reader.ReadReadyAsync(10);
+        Assert.Null(counted[0].QuarantineReason);
+        await reader.RecordFailureAsync(counted[0], new InvalidOperationException("refused 2"), transient: false);
+        var given = await reader.ReadReadyAsync(10);
+        Assert.Contains("delivered 3 times", given[0].QuarantineReason);
+        Assert.Contains("InvalidOperationException: refused 2", given[0].QuarantineReason);
+        Assert.Null(given[1].QuarantineReason);
+
+        foreach (var item in given)
+            await reader.AcknowledgeAsync(item);
+        Assert.False(await Db.KeyExistsAsync($"{stream}:transient:{given[0].Handle}"));
+    }
+
+    /// <summary>TOBS-133: the transient mark covers one redelivery only. If the evaluator is then killed while handling
+    /// the entry (no failure recorded), that delivery counts as before.</summary>
+    [Fact]
+    public async Task A_delivery_after_a_transient_failure_that_is_never_finished_still_counts()
+    {
+        var stream = NewStream();
+        await WriteAsync(stream, 1);
+        await using var reader = new ValkeyRawBucketReader(_conn, streamKey: stream) { RetryBackoff = TimeSpan.Zero };
+
+        var first = Assert.Single(await reader.ReadReadyAsync(10));
+        await reader.RecordFailureAsync(first, new TimeoutException("the store did not answer"), transient: true);
+        Assert.Single(await reader.ReadReadyAsync(10)); // not counted; the evaluator then dies without recording
+        Assert.Single(await reader.ReadReadyAsync(10)); // counted
+
+        var pending = await Db.StreamPendingMessagesAsync(stream, ValkeyStream.DefaultConsumerGroup, 10, ValkeyStream.DefaultConsumerName);
+        Assert.Equal(2, Assert.Single(pending).DeliveryCount);
     }
 
     [Fact]

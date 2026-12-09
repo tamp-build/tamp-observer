@@ -30,9 +30,13 @@ public sealed record HealthView(
     HealthHistory? History,
     RetentionView Retention);
 
+/// <summary>The headline numbers of the Storage and health page. <paramref name="Rejected24h"/> counts quarantine records
+/// written in the last 24 hours: a whole raw item, or one rejected resource of an item whose other resources were
+/// admitted (TOBS-133). <paramref name="RejectedRecords24h"/> counts the spans, log records and metric points in them.
+/// <paramref name="DeadLetters"/> is every quarantine record kept.</summary>
 public sealed record HealthKpis(
     double? IngestRatePerSec, double? FreshnessP95Sec, long BufferedPending, string? DominantStream,
-    long Dropped24h, long Rejected24h, long DeadLetters);
+    long Dropped24h, long Rejected24h, long DeadLetters, long RejectedRecords24h = 0);
 /// <summary>
 /// One ingest pipeline stage. <paramref name="Reason"/> says why the stage is in its state, as one of the
 /// <see cref="StageReasons"/> codes the page maps to its label (TOBS-119): a warn stage is not always lagging.
@@ -144,7 +148,7 @@ public static class HealthReport
         // as down, so neither the page nor the health watcher treats a default install as failing.
         var valkeyConfigured = !string.IsNullOrWhiteSpace(valkeyConn);
         var valkey = valkeyConfigured ? await TryValkeyAsync(valkeyConn!, ct) : null;
-        var (rejected24h, quarantineTotal) = await QuarantineAsync(docs, ct);
+        var (rejected24h, rejectedRecords24h, quarantineTotal) = await QuarantineAsync(docs, ct);
         var rawBucket = await RawBucketStatusAsync(docs, ct);
         var pods = await K8sMetrics.TryReadAsync(ct);
         var thresholds = HealthLogic.Thresholds(
@@ -169,7 +173,7 @@ public static class HealthReport
         var kpis = new HealthKpis(
             IngestRatePerSec: ingestRate, FreshnessP95Sec: freshnessP95Sec,
             BufferedPending: buffered, DominantStream: dominant?.Pending > 0 ? dominant.Name : null,
-            Dropped24h: 0, Rejected24h: rejected24h, DeadLetters: quarantineTotal);
+            Dropped24h: 0, Rejected24h: rejected24h, DeadLetters: quarantineTotal, RejectedRecords24h: rejectedRecords24h);
 
         var pgOk = pg is not null;
         var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal, rawBucket);
@@ -237,19 +241,23 @@ public static class HealthReport
         }
     }
 
-    private static async Task<(long Rejected24h, long Total)> QuarantineAsync(IDocumentStore docs, CancellationToken ct)
+    // Quarantine records in the last 24 hours (one per rejected item or resource, TOBS-133) and the records in them,
+    // and all quarantine records kept.
+    private static async Task<(long Rejected24h, long RejectedRecords24h, long Total)> QuarantineAsync(IDocumentStore docs, CancellationToken ct)
     {
         try
         {
             await using var s = docs.QuerySession();
             var since = DateTimeOffset.UtcNow.AddHours(-24);
-            var recent = await s.Query<QuarantinedEvent>().CountAsync(q => q.QuarantinedAt >= since, ct);
+            var recentQuery = s.Query<QuarantinedEvent>().Where(q => q.QuarantinedAt >= since);
+            var recent = await recentQuery.CountAsync(ct);
+            var records = recent == 0 ? 0 : await recentQuery.SumAsync(q => q.RecordCount, ct);
             var total = await s.Query<QuarantinedEvent>().CountAsync(ct);
-            return (recent, total);
+            return (recent, records, total);
         }
         catch
         {
-            return (0, 0);
+            return (0, 0, 0);
         }
     }
 

@@ -116,5 +116,31 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         Assert.All(view.Retention.Types, t => Assert.Null(t.KeepDays));
         Assert.True(view.Duck.Enabled);
         Assert.Equal("ok", view.Pipeline.Single(p => p.Name == "ClickHouse").Status);
+        Assert.Equal((0L, 0L, 0L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
+    }
+
+    /// <summary>TOBS-133: the rejected count is one per quarantined resource or whole item, with the records in them
+    /// counted alongside, so a batched item that lost one resource reads as one rejected resource of its own size, not
+    /// as the whole item.</summary>
+    [Fact]
+    public async Task Report_counts_each_rejected_resource_and_the_records_in_it()
+    {
+        var now = DateTimeOffset.UtcNow;
+        QuarantinedResource Rejected(DateTimeOffset at, int? index, int records) => new(new QuarantinedEvent
+        {
+            Id = Guid.NewGuid(), ReceiptId = "r1", ReceivedAt = at, QuarantinedAt = at, Signal = "logs",
+            Reason = "unknown project 'ghost'", ResourceIndex = index, RecordCount = records,
+        }, Payload: null);
+        await new MartenEventSink(_docs).WriteAsync(new AdmittedBatch([], [], [], [], [], [], Quarantined:
+        [
+            Rejected(now.AddMinutes(-5), 0, 1),
+            Rejected(now.AddMinutes(-5), 2, 3),
+            Rejected(now.AddDays(-2), null, 40), // older than 24 hours: a dead letter, not a recent rejection
+        ]));
+
+        var view = await HealthReport.BuildAsync(
+            _conn, valkeyConn: null, "postgres", clickHouse: false, _docs, new FakeObservabilityStore(), "1h", CancellationToken.None);
+
+        Assert.Equal((2L, 4L, 3L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
     }
 }

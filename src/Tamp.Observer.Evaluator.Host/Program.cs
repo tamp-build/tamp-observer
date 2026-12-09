@@ -43,6 +43,19 @@ var spoolOrphanGrace = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_ORPHAN_GRACE_SEC"), out var og) && og > 0
         ? Math.Max(og, 60)
         : (int)FileSpoolRawBucketReader.DefaultOrphanGrace.TotalSeconds);
+// File spool only (TOBS-133), the counterpart of OBSERVER_VALKEY_MAX_DELIVERIES: an event the evaluator fails to consume
+// this many times, not counting transient failures (the store unreachable or timed out), is quarantined with its last
+// error instead of stopping the spool. Default 10, the same as the Valkey tier.
+var spoolMaxAttempts =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_MAX_ATTEMPTS"), out var sma) && sma > 0
+        ? sma
+        : FileSpoolRawBucketReader.DefaultMaxAttempts;
+// Quarantined bytes kept for replay (TOBS-133): pruned past this many days, and past this many MB in total (oldest
+// first). The quarantine records themselves are kept.
+var quarantinePayloadRetentionDays =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS"), out var qd) && qd > 0 ? qd : 30;
+var quarantinePayloadMaxMb =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_MAX_MB"), out var qm) && qm > 0 ? qm : 1024;
 // Retention windows (TOBS-24 raw telemetry + TOBS-25 rollup). Raw spans/logs/metrics default to 30 days; the
 // rollup is kept longer (default 90) so aggregates outlive the raw events. Used by both the ClickHouse TTL and
 // the Postgres prune service below.
@@ -150,6 +163,8 @@ await AlertHistorySchema.EnsureAsync(connectionString);
 // The alert outbox (TOBS-128): the admit transaction writes new / regressed Issue alerts into it with the Issues, and
 // the delivery worker below sends them.
 await AlertOutboxSchema.EnsureAsync(connectionString);
+// The quarantined bytes kept for replay (TOBS-133), written with the quarantine records.
+await QuarantinePayloadSchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
@@ -161,9 +176,11 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
     },
     // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116); orphans
     // past the grace period are removed and unreadable files skipped (TOBS-118).
+    // An event that keeps failing is quarantined after OBSERVER_SPOOL_MAX_ATTEMPTS (TOBS-133).
     _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
     {
         OrphanGrace = spoolOrphanGrace,
+        MaxAttempts = spoolMaxAttempts,
     },
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
@@ -210,13 +227,16 @@ builder.Services.AddHostedService<AlertDeliveryWorker>();
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
-// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history), pruned hourly.
-// Windows are configured at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health
-// events and the alert history to 30. Issues/entities/auth are never pruned.
+// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history + TOBS-133
+// quarantined bytes), pruned hourly. Windows are configured at the top; raw spans/logs/metrics default to 30 days, the
+// rollup to 90, closed health events, the alert history and quarantined bytes to 30 (the bytes also to 1024 MB in
+// total). Issues/entities/auth and quarantine records are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
-        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
+        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays),
+        QuarantinePayloads: TimeSpan.FromDays(quarantinePayloadRetentionDays),
+        QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L)));
 
 var host = builder.Build();
 

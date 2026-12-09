@@ -641,7 +641,8 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
         return items.Select(i => i.Envelope.ReceiptId).ToList();
     }
 
-    private FileSpoolRawBucketReader Reader(int maxHeld = FileSpoolRawBucketReader.DefaultMaxHeldItems) =>
+    private FileSpoolRawBucketReader Reader(
+        int maxHeld = FileSpoolRawBucketReader.DefaultMaxHeldItems, int maxAttempts = FileSpoolRawBucketReader.DefaultMaxAttempts) =>
         new(_dir, _log, _time,
             path =>
             {
@@ -661,7 +662,93 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
             RetryInterval = Retry,
             ErrorLogInterval = TimeSpan.FromMinutes(1),
             OrphanGrace = Grace,
+            MaxAttempts = maxAttempts,
+            RetryBackoff = TimeSpan.FromSeconds(1),
+            MaxRetryBackoff = TimeSpan.FromSeconds(4),
         };
+
+    /// <summary>TOBS-133: an event the evaluator keeps failing on waits out a doubling backoff, holding back the events
+    /// behind it (arrival order), and once it has failed the limit it is handed out flagged for quarantine with its last
+    /// error, the events behind it with it. Acknowledging it forgets it.</summary>
+    [Fact]
+    public async Task An_event_that_keeps_failing_is_handed_out_for_quarantine_after_the_attempt_limit()
+    {
+        Land("r1", 1);
+        Land("r2", 2);
+        var reader = Reader(maxAttempts: 3);
+
+        var first = await reader.ReadReadyAsync(10);
+        Assert.Equal(["r1", "r2"], first.Select(i => i.Envelope.ReceiptId));
+        await reader.RecordFailureAsync(first[0], new InvalidOperationException("failure 1"), transient: false);
+
+        // Backoff 1 s after the first counted failure: nothing is handed out, not even r2 behind it.
+        Assert.Empty(await reader.ReadReadyAsync(10));
+        _time.Advance(TimeSpan.FromSeconds(1));
+        var second = await reader.ReadReadyAsync(10);
+        Assert.Equal(["r1", "r2"], second.Select(i => i.Envelope.ReceiptId));
+        Assert.All(second, i => Assert.Null(i.QuarantineReason));
+        await reader.RecordFailureAsync(second[0], new InvalidOperationException("failure 2"), transient: false);
+
+        // Then 2 s.
+        _time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Empty(await reader.ReadReadyAsync(10));
+        _time.Advance(TimeSpan.FromSeconds(1));
+        var third = await reader.ReadReadyAsync(10);
+        await reader.RecordFailureAsync(third[0], new InvalidOperationException("failure 3"), transient: false);
+
+        // At the limit it goes out at once, flagged, with the one behind it unflagged.
+        var last = await reader.ReadReadyAsync(10);
+        Assert.Equal(["r1", "r2"], last.Select(i => i.Envelope.ReceiptId));
+        Assert.Contains("failed 3 times without being consumed (limit 3)", last[0].QuarantineReason);
+        Assert.Contains("InvalidOperationException: failure 3", last[0].QuarantineReason);
+        Assert.Null(last[1].QuarantineReason);
+        Assert.Contains(_log.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("handing it out for quarantine", StringComparison.Ordinal));
+
+        foreach (var item in last)
+            await reader.AcknowledgeAsync(item);
+        Assert.Empty(await reader.ReadReadyAsync(10));
+        Assert.Empty(Directory.GetFiles(_dir));
+    }
+
+    /// <summary>TOBS-133: a transient failure (the store unreachable) is never counted and adds no backoff, so an outage
+    /// of any length quarantines nothing and the event goes through once the store is back.</summary>
+    [Fact]
+    public async Task Transient_failures_are_retried_on_every_read_and_never_counted()
+    {
+        Land("r1", 1);
+        var reader = Reader(maxAttempts: 2);
+
+        for (var attempt = 0; attempt < 25; attempt++)
+        {
+            var item = Assert.Single(await reader.ReadReadyAsync(10));
+            Assert.Null(item.QuarantineReason);
+            await reader.RecordFailureAsync(item, new TimeoutException("the store did not answer"), transient: true);
+        }
+
+        // One counted failure after all that is still one, not the limit.
+        var again = Assert.Single(await reader.ReadReadyAsync(10));
+        await reader.RecordFailureAsync(again, new InvalidOperationException("boom"), transient: false);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(Assert.Single(await reader.ReadReadyAsync(10)).QuarantineReason);
+    }
+
+    /// <summary>TOBS-133: a failing event an operator removed by hand is forgotten, so its counts do not linger.</summary>
+    [Fact]
+    public async Task A_failing_event_removed_from_the_spool_is_forgotten()
+    {
+        var (envelope, payload) = Land("r1", 1);
+        var reader = Reader(maxAttempts: 1);
+        var item = Assert.Single(await reader.ReadReadyAsync(10));
+        await reader.RecordFailureAsync(item, new InvalidOperationException("boom"), transient: false);
+
+        File.Delete(envelope);
+        File.Delete(payload);
+        Assert.Empty(await reader.ReadReadyAsync(10));
+
+        // Landed again under the same name, it starts afresh.
+        Land("r1", 1);
+        Assert.Null(Assert.Single(await reader.ReadReadyAsync(10)).QuarantineReason);
+    }
 
     private void Deny(params string[] paths)
     {

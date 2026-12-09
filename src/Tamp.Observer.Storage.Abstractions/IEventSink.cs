@@ -33,13 +33,26 @@ public sealed record AdmittedBatch(
     // The alerts the projection raised on this batch's Issues (ADR 0016, TOBS-128). The system-of-record sink writes
     // them to the alert outbox in the same transaction as the Issues, so an alert exists exactly when its Issue change
     // committed; a delivery worker sends it later, off the ingest path. Optional; null means none.
-    IReadOnlyList<IssueAlertIntent>? Alerts = null)
+    IReadOnlyList<IssueAlertIntent>? Alerts = null,
+    // The resources of the same raw item that were rejected (TOBS-133): the collector batches requests from several
+    // senders into one item, so each resource is admitted or quarantined on its own. The system-of-record sink writes
+    // them in the same transaction as the admitted part, so an item's whole outcome commits together (and a receipt
+    // ledger can later wrap that one write). Optional; null means none.
+    IReadOnlyList<QuarantinedResource>? Quarantined = null)
 {
     public bool IsEmpty =>
         NewServices.Count == 0 && NewEnvironments.Count == 0 && NewVersions.Count == 0
         && Spans.Count == 0 && Logs.Count == 0 && Issues.Count == 0
-        && (Rollups?.IsEmpty ?? true) && (Metrics is null || Metrics.Count == 0);
+        && (Rollups?.IsEmpty ?? true) && (Metrics is null || Metrics.Count == 0)
+        && (Quarantined is null || Quarantined.Count == 0);
 }
+
+/// <summary>
+/// One quarantined part of a raw item (TOBS-133): its record, and the bytes to keep for replay (a standalone OTLP
+/// payload of the same signal), or null when none are kept. The record's id is derived from the item's receipt, so
+/// writing the same part twice keeps one.
+/// </summary>
+public sealed record QuarantinedResource(QuarantinedEvent Record, byte[]? Payload);
 
 /// <summary>
 /// An alert raised on one Issue of an <see cref="AdmittedBatch"/> (ADR 0016, TOBS-128): <see cref="Kind"/> is the alert

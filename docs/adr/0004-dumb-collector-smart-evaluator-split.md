@@ -115,6 +115,41 @@ Rejected events sit in quarantine with their reason, inspectable. The baseline i
 Postgres table (with cheap object/file storage as an option for the raw bytes). This is the thing that
 makes an air-gapped site you cannot interrogate live still debuggable after the fact.
 
+### 6. Verdicts are per resource, quarantine keeps the bytes, and a poison item cannot stall the bucket (TOBS-133)
+
+One landed item is not one sender's request. The collector's `batch` processor merges requests that
+arrive within its window, from any number of senders, into one item, so judging the item as a whole let one
+sender's bad resource (an unknown project) quarantine another sender's valid data, which that sender had
+already been told was accepted. So:
+
+* **The verdict is per resource.** Each resource of an item is admitted or quarantined on its own, with its
+  own reason. The admitted resources and the quarantined ones are written as one unit (one sink write, one
+  Postgres transaction for the system of record), so an item's whole outcome commits together, and a later
+  receipt ledger can wrap that single write. A whole item is quarantined only when it cannot be split: it
+  does not parse, holds no resource, or the raw bucket gave up on it.
+* **Quarantine keeps the bytes.** A quarantined resource keeps a standalone OTLP payload of the same signal
+  holding just that resource, as the sender sent it; a quarantined whole item keeps the item. The bytes sit
+  in a Postgres `bytea` table next to the record, under the record's id, pruned by the retention pass by age
+  and then by a total size cap (oldest first); the record itself stays. Record ids derive from the receipt,
+  so a retried write keeps one record per resource. Removing cross-request batching from the collector was
+  the alternative; it was not chosen, because the batch processor is a real throughput win, and other paths
+  (an agent's own batching, a relay) can still put several senders' resources into one request.
+* **Strings the stores cannot hold are sanitized at ingest**, identically for every tier: U+0000 (refused by
+  Postgres `text` and `jsonb`) and unpaired UTF-16 surrogates become U+FFFD while the payload is parsed, and
+  each record that had something replaced carries `tamp.sanitized.chars` (how many). An attribute rather
+  than a counter, because it travels with the record into every tier, shows on the record a person is
+  looking at, and can be counted with an ordinary attribute query; a global counter would say only that it
+  happened somewhere.
+* **A poison item is quarantined after a bounded number of attempts, on every raw-bucket tier.** A write
+  failure is classified: a transient one (the store unreachable, a timeout, a server asking to be retried)
+  is retried for as long as it lasts and never counts; any other one counts, the item is retried with an
+  exponential backoff (holding back what is behind it, so arrival order holds), and after the limit it is
+  quarantined whole with its last error. Valkey counts through the stream's delivery count (which also
+  catches an item that kills the evaluator); the file spool counts in memory (a restart starts again, and a
+  crash is not counted).
+
+Invariant 1 still holds: every resource of every item ends in exactly one of {store, quarantine}.
+
 ## Consequences
 
 ### Positive

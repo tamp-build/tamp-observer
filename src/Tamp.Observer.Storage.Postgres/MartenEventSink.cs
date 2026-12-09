@@ -20,6 +20,9 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
     // The alert outbox (TOBS-128) is plain SQL too, ensured the same way the first time a batch raises an alert.
     private volatile bool _outboxReady;
 
+    // And so is the quarantine payload table (TOBS-133), the first time a batch quarantines a resource.
+    private volatile bool _quarantineReady;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
         if (batch.IsEmpty)
@@ -63,6 +66,14 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
             AlertOutbox.Enqueue(session, alerts, batch.Issues);
         }
 
+        // Resources of the same raw item that were rejected (TOBS-133) commit with the admitted part, so the item's
+        // whole outcome lands together. Their ids come from the receipt, so a retried write keeps one of each.
+        if (batch.Quarantined is { Count: > 0 } quarantined)
+        {
+            await EnsureQuarantineAsync(ct);
+            QuarantinePayloads.Enqueue(session, quarantined);
+        }
+
         // Time-bucketed rollup (TOBS-25): fold the per-bucket deltas into the rollup table in the SAME
         // transaction as the documents, so a rollup bucket never drifts from the events that produced it.
         if (batch.Rollups is { IsEmpty: false } rollups)
@@ -103,6 +114,16 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
         await conn.OpenAsync(ct);
         await AlertOutboxSchema.EnsureAsync(conn, ct);
         _outboxReady = true;
+    }
+
+    private async Task EnsureQuarantineAsync(CancellationToken ct)
+    {
+        if (_quarantineReady)
+            return;
+        await using var conn = _store.Storage.Database.CreateConnection();
+        await conn.OpenAsync(ct);
+        await QuarantinePayloadSchema.EnsureAsync(conn, ct);
+        _quarantineReady = true;
     }
 
     private async Task EnsureShortIdsAsync(CancellationToken ct)

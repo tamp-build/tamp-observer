@@ -13,7 +13,7 @@ vi.mock("./api/client", () => ({ api: { GET, POST } }));
 const OVERVIEW = {
   overallStatus: "healthy",
   overallMessage: null,
-  kpis: { ingestRatePerSec: null, freshnessP95Sec: null, bufferedPending: 0, dominantStream: null, dropped24h: 0, rejected24h: 0, deadLetters: 0 },
+  kpis: { ingestRatePerSec: null, freshnessP95Sec: null, bufferedPending: 0, dominantStream: null, dropped24h: 0, rejected24h: 0, deadLetters: 0, rejectedRecords24h: 0 },
   pipeline: [],
   valkey: null,
   postgres: null,

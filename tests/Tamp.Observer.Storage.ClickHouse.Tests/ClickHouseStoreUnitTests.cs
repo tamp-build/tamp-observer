@@ -70,4 +70,15 @@ public sealed class ClickHouseStoreUnitTests
         Assert.Empty(ClickHouseRollupBackfill.SessionAttributes(""));
         Assert.Equal("s-1", ClickHouseRollupBackfill.SessionAttributes("s-1")["tamp.session.id"]);
     }
+
+    /// <summary>TOBS-133: an overloaded or timed-out server is retried without counting against the item; an error
+    /// about the write itself (an unknown table, a type mismatch) counts towards quarantine.</summary>
+    [Theory]
+    [InlineData(252, true)]  // TOO_MANY_PARTS
+    [InlineData(159, true)]  // TIMEOUT_EXCEEDED
+    [InlineData(241, true)]  // MEMORY_LIMIT_EXCEEDED
+    [InlineData(60, false)]  // UNKNOWN_TABLE
+    [InlineData(53, false)]  // TYPE_MISMATCH
+    public void Only_server_errors_that_pass_on_their_own_are_transient(int code, bool transient) =>
+        Assert.Equal(transient, ClickHouseEventSink.IsTransientServerCode(code));
 }
