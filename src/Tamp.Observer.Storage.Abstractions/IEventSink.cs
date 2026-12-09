@@ -25,7 +25,11 @@ public sealed record AdmittedBatch(
     // IssueWriteConflictException, so a concurrent status change is never overwritten. Issues absent here must be
     // new: an Issue that already exists is never overwritten blindly, so writing one without its version is refused
     // the same way. Optional; null means every Issue in the batch is new.
-    IReadOnlyDictionary<Guid, Guid>? IssueVersions = null)
+    IReadOnlyDictionary<Guid, Guid>? IssueVersions = null,
+    // A stable identity of the unit of work this batch was admitted from (the spool receipt id). A retry of the same
+    // item carries the same id, which lets a sink make a partially-landed write idempotent (TOBS-85). Optional; null
+    // means the sink cannot deduplicate a retry.
+    string? BatchId = null)
 {
     public bool IsEmpty =>
         NewServices.Count == 0 && NewEnvironments.Count == 0 && NewVersions.Count == 0

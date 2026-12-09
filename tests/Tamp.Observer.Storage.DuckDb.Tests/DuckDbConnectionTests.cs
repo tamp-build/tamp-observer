@@ -192,6 +192,38 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         Assert.Same(attached, reads.SharedConnection);
     }
 
+    [Fact]
+    public async Task A_table_known_to_be_absent_does_not_clear_the_catalog_on_every_read()
+    {
+        // TOBS-85: an install that sends no metrics has no metric table; each read used to run pg_clear_cache.
+        var cold = await CreateDatabase();
+        var now = DateTime.UtcNow;
+        using var reads = new DuckDbObservabilityStore(cold) { UtcNow = () => now };
+        var project = Guid.NewGuid();
+        var svc = Guid.NewGuid();
+
+        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
+        var afterFirst = reads.CatalogRefreshCount;
+        Assert.True(afterFirst >= 1);
+
+        // Within the interval: still empty, and no further refresh.
+        now += TimeSpan.FromSeconds(5);
+        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Equal(afterFirst, reads.CatalogRefreshCount);
+
+        // The table appears; past the interval it is re-checked and seen.
+        using (var store = ObserverStore.For(cold))
+        {
+            await using var s = store.LightweightSession();
+            s.Store(Metric(project, svc, "queue.depth", 4, 300));
+            await s.SaveChangesAsync();
+        }
+        now += DuckDbObservabilityStore.AbsentTableInterval + TimeSpan.FromSeconds(1);
+        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300)], await reads.GetLatestMetricsAsync(project, Window));
+        Assert.True(reads.CatalogRefreshCount > afterFirst);
+    }
+
     private async Task<string> CreateDatabase()
     {
         var name = "cold_" + Guid.NewGuid().ToString("N")[..12];

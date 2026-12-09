@@ -849,9 +849,10 @@ ORDER BY at_nano DESC LIMIT 1";
     // retry once (TOBS-59). Binding fails before any row is produced, so the retry never double-counts. A table that
     // is still missing after the refresh genuinely does not exist yet and reads as no rows, as on the Postgres
     // provider, where Marten creates a document table on first query and the rollup reads tolerate 42P01 (TOBS-60).
-    private static async Task ReadAsync(
+    private async Task ReadAsync(
         DuckDBConnection conn, string sql, (string Name, object Value)[] bind, Action<DbDataReader> row, CancellationToken ct)
     {
+        string? refreshedFor = null;
         for (var attempt = 0; ; attempt++)
         {
             await using var cmd = Command(conn, sql, bind);
@@ -862,16 +863,55 @@ ORDER BY at_nano DESC LIMIT 1";
             }
             catch (DuckDBException ex) when (IsMissingTable(ex))
             {
-                if (attempt > 0)
+                // TOBS-85: a table that never exists (no metrics sent) must not clear the cached schema of every
+                // table on every read. A table recently confirmed absent reads as empty without a refresh; it is
+                // re-checked once the interval passes, so a table that appears later is seen after it.
+                var table = MissingTableName(ex);
+                if (attempt > 0 || IsKnownAbsent(table))
                     return;
                 await RefreshCatalogAsync(conn, ct);
+                MarkAbsent(table);
+                refreshedFor = table;
                 continue;
             }
+            if (refreshedFor is not null)
+                _absentUntil.TryRemove(refreshedFor, out _);
             await using (reader)
                 while (await reader.ReadAsync(ct))
                     row(reader);
             return;
         }
+    }
+
+    /// <summary>How long a table confirmed absent is remembered before the next read refreshes the catalog again.</summary>
+    internal static readonly TimeSpan AbsentTableInterval = TimeSpan.FromSeconds(30);
+
+    /// <summary>Clock for the absent-table memo. Test seam.</summary>
+    internal Func<DateTime> UtcNow { get; init; } = static () => DateTime.UtcNow;
+
+    /// <summary>Number of catalog refreshes (pg_clear_cache) issued. Test seam.</summary>
+    internal int CatalogRefreshCount => Volatile.Read(ref _refreshes);
+
+    private int _refreshes;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _absentUntil = new(StringComparer.Ordinal);
+
+    private bool IsKnownAbsent(string table) =>
+        _absentUntil.TryGetValue(table, out var until) && UtcNow() < until;
+
+    // Marked before the retry; a retry that succeeds clears the mark (the refresh revealed the table).
+    private void MarkAbsent(string table) => _absentUntil[table] = UtcNow() + AbsentTableInterval;
+
+    // "Catalog Error: Table with name mt_doc_ingestedmetric does not exist!" -> "mt_doc_ingestedmetric". Falls back
+    // to the whole message when the shape differs, which still memoizes per distinct error text.
+    internal static string MissingTableName(DuckDBException ex)
+    {
+        const string marker = "Table with name ";
+        var i = ex.Message.IndexOf(marker, StringComparison.Ordinal);
+        if (i < 0)
+            return ex.Message;
+        var rest = ex.Message[(i + marker.Length)..];
+        var end = rest.IndexOf(' ');
+        return end < 0 ? rest : rest[..end];
     }
 
     // Matched on the message: DuckDB.NET reports this error's ErrorType as Invalid rather than Catalog. Covers both a
@@ -881,8 +921,9 @@ ORDER BY at_nano DESC LIMIT 1";
         && ex.Message.Contains("does not exist", StringComparison.Ordinal);
 
     // Drop the postgres extension's cached schema of every attached database; the next query reloads it.
-    private static async Task RefreshCatalogAsync(DuckDBConnection conn, CancellationToken ct)
+    private async Task RefreshCatalogAsync(DuckDBConnection conn, CancellationToken ct)
     {
+        Interlocked.Increment(ref _refreshes);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "CALL pg_clear_cache();";
         await cmd.ExecuteNonQueryAsync(ct);

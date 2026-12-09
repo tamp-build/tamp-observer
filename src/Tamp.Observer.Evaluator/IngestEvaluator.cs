@@ -299,7 +299,8 @@ public sealed partial class IngestEvaluator(
         rollup.AttributeBytes(item.Payload.Length);
         var batch = new AdmittedBatch(
             resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
-            issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions);
+            issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions,
+            BatchId: item.Envelope.ReceiptId);
         await _sink.WriteAsync(batch, ct);
 
         // Fan out alerts (new / regressed Issues) after the write succeeds, off the critical path.

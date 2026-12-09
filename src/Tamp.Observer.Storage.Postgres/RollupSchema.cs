@@ -37,8 +37,15 @@ CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_signal (
     // so they get their own bucket_start index.
     private static readonly string AddAdmitColumns = $@"
 ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_hist bigint[];
-ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;
-CREATE INDEX IF NOT EXISTS observer_rollup_signal_bucket ON {Schema}.observer_rollup_signal (bucket_start);";
+ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;";
+
+    /// <summary>Name of the instance-wide bucket_start index on the signal rollup.</summary>
+    public const string BucketIndexName = "observer_rollup_signal_bucket";
+
+    /// <summary>Builds the bucket index without blocking rollup writes (TOBS-85). CONCURRENTLY cannot run inside a
+    /// transaction or a multi-statement batch, so it is always sent as its own statement on a plain connection.</summary>
+    public static readonly string CreateBucketIndexSql =
+        $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {BucketIndexName} ON {Schema}.observer_rollup_signal (bucket_start)";
 
     private static readonly string CreateOperation = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_operation (
@@ -156,5 +163,35 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
             await using var cmd = new NpgsqlCommand(ddl, conn);
             await cmd.ExecuteNonQueryAsync(ct);
         }
+
+        await EnsureIndexConcurrentlyAsync(conn, BucketIndexName, CreateBucketIndexSql, ct);
+    }
+
+    /// <summary>Create an index with CREATE INDEX CONCURRENTLY IF NOT EXISTS, as its own statement (TOBS-85). An
+    /// interrupted concurrent build leaves an INVALID index that IF NOT EXISTS then skips forever, so an invalid one
+    /// (pg_index.indisvalid false) is dropped, also concurrently, and rebuilt. The connection must not be inside a
+    /// transaction.</summary>
+    public static async Task EnsureIndexConcurrentlyAsync(
+        NpgsqlConnection conn, string indexName, string createSql, CancellationToken ct = default)
+    {
+        const string invalidSql = @"
+SELECT EXISTS (
+    SELECT 1 FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = @schema AND c.relname = @name AND NOT i.indisvalid)";
+        await using (var check = new NpgsqlCommand(invalidSql, conn))
+        {
+            check.Parameters.AddWithValue("schema", Schema);
+            check.Parameters.AddWithValue("name", indexName);
+            if ((bool)(await check.ExecuteScalarAsync(ct))!)
+            {
+                await using var drop = new NpgsqlCommand($"DROP INDEX CONCURRENTLY IF EXISTS {Schema}.{indexName}", conn);
+                await drop.ExecuteNonQueryAsync(ct);
+            }
+        }
+
+        await using var create = new NpgsqlCommand(createSql, conn);
+        await create.ExecuteNonQueryAsync(ct);
     }
 }
