@@ -152,6 +152,42 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         Assert.Empty(await Ids("area:nowhere"));
     }
 
+    [Fact]
+    public async Task Issue_short_ids_resolve_in_urls_and_the_query_within_the_project()
+    {
+        var project = await fx.NewProjectAsync();
+        var other = await fx.NewProjectAsync();
+        var mine = Numbered(NewIssue(project.Id, IssueStatus.Resolved), 1042);
+        var sibling = Numbered(NewIssue(project.Id, IssueStatus.Unresolved), 7);
+        var foreign = Numbered(NewIssue(other.Id, IssueStatus.Unresolved), 1042);
+        await fx.StoreAsync(mine, sibling, foreign);
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        // The URL form: ISS-1042 is the Issue numbered 1042 in the project in the path, not the other project's.
+        var byKey = await viewer.GetFromJsonAsync<Issue>($"/api/projects/{project.Id}/issues/ISS-1042");
+        Assert.Equal(mine.Id, byKey!.Id);
+        Assert.Equal(1042, byKey.ShortId);
+        Assert.Equal(foreign.Id, (await viewer.GetFromJsonAsync<Issue>($"/api/projects/{other.Id}/issues/iss-1042"))!.Id);
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/projects/{project.Id}/issues/ISS-8")).StatusCode);
+        // The id form still works, and the literal sub-routes are not taken for short ids.
+        Assert.Equal(sibling.Id, (await viewer.GetFromJsonAsync<Issue>($"/api/projects/{project.Id}/issues/{sibling.Id}"))!.Id);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync($"/api/projects/{project.Id}/issues/counts")).StatusCode);
+
+        // The query form: ISS-n and id:n, OR together, regardless of the tab's status.
+        async Task<List<Guid>> Ids(string q) =>
+            (await viewer.GetFromJsonAsync<List<Issue>>($"/api/projects/{project.Id}/issues?status=unresolved&q={Uri.EscapeDataString(q)}"))!
+                .Select(i => i.Id).Order().ToList();
+        Assert.Equal([mine.Id], await Ids("ISS-1042"));
+        Assert.Equal(new[] { mine.Id, sibling.Id }.Order().ToList(), await Ids("id:1042,7"));
+        Assert.Empty(await Ids("ISS-9"));
+    }
+
+    private static Issue Numbered(Issue issue, long shortId)
+    {
+        issue.ShortId = shortId;
+        return issue;
+    }
+
     private static Issue OnService(Issue issue, Guid serviceId)
     {
         issue.ServiceId = serviceId;

@@ -59,6 +59,11 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
             var fps = fingerprints.Distinct(StringComparer.Ordinal).ToArray();
             q = q.Where(i => fps.Contains(i.Fingerprint));
         }
+        if (filter.ShortIds is { Count: > 0 } shortIds)
+        {
+            var nums = shortIds.Distinct().Select(n => (long?)n).ToArray();
+            q = q.Where(i => nums.Contains(i.ShortId));
+        }
         if (filter.Versions is { Count: > 0 } versions)
             q = q.Where(AnyOf(versions.Distinct().Select(VersionMatch)));
         if (filter.Areas is { } areas)
@@ -149,6 +154,13 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
     {
         await using var s = _store.QuerySession();
         return await s.Query<Issue>().FirstOrDefaultAsync(i => i.ProjectId == projectId && i.Id == issueId, ct);
+    }
+
+    public async Task<Issue?> GetByShortIdAsync(Guid projectId, long shortId, CancellationToken ct = default)
+    {
+        await using var s = _store.QuerySession();
+        long? n = shortId;
+        return await s.Query<Issue>().FirstOrDefaultAsync(i => i.ProjectId == projectId && i.ShortId == n, ct);
     }
 
     public async Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default)

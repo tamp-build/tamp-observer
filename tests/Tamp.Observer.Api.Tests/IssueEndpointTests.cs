@@ -70,6 +70,90 @@ public sealed class IssueEndpointTests
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
     }
 
+    [Theory]
+    [InlineData("ISS-1042")]
+    [InlineData("iss-1042")]
+    [InlineData("ISS-01042")]
+    public async Task Get_issue_resolves_a_short_id_within_the_project(string key)
+    {
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp");
+        issue.ShortId = 1042;
+        var other = NewIssue("other");
+        other.ShortId = 7;
+        app.Issues.Issues.Add(issue);
+        app.Issues.Issues.Add(other);
+        using var client = app.CreateAuthedClient();
+
+        var found = await client.GetFromJsonAsync<Issue>($"/api/projects/{Project}/issues/{key}");
+
+        Assert.Equal(issue.Id, found!.Id);
+        Assert.Equal(1042, found.ShortId);
+    }
+
+    [Theory]
+    [InlineData("ISS-9")]       // no such number
+    [InlineData("1042")]        // a bare number is not an Issue address
+    [InlineData("ISS-")]
+    [InlineData("ISS-0")]
+    [InlineData("not-an-issue")]
+    public async Task Get_issue_is_404_for_an_unknown_or_malformed_short_id(string key)
+    {
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp");
+        issue.ShortId = 1042;
+        app.Issues.Issues.Add(issue);
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.GetAsync($"/api/projects/{Project}/issues/{key}");
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Get_issue_by_short_id_does_not_reach_another_project()
+    {
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp");
+        issue.ShortId = 1042;
+        app.Issues.Issues.Add(issue);
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.GetAsync($"/api/projects/{Guid.NewGuid()}/issues/ISS-1042");
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Issue_list_query_with_a_short_id_finds_it_whatever_the_tab()
+    {
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp", status: IssueStatus.Resolved);
+        issue.ShortId = 1042;
+        app.Issues.Issues.Add(issue);
+        app.Issues.Issues.Add(NewIssue("other", status: IssueStatus.Resolved));
+        using var client = app.CreateAuthedClient();
+
+        // On the Unresolved tab, ISS-1042 still finds the resolved Issue: the number is the more specific statement.
+        var list = await client.GetFromJsonAsync<List<Issue>>($"/api/projects/{Project}/issues?status=unresolved&q=ISS-1042");
+
+        Assert.Equal(issue.Id, Assert.Single(list!).Id);
+        Assert.Equal([1042L], app.Issues.LastFilter!.ShortIds);
+        Assert.Null(app.Issues.LastFilter.Statuses);
+    }
+
+    [Fact]
+    public async Task Issue_list_refuses_a_malformed_id_term()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.GetAsync($"/api/projects/{Project}/issues?q=id:abc");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("id:abc", await response.Content.ReadAsStringAsync());
+    }
+
     [Fact]
     public async Task Issue_by_fingerprint_resolves_a_known_fingerprint()
     {

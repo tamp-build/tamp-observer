@@ -233,6 +233,7 @@ public sealed class FakeIssueStore : IIssueStore
         LastFilter = filter;
         return Task.FromResult<IReadOnlyList<Issue>>(Issues
             .Where(i => i.ProjectId == filter.ProjectId && (filter.Statuses is null || filter.Statuses.Contains(i.Status)))
+            .Where(i => filter.ShortIds is null || (i.ShortId is { } n && filter.ShortIds.Contains(n)))
             .Take(filter.Limit)
             .ToList());
     }

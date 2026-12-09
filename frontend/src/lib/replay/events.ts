@@ -6,6 +6,8 @@
 // console and network rows exist only when the recorder ran rrweb's console/network plugins or emitted the
 // equivalent custom events. The list shows what is there and never invents rows.
 
+import { issueKey, issuePath } from "../issueKey";
+
 /** The subset of an rrweb event this module reads. */
 export interface RrEvent {
   type: number;
@@ -25,6 +27,8 @@ export interface ServerError {
   atUnixNano: number | string;
   source?: string;
   issueId?: string | null;
+  /** The Issue's per-project number (TOBS-65), shown as ISS-1042; null until it has one. */
+  issueShortId?: number | string | null;
   errorType?: string | null;
   traceId?: string | null;
 }
@@ -49,6 +53,10 @@ export interface EventRow {
   durationMs?: number;
   traceId?: string;
   issueId?: string;
+  /** ISS-1042 for a server row whose Issue has a number (TOBS-65). */
+  issueKey?: string;
+  /** The project-relative link to the row's Issue: by its short id when it has one, else by id. */
+  issuePath?: string;
 }
 
 const MAX_TEXT = 300;
@@ -263,15 +271,18 @@ export function serverErrorOffset(e: ServerError, startMs: number): number {
 
 function serverRow(e: ServerError, startMs: number): EventRow {
   const traceId = validTraceId(e.traceId);
+  const key = e.issueId ? issueKey(e.issueShortId) : null;
   return {
     atMs: Math.max(0, serverErrorOffset(e, startMs)),
     kind: "server",
     label: "server",
-    text: clip(e.errorType || "Server error"),
+    text: clip(key ? `${e.errorType || "Server error"} · ${key}` : e.errorType || "Server error"),
     tone: "server",
     isError: true,
     traceId,
     issueId: e.issueId ?? undefined,
+    issueKey: key ?? undefined,
+    issuePath: serverErrorIssuePath(e) ?? undefined,
   };
 }
 
@@ -388,4 +399,17 @@ export function upcomingServerError(
 /** "Server error in 1.2 s" or "Server error now". */
 export function upcomingLabel(u: UpcomingError): string {
   return u.inMs < 100 ? "Server error now" : `Server error in ${(u.inMs / 1000).toFixed(1)} s`;
+}
+
+/** The overlay pill's whole text: the countdown, then what the error is. An error resolved to a numbered Issue
+ *  names it by its short id (TOBS-65, "Server error in 1.2 s · ISS-1042"); otherwise its error type, when known. */
+export function upcomingText(u: UpcomingError): string {
+  const what = (u.error.issueId ? issueKey(u.error.issueShortId) : null) ?? u.error.errorType;
+  return what ? `${upcomingLabel(u)} · ${what}` : upcomingLabel(u);
+}
+
+/** The project-relative link to a server error's Issue (by its short id when it has one), or null when the error
+ *  did not resolve to an Issue. */
+export function serverErrorIssuePath(e: ServerError): string | null {
+  return e.issueId ? issuePath({ id: e.issueId, shortId: e.issueShortId }) : null;
 }

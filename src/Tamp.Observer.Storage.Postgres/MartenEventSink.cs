@@ -13,12 +13,24 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
 {
     private readonly IDocumentStore _store = store;
 
+    // The short-number tables (TOBS-65) are plain SQL, so Marten does not create them on first use: the sink ensures
+    // them once, the first time a batch needs a number. The evaluator also ensures them at boot.
+    private volatile bool _shortIdsReady;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
         if (batch.IsEmpty)
             return;
 
         await using var session = _store.LightweightSession();
+
+        // Number new Issues (and restore the number of any Issue whose copy is missing) inside this batch's
+        // transaction, so a number commits with its Issue or not at all (TOBS-65, see IssueShortIds).
+        if (batch.Issues.Any(i => i.ShortId is null))
+        {
+            await EnsureShortIdsAsync(ct);
+            await IssueShortIds.AssignAsync(session, batch.Issues, ct);
+        }
 
         foreach (var service in batch.NewServices) session.Store(service);
         foreach (var environment in batch.NewEnvironments) session.Store(environment);
@@ -69,5 +81,15 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
             throw new IssueWriteConflictException(
                 "An Issue changed after the evaluator read it; the batch was not written.", ex);
         }
+    }
+
+    private async Task EnsureShortIdsAsync(CancellationToken ct)
+    {
+        if (_shortIdsReady)
+            return;
+        await using var conn = _store.Storage.Database.CreateConnection();
+        await conn.OpenAsync(ct);
+        await IssueShortIds.EnsureAsync(conn, ct);
+        _shortIdsReady = true;
     }
 }

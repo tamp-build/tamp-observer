@@ -68,9 +68,9 @@
             <span class="k mono">{r.label}</span>
             <span class="m mono">{r.text}</span>
           </button>
-          {#if r.issueId || traceLink(r.traceId)}
+          {#if r.issuePath || traceLink(r.traceId)}
             <span class="links mono">
-              {#if r.issueId}<a href={router.projectHref(projectId, `/issues/${r.issueId}`)} use:link data-keep-filters="true">issue</a>{/if}
+              {#if r.issuePath}<a href={router.projectHref(projectId, r.issuePath)} use:link data-keep-filters="true">{r.issueKey ?? "issue"}</a>{/if}
               {#if traceLink(r.traceId)}{@const t = traceLink(r.traceId)!}<a href={router.projectHref(projectId, t.path)} use:link data-keep-filters="true">trace {t.id.slice(0, 8)}</a>{/if}
             </span>
           {/if}
