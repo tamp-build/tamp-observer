@@ -39,7 +39,20 @@ public sealed class ValkeyRawBucketReader : IRawBucketReader, IAsyncDisposable
     {
         var db = await DatabaseAsync(ct);
         // ">" delivers entries not yet handed to this consumer group (undelivered), oldest-first.
-        var entries = await db.StreamReadGroupAsync(_streamKey, _group, _consumer, position: ">", count: maxItems);
+        StreamEntry[] entries;
+        try
+        {
+            entries = await db.StreamReadGroupAsync(_streamKey, _group, _consumer, position: ">", count: maxItems);
+        }
+        catch (RedisServerException ex) when (IsNoGroup(ex))
+        {
+            // The group was created when this reader connected, but the server has since lost it: Valkey restarted
+            // without persistence, or the stream key was deleted and a writer recreated it. Without this the reader
+            // failed with NOGROUP on every pass until the process restarted. Recreate it at the start of the stream,
+            // so entries written since the loss are still consumed, and read again.
+            await EnsureGroupAsync(db);
+            entries = await db.StreamReadGroupAsync(_streamKey, _group, _consumer, position: ">", count: maxItems);
+        }
         if (entries.Length == 0)
             return [];
 
@@ -79,15 +92,7 @@ public sealed class ValkeyRawBucketReader : IRawBucketReader, IAsyncDisposable
             {
                 _mux = await ConnectionMultiplexer.ConnectAsync(ValkeyStream.ConnectionOptions(_connectionString));
                 _db = _mux.GetDatabase();
-                try
-                {
-                    // Create the group at the start of the stream (consume everything), making the stream if absent.
-                    await _db.StreamCreateConsumerGroupAsync(_streamKey, _group, StreamPosition.Beginning, createStream: true);
-                }
-                catch (RedisServerException ex) when (ex.Message.Contains("BUSYGROUP", StringComparison.Ordinal))
-                {
-                    // Group already exists; fine.
-                }
+                await EnsureGroupAsync(_db);
             }
         }
         finally
@@ -96,6 +101,21 @@ public sealed class ValkeyRawBucketReader : IRawBucketReader, IAsyncDisposable
         }
         return _db;
     }
+
+    // Create the group at the start of the stream (consume everything), making the stream if absent. Idempotent.
+    private async Task EnsureGroupAsync(IDatabase db)
+    {
+        try
+        {
+            await db.StreamCreateConsumerGroupAsync(_streamKey, _group, StreamPosition.Beginning, createStream: true);
+        }
+        catch (RedisServerException ex) when (ex.Message.Contains("BUSYGROUP", StringComparison.Ordinal))
+        {
+            // Group already exists; fine.
+        }
+    }
+
+    private static bool IsNoGroup(RedisServerException ex) => ex.Message.StartsWith("NOGROUP", StringComparison.Ordinal);
 
     public async ValueTask DisposeAsync()
     {
