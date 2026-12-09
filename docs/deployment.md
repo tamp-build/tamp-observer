@@ -344,8 +344,10 @@ this; `OBSERVER_SCHEMA_APPLY=0` turns it off for the API only (a test host with 
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at
 > startup with an opaque parse error.
 
-Absent env selects the Postgres floor. Unknown values, or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail
-loud at startup rather than silently falling back.
+Absent (or blank) env selects the floor: Postgres for `OBSERVER_SINK` and `OBSERVER_STORE`, the file spool for
+`OBSERVER_RAWBUCKET`. The three tier dials match case-insensitively (`ClickHouse` is `clickhouse`). Unknown values,
+or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail loud at startup with the valid values rather than silently
+falling back, on the evaluator as on the API.
 
 The two health thresholds are the exception: they only position the dashed target and threshold lines on the
 Storage & health charts, so a missing, non-numeric, zero or negative value falls back to the default instead of
