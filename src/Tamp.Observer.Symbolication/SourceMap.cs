@@ -166,13 +166,24 @@ internal sealed class SourceMap
         if (generatedLine < 0 || generatedLine >= _lines.Length)
             return false;
 
-        // Segments are in ascending generated-column order: take the last one at or before the target.
+        // The segment that covers the target is the one with the greatest generated column at or before it, mapped or
+        // not. A 1-field segment has no source: it starts an unmapped range, so a position inside that range is
+        // unsymbolicated rather than credited to the mapped segment before it (TOBS-130). Where several segments
+        // share that column, a mapped one wins and the lowest original position among them, as Mozilla's
+        // source-map library resolves the same map.
+        var line = _lines[generatedLine];
+        var coverCol = -1;
+        foreach (var seg in line)
+            if (seg.GenCol <= generatedColumn && seg.GenCol > coverCol)
+                coverCol = seg.GenCol;
+
         Segment? best = null;
-        foreach (var seg in _lines[generatedLine])
+        foreach (var seg in line)
         {
-            if (!seg.HasSource || seg.GenCol > generatedColumn)
+            if (seg.GenCol != coverCol || !seg.HasSource)
                 continue;
-            best = seg;
+            if (best is not { } b || (seg.SrcIdx, seg.OrigLine, seg.OrigCol).CompareTo((b.SrcIdx, b.OrigLine, b.OrigCol)) < 0)
+                best = seg;
         }
 
         if (best is not { } match || match.SrcIdx < 0 || match.SrcIdx >= _sources.Length)
