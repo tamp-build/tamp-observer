@@ -50,9 +50,11 @@ that supersedes it. Typo fixes and link repairs are fine.
 | 0021 | [Per-project indicators: declared queries over generic OTLP, pre-aggregated, shown before dashboards](0021-per-project-indicators.md) | Proposed | TOBS-93 |
 | 0022 | [Dashboards as arrangements of indicators and indicator-shaped charts; saved views alongside](0022-dashboards.md) | Proposed | TOBS-36 |
 | 0023 | [One filter language across issues, logs, spans and sessions, grown from the issue search grammar](0023-query-language.md) | Proposed | TOBS-37 |
+| 0024 | [Replay chunk-stream ingest: framing, idempotency, limits, retention, and a blob tier that can scale out](0024-replay-chunk-stream-ingest.md) | Proposed | TOBS-39 |
+| 0025 | [Cross-origin browser ingest: per-project origins, preflight, and abuse controls for a public key](0025-cross-origin-browser-ingest.md) | Proposed | TOBS-105 |
 
-ADR numbers are stable and gap-allowed: they correspond 1:1 with the YouTrack tracking issues
-(`TOBS-N`), so a deferred ADR keeps its slot until written. `Planned` rows are reserved slots with
+ADR numbers are stable and gap-allowed. ADRs 0001 to 0014 share their number with their tracking issue
+(`TOBS-N`); from 0015 on the numbers diverge, and the table's last column names each ADR's ticket. `Planned` rows are reserved slots with
 a ticket but no ADR file yet.
 
 ## Authoring a new ADR
