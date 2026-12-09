@@ -10,8 +10,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// document tables and functions, the rollup (<see cref="RollupSchema"/>), the health-event log
 /// (<see cref="HealthEventSchema"/>), the alert history (<see cref="AlertHistorySchema"/>), the alert outbox
 /// (<see cref="AlertOutboxSchema"/>), the Issue short numbers (<see cref="IssueShortIds"/>), the version sequence
-/// counter (<see cref="VersionSequences"/>, TOBS-136) and the kept bytes of quarantined items
-/// (<see cref="QuarantinePayloadSchema"/>, TOBS-133).
+/// counter (<see cref="VersionSequences"/>, TOBS-136), the kept bytes of quarantined items
+/// (<see cref="QuarantinePayloadSchema"/>, TOBS-133) and the admission ledger (<see cref="AdmissionLedgerSchema"/>,
+/// TOBS-134).
 /// <para>Creating these lazily on first use let a first request, the health watcher and the other process all run
 /// the same DDL at once on a fresh database: the loser of two concurrent CREATEs fails on a catalog unique index
 /// (pg_type, pg_class, pg_namespace), and a first request waited behind the DDL. Applying everything before a process
@@ -52,6 +53,7 @@ public static class ObserverSchema
             await IssueShortIds.EnsureAsync(connectionString, ct);
             await VersionSequences.EnsureAsync(connectionString, ct);
             await QuarantinePayloadSchema.EnsureAsync(connectionString, ct);
+            await AdmissionLedgerSchema.EnsureAsync(connectionString, ct);
             return repair;
         }
         finally
