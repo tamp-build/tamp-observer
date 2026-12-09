@@ -8,7 +8,10 @@
   // The filter bar's environment and version (TOBS-141) narrow the reads that can be scoped: latency, the issue list
   // and counts, sessions and metrics. The rollup-backed panels (sparklines, error-rate chart, operations, issue
   // trends, sessions hit, releases) cannot be until the rollup carries an environment dimension; they are read
-  // unscoped and tagged "all environments" while a scope is selected.
+  // unscoped and tagged "all environments" while a scope is selected. The requests and error-rate tiles total the span
+  // series the charts draw, so they agree with them (TOBS-166); while a scope is selected they take the latency read,
+  // which honours it. The latency tile's percentiles are always the raw, exact ones: the rollup holds only a p95
+  // estimate and no p50 or p99.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -25,7 +28,7 @@
   import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
   import { issueKey, issuePath } from "../issueKey";
   import IssueKey from "../components/issue/IssueKey.svelte";
-  import { finiteSeries, metricCombination, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "../overview";
+  import { finiteSeries, metricCombination, metricReading, overviewTotals, requestFailed, sessionsHitLabel, topIssueCell } from "../overview";
   import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
   import { versionText } from "../issueDetail";
   import ErrorState from "../components/ui/ErrorState.svelte";
@@ -57,6 +60,9 @@
   let alerts = $state<Alerts | null>(null);
   let sessions = $state<Session[]>([]);
   let spanSeries = $state<Bucket[]>([]);
+  let spanSeriesFailed = $state(false);
+  // The scope the reads were made with, so the tiles describe the data on screen.
+  let loadedScoped = $state(false);
   let opSeries = $state<OpSeries[]>([]);
   let metrics = $state<Metric[]>([]);
   let metricSeries = $state<Record<string, (number | null)[]>>({});
@@ -72,8 +78,9 @@
   const metricNames = $derived([...new Set(metrics.map((m) => m.name))]);
 
   const projectName = $derived(instance.project(projectId)?.name ?? "Project");
-  // Requests and failures from one read over all traffic, never the top-10 operations table (TOBS-140).
-  const totals = $derived(requestTotals(latency));
+  // Requests and failures from one read over all traffic, never the top-10 operations table (TOBS-140): the span
+  // series the charts draw, so the tiles equal the chart totals (TOBS-166), or the latency read when scoped.
+  const totals = $derived(overviewTotals(loadedScoped, latency, spanSeriesFailed ? null : spanSeries));
   const errorRate = $derived(totals.ratePct);
   const openIssues = $derived(counts ? int64(counts.unresolved) + int64(counts.regressed) : 0);
   const reqSeries = $derived(spanSeries.map((b) => int64(b.count)));
@@ -100,6 +107,7 @@
     loading = true;
     const { start, end } = filters.rangeNanos;
     const scope = filters.scope;
+    const scoped = filters.scoped;
     const [lat, op, iss, c, al, se, sr, isr, opsr, mt, opi, rel, ses] = await Promise.all([
       api.GET("/api/projects/{projectId}/latency", { params: { path: { projectId }, query: { start, end, ...scope } } }),
       api.GET("/api/projects/{projectId}/operations", { params: { path: { projectId }, query: { start, end, limit: 10 } } }),
@@ -122,6 +130,8 @@
     alerts = al.data ?? null;
     sessions = (se.data ?? []).slice(0, 4);
     spanSeries = sr.data ?? [];
+    spanSeriesFailed = requestFailed(sr);
+    loadedScoped = scoped;
     opSeries = opsr.data ?? [];
     metrics = mt.data ?? [];
     opIssuesFailed = requestFailed(opi);

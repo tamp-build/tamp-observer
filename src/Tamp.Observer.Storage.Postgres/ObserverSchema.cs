@@ -10,7 +10,8 @@ namespace Tamp.Observer.Storage.Postgres;
 /// document tables and functions, the rollup (<see cref="RollupSchema"/>), the health-event log
 /// (<see cref="HealthEventSchema"/>), the alert history (<see cref="AlertHistorySchema"/>), the alert outbox
 /// (<see cref="AlertOutboxSchema"/>), the Issue short numbers (<see cref="IssueShortIds"/>), the version sequence
-/// counter (<see cref="VersionSequences"/>, TOBS-136), the kept bytes of quarantined items
+/// counter (<see cref="VersionSequences"/>, TOBS-136), the telemetry indexes built outside Marten
+/// (<see cref="TelemetryIndexes"/>, TOBS-167), the kept bytes of quarantined items
 /// (<see cref="QuarantinePayloadSchema"/>, TOBS-133) and the admission ledger (<see cref="AdmissionLedgerSchema"/>,
 /// TOBS-134).
 /// <para>Creating these lazily on first use let a first request, the health watcher and the other process all run
@@ -46,6 +47,8 @@ public static class ObserverSchema
             var repair = await VersionSequences.RenumberDuplicatesAsync(store, ct);
             // Marten next: it owns the observer schema the plain tables live in.
             await store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+            // Indexes on Marten's telemetry tables that are built concurrently rather than by Marten (TOBS-167).
+            await TelemetryIndexes.EnsureAsync(connectionString, ct);
             await RollupSchema.EnsureAsync(connectionString, ct);
             await HealthEventSchema.EnsureAsync(connectionString, ct);
             await AlertHistorySchema.EnsureAsync(connectionString, ct);

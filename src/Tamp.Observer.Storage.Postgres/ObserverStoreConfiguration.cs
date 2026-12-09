@@ -79,12 +79,16 @@ public static class ObserverStoreConfiguration
             .Index(x => x.TimeUnixNano)
             .Index(x => x.ReceivedAt);
 
-        // Gauge/sum metric points (ADR 0004 admit path, TOBS-43): queried by name over a time window.
+        // Gauge/sum metric points (ADR 0004 admit path, TOBS-43): queried by name over a time window. Both metric reads
+        // select one project's points in a window, which the (project, time) index serves (TOBS-167). That one is built
+        // concurrently by TelemetryIndexes, not by Marten (whose plain CREATE INDEX would block metric writes for the
+        // whole build on an existing install), so Marten's migration is told to leave it alone.
         options.Schema.For<IngestedMetric>()
             .Index(x => x.ServiceId)
             .Index(x => x.Name)
             .Index(x => x.TimeUnixNano)
-            .Index(x => x.ReceivedAt);
+            .Index(x => x.ReceivedAt)
+            .IgnoreIndex(TelemetryIndexes.MetricProjectTimeIndex);
 
         // Issue model (ADR 0015): one Issue per (Project, Service, Fingerprint); queried by status/recency.
         // Optimistic concurrency (TOBS-73): the evaluator's projection and a human status change both write the whole

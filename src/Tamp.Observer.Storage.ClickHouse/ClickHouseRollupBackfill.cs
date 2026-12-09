@@ -13,7 +13,9 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// <list type="bullet">
 /// <item><b>Only what the live rollup lacks.</b> Raw rows the live rollup already counted carry
 /// <c>rolled_up = 1</c> (set by <see cref="ClickHouseEventSink"/>); the backfill reads <c>rolled_up = 0</c> only, so
-/// nothing is counted twice however the run overlaps with live admission.</item>
+/// nothing is counted twice however the run overlaps with live admission, and whatever bucket the live rollup counted
+/// an event at: an evaluator from before TOBS-156 counted a skewed agent's events at their own time, not where they
+/// chart today, and the backfill never reads them (TOBS-170).</item>
 /// <item><b>Idempotent.</b> Every run truncates the backfill twins and rebuilds them from the raw rows, so a second
 /// run produces the same tables rather than adding to them. It is a one-shot: do not run two at once.</item>
 /// <item><b>Bounded by rollup retention.</b> Events charted before the retention window (in whole rollup buckets,

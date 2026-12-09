@@ -24,7 +24,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// <para>The signal and operation rollups also keep <c>lat_max</c>, the longest duration in <c>lat_hist</c>
 /// (TOBS-143), a <c>max</c> that merges as the histogram does and bounds the percentile read from it. Installs that
 /// predate it gain the column in place and have their materialized views rewritten to fill it
-/// (<see cref="EnsureAsync"/>); their earlier rows read 0, "not recorded".</para>
+/// (<see cref="EnsureAsync"/>); their earlier rows read 0, "not recorded". The rewrite is an in-place
+/// <c>MODIFY QUERY</c>, which swaps the view atomically, so an insert running beside it is never lost (TOBS-171).</para>
 /// <para>Each rollup has a <c>_backfill</c> twin (TOBS-66) holding what <see cref="ClickHouseRollupBackfill"/>
 /// folded from telemetry stored before the live rollup existed. The twins are plain MergeTree tables with plain
 /// arrays, rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), and every
@@ -235,14 +236,19 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
     /// <summary>Create the rollup tables and views if they do not exist (idempotent) and apply the rollup
     /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.
     /// <paramref name="clockSkew"/> is the tolerance the rollup is bucketed with (null: the default); its past bound
-    /// is added to the TTL. Catalog-first (TOBS-159): DDL is sent only for what is missing or different.</summary>
+    /// is added to the TTL. Catalog-first (TOBS-159): DDL is sent only for what is missing or different.
+    /// <paramref name="soleWriter"/> says nothing else can be inserting into the rollup (the caller holds the evaluator
+    /// writer lock and has not started writing), which is what lets a view the server will not alter in place be
+    /// dropped and recreated (TOBS-171); see <see cref="UpgradeViewAsync"/>.</summary>
     public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays,
-        ClockSkewTolerance? clockSkew = null, CancellationToken ct = default) =>
-        await ApplyAsync(connectionString, retentionDays, clockSkew, ct);
+        ClockSkewTolerance? clockSkew = null, bool soleWriter = false, CancellationToken ct = default) =>
+        await ApplyAsync(connectionString, retentionDays, clockSkew, soleWriter, ct);
 
-    /// <summary><see cref="EnsureAsync"/>, returning the DDL it sent.</summary>
+    /// <summary><see cref="EnsureAsync"/>, returning the DDL it sent. <paramref name="alterInPlace"/> false stands in
+    /// for a server that refuses <c>MODIFY QUERY</c> (tests: the pinned server accepts it).</summary>
     internal static async Task<IReadOnlyList<string>> ApplyAsync(
-        string connectionString, int retentionDays, ClockSkewTolerance? clockSkew, CancellationToken ct)
+        string connectionString, int retentionDays, ClockSkewTolerance? clockSkew, bool soleWriter, CancellationToken ct,
+        bool alterInPlace = true)
     {
         var days = retentionDays > 0 ? retentionDays : DefaultRetentionDays;
         await using var conn = new ClickHouseConnection(connectionString);
@@ -250,17 +256,22 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
         var sent = new List<string>(await SchemaStep.ApplyAsync(conn, Steps(days, clockSkew ?? ClockSkewTolerance.Default), ct));
 
         foreach (var (view, table, query) in new[] { (SignalView, SignalTable, SignalViewQuery), (OperationView, OperationTable, OperationViewQuery) })
-            sent.AddRange(await UpgradeViewAsync(conn, view, table, query, ct));
+            sent.AddRange(await UpgradeViewAsync(conn, view, table, query, soleWriter, alterInPlace, ct));
         return sent;
     }
 
     // A view whose stored query is not the one above (one created before lat_max existed, TOBS-143, never fills it) is
-    // rewritten in place, which swaps it atomically. The two are compared as the server formats them, with the
-    // database the server qualifies table names by taken out, so an up-to-date view is left alone (TOBS-159). Should
-    // the server refuse to alter a view's query, drop and recreate it instead; the evaluator ensures the schema at
-    // startup, before it writes, so no insert falls between the two.
+    // rewritten in place, which swaps it atomically: an insert into the input table runs through the old query or the
+    // new one, never through no view, so nothing is lost however the ensure overlaps with the evaluator's writes. The
+    // two are compared as the server formats them, with the database the server qualifies table names by taken out, so
+    // an up-to-date view is left alone (TOBS-159). ClickHouse 24.8, the version the project pins, alters it in place.
+    // A server that refuses (one where altering a view's query is still an experimental setting left off) leaves only
+    // dropping and recreating the view, and an insert into the Null input table between the two would be lost for good:
+    // its raw rows are already marked rolled up, so the backfill never refolds them (TOBS-171). So that is done only
+    // by a sole writer, the evaluator holding the writer lock before it drains; anyone else (a backfill one-shot) leaves
+    // the old view in place, still counting everything but lat_max, for that evaluator to replace.
     private static async Task<IReadOnlyList<string>> UpgradeViewAsync(
-        ClickHouseConnection conn, string view, string table, string query, CancellationToken ct)
+        ClickHouseConnection conn, string view, string table, string query, bool soleWriter, bool alterInPlace, CancellationToken ct)
     {
         var catalog = await ClickHouseSchemaCatalog.ReadAsync(conn, ct);
         var stored = catalog.AsSelect(view).Replace(catalog.Database + ".", "", StringComparison.Ordinal);
@@ -268,18 +279,28 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
             && await ClickHouseSchemaCatalog.FormatAsync(conn, stored, ct) == await ClickHouseSchemaCatalog.FormatAsync(conn, query, ct))
             return [];
         var modify = $"ALTER TABLE {view} MODIFY QUERY {query}";
+        if (alterInPlace && await TryExecAsync(conn, modify, ct))
+            return [modify];
+        if (!soleWriter)
+            return [];
+        var drop = $"DROP VIEW IF EXISTS {view}";
+        var create = $"CREATE MATERIALIZED VIEW IF NOT EXISTS {view} TO {table} AS {query}";
+        await ExecAsync(conn, drop, ct);
+        await ExecAsync(conn, create, ct);
+        return [drop, create];
+    }
+
+    // False when the server refuses the statement.
+    private static async Task<bool> TryExecAsync(ClickHouseConnection conn, string sql, CancellationToken ct)
+    {
         try
         {
-            await ExecAsync(conn, modify, ct);
-            return [modify];
+            await ExecAsync(conn, sql, ct);
+            return true;
         }
         catch (global::ClickHouse.Client.ClickHouseServerException)
         {
-            var drop = $"DROP VIEW IF EXISTS {view}";
-            var create = $"CREATE MATERIALIZED VIEW IF NOT EXISTS {view} TO {table} AS {query}";
-            await ExecAsync(conn, drop, ct);
-            await ExecAsync(conn, create, ct);
-            return [drop, create];
+            return false;
         }
     }
 

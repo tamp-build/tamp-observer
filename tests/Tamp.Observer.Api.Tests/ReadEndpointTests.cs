@@ -353,6 +353,23 @@ public sealed class ReadEndpointTests
         Assert.Equal(app.Store.ReceiptOf(late), app.Store.LastTailQuery!.After);
     }
 
+    [Fact]
+    public async Task Log_tail_cursor_older_than_the_bound_resumes_at_the_bound()
+    {
+        // TOBS-174: an eight-hour-old cursor (a tab that slept) asks the store only for what arrived in the last
+        // MaxBehind, and the cursor handed back moves on from there.
+        using var app = new ApiFactory();
+        var now = app.Clock.GetUtcNow();
+        using var client = app.CreateAuthedClient();
+        var old = LogCursors.Tail(LogReceipt.StartingAt(now.AddHours(-8)));
+
+        var view = await client.GetFromJsonAsync<LogTailView>($"/api/projects/{Project}/logs/tail?cursor={old}");
+
+        Assert.Equal(LogReceipt.StartingAt(now - LogTail.MaxBehind), app.Store.LastTailQuery!.After);
+        Assert.True(LogCursors.TryParseTail(view!.Cursor, out var next));
+        Assert.Equal(LogTail.Start(now), next);
+    }
+
     // Above 2^53 (9007199254740992): as a JSON number a browser reads this back as 1796822528155326976.
     private const long PastDoublePrecision = 1796822528155327100;
 
