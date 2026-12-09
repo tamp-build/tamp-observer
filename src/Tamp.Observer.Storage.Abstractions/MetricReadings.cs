@@ -37,6 +37,14 @@ public readonly record struct StoredMetricPoint(
 /// reports a non-finite value only when every live series' latest point is non-finite (TOBS-149); a series skips
 /// non-finite points entirely, and a bucket with no finite point reads null, not 0.
 /// </para>
+/// <para>
+/// Both reductions only ever use each series' newest points in scope (TOBS-163): <see cref="Latest"/> the points at
+/// the series' newest instant in the window, <see cref="Series"/> the finite points at the series' newest finite
+/// instant in each bucket (<see cref="Bucketing"/>) and before the window. A store therefore selects just those rows
+/// in the database, every point tied at that instant included, and passes them here: the answer is the same as from
+/// every point, and the rows read are bounded by series times buckets rather than by points. The store's grouping may
+/// be finer than <see cref="SeriesKey"/> (rows of one series split over several groups only add rows), never coarser.
+/// </para>
 /// </summary>
 public static class MetricReadings
 {
@@ -109,8 +117,7 @@ public static class MetricReadings
     /// </summary>
     public static IReadOnlyList<MetricBucket> Series(IEnumerable<StoredMetricPoint> points, TimeWindow window, int buckets)
     {
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
+        (buckets, var width) = Bucketing(window, buckets);
         var at = new long?[buckets];
         var bySeries = new Dictionary<(Guid ServiceId, string Series), List<StoredMetricPoint>>();
         foreach (var p in points)
@@ -146,6 +153,18 @@ public static class MetricReadings
             series.Add(new MetricBucket(window.StartUnixNano + (long)i * width, value));
         }
         return series;
+    }
+
+    /// <summary>
+    /// How <see cref="Series"/> divides a window: the bucket count clamped to 1..500, each bucket
+    /// <c>WidthNano</c> wide (at least 1 ns), a point at <c>t</c> in bucket <c>(t - start) / WidthNano</c> and the
+    /// remainder of an uneven division in the last bucket. A store that selects rows per bucket (TOBS-163) buckets them
+    /// with this, so it splits the window exactly where the reduction does.
+    /// </summary>
+    public static (int Buckets, long WidthNano) Bucketing(TimeWindow window, int buckets)
+    {
+        buckets = Math.Clamp(buckets, 1, 500);
+        return (buckets, Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets));
     }
 
     /// <summary>

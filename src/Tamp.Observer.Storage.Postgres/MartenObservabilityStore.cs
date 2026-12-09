@@ -599,29 +599,89 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return stacks;
     }
 
-    // Both metric reads load the window's points and reduce them with MetricReadings, the definition every tier shares
-    // (TOBS-155, TOBS-158), so instances and attribute sets combine the same here as on DuckDB. The series read starts
-    // the staleness interval early, so a series live at the window start counts in the first buckets.
-    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    // Both metric reads reduce with MetricReadings, the definition every tier shares (TOBS-155, TOBS-158), so instances
+    // and attribute sets combine the same here as on DuckDB. The database hands over only the rows the reduction uses
+    // (TOBS-163): each series' newest points, per bucket for the series read, every point tied at that instant kept
+    // (rank, not DISTINCT ON, so a redelivery still averages). The series read starts the staleness interval early, so a
+    // series live at the window start counts in the first buckets.
+    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
+        MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, ct));
+
+    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) =>
+        MetricReadings.Series(await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, ct), window, buckets);
+
+    // The metric table, and the time and series of a row as Marten's computed indexes write them.
+    private const string MetricTable = ObserverStoreConfiguration.SchemaName + ".mt_doc_ingestedmetric";
+    private const string MetricTime = "CAST(data ->> 'TimeUnixNano' as bigint)";
+    private const string MetricSeries = "data ->> 'ServiceId', data ->> 'EnvironmentId', data ->> 'InstanceId', data -> 'Attributes'";
+
+    /// <summary>The rows <see cref="GetLatestMetricsAsync"/> reduces: per metric name and series, the points at its newest
+    /// instant in the window, so at most one row per series unless an export was stored twice.</summary>
+    internal Task<List<StoredMetricPoint>> LatestMetricPointsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
+        ReadMetricPointsAsync($"""
+            SELECT data FROM (
+                SELECT data, rank() OVER (PARTITION BY data ->> 'Name', {MetricSeries} ORDER BY {MetricTime} DESC) AS r
+                FROM {MetricTable}
+                WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND {MetricTime} >= @s AND {MetricTime} < @e
+            ) latest WHERE r = 1
+            """,
+            cmd =>
+            {
+                cmd.Parameters.AddWithValue("p", projectId);
+                cmd.Parameters.AddWithValue("s", window.StartUnixNano);
+                cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+            }, ct);
+
+    /// <summary>The rows <see cref="GetMetricSeriesAsync"/> reduces: per series, the finite points at its newest finite
+    /// instant in each bucket and in the staleness interval before the window (bucket -1), so at most series times
+    /// (buckets + 1) rows unless an export was stored twice. A non-finite value is stored as a JSON string (TOBS-149),
+    /// every finite one as a number, and a series skips non-finite points, so they are left out before ranking.</summary>
+    internal Task<List<StoredMetricPoint>> MetricSeriesPointsAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
     {
-        await using var session = _store.QuerySession();
-        var points = await session.Query<IngestedMetric>()
-            .Where(m => m.ProjectId == projectId
-                && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano)
-            .ToListAsync(ct);
-        return MetricReadings.Latest(points.Select(Stored));
+        var (count, width) = MetricReadings.Bucketing(window, buckets);
+        var bucket = $"CASE WHEN {MetricTime} < @s THEN -1 ELSE LEAST(({MetricTime} - @s) / @w, @last) END";
+        return ReadMetricPointsAsync($"""
+            SELECT data FROM (
+                SELECT data, rank() OVER (PARTITION BY {MetricSeries}, {bucket} ORDER BY {MetricTime} DESC) AS r
+                FROM {MetricTable}
+                WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND data ->> 'Name' = @name
+                  AND {MetricTime} >= @from AND {MetricTime} < @e AND jsonb_typeof(data -> 'Value') = 'number'
+                  {(serviceId is null ? "" : "AND CAST(data ->> 'ServiceId' as uuid) = @svc")}
+            ) latest WHERE r = 1
+            """,
+            cmd =>
+            {
+                cmd.Parameters.AddWithValue("p", projectId);
+                cmd.Parameters.AddWithValue("name", name);
+                cmd.Parameters.AddWithValue("from", window.StartUnixNano - MetricReadings.StalenessNano);
+                cmd.Parameters.AddWithValue("s", window.StartUnixNano);
+                cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+                cmd.Parameters.AddWithValue("w", width);
+                cmd.Parameters.AddWithValue("last", (long)count - 1);
+                if (serviceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc);
+            }, ct);
     }
 
-    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+    // The documents are read back through Marten's own serializer, exactly as a LINQ query reads them.
+    private async Task<List<StoredMetricPoint>> ReadMetricPointsAsync(string sql, Action<NpgsqlCommand> bind, CancellationToken ct)
     {
-        await using var session = _store.QuerySession();
-        var from = window.StartUnixNano - MetricReadings.StalenessNano;
-        var q = session.Query<IngestedMetric>()
-            .Where(m => m.ProjectId == projectId && m.Name == name
-                && m.TimeUnixNano >= from && m.TimeUnixNano < window.EndUnixNano);
-        if (serviceId is Guid svc) q = q.Where(m => m.ServiceId == svc);
-        var points = await q.ToListAsync(ct);
-        return MetricReadings.Series(points.Select(Stored), window, buckets);
+        var serializer = _store.Options.Serializer();
+        var points = new List<StoredMetricPoint>();
+        try
+        {
+            await using var conn = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            bind(cmd);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                points.Add(Stored(serializer.FromJson<IngestedMetric>(reader, 0)));
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // No metric written yet (Marten creates the table on first write): nothing to read.
+        }
+        return points;
     }
 
     // Read the latency maximum (TOBS-143) where the rollup has it. An API upgraded before the evaluator's schema
