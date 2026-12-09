@@ -66,17 +66,24 @@ public sealed class HealthEventLogicTests
     }
 
     [Fact]
-    public void Settings_from_environment_reads_the_variables()
+    public void Settings_read_each_variable_by_name()
     {
-        Environment.SetEnvironmentVariable("OBSERVER_HEALTH_WATCH_INTERVAL_SEC", "45");
-        try
+        // Through a lookup, the way the API reads them from its configuration: no process environment to share with
+        // a host booting in parallel (TOBS-194).
+        var values = new Dictionary<string, string>
         {
-            Assert.Equal(TimeSpan.FromSeconds(45), HealthWatchSettings.FromEnvironment().Interval);
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("OBSERVER_HEALTH_WATCH_INTERVAL_SEC", null);
-        }
+            [HealthWatchSettings.EnabledKey] = "off",
+            ["OBSERVER_HEALTH_WATCH_INTERVAL_SEC"] = "45",
+            ["OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC"] = "5",
+            ["OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC"] = "7",
+        };
+
+        var s = HealthWatchSettings.From(key => values.GetValueOrDefault(key));
+
+        Assert.False(s.Enabled);
+        Assert.Equal(TimeSpan.FromSeconds(45), s.Interval);
+        Assert.Equal(TimeSpan.FromSeconds(5), s.OpenAfter);
+        Assert.Equal(TimeSpan.FromSeconds(7), s.CloseAfter);
     }
 
     // ----- rule labels -----
