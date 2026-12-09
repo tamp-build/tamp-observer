@@ -86,12 +86,23 @@ public static class ChannelFactory
         ChannelSettings? settings, HttpClient http, IReadOnlyList<INotificationChannel> fallback,
         Action<string, Exception>? onError = null, IAlertRecorder? recorder = null, Action<Exception>? onRecordError = null)
     {
+        var (channels, routing) = Live(settings, http, fallback);
+        return new AlertDispatcher(channels, onError, routing, recorder, onRecordError);
+    }
+
+    /// <summary>The live channels and routing for saved settings, as <see cref="Dispatcher"/> uses them: every enabled
+    /// channel with the saved routing matrix (null when no row is saved), or <paramref name="fallback"/> with no
+    /// routing when the saved settings enable no channel. The outbox delivery worker resolves its channels the same
+    /// way on every attempt (TOBS-128).</summary>
+    public static (IReadOnlyList<INotificationChannel> Channels, IReadOnlyDictionary<AlertKind, IReadOnlySet<string>>? Routing) Live(
+        ChannelSettings? settings, HttpClient http, IReadOnlyList<INotificationChannel> fallback)
+    {
         if (settings is not null && (settings.Smtp.Enabled || settings.Slack.Enabled || settings.Telegram.Enabled))
         {
             var map = Routing(settings);
-            return new AlertDispatcher(BuildEnabled(settings, http), onError, map.Count > 0 ? map : null, recorder, onRecordError);
+            return (BuildEnabled(settings, http), map.Count > 0 ? map : null);
         }
-        return new AlertDispatcher(fallback, onError, recorder: recorder, onRecordError: onRecordError);
+        return (fallback, null);
     }
 
     /// <summary>Translate the stored routing matrix to a dispatcher map. Planned alert kinds that are not real

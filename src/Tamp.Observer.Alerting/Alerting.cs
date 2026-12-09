@@ -30,6 +30,15 @@ public sealed record AlertEvent(
     long? ShortId = null,
     string? Link = null)
 {
+    /// <summary>An Issue alert (ADR 0016): <paramref name="count"/> and <paramref name="versionSequence"/> are the
+    /// ones at the moment it was raised, and the short id is the Issue's when it has one (TOBS-98).</summary>
+    public static AlertEvent ForIssue(AlertKind kind, Issue issue, long count, long versionSequence)
+    {
+        ArgumentNullException.ThrowIfNull(issue);
+        return new(kind, issue.ProjectId, issue.ServiceId, issue.Id, issue.Fingerprint, issue.Title, issue.ErrorType,
+            count, versionSequence, ShortId: issue.ShortId);
+    }
+
     /// <summary>A health alert (TOBS-33): instance-wide, so it has no project, service or issue.</summary>
     public static AlertEvent ForHealth(HealthAlert health) =>
         new(AlertKind.Health, Guid.Empty, Guid.Empty, Guid.Empty, $"health:{health.Component}:{health.Rule}",
@@ -228,22 +237,11 @@ public sealed class AlertDispatcher(
             var firedAt = _time.GetUtcNow();
             var deliveries = new List<ChannelDelivery>(_channels.Count);
 
-            // When a routing matrix is configured, only the channels mapped to this alert kind receive it.
-            IReadOnlySet<string>? routed = null;
-            routing?.TryGetValue(alert.Kind, out routed);
-
             foreach (var channel in _channels)
             {
-                if (routing is not null && (routed is null || !routed.Contains(channel.Name)))
+                if (Withheld(channel, alert.Kind, routing, gate) is { } withheld)
                 {
-                    deliveries.Add(new ChannelDelivery(channel.Name, DeliveryOutcome.NotRouted, NotRoutedReason));
-                    continue; // not routed to this channel for this alert kind.
-                }
-
-                if (channel.IsReachback && !gate.Allows(Loosening.ComponentReachback, advisoryOverride: true))
-                {
-                    // Reachback refused under enforcing/locked: the path is absent.
-                    deliveries.Add(new ChannelDelivery(channel.Name, DeliveryOutcome.Skipped, ReachbackReason(gate)));
+                    deliveries.Add(withheld);
                     continue;
                 }
 
@@ -275,6 +273,24 @@ public sealed class AlertDispatcher(
             }
         }
         return dispatched;
+    }
+
+    /// <summary>
+    /// The outcome for a channel policy keeps an alert of <paramref name="kind"/> off, or null when it is to be sent:
+    /// <see cref="DeliveryOutcome.NotRouted"/> when a routing matrix is set and does not map the kind to the channel,
+    /// <see cref="DeliveryOutcome.Skipped"/> for a reachback channel the enforcement gate refuses (under enforcing or
+    /// locked the path is absent). Shared by this fan-out and the outbox delivery worker (TOBS-128).
+    /// </summary>
+    public static ChannelDelivery? Withheld(
+        INotificationChannel channel, AlertKind kind, IReadOnlyDictionary<AlertKind, IReadOnlySet<string>>? routing, IEnforcementGate gate)
+    {
+        ArgumentNullException.ThrowIfNull(channel);
+        ArgumentNullException.ThrowIfNull(gate);
+        if (routing is not null && (!routing.TryGetValue(kind, out var routed) || !routed.Contains(channel.Name)))
+            return new ChannelDelivery(channel.Name, DeliveryOutcome.NotRouted, NotRoutedReason);
+        if (channel.IsReachback && !gate.Allows(Loosening.ComponentReachback, advisoryOverride: true))
+            return new ChannelDelivery(channel.Name, DeliveryOutcome.Skipped, ReachbackReason(gate));
+        return null;
     }
 
     /// <summary>The reason recorded for a channel the routing matrix leaves out.</summary>
