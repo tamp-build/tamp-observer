@@ -24,6 +24,14 @@ class Build : TampBuild
 
     [Solution] readonly Solution Solution = null!;
 
+    // ----- Narrowing a test run (TOBS-61). Both default to unset, which runs exactly what CI runs. -----
+
+    [Parameter("Run UnitTest/IntegrationTest/Test for one test project: a project name in the solution or a path. Default: the whole solution.")]
+    readonly string? TestProject = null;
+
+    [Parameter("Extra `dotnet test --filter` expression, ANDed with the target's own Category filter. Default: none.")]
+    readonly string? TestFilter = null;
+
     // ----- SonarCloud (SonarQube Cloud) -----
 
     // dotnet-sonarscanner is a DLL-based .NET tool; install it globally in CI
@@ -101,25 +109,50 @@ class Build : TampBuild
     Target Test => _ => _
         .DependsOn(nameof(Compile))
         .Description("Run the full test suite (unit + integration) with coverage. Integration tests need Docker.")
-        .Executes(() => DotNet.Test(s => TestSettings(s)));
+        .Executes(() => DotNet.Test(s => TestSettings(s, categoryFilter: null)));
 
     Target UnitTest => _ => _
         .DependsOn(nameof(Compile))
         .Description("Run unit tests only (no Testcontainers; fast, for local builds and PR checks).")
-        .Executes(() => DotNet.Test(s => TestSettings(s).SetFilter("Category!=Integration")));
+        .Executes(() => DotNet.Test(s => TestSettings(s, "Category!=Integration")));
 
     Target IntegrationTest => _ => _
         .DependsOn(nameof(Compile))
         .Description("Run integration tests only (Testcontainers: Postgres/ClickHouse/Valkey). Nightly.")
-        .Executes(() => DotNet.Test(s => TestSettings(s).SetFilter("Category=Integration")));
+        .Executes(() => DotNet.Test(s => TestSettings(s, "Category=Integration")));
 
-    DotNetTestSettings TestSettings(DotNetTestSettings s) => s
-        .SetProject(Solution.Path)
-        .SetConfiguration(Configuration)
-        .SetNoBuild(true)
-        .AddDataCollector("XPlat Code Coverage")
-        .SetSettings((RootDirectory / "build" / "coverlet.runsettings").Value)
-        .SetResultsDirectory(CoverageDir);
+    DotNetTestSettings TestSettings(DotNetTestSettings s, string? categoryFilter)
+    {
+        s = s
+            .SetProject(TestTarget())
+            .SetConfiguration(Configuration)
+            .SetNoBuild(true)
+            .AddDataCollector("XPlat Code Coverage")
+            .SetSettings((RootDirectory / "build" / "coverlet.runsettings").Value)
+            .SetResultsDirectory(CoverageDir);
+        // The extra filter narrows the target's category, never replaces it: UnitTest can't pull in integration tests.
+        var filter = (categoryFilter, string.IsNullOrWhiteSpace(TestFilter) ? null : TestFilter.Trim()) switch
+        {
+            (null, null) => null,
+            ({ } category, null) => category,
+            (null, { } extra) => extra,
+            ({ } category, { } extra) => $"({category})&({extra})",
+        };
+        return filter is null ? s : s.SetFilter(filter);
+    }
+
+    string TestTarget()
+    {
+        if (string.IsNullOrWhiteSpace(TestProject))
+            return Solution.Path;
+        if (Solution.GetProject(TestProject) is { } project)
+            return project.Path;
+        var path = System.IO.Path.GetFullPath(TestProject, RootDirectory.Value);
+        if (File.Exists(path) || Directory.Exists(path))
+            return path;
+        throw new InvalidOperationException(
+            $"--test-project '{TestProject}' is neither a project in {Solution.Name} nor an existing path.");
+    }
 
     Target Ci => _ => _
         .DependsOn(nameof(Info), nameof(UnitTest))
