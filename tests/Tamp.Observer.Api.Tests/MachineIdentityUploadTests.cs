@@ -262,6 +262,8 @@ public sealed partial class MachineIdentityUploadTests
             .OfType<RouteEndpoint>()
             .Where(e => e.RoutePattern.RawText?.StartsWith("/api/", StringComparison.Ordinal) == true)
             .Where(e => e.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName != "UploadSourceMap")
+            // The fallback that answers unmatched /api paths with a 404 (TOBS-146) is not an endpoint of the API.
+            .Where(e => e.Order != int.MaxValue)
             .ToList();
         Assert.True(endpoints.Count > 20, $"expected the whole /api surface, found {endpoints.Count} endpoints");
 

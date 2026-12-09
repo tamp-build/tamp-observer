@@ -19,3 +19,24 @@ export async function guard(
   const res = await run();
   return res.ok ? null : `${res.status} ${res.statusText}`.trim();
 }
+
+/**
+ * The messages a 400 validation problem carries (TOBS-146): the API names each refused query parameter under
+ * `errors`. Pass `params` to read only those parameters' messages. A plain string body (older endpoints) is used as
+ * is. Null when the body says nothing usable, so the caller can fall back to its own wording.
+ */
+export function problemMessage(error: unknown, params?: readonly string[]): string | null {
+  if (typeof error === "string") return error.trim() || null;
+  if (typeof error !== "object" || error === null) return null;
+  const errors = (error as { errors?: unknown }).errors;
+  if (typeof errors === "object" && errors !== null) {
+    const messages = Object.entries(errors as Record<string, unknown>)
+      .filter(([key]) => !params || params.includes(key))
+      .flatMap(([, value]) => (Array.isArray(value) ? value : [value]))
+      .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+      .map((m) => m.trim());
+    if (messages.length > 0) return messages.join("; ");
+  }
+  const detail = (error as { detail?: unknown }).detail;
+  return typeof detail === "string" && detail.trim() ? detail.trim() : null;
+}
