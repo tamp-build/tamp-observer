@@ -53,7 +53,7 @@ public sealed class AllowedIdentityStoreTests(PostgresFixture pg) : IClassFixtur
     /// <summary>
     /// tamp-observer#16 changed the deterministic id from MD5 of the email to SHA-256. Email carries a
     /// UniqueIndex, so a row written by an EARLIER version sits under a different id for the same
-    /// address — and storing the new id for it would be a unique-index violation, meaning AddAsync
+    /// address, and storing the new id for it would be a unique-index violation, meaning AddAsync
     /// would start throwing for exactly the addresses that were already admitted.
     ///
     /// This is the test the issue said actually matters: an address allow-listed before the change
