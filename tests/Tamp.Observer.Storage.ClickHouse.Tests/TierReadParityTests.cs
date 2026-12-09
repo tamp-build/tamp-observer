@@ -381,7 +381,7 @@ INSERT INTO observer_logs (project_id, service_id, environment_id, version_id, t
 
     // The pre-TOBS-143 shapes of the tables the upgrade touches (ClickHouseSchema and ClickHouseRollupSchema as they
     // were): everything else is created by the ensure itself.
-    private static readonly string[] LegacyDdl =
+    internal static readonly string[] LegacyDdl =
     [
         @"CREATE TABLE observer_spans (
     project_id UUID, service_id UUID, environment_id Nullable(UUID), version_id UUID, trace_id String, span_id String,

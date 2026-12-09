@@ -281,7 +281,9 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   re-run after an upgrade.
   The Postgres `_backfill` tables are created by the startup schema step that the API and the evaluator both run
   (see [Configuration dials](#configuration-dials-env)); the ClickHouse ones only by the evaluator's ClickHouse
-  schema ensure step. An API upgraded before the evaluator has created the ClickHouse twins reads the live
+  schema ensure step, which the evaluator runs once it holds the writer lock (see
+  [One evaluator at a time](#one-evaluator-at-a-time)), before it drains, and which the ClickHouse `rollup-backfill`
+  also runs. An API upgraded before the evaluator has created the ClickHouse twins reads the live
   ClickHouse rollup alone (charts keep drawing, minus any not-yet-backfilled history), and a tier with no rollup
   tables at all reads as empty, so the roll order of the two does not matter.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
@@ -425,8 +427,13 @@ standby or the holder.
 So a second evaluator is a hot standby, not extra throughput. Running several at once is not supported: the file spool
 has no claim (two evaluators would admit the same event twice), and version ordering, entity creation and the
 retention pass all assume one writer. The Helm chart keeps `replicas: 1` with the `Recreate` strategy; the lock is what
-makes a mistake there, or a stray `docker compose run evaluator`, safe. Admin one-shots (`create-project`,
-`allow-user`, `rollup-backfill`) do not take the lock and run beside a running evaluator as before. Advisory locks
+makes a mistake there, or a stray `docker compose run evaluator`, safe. On the ClickHouse tier the evaluator also
+ensures the ClickHouse schema only once it holds the lock, so a standby never changes it under the running
+evaluator's writes. An upgrade that changes a rollup materialized view rewrites it in place, which ClickHouse does
+atomically; on a server that refuses to alter a view's query, the view is dropped and recreated, and only the
+evaluator holding the lock does that, before it writes, because rollup rows inserted between the two would be lost.
+Admin one-shots (`create-project`, `allow-user`, `rollup-backfill`) do not take the lock and run beside a running
+evaluator as before; the ClickHouse `rollup-backfill` leaves a view it cannot alter in place to the evaluator. Advisory locks
 belong to a database, so two installations sharing one Postgres server do not wait on each other.
 
 **Version sequences.** A new version's sequence (ADR 0008) comes from a per-Service counter,
