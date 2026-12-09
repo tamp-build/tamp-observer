@@ -898,7 +898,8 @@ ORDER BY at_nano DESC LIMIT 1";
         return await cmd.ExecuteScalarAsync(ct) is true;
     }
 
-    private static bool PlainIdentifier(string s) => System.Text.RegularExpressions.Regex.IsMatch(s, "^[A-Za-z0-9_]+$");
+    // A plain character check rather than a regex: no backtracking, so no timeout to configure (S6444).
+    internal static bool PlainIdentifier(string s) => s.Length > 0 && s.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
 
     // "Catalog Error: Table with name mt_doc_ingestedmetric does not exist!" -> "mt_doc_ingestedmetric". Falls back
     // to null when the shape differs (a missing schema, say), which takes the plain refresh path.

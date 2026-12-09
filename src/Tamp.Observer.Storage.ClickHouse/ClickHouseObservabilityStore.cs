@@ -487,9 +487,10 @@ SELECT estack FROM (
 WHERE trim(estack) != ''
 GROUP BY estack
 ORDER BY max(at_nano) DESC
-LIMIT {limit}";
+LIMIT {{limit:UInt32}}";
         cmd.AddParameter("projectId", "UUID", projectId);
         cmd.AddParameter("versionId", "UUID", versionId);
+        cmd.AddParameter("limit", "UInt32", limit);
         var stacks = new List<string>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
