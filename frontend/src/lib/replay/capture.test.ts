@@ -35,6 +35,32 @@ describe("url scrubbing", () => {
     expect(scrubUrl("/customers/jane-doe", ORIGIN, false)).toBe("/customers/jane-doe");
     expect(scrubUrl("http://[bad", ORIGIN, true)).toBe("(invalid url)");
   });
+  it("reduces a data: URL to its media type at every level, never its payload (TOBS-109)", () => {
+    for (const mask of [false, true]) {
+      expect(scrubUrl("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", ORIGIN, mask)).toBe("data:image/png");
+      expect(scrubUrl("data:Text/HTML;charset=utf-8,<p>jane@example.com</p>", ORIGIN, mask)).toBe("data:text/html");
+      expect(scrubUrl("data:application/vnd.api+json,{\"ssn\":\"123\"}", ORIGIN, mask)).toBe("data:application/vnd.api+json");
+      expect(scrubUrl("data:image/svg+xml,%3Csvg%3E", ORIGIN, mask)).toBe("data:image/svg+xml");
+      // No media type, or not one in the expected shape: the scheme alone.
+      expect(scrubUrl("data:,jane@example.com", ORIGIN, mask)).toBe("data:");
+      expect(scrubUrl("data:;base64,amFuZQ==", ORIGIN, mask)).toBe("data:");
+      expect(scrubUrl("data:jane doe", ORIGIN, mask)).toBe("data:");
+    }
+  });
+
+  it("reduces any other URL that is not http(s) to its scheme plus its origin where it has one (TOBS-109)", () => {
+    for (const mask of [false, true]) {
+      expect(scrubUrl("blob:https://app.example/4f1c2b3a-9d8e-4c7b-a6f5-0e1d2c3b4a59", ORIGIN, mask)).toBe("blob:https://app.example");
+      expect(scrubUrl(`blob:${ORIGIN}/4f1c2b3a-9d8e-4c7b-a6f5-0e1d2c3b4a59`, ORIGIN, mask)).toBe(`blob:${ORIGIN}`);
+      expect(scrubUrl("blob:null/4f1c2b3a", ORIGIN, mask)).toBe("blob:");
+      expect(scrubUrl("wss://push.example/users/jane?token=abc", ORIGIN, mask)).toBe("wss://push.example");
+      expect(scrubUrl("file:///home/jane/report.pdf", ORIGIN, mask)).toBe("file:");
+      expect(scrubUrl("about:blank", ORIGIN, mask)).toBe("about:");
+      expect(scrubUrl("mailto:jane@example.com", ORIGIN, mask)).toBe("mailto:");
+      expect(scrubUrl("chrome-extension://abcdefghijklmnop/page.html", ORIGIN, mask)).toBe("chrome-extension:");
+    }
+  });
+
   it("skips the telemetry relays", () => {
     expect(shouldRecord("/ingest/replay", ORIGIN)).toBe(false);
     expect(shouldRecord(`${ORIGIN}/ingest/client`, ORIGIN)).toBe(false);
@@ -145,6 +171,18 @@ describe("hookFetch", () => {
     await holder.fetch("https://cdn.example/avatars/jane.png");
 
     expect(out.map((r) => r.url)).toEqual(["/***/*********/********", "https://cdn.example/*******/********"]);
+  });
+
+  it("records a data: request as its media type alone, at every level (TOBS-109)", async () => {
+    for (const maskPaths of [false, true]) {
+      const { holder } = fetchHolder(async () => new Response(null, { status: 200 }));
+      const out: NetworkRecord[] = [];
+      hookFetch(holder, (r) => out.push(r), { origin: ORIGIN, now: clock(0, 0), maskPaths });
+
+      await holder.fetch("data:application/json;base64,eyJlbWFpbCI6ImphbmVAZXhhbXBsZS5jb20ifQ==");
+
+      expect(out).toEqual([{ method: "GET", url: "data:application/json", status: 200, durationMs: 0, traceId: undefined }]);
+    }
   });
 
   it("resolves relative urls against the page", async () => {

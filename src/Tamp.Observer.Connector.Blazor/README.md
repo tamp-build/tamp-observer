@@ -208,7 +208,7 @@ entirely and is the simplest setup.
 Masking happens in the browser at record time, before a chunk is sent, so nothing unmasked ever reaches the observer
 and nothing masked can be recovered there. `MaskingLevel` chooses how much:
 
-| Level | Page text | Images, video, canvas, SVG | Inputs | Attributes | URLs in CSS | Page and network paths | Console breadcrumbs |
+| Level | Page text | Images, video, canvas, SVG | Inputs | Attributes | URLs in CSS | Page, network and error paths | Console breadcrumbs |
 |---|---|---|---|---|---|---|---|
 | `Strict` | every visible character replaced by `*` (whitespace kept, so the layout still wraps), HTML comments too | replaced by a placeholder of the same size | masked | allowlist (below): everything else masked, URL-valued ones removed, link targets reduced to their origin | replaced by an empty data URI | each segment masked | masked |
 | `Default` (the default) | scrubbed of pattern-matched PII: emails, long numbers, tokens, JWTs, secret-shaped `key=value` pairs | recorded | masked | text attributes (`title`, `alt`, `placeholder`, ARIA labels) scrubbed the same way, the rest recorded | recorded | recorded | scrubbed |
@@ -217,8 +217,13 @@ and nothing masked can be recovered there. `MaskingLevel` chooses how much:
 `Default` is best effort: patterns miss names, addresses, free text and anything drawn rather than written. **Strict is
 the only hard guarantee.** Canvas recording and image inlining are off at every level, and network bodies and headers
 are never recorded. Query strings and fragments are never recorded at any level; `Default` and `Inputs` record page
-paths in the page URL and network rows, `Strict` masks every segment of them (`/customers/42` is recorded as
-`/*********/**`).
+paths in the page URL, network rows and browser error URLs, `Strict` masks every segment of them (`/customers/42` is
+recorded as `/*********/**`). A URL that is not http(s) is recorded only as what it is, at every level: a `data:` URL
+as its media type (`data:image/png`, never the payload), a `blob:` URL as its origin (`blob:https://app.example`), any
+other as its scheme plus its origin where it has one (`wss://push.example`, `about:`).
+
+Page text includes text placed directly in a shadow root: it is masked (`Strict`) or scrubbed (`Default`) when the page
+first loads and whenever it is added or changed later.
 
 ### What strict keeps
 
@@ -253,8 +258,7 @@ so the replay lays out the same; images and web fonts are simply absent.
 What strict cannot hide: the page's structure (which elements exist, their nesting and sizes), the values of `class`
 and `id` (keep personal data out of them, or mark the element `tamp-block`), attribute names, the length of masked
 text and path segments, string literals in CSS (`content: "..."` on a pseudo-element), and the origins of link
-targets and cross-origin requests. One known gap in rrweb itself: text placed directly in a shadow root (not inside an
-element there) that is added or changed after the first snapshot is recorded unmasked; wrap such text in an element.
+targets and cross-origin requests.
 
 The session states the level it was actually recorded at (`tamp.masking.level`), and the replay header shows it.
 
@@ -268,7 +272,9 @@ Mark elements in your own markup to mask more than the level does, at any level:
 | `tamp-block` | The element is not recorded at all; the replay shows an empty placeholder of the same size. |
 | `tamp-ignore` | Input events on the element are not recorded. |
 
-rrweb's own `rr-mask`, `rr-block` and `rr-ignore` classes keep working too.
+rrweb's own `rr-mask`, `rr-block` and `rr-ignore` classes keep working too. `tamp-mask` does not reliably reach across
+a shadow root boundary (the check looks upwards from the text and stops at the shadow root): to mask a component's
+shadow content, put the class on an element inside its shadow root, or put `tamp-block` on the host.
 
 ```razor
 <div class="tamp-mask">@customer.FullName</div>
@@ -295,7 +301,10 @@ recording; the next page load records at strict.
   Page URLs lose their query string too.
 - Console breadcrumbs and error messages are scrubbed of secret-shaped values (`password=`, bearer tokens, JWTs,
   emails, long numbers, long tokens) and truncated. Error messages sent to `/ingest/client` are scrubbed the same way
-  at every masking level; the masking level governs the replay.
+  at every masking level. An error's URL (the failing script or resource) loses its query string at every level and,
+  at `Strict`, has every path segment masked exactly as the replay's paths are. The level is the one the replay
+  actually records at, after the project's floor, so a project that enforces strict masks error paths too; until that
+  level is known an error's path is masked. With `CaptureReplay` off nothing reads the floor, and `MaskingLevel` decides.
 - The session cookie holds only the opaque id. Whether it needs consent where you operate is your call; switch the
   connector off by configuration if it does and you have none.
 

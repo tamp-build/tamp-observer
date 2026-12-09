@@ -11,6 +11,9 @@
 //   default  all inputs masked; page text and text-bearing attributes scrubbed of pattern-matched PII with the same
 //            rules as console breadcrumbs (scrubText in capture.ts). Best effort: patterns miss names and anything
 //            that is not text.
+//
+// Both levels that mask text also cover text placed directly in a shadow root (TOBS-109), which rrweb itself leaves
+// unmasked once the first snapshot is taken (createShadowTextMasker below).
 //   inputs   all inputs masked; page text and images recorded as they are.
 //
 // Class hooks, at every level: `tamp-mask` masks the element's text, `tamp-block` replaces the element by a
@@ -145,6 +148,8 @@ interface SerializedNode {
   textContent?: unknown;
   attributes?: Attributes;
   childNodes?: SerializedNode[];
+  /** rrweb sets it on a node whose parent is a (native) shadow root. */
+  isShadow?: boolean;
 }
 type EventShape = { type?: number; data?: Record<string, unknown> };
 
@@ -393,27 +398,92 @@ function withData(event: unknown): (EventShape & { data: Record<string, unknown>
 /**
  * The event masked for `level` beyond what rrweb's options already did. Strict: the attribute allowlist, comments
  * masked and CSS URLs neutralized, across the full snapshot and every incremental event that carries DOM or CSS.
- * Default: text-bearing attributes scrubbed of PII patterns. Inputs: untouched. Returns a copy where something
- * changed, never mutating rrweb's own objects. One-off: for a recording use createEventMasker, which remembers which
- * nodes are links across events.
+ * Default: text-bearing attributes scrubbed of PII patterns. Both: text placed directly in a shadow root masked with
+ * the level's text function when it is added or changed. Inputs: untouched. Returns a copy where something changed,
+ * never mutating rrweb's own objects. One-off: for a recording use createEventMasker, which remembers across events
+ * which nodes are links and which are shadow-root text.
  */
 export function maskEventAttributes(event: unknown, level: MaskingLevel): unknown {
   return createEventMasker(level)(event);
+}
+
+// ----- text placed directly in a shadow root (TOBS-109) -----
+//
+// rrweb decides whether to mask a text node from its parent element, and a text node whose parent is a shadow root
+// has none, so rrweb's check answers "no". In a full snapshot that does not matter: the decision is inherited down
+// the tree from <html>, so the text arrives masked. A text node added to a shadow root later, and every later change
+// to one, is decided afresh and arrives as the page wrote it. This pass remembers which nodes are shadow-root text
+// (rrweb marks them isShadow) from snapshots and added nodes, and masks added ones and every later change to them with
+// the level's text function.
+
+/** One recording's shadow-root text: masks it in added nodes and text changes. `maskSnapshot`: mask it in a full
+ *  snapshot as well, where rrweb has masked it already; only for a text function that is safe to apply twice
+ *  (strict's maskAll is, default's PII scrubbing is not). */
+function createShadowTextMasker(textFn: (text: string) => string, maskSnapshot: boolean): (e: EventShape & { data: Record<string, unknown> }) => unknown {
+  const ids = new Set<number>();
+
+  // Remembers (or forgets, for a node moved out of a shadow root) each text node in a serialized subtree, and masks
+  // the shadow-root ones when `mask` is set. Returns the subtree, copied where something changed.
+  const visit = (node: SerializedNode, mask: boolean): SerializedNode => {
+    if (!node || typeof node !== "object") return node;
+    if (node.type === TEXT_NODE && typeof node.id === "number") {
+      if (node.isShadow !== true) {
+        ids.delete(node.id);
+        return node;
+      }
+      ids.add(node.id);
+      return mask && typeof node.textContent === "string" && node.textContent ? { ...node, textContent: textFn(node.textContent) } : node;
+    }
+    if (!Array.isArray(node.childNodes)) return node;
+    const childNodes = node.childNodes.map((c) => visit(c, mask));
+    return childNodes.some((c, i) => c !== node.childNodes![i]) ? { ...node, childNodes } : node;
+  };
+
+  return (e) => {
+    if (e.type === FULL_SNAPSHOT && e.data.node) {
+      const node = visit(e.data.node as SerializedNode, maskSnapshot);
+      return node === e.data.node ? e : { ...e, data: { ...e.data, node } };
+    }
+    if (e.type !== INCREMENTAL_SNAPSHOT || e.data.source !== MUTATION) return e;
+    // Removes first: rrweb records a move as a remove plus an add of the same id.
+    if (Array.isArray(e.data.removes)) {
+      for (const r of e.data.removes as { id?: unknown }[]) if (typeof r?.id === "number") ids.delete(r.id);
+    }
+    const adds = mapChanged<{ node: SerializedNode }>(e.data.adds, (a) => {
+      const node = visit(a?.node, true);
+      return node === a?.node ? a : { ...a, node };
+    });
+    const texts = mapChanged<{ id?: unknown; value?: unknown }>(e.data.texts, (t) =>
+      typeof t?.id === "number" && ids.has(t.id) && typeof t.value === "string" && t.value ? { ...t, value: textFn(t.value) } : t,
+    );
+    return adds === e.data.adds && texts === e.data.texts ? e : { ...e, data: { ...e.data, adds, texts } };
+  };
+}
+
+/** `items` mapped by `fn` when it is an array: the same array when no item changed, so an event with nothing to mask
+ *  passes through as it was. */
+function mapChanged<T>(items: unknown, fn: (item: T) => T): unknown {
+  if (!Array.isArray(items)) return items;
+  const out = (items as T[]).map(fn);
+  return out.some((x, i) => x !== items[i]) ? out : items;
 }
 
 /** A masker for one recording at `level` (see maskEventAttributes). */
 export function createEventMasker(level: MaskingLevel): (event: unknown) => unknown {
   if (level === "inputs") return (event) => event;
   if (level === "default") {
+    // A shadow-root text node has no element of its own for the tamp-mask check to look from: it is scrubbed.
+    const shadowText = createShadowTextMasker(scrubText, false);
     return (event) => {
       const e = withData(event);
-      return e ? scrubEventAttributes(e) : event;
+      return e ? shadowText(scrubEventAttributes(e) as EventShape & { data: Record<string, unknown> }) : event;
     };
   }
   const state: StrictState = { links: new Set() };
+  const shadowText = createShadowTextMasker(maskAll, true);
   return (event) => {
     const e = withData(event);
-    return e ? strictEvent(e, state) : event;
+    return e ? shadowText(strictEvent(e, state) as EventShape & { data: Record<string, unknown> }) : event;
   };
 }
 

@@ -1,7 +1,8 @@
 // What the replay recorder captures besides the DOM (TOBS-64), and how it keeps that masked.
 //
 // - Network: method, status, path, duration and the trace id. Never bodies, headers or query strings. Under strict
-//   masking every path segment is masked too (TOBS-108).
+//   masking every path segment is masked too (TOBS-108). A data: URL keeps only its media type, and any other URL that
+//   is not http(s) only its scheme and origin (TOBS-109).
 // - Console: level plus the arguments, rendered to text, scrubbed of secret-shaped values and truncated.
 //
 // The hooks take their target (the fetch holder, the console) and an emit callback as parameters, so the
@@ -16,7 +17,7 @@ export const NETWORK_TAG = "tamp.network";
 export interface NetworkRecord {
   method: string;
   /** Same-origin: the path only. Cross-origin: origin + path. Never a query string or fragment. Under strict, each
-   *  path segment masked. */
+   *  path segment masked. Not http(s): `data:` plus the media type, or the scheme plus the origin (see scrubUrl). */
   url: string;
   /** HTTP status; 0 when the request never got a response. */
   status: number;
@@ -31,15 +32,32 @@ export function maskPath(path: string): string {
 }
 
 /** Strip a URL to what is safe to keep: no query, no fragment, no credentials, and no origin when same-origin.
- *  `maskSegments` (strict masking): the path's segments masked too. */
+ *  `maskSegments` (strict masking): the path's segments masked too. A URL that is not http(s) keeps only what kind of
+ *  thing it is, at every level (nonHttpUrl). */
 export function scrubUrl(url: string, origin: string, maskSegments = false): string {
   try {
     const u = new URL(url, origin);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return nonHttpUrl(u);
     const path = maskSegments ? maskPath(u.pathname) : u.pathname;
     return u.origin === origin ? path : `${u.origin}${path}`;
   } catch {
     return "(invalid url)";
   }
+}
+
+// A data: URL's media type: type/subtype, before its parameters or its payload.
+const DATA_MEDIA_TYPE = /^([\w.+-]+\/[\w.+-]+)\s*[;,]/;
+
+/** A URL that is not http(s), reduced to what it is, never what it holds (TOBS-109): a data: URL to its scheme and
+ *  media type (`data:image/png`), since everything after that is the payload itself; any other to its scheme plus its
+ *  origin where it has one (`blob:https://app.example`, `wss://push.example`) or its scheme alone (`about:`, `file:`). */
+function nonHttpUrl(u: URL): string {
+  if (u.protocol === "data:") {
+    const type = DATA_MEDIA_TYPE.exec(u.pathname)?.[1];
+    return type ? `data:${type.toLowerCase()}` : "data:";
+  }
+  if (u.origin === "null") return u.protocol;
+  return u.protocol === "blob:" ? `blob:${u.origin}` : u.origin;
 }
 
 // The telemetry relays themselves: recording them would record the recorder.

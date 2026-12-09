@@ -30,6 +30,9 @@ export interface BrowserConfig {
 interface State {
   sessionId: string | null;
   recording: Recording | null;
+  /** The masking level in force: the one the recorder resolved (the project's floor applied), or the configured one
+   *  when replay is off. Null until the recorder has resolved it. Error capture masks by it (TOBS-109). */
+  maskingLevel: MaskingLevel | null;
   errors: ErrorCapture | null;
   unlisten: (() => void) | null;
 }
@@ -41,7 +44,7 @@ const STATE = Symbol.for("tamp.observer.browser");
 
 function state(): State {
   const g = globalThis as unknown as Record<symbol, State | undefined>;
-  return (g[STATE] ??= { sessionId: null, recording: null, errors: null, unlisten: null });
+  return (g[STATE] ??= { sessionId: null, recording: null, maskingLevel: null, errors: null, unlisten: null });
 }
 
 /** The config, checked: null when it is not usable (no project key, or no endpoint string). */
@@ -96,6 +99,9 @@ export function start(config: unknown): string | null {
   const replayUrl = `${cfg.endpoint}/ingest/replay`;
   const clientUrl = `${cfg.endpoint}/ingest/client`;
   s.sessionId = sessionId;
+  // With replay on, the level is what the recorder resolves (no second policy request); until then error capture
+  // treats it as strict. With replay off nothing asks the floor, so the configured level stands.
+  s.maskingLevel = cfg.replay ? null : (cfg.maskingLevel ?? DEFAULT_MASKING_LEVEL);
   s.unlisten = () => {
     document.removeEventListener("visibilitychange", reassert);
     window.removeEventListener("focus", reassert);
@@ -112,6 +118,7 @@ export function start(config: unknown): string | null {
       serviceName: cfg.serviceName,
       serviceVersion: cfg.version,
       environment: cfg.environment,
+      maskingLevel: () => state().maskingLevel,
     });
   }
   if (cfg.replay) {
@@ -119,6 +126,13 @@ export function start(config: unknown): string | null {
       cfg.projectKey,
       { environment: cfg.environment, version: cfg.version },
       { sessionId, ingestUrl: replayUrl, unrecorded: [clientUrl], maskingLevel: cfg.maskingLevel },
+    );
+    const recording = s.recording;
+    recording.ready.then(
+      (level) => {
+        if (level && state().recording === recording) state().maskingLevel = level;
+      },
+      () => {}, // Recording failed to start: the level stays unknown, so error paths stay masked.
     );
   }
   return sessionId;
@@ -131,6 +145,7 @@ export function stop(): void {
   s.errors?.stop();
   s.unlisten?.();
   s.recording = null;
+  s.maskingLevel = null;
   s.errors = null;
   s.unlisten = null;
   s.sessionId = null;
