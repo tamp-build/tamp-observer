@@ -172,6 +172,49 @@ class Build : TampBuild
         .DependsOn(nameof(Info), nameof(UnitTest))
         .Description("Fast lane (PR / push): info, build, unit tests only. (No Clean: it would delete the running build app's own bin.)");
 
+    // ----- NuGet release (the .NET connector, ADR 0018) -----
+
+    // Only the connector ships as a package; every other project is IsPackable=false. Listed explicitly so a
+    // project that forgets IsPackable=false can never ride along into a release.
+    static readonly string[] PackableProjects =
+    [
+        "src/Tamp.Observer.Connector.AspNetCore/Tamp.Observer.Connector.AspNetCore.csproj",
+    ];
+
+    [Secret("NuGet API key", EnvironmentVariable = "NUGET_API_KEY")]
+    readonly Secret NuGetApiKey = null!;
+
+    AbsolutePath PackagesDir => Artifacts / "packages";
+
+    // Version: the release workflow exports PACKAGE_VERSION from the tag (v0.2.0 -> 0.2.0), and
+    // Directory.Build.props maps it onto <Version>, so Compile and Pack agree (assembly and package version
+    // match). Unset, the central <Version> applies.
+    Target Pack => _ => _
+        .DependsOn(nameof(Compile))
+        .Description("Pack the publishable package(s) (the .NET connector) into artifacts/packages.")
+        .Executes(() =>
+        {
+            foreach (var old in PackagesDir.GlobFiles("*.nupkg", "*.snupkg"))
+                old.Delete();
+
+            return PackableProjects.Select(project => DotNet.Pack(s => s
+                .SetProject((RootDirectory / project).Value)
+                .SetConfiguration(Configuration)
+                .SetNoBuild(true)
+                .SetOutput(PackagesDir.Value))).ToList();
+        });
+
+    Target Push => _ => _
+        .DependsOn(nameof(Pack))
+        .Requires(() => NuGetApiKey != null)
+        .Description("Push the packed package(s) to nuget.org (SkipDuplicate).")
+        .Executes(() => PackagesDir.GlobFiles("*.nupkg")
+            .Select(p => DotNet.NuGetPush(s => s
+                .SetPackagePath(p)
+                .SetSource("https://api.nuget.org/v3/index.json")
+                .SetApiKey(NuGetApiKey)
+                .SetSkipDuplicate(true))));
+
     // SonarCloud analysis is a two-phase scan: Begin before the build, End after tests, with the
     // build and tests running between so the scanner collects MSBuild inputs and coverage.
 

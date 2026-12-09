@@ -5,9 +5,27 @@
     <RootNamespace>Tamp.Observer.Connector.AspNetCore</RootNamespace>
   </PropertyGroup>
 
+  <!-- The one published package (ADR 0018). Everything else in the repo is IsPackable=false. -->
+  <PropertyGroup Label="NuGet package">
+    <IsPackable>true</IsPackable>
+    <PackageId>Tamp.Observer.Connector.AspNetCore</PackageId>
+    <Description>tamp-observer connector for ASP.NET Core: thin OpenTelemetry wiring that exports traces, metrics and logs over OTLP to a tamp-observer collector and stamps the tamp.project.key ingestion identity on the resource.</Description>
+    <PackageTags>tamp;tamp-observer;opentelemetry;otlp;observability;aspnetcore;tracing;metrics;logging</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
   <!-- ASP.NET Core instrumentation needs the shared framework reference. -->
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tamp.Observer.Connector.AspNetCore.Tests" />
   </ItemGroup>
 
   <ItemGroup>
