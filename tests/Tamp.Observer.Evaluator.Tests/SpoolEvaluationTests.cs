@@ -7,7 +7,10 @@ using Tamp.Observer.RawBucket.Abstractions;
 using Tamp.Observer.RawBucket.FileSpool;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
-using Tamp.Observer.Evaluator.Otlp;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Logs.V1;
+using OpenTelemetry.Proto.Resource.V1;
+using OpenTelemetry.Proto.Trace.V1;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Xunit;
@@ -18,7 +21,8 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// Proves the evaluator (ADR 0004) consumes the spool end to end: OTLP resource attributes are
 /// parsed from landed bytes, a trusted Project gates admission, Service/Environment/Version are
 /// discovered and provisioned, and unknown projects are quarantined. Uses OTLP bytes built with the
-/// same wire-compatible schema the evaluator reads (field numbers match real collector output).
+/// official OTLP types (vendored opentelemetry-proto) or exported by the real OpenTelemetry .NET SDK, never
+/// the evaluator's own trimmed schema (TOBS-138).
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -159,6 +163,60 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(version.Id, log.VersionId);
         Assert.Equal("hello from the admit path", log.Body);
         Assert.Equal("INFO", log.SeverityText);
+    }
+
+    /// <summary>
+    /// TOBS-138: a gauge and a sum exported by the real OpenTelemetry .NET SDK land as metric rows stamped with the
+    /// resolved entities, and the metric reads the Overview panel uses (latest value per name and the per-name series)
+    /// return them. Before the fix the parser read ScopeMetrics' instrumentation scope as the metric list, so no metric
+    /// was ever stored and both reads came back empty.
+    /// </summary>
+    [Fact]
+    public async Task Sdk_exported_gauge_and_sum_are_stored_and_read_back()
+    {
+        await SeedProjectAsync("acme");
+        var before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
+        Land("metrics", SdkOtlpExport.Metrics(SdkOtlpExport.Resource("acme", "api", "v1", "prod"), meter =>
+        {
+            meter.CreateGauge<double>("queue.depth").Record(42.5, new KeyValuePair<string, object?>("queue", "orders"));
+            var requests = meter.CreateCounter<long>("requests");
+            requests.Add(3);
+            requests.Add(4);
+        }));
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        Guid projectId, serviceId, versionId;
+        await using (var q = _store.QuerySession())
+        {
+            projectId = (await q.Query<Project>().SingleAsync(p => p.Key == "acme")).Id;
+            serviceId = (await q.Query<Service>().SingleAsync(s => s.ProjectId == projectId)).Id;
+            versionId = (await q.Query<ServiceVersion>().SingleAsync(v => v.ServiceId == serviceId)).Id;
+
+            var rows = (await q.Query<IngestedMetric>().ToListAsync()).OrderBy(m => m.Name, StringComparer.Ordinal).ToList();
+            Assert.Equal([("queue.depth", 42.5), ("requests", 7.0)], rows.Select(m => (m.Name, m.Value)));
+            Assert.All(rows, m =>
+            {
+                Assert.Equal(projectId, m.ProjectId);
+                Assert.Equal(serviceId, m.ServiceId);
+                Assert.Equal(versionId, m.VersionId);
+                Assert.NotNull(m.EnvironmentId);
+                Assert.Equal("instance-1", m.InstanceId);
+                Assert.True(m.TimeUnixNano >= before, "the SDK stamps the collection time");
+            });
+            Assert.Equal("orders", rows[0].Attributes["queue"]);
+        }
+
+        var window = new TimeWindow(before, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000 + 60_000_000_000);
+        var reads = new MartenObservabilityStore(_store, _conn);
+
+        var latest = await reads.GetLatestMetricsAsync(projectId, window);
+        Assert.Equal([("queue.depth", serviceId, 42.5), ("requests", serviceId, 7.0)], latest.Select(m => (m.Name, m.ServiceId, m.Value)));
+
+        var series = await reads.GetMetricSeriesAsync(projectId, "queue.depth", window, buckets: 4, serviceId);
+        Assert.Equal(4, series.Count);
+        Assert.Contains(series, b => b.Value == 42.5);
     }
 
     private sealed class CollectingDispatcher : Tamp.Observer.Alerting.IAlertDispatcher
@@ -856,10 +914,10 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
             TraceId = ByteString.CopyFrom(new byte[16]),
             SpanId = ByteString.CopyFrom(new byte[8]),
             Name = "GET /x",
-            Kind = 2,
+            Kind = Span.Types.SpanKind.Server,
             StartTimeUnixNano = 1000,
             EndTimeUnixNano = 1100,
-            Status = new Status { Code = 2, Message = "boom" },
+            Status = new Status { Code = Status.Types.StatusCode.Error, Message = "boom" },
         };
         span.Attributes.Add(new KeyValue { Key = ResourceKeys.ExceptionType, Value = new AnyValue { StringValue = exceptionType } });
         var data = new TracesData
@@ -874,10 +932,10 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         TraceId = ByteString.CopyFrom(new byte[16]),
         SpanId = ByteString.CopyFrom(new byte[8]),
         Name = "POST /checkout",
-        Kind = 2,
+        Kind = Span.Types.SpanKind.Server,
         StartTimeUnixNano = start,
         EndTimeUnixNano = start + 100,
-        Status = new Status { Code = 2, Message = ExMessage },
+        Status = new Status { Code = Status.Types.StatusCode.Error, Message = ExMessage },
     };
 
     private static Span.Types.Event ExceptionEvent(string type, string message, string stack)
@@ -920,10 +978,10 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
             TraceId = ByteString.CopyFrom(new byte[16]),
             SpanId = ByteString.CopyFrom(new byte[8]),
             Name = "GET /checkout",
-            Kind = 2,
+            Kind = Span.Types.SpanKind.Server,
             StartTimeUnixNano = 1000,
             EndTimeUnixNano = 1250,
-            Status = new Status { Code = 1 },
+            Status = new Status { Code = Status.Types.StatusCode.Ok },
         };
         var data = new TracesData
         {
@@ -938,7 +996,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
-            SeverityNumber = 9,
+            SeverityNumber = SeverityNumber.Info,
             SeverityText = "INFO",
             Body = new AnyValue { StringValue = body },
         };
@@ -954,7 +1012,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
-            SeverityNumber = 17,
+            SeverityNumber = SeverityNumber.Error,
             SeverityText = "ERROR",
             Body = new AnyValue { StringValue = body },
         };
@@ -980,7 +1038,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
-            SeverityNumber = 17,
+            SeverityNumber = SeverityNumber.Error,
             SeverityText = "Error",
             Body = new AnyValue { StringValue = "Unhandled exception in circuit 'abc123'." },
         };
