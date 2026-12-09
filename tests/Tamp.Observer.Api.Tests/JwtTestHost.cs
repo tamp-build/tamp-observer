@@ -31,13 +31,13 @@ public static class TestTokens
     /// <summary>A client-credentials token as Dex mints it with a cross-client audience: no email, the API in
     /// <c>aud</c>, the CI client in <c>azp</c>.</summary>
     public static string Machine(string clientId, string clientIdClaim = "azp", string audience = Audience,
-        string issuer = Issuer, bool wrongKey = false) =>
+        string issuer = Issuer, bool wrongKey = false, bool expired = false) =>
         Create(new Dictionary<string, object>
         {
             ["sub"] = $"opaque-{clientId}",
             ["aud"] = new[] { audience, clientId },
             [clientIdClaim] = clientId,
-        }, issuer, wrongKey);
+        }, issuer, wrongKey, expired);
 
     /// <summary>A machine-shaped token with no client id claim at all.</summary>
     public static string MachineWithoutClientId() =>
@@ -56,14 +56,15 @@ public static class TestTokens
         return Create(claims, Issuer, false);
     }
 
-    private static string Create(Dictionary<string, object> claims, string issuer, bool wrongKey) =>
+    // An expired token is issued two hours ago and lapsed one hour ago, well past the default 5 minute clock skew.
+    private static string Create(Dictionary<string, object> claims, string issuer, bool wrongKey, bool expired = false) =>
         new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
         {
             Issuer = issuer,
             Claims = claims,
-            IssuedAt = DateTime.UtcNow,
-            NotBefore = DateTime.UtcNow.AddMinutes(-1),
-            Expires = DateTime.UtcNow.AddMinutes(10),
+            IssuedAt = DateTime.UtcNow.AddHours(expired ? -2 : 0),
+            NotBefore = DateTime.UtcNow.AddHours(expired ? -2 : 0).AddMinutes(-1),
+            Expires = DateTime.UtcNow.AddMinutes(expired ? -60 : 10),
             SigningCredentials = new SigningCredentials(wrongKey ? OtherKey : Key, SecurityAlgorithms.RsaSha256),
         });
 
