@@ -194,6 +194,19 @@ public sealed class ChannelMapperTests
     }
 
     [Fact]
+    public void The_last_send_test_is_reported_per_channel_and_absent_when_never_run()
+    {
+        var s = Configured();
+        var at = new DateTime(2026, 12, 1, 9, 30, 0, DateTimeKind.Utc);
+        s.LastTest["slack"] = new ChannelTestResult { AtUtc = at, Ok = false, Ms = 812, Error = "HTTP 404" };
+
+        var view = ChannelMapper.Build(s, EnforcementMode.Advisory);
+
+        Assert.Equal(new ChannelTestView(at, false, 812, "HTTP 404"), view.Channels.Single(c => c.Type == "slack").LastTest);
+        Assert.Null(view.Channels.Single(c => c.Type == "smtp").LastTest);
+    }
+
+    [Fact]
     public void Every_alert_kind_gets_a_routing_row_even_when_nothing_is_routed()
     {
         // The UI renders one row per kind; a missing key would drop a row silently.
