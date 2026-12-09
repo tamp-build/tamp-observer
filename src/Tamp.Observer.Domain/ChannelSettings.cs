@@ -36,7 +36,7 @@ public class SmtpConfig
     public string? To { get; set; }
 
     /// <summary>
-    /// Encrypt the connection to the relay. <b>Defaults to true</b> (tamp-observer#15) — on port 25
+    /// Encrypt the connection to the relay. <b>Defaults to true</b> (tamp-observer#15): on port 25
     /// that means STARTTLS, which an internal relay normally offers.
     /// </summary>
     /// <remarks>

@@ -8,7 +8,7 @@ namespace Tamp.Observer.Alerting.Tests;
 /// plaintext with nothing signalling it (csharpsquid:S5332). These pin the two things that fix:
 /// the default is now secure, and credentials are never put on an unencrypted connection by accident.
 ///
-/// Both assertions run without an SMTP server on purpose — the refusal happens before any network
+/// Both assertions run without an SMTP server on purpose: the refusal happens before any network
 /// call, and the default is a property. Nothing here needs a relay to be meaningful.
 /// </summary>
 public sealed class SmtpChannelTests
