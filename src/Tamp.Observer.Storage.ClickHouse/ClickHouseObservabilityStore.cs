@@ -371,20 +371,12 @@ ORDER BY received_us ASC, toString(id) ASC LIMIT {{limit:UInt32}}";
     // Series reads are served from the materialized rollup (TOBS-25 stage 5, ClickHouseRollupSchema). Each query
     // re-aggregates by (key, rollup bucket) because merges are eventual, then the dense 60s rollup buckets are
     // folded into the requested output buckets in process, with p95 derived from the summed latency histogram.
-    // That fold is the Postgres floor's, line for line, so the two tiers answer the same input identically.
+    // That fold is the one every tier shares (SeriesFold, TOBS-165), so the tiers answer the same input identically.
     // Each read also adds the rollup's backfill twin (TOBS-66): history folded from pre-rollup telemetry.
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // the rollup has no environment or version (TOBS-141)
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = BucketWidth(query.Window, buckets);
-        var counts = new long[buckets];
-        var errors = new long[buckets];
-        var bytes = new long[buckets];
-        var lat = NewHistograms(buckets);
-        var max = new long[buckets];
-
         var where = $"{RollupWhere(query.ServiceId is not null)} AND signal = 'span'";
         string Sql(string latMax, bool withBackfill) => $@"
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat,
@@ -395,32 +387,16 @@ UNION ALL
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEach(lat_hist) AS lat,
        {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start");
+        var fold = new SeriesFold(query.Window, buckets);
         await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
-        {
-            var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
-            counts[b] += Convert.ToInt64(reader["c"]);
-            errors[b] += Convert.ToInt64(reader["e"]);
-            bytes[b] += Convert.ToInt64(reader["b"]);
-            LatencyHistogram.AddInto(lat[b], Histogram(reader["lat"]));
-            max[b] = Math.Max(max[b], Convert.ToInt64(reader["mx"]));
-        }, ct);
-
-        var list = new List<SeriesBucket>(buckets);
-        for (var i = 0; i < buckets; i++)
-            list.Add(new SeriesBucket(
-                query.Window.StartUnixNano + (long)i * width, counts[i], errors[i],
-                (long)LatencyHistogram.Percentile(lat[i], 0.95, max[i]), bytes[i]));
-        return list;
+            fold.Add(Convert.ToInt64(reader["bucket_start"]), Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"]),
+                Histogram(reader["lat"]), Convert.ToInt64(reader["mx"]), bytes: Convert.ToInt64(reader["b"])), ct);
+        return fold.Series();
     }
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // the rollup has no environment or version (TOBS-141)
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = BucketWidth(query.Window, buckets);
-        limit = OperationStat.Limit(limit);
-        var byOp = new Dictionary<string, OperationAgg>(StringComparer.Ordinal);
-
         var where = RollupWhere(query.ServiceId is not null);
         string Sql(string latMax, bool withBackfill) => $@"
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat, {latMax} AS mx
@@ -429,40 +405,11 @@ FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, b
 UNION ALL
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat, {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start");
+        var fold = new OperationSeriesFold(query.Window, buckets);
         await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
-        {
-            var op = (string)reader["operation"];
-            if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new OperationAgg(buckets);
-            var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
-            var count = Convert.ToInt64(reader["c"]);
-            agg.Counts[b] += count;
-            agg.Errors[b] += Convert.ToInt64(reader["e"]);
-            LatencyHistogram.AddInto(agg.Lat[b], Histogram(reader["lat"]));
-            agg.Max[b] = Math.Max(agg.Max[b], Convert.ToInt64(reader["mx"]));
-            agg.Total += count;
-        }, ct);
-
-        return OperationStat.Rank(byOp, kv => kv.Key, kv => kv.Value.Total)
-            .Take(limit)
-            .Select(kv =>
-            {
-                var all = LatencyHistogram.Empty();
-                long allMax = 0;
-                var series = new List<SeriesBucket>(buckets);
-                long total = 0, errs = 0;
-                for (var i = 0; i < buckets; i++)
-                {
-                    LatencyHistogram.AddInto(all, kv.Value.Lat[i]);
-                    allMax = Math.Max(allMax, kv.Value.Max[i]);
-                    total += kv.Value.Counts[i];
-                    errs += kv.Value.Errors[i];
-                    series.Add(new SeriesBucket(
-                        query.Window.StartUnixNano + (long)i * width, kv.Value.Counts[i], kv.Value.Errors[i],
-                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95, kv.Value.Max[i])));
-                }
-                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95, allMax), series);
-            })
-            .ToList();
+            fold.Add((string)reader["operation"], Convert.ToInt64(reader["bucket_start"]), Convert.ToInt64(reader["c"]),
+                Convert.ToInt64(reader["e"]), Histogram(reader["lat"]), Convert.ToInt64(reader["mx"])), ct);
+        return fold.Top(limit);
     }
 
     /// <summary>
@@ -544,22 +491,6 @@ FROM (
         await ReadRollupAsync(DistinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
             reader => count = Convert.ToInt64(reader["n"]), ct);
         return count;
-    }
-
-    private sealed class OperationAgg(int buckets)
-    {
-        public long[] Counts { get; } = new long[buckets];
-        public long[] Errors { get; } = new long[buckets];
-        public long[][] Lat { get; } = NewHistograms(buckets);
-        public long[] Max { get; } = new long[buckets];
-        public long Total { get; set; }
-    }
-
-    private static long[][] NewHistograms(int buckets)
-    {
-        var lat = new long[buckets][];
-        for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
-        return lat;
     }
 
     private static string RollupWhere(bool hasService) =>

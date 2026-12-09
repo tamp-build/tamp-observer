@@ -72,6 +72,8 @@ public sealed class ClockSkewRollupTests(PostgresFixture pg) : IClassFixture<Pos
         var occurrences = spans.Count(s => s.Fingerprint is not null) + batches.SelectMany(b => b.Logs).Count(l => l.Fingerprint is not null);
         Assert.Equal(occurrences, (await _reads.GetIssueSeriesAsync(project, window, 1)).Sum(i => i.Buckets[0]));
         Assert.True(await _reads.GetIssueSessionCountAsync(project, window) > 0);
+        // The Overview's requests and error-rate tiles total the chart, skewed agents included (TOBS-166).
+        await OverviewTiles.AssertTheyMatchTheChartAsync(_reads, project, t0, Minutes, batches, agents[0]);
 
         // Nothing is charted where the skewed agents' own clocks put it: a year back or two days ahead.
         Assert.Equal(0, await SpanCount(project, new TimeWindow(t0 - 366 * Day, t0 - 364 * Day)));

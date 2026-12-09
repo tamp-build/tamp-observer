@@ -139,6 +139,11 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         var window = new TimeWindow(t0, t0 + 12 * Bucket);
         var spans = batches.Sum(b => b.Spans.Count);
         Assert.Equal(spans, (await fx.Reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        // The Overview's requests and error-rate tiles total the chart, skewed agents included, the same on both tiers
+        // (TOBS-166).
+        Assert.Equal(
+            await OverviewTiles.AssertTheyMatchTheChartAsync(_pg, project, t0, 12, batches, services[0]),
+            await OverviewTiles.AssertTheyMatchTheChartAsync(fx.Reads, project, t0, 12, batches, services[0]));
         Assert.Equal(spans, (await fx.Reads.GetTopOperationsAsync(new SpanQuery(project, window))).Sum(o => o.Count));
         foreach (var offset in AgentClockOffsets.Where(o => o != 0))
         {

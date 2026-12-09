@@ -172,18 +172,21 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     /// retention. Also ensures the materialized rollup (TOBS-25, <see cref="ClickHouseRollupSchema"/>) under its own,
     /// longer, <paramref name="rollupRetentionDays"/>, extended by the past bound of <paramref name="clockSkew"/>
     /// (TOBS-156; null: the default). Catalog-first (TOBS-159): DDL is sent only for what is missing or different, so
-    /// an ensure on an up-to-date database sends none.</summary>
+    /// an ensure on an up-to-date database sends none. <paramref name="soleWriter"/> is true only for the evaluator
+    /// holding the writer lock, before it writes: nothing else can then be inserting, so a rollup view the server will
+    /// not alter in place may be dropped and recreated (TOBS-171, <see cref="ClickHouseRollupSchema.EnsureAsync"/>).</summary>
     public static async Task EnsureAsync(
         string connectionString, int retentionDays = 30,
         int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, ClockSkewTolerance? clockSkew = null,
-        CancellationToken ct = default) =>
-        await ApplyAsync(connectionString, retentionDays, rollupRetentionDays, clockSkew, ct);
+        bool soleWriter = false, CancellationToken ct = default) =>
+        await ApplyAsync(connectionString, retentionDays, rollupRetentionDays, clockSkew, soleWriter, ct);
 
-    /// <summary><see cref="EnsureAsync"/>, returning the DDL and mutations it sent.</summary>
+    /// <summary><see cref="EnsureAsync"/>, returning the DDL and mutations it sent. <paramref name="alterInPlace"/>
+    /// false stands in for a server that refuses to alter a view's query (tests).</summary>
     internal static async Task<IReadOnlyList<string>> ApplyAsync(
         string connectionString, int retentionDays = 30,
         int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, ClockSkewTolerance? clockSkew = null,
-        CancellationToken ct = default)
+        bool soleWriter = false, CancellationToken ct = default, bool alterInPlace = true)
     {
         var days = retentionDays > 0 ? retentionDays : 30;
         var sent = new List<string>();
@@ -196,7 +199,7 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
                     sent.Add(update);
             sent.AddRange(await SchemaStep.ApplyAsync(conn, IndexSteps(), ct));
         }
-        sent.AddRange(await ClickHouseRollupSchema.ApplyAsync(connectionString, rollupRetentionDays, clockSkew, ct));
+        sent.AddRange(await ClickHouseRollupSchema.ApplyAsync(connectionString, rollupRetentionDays, clockSkew, soleWriter, ct, alterInPlace));
         return sent;
     }
 
