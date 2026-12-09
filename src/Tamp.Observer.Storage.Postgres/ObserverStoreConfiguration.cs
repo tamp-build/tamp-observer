@@ -87,6 +87,10 @@ public static class ObserverStoreConfiguration
         // last send-test. Shared by the admin API and the evaluator's live dispatch.
         options.Schema.For<ChannelSettings>();
 
+        // Retention scheduler status singleton (TOBS-33): written by the evaluator after each pass, read by the
+        // Storage and health page for keep windows, last purge and next purge.
+        options.Schema.For<RetentionStatus>();
+
         // Native RBAC grants (ADR 0013): looked up by subject.
         options.Schema.For<RoleAssignment>()
             .Index(x => x.SubjectId);

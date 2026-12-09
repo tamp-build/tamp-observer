@@ -768,6 +768,20 @@ export interface components {
             id: string;
             name: string;
         };
+        HealthHistory: {
+            window: string;
+            /** Format: int64 */
+            startUnixNano: number | string;
+            /** Format: int32 */
+            bucketSeconds: number | string;
+            throughput: components["schemas"]["SignalThroughput"][];
+            freshnessP95Sec: (null | number | string)[];
+            rawBucketWaitMaxSec: (null | number | string)[];
+            /** Format: double */
+            freshnessTargetSec: number | string;
+            /** Format: double */
+            lagThresholdSec: number | string;
+        };
         HealthKpis: {
             /** Format: double */
             ingestRatePerSec: null | number | string;
@@ -793,6 +807,8 @@ export interface components {
             duck: components["schemas"]["DuckTier"];
             clickHouseConfigured: boolean;
             components: components["schemas"]["ComponentHealth"][];
+            history: null | components["schemas"]["HealthHistory"];
+            retention: components["schemas"]["RetentionView"];
         };
         IngestedLog: {
             /** Format: uuid */
@@ -1014,6 +1030,32 @@ export interface components {
             startUrl: null | string;
             userAgent: null | string;
         };
+        RetentionRow: {
+            type: string;
+            label: string;
+            /** Format: int32 */
+            keepDays: null | number | string;
+            /** Format: int64 */
+            sizeBytes: null | number | string;
+            /** Format: date-time */
+            oldest: null | string;
+            status: string;
+            note: null | string;
+        };
+        RetentionView: {
+            status: string;
+            note: null | string;
+            /** Format: int32 */
+            intervalMinutes: null | number | string;
+            /** Format: date-time */
+            lastPurgeAt: null | string;
+            /** Format: date-time */
+            nextPurgeAt: null | string;
+            /** Format: int64 */
+            lastPurgeRemoved: null | number | string;
+            types: components["schemas"]["RetentionRow"][];
+            volumeNote: string;
+        };
         RoutingRow: {
             kind: string;
             channels: string[];
@@ -1044,6 +1086,12 @@ export interface components {
             id: string;
             serviceName: string;
             namespace: null | string;
+        };
+        SignalThroughput: {
+            signal: string;
+            label: string;
+            perSecond: null | (number | string)[];
+            note: null | string;
         };
         SlackUpdate: {
             enabled: boolean;
@@ -1570,7 +1618,9 @@ export interface operations {
     };
     HealthOverview: {
         parameters: {
-            query?: never;
+            query?: {
+                window?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

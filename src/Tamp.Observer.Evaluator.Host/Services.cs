@@ -14,21 +14,18 @@ using Tamp.Observer.Storage.Postgres;
 namespace Tamp.Observer.Evaluator.Host;
 
 /// <summary>Prunes raw telemetry (TOBS-24) and the rollup (TOBS-25) past their retention windows on a fixed
-/// interval. Best-effort: a failed prune is swallowed and retried next tick, so it never takes the evaluator
-/// down. The rollup window is kept longer so aggregates survive after the raw events are gone.</summary>
-sealed class RetentionService(string connectionString, TimeSpan telemetryRetention, TimeSpan rollupRetention, TimeSpan interval) : BackgroundService
+/// interval, and records each pass for the Storage and health page (TOBS-33). Best-effort: a failed prune is
+/// recorded and retried next tick, so it never takes the evaluator down. The rollup window is kept longer so
+/// aggregates survive after the raw events are gone.</summary>
+sealed class RetentionService(string connectionString, IDocumentStore store, RetentionPolicy policy) : BackgroundService
 {
-    private static long CutoffNano(TimeSpan window) => (DateTimeOffset.UtcNow - window).ToUnixTimeMilliseconds() * 1_000_000L;
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await TelemetryRetention.PruneAsync(connectionString, CutoffNano(telemetryRetention), stoppingToken); }
-            catch { /* best-effort; retry next interval */ }
-            try { await RollupSchema.PruneAsync(connectionString, CutoffNano(rollupRetention), stoppingToken); }
-            catch { /* best-effort; retry next interval */ }
-            try { await Task.Delay(interval, stoppingToken); }
+            try { await RetentionRunner.RunOnceAsync(connectionString, store, policy, DateTimeOffset.UtcNow, stoppingToken); }
+            catch (OperationCanceledException) { break; }
+            try { await Task.Delay(policy.Interval, stoppingToken); }
             catch (OperationCanceledException) { break; }
         }
     }

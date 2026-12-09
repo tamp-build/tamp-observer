@@ -1,0 +1,79 @@
+using Npgsql;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Storage.Postgres;
+
+/// <summary>
+/// Instance-wide reads over the materialized signal rollup on the Postgres floor (TOBS-33). The evaluator keeps
+/// the rollup in Postgres whatever the read tier is (CompositeTieredEventSink routes rollups there), so the
+/// Storage and health page can always read it here, even when the API's read store is DuckDB or ClickHouse.
+/// </summary>
+public static class RollupReads
+{
+    private const string Schema = ObserverStoreConfiguration.SchemaName;
+
+    // Counts per (output bucket, signal). The output bucket index is computed server-side so the row count is
+    // bounded by buckets x signals, not by rollup rows x services.
+    private static readonly string CountsSql = $@"
+SELECT (bucket_start - @s) / @w AS b, signal,
+       sum(event_count)::bigint, sum(error_count)::bigint, sum(bytes)::bigint, max(admit_max)::bigint
+FROM {Schema}.observer_rollup_signal
+WHERE bucket_start >= @s AND bucket_start < @e
+GROUP BY 1, 2";
+
+    // The raw-bucket wait histogram summed element-wise per output bucket. Rows written before the wait was
+    // measured have a NULL admit_hist and contribute nothing.
+    private static readonly string AdmitSql = $@"
+SELECT b, array_agg(total ORDER BY i)
+FROM (
+    SELECT (r.bucket_start - @s) / @w AS b, h.i, sum(h.v)::bigint AS total
+    FROM {Schema}.observer_rollup_signal r, unnest(r.admit_hist) WITH ORDINALITY AS h(v, i)
+    WHERE r.bucket_start >= @s AND r.bucket_start < @e AND r.admit_hist IS NOT NULL
+    GROUP BY 1, 2
+) x
+GROUP BY b";
+
+    /// <summary>The ingest-health history over <paramref name="window"/>, or null when the rollup table (or its
+    /// raw-bucket wait columns) does not exist yet: a fresh install before the evaluator first booted, or an
+    /// evaluator older than the API.</summary>
+    public static async Task<IReadOnlyList<IngestHealthBucket>?> IngestHealthSeriesAsync(
+        string connectionString, TimeWindow window, int buckets, CancellationToken ct = default)
+    {
+        var folder = new IngestHealthFolder(window, buckets);
+        try
+        {
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync(ct);
+            var admit = new Dictionary<long, long[]>();
+            await using (var cmd = Command(conn, AdmitSql, window, folder.WidthNano))
+            await using (var r = await cmd.ExecuteReaderAsync(ct))
+                while (await r.ReadAsync(ct))
+                    admit[r.GetInt64(0)] = r.GetFieldValue<long[]>(1);
+
+            await using (var cmd = Command(conn, CountsSql, window, folder.WidthNano))
+            await using (var r = await cmd.ExecuteReaderAsync(ct))
+                while (await r.ReadAsync(ct))
+                {
+                    var b = r.GetInt64(0);
+                    // The wait histogram is per output bucket, not per signal: hand it over once per bucket.
+                    admit.Remove(b, out var hist);
+                    folder.Add(r.GetString(1), window.StartUnixNano + b * folder.WidthNano,
+                        r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), hist, r.GetInt64(5));
+                }
+        }
+        catch (PostgresException ex) when (ex.SqlState is "42P01" or "42703")
+        {
+            return null; // undefined table / undefined column: no rollup to read yet.
+        }
+        return folder.Build();
+    }
+
+    private static NpgsqlCommand Command(NpgsqlConnection conn, string sql, TimeWindow window, long width)
+    {
+        var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("s", window.StartUnixNano);
+        cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+        cmd.Parameters.AddWithValue("w", width);
+        return cmd;
+    }
+}

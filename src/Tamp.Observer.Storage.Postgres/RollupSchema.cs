@@ -26,8 +26,19 @@ CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_signal (
     bytes        bigint NOT NULL DEFAULT 0,
     lat_hist     bigint[] NOT NULL,
     fresh_hist   bigint[] NOT NULL,
+    admit_hist   bigint[],
+    admit_max    bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, service_id, signal, bucket_start)
 );";
+
+    // The raw-bucket wait (received to admitted, TOBS-33) arrived after the table shipped: add it in place on
+    // existing installs. admit_hist stays nullable so rows written before it read as "no samples". The
+    // instance-wide health reads slice by time alone, which the (project, service, signal, bucket) key cannot serve,
+    // so they get their own bucket_start index.
+    private static readonly string AddAdmitColumns = $@"
+ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_hist bigint[];
+ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS observer_rollup_signal_bucket ON {Schema}.observer_rollup_signal (bucket_start);";
 
     private static readonly string CreateOperation = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_operation (
@@ -69,17 +80,20 @@ CREATE OR REPLACE FUNCTION {Schema}.observer_hist_add(a bigint[], b bigint[]) RE
 $$ LANGUAGE sql IMMUTABLE;";
 
     /// <summary>Upsert one signal bucket. Placeholders are '?' for Marten's <c>QueueSqlCommand</c>; parameter
-    /// order: project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist.</summary>
+    /// order: project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist,
+    /// admit_hist, admit_max. A NULL stored admit_hist (a pre-TOBS-33 row) adds as zeros.</summary>
     public const string UpsertSignalSql = @"
 INSERT INTO observer.observer_rollup_signal
-    (project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, admit_hist, admit_max)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (project_id, service_id, signal, bucket_start) DO UPDATE SET
     event_count = observer_rollup_signal.event_count + excluded.event_count,
     error_count = observer_rollup_signal.error_count + excluded.error_count,
     bytes       = observer_rollup_signal.bytes       + excluded.bytes,
     lat_hist    = observer.observer_hist_add(observer_rollup_signal.lat_hist, excluded.lat_hist),
-    fresh_hist  = observer.observer_hist_add(observer_rollup_signal.fresh_hist, excluded.fresh_hist);";
+    fresh_hist  = observer.observer_hist_add(observer_rollup_signal.fresh_hist, excluded.fresh_hist),
+    admit_hist  = observer.observer_hist_add(observer_rollup_signal.admit_hist, excluded.admit_hist),
+    admit_max   = GREATEST(observer_rollup_signal.admit_max, excluded.admit_max);";
 
     /// <summary>Upsert one operation bucket. Order: project_id, service_id, operation, bucket_start, count,
     /// error_count, lat_hist.</summary>
@@ -137,7 +151,7 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        foreach (var ddl in new[] { CreateSignal, CreateOperation, CreateIssue, CreateIssueSession, HistAddFn })
+        foreach (var ddl in new[] { CreateSignal, AddAdmitColumns, CreateOperation, CreateIssue, CreateIssueSession, HistAddFn })
         {
             await using var cmd = new NpgsqlCommand(ddl, conn);
             await cmd.ExecuteNonQueryAsync(ct);

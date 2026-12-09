@@ -1,0 +1,36 @@
+namespace Tamp.Observer.Domain;
+
+/// <summary>
+/// What the retention scheduler (TOBS-24) last did, written by the evaluator after every pass so the API can show
+/// the retention schedule on the Storage and health page (TOBS-33) without guessing at the evaluator's
+/// configuration. One document per installation. Absent until the first pass completes, which the page reports
+/// as "not reported yet" rather than inventing a schedule.
+/// </summary>
+public class RetentionStatus
+{
+    /// <summary>Singleton identity; there is one retention scheduler per installation.</summary>
+    public string Id { get; set; } = SingletonId;
+
+    public const string SingletonId = "retention";
+
+    /// <summary>Raw spans, logs and metric points older than this many days are purged.</summary>
+    public int TelemetryRetentionDays { get; set; }
+
+    /// <summary>Rollup rows older than this many days are purged.</summary>
+    public int RollupRetentionDays { get; set; }
+
+    /// <summary>How often the scheduler runs, in minutes.</summary>
+    public int IntervalMinutes { get; set; }
+
+    /// <summary>When the last pass finished (UTC).</summary>
+    public DateTimeOffset? LastRunAt { get; set; }
+
+    /// <summary>Raw telemetry rows the last pass removed.</summary>
+    public long LastTelemetryRemoved { get; set; }
+
+    /// <summary>Rollup rows the last pass removed.</summary>
+    public long LastRollupRemoved { get; set; }
+
+    /// <summary>Why the last pass failed, or null when it succeeded.</summary>
+    public string? LastError { get; set; }
+}

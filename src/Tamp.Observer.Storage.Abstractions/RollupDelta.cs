@@ -4,11 +4,16 @@ namespace Tamp.Observer.Storage.Abstractions;
 /// One per-bucket signal rollup row delta produced on admit (TOBS-25): the counts/bytes and latency+freshness
 /// histograms to fold into <c>observer_rollup_signal</c> at (project, service, signal, bucket). Histograms are
 /// fixed-length <see cref="Tamp.Observer.Domain.LatencyHistogram.Buckets"/> arrays; the sink adds them element-wise
-/// into the stored row. <c>Signal</c> is one of "span", "log", "replay".
+/// into the stored row. <c>Signal</c> is one of "span", "log", "metric".
+/// <para><c>FreshHist</c> is the source delay (receivedAt minus event time). <c>AdmitHist</c> and
+/// <c>AdmitMaxNano</c> are the raw-bucket wait (admitted minus receivedAt, i.e. received to queryable) that the
+/// Storage and health page charts as freshness and raw-bucket lag (TOBS-33). Both are optional: a row built
+/// without them (the backfill, which cannot know when a historical event was admitted) records no samples.</para>
 /// </summary>
 public sealed record SignalRollupRow(
     Guid ProjectId, Guid ServiceId, string Signal, long BucketStart,
-    long EventCount, long ErrorCount, long Bytes, long[] LatHist, long[] FreshHist);
+    long EventCount, long ErrorCount, long Bytes, long[] LatHist, long[] FreshHist,
+    long[]? AdmitHist = null, long AdmitMaxNano = 0);
 
 /// <summary>Per-operation (span name) rollup row delta: calls + errors + a latency histogram at
 /// (project, service, operation, bucket). Drives top-operations and per-operation p95/calls series (TOBS-25).</summary>

@@ -1,0 +1,236 @@
+using System.Globalization;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
+
+namespace Tamp.Observer.Api;
+
+/// <summary>The chart window of the health history: its label, span and how many buckets it is drawn with.</summary>
+public sealed record HistoryWindow(string Label, TimeSpan Span, int Buckets);
+
+/// <summary>Health thresholds (design 7.8): freshness target and raw-bucket lag threshold, in seconds.</summary>
+public sealed record HealthThresholds(double FreshnessTargetSec, double LagThresholdSec)
+{
+    public static HealthThresholds Default { get; } = new(10, 30);
+}
+
+/// <summary>
+/// The pure decisions behind the Storage and health report (TOBS-33): status derivation, pod-to-component
+/// matching, the history and KPI shaping over the rollup, and the retention view. Kept apart from the I/O in
+/// <see cref="HealthReport"/> so every rule here is unit tested without Postgres, Valkey or a cluster.
+/// </summary>
+public static class HealthLogic
+{
+    /// <summary>The width of one rollup bucket (TOBS-25). History and KPI windows end on a whole rollup bucket so
+    /// the in-progress minute never reads as a sudden drop.</summary>
+    public const long RollupBucketNano = 60_000_000_000L;
+
+    /// <summary>The recent window the ingest-rate and freshness KPIs are computed over.</summary>
+    public static readonly TimeSpan KpiWindow = TimeSpan.FromMinutes(15);
+
+    private const long NanoPerSec = 1_000_000_000L;
+
+    /// <summary>Note for the replay signal: it is not part of the rollup, so it has no history to draw.</summary>
+    public const string ReplayNote = "Replay chunks are written straight to the blob store, not through the raw bucket, so they are not rolled up.";
+
+    /// <summary>Why the retention section shows no volume capacity or projection.</summary>
+    public const string VolumeNote =
+        "Volume capacity is not available: Postgres does not report the filesystem it runs on, and the API's "
+        + "namespace-scoped role cannot read kubelet volume stats. Sizes are shown instead, with no fill projection.";
+
+    // ----- status derivation -----
+
+    /// <summary>Valkey stage status: unreachable is critical, any lagging stream is a warning.</summary>
+    public static string ValkeyStatus(ValkeyHealth? valkey) =>
+        valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
+
+    /// <summary>The overall banner status and its one-sentence message (null when healthy).</summary>
+    public static (string Status, string? Message) Overall(ValkeyHealth? valkey, bool postgresOk)
+    {
+        var lagging = valkey?.LaggingCount ?? 0;
+        var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
+        var dominant = valkey?.Streams.OrderByDescending(s => s.Pending).FirstOrDefault();
+        if (valkey is null)
+            return ("critical", "Valkey is unreachable; ingest buffering cannot be read.");
+        if (!postgresOk)
+            return ("critical", "Postgres is unreachable.");
+        if (lagging > 0)
+            return ("degraded", $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.");
+        return ("healthy", null);
+    }
+
+    // ----- components -----
+
+    /// <summary>
+    /// Merge a static component descriptor with live pod metrics. Pods match a component by the "-token" segment of
+    /// their name (e.g. "observer-tamp-observer-api-xxxx" matches "api"). CPU and memory sum across matched pods;
+    /// running/desired counts ready pods against matched pods; restarts sum; uptime is from the oldest start. With
+    /// no matching pod (not in a cluster, or no RBAC) the live fields stay null and the static status stands.
+    /// </summary>
+    public static ComponentHealth Component(
+        string name, string token, string subtitle, string status, IReadOnlyList<PodMetrics> pods, DateTimeOffset now)
+    {
+        var matched = pods.Where(p => p.Pod.Contains($"-{token}", StringComparison.Ordinal)).ToList();
+        if (matched.Count == 0)
+            return new ComponentHealth(name, subtitle, status, null, null, null, null, null);
+
+        var cpu = matched.Any(p => p.CpuMillicores is not null) ? matched.Sum(p => p.CpuMillicores ?? 0) : (double?)null;
+        var mem = matched.Any(p => p.MemoryBytes is not null) ? matched.Sum(p => p.MemoryBytes ?? 0) : (long?)null;
+        var running = matched.Count(p => p.Running && p.Ready);
+        var restarts = matched.Sum(p => p.Restarts);
+        var starts = matched.Where(p => p.StartedAt is not null).Select(p => p.StartedAt!.Value).ToList();
+        var uptime = starts.Count == 0 ? null : FormatUptime(now - starts.Min());
+        // A matched pod that is not ready downgrades a healthy component.
+        var liveStatus = running < matched.Count && status == "ok" ? "warn" : status;
+        return new ComponentHealth(name, subtitle, liveStatus, $"{running} / {matched.Count}", cpu, mem, restarts, uptime);
+    }
+
+    /// <summary>A compact uptime: the two largest units.</summary>
+    public static string FormatUptime(TimeSpan up) => up switch
+    {
+        { TotalDays: >= 1 } => $"{(int)up.TotalDays}d {up.Hours}h",
+        { TotalHours: >= 1 } => $"{(int)up.TotalHours}h {up.Minutes}m",
+        { TotalMinutes: >= 1 } => $"{(int)up.TotalMinutes}m",
+        _ => $"{Math.Max(0, (int)up.TotalSeconds)}s",
+    };
+
+    // ----- thresholds and windows -----
+
+    /// <summary>Thresholds from configuration values (seconds), falling back to the design defaults for any
+    /// value that is missing, unparseable or not positive.</summary>
+    public static HealthThresholds Thresholds(string? freshnessTargetSec, string? lagThresholdSec) => new(
+        PositiveOr(freshnessTargetSec, HealthThresholds.Default.FreshnessTargetSec),
+        PositiveOr(lagThresholdSec, HealthThresholds.Default.LagThresholdSec));
+
+    private static double PositiveOr(string? raw, double fallback) =>
+        double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && v > 0 ? v : fallback;
+
+    /// <summary>The chart window from the query string: 1h (default), 6h or 24h, each drawn with 60 buckets.</summary>
+    public static HistoryWindow Window(string? label) => label?.Trim().ToLowerInvariant() switch
+    {
+        "6h" => new HistoryWindow("6h", TimeSpan.FromHours(6), 60),
+        "24h" => new HistoryWindow("24h", TimeSpan.FromHours(24), 60),
+        _ => new HistoryWindow("1h", TimeSpan.FromHours(1), 60),
+    };
+
+    /// <summary>A window of <paramref name="span"/> ending on the last whole rollup bucket before
+    /// <paramref name="now"/>, so the in-progress bucket is excluded.</summary>
+    public static TimeWindow CompleteWindow(DateTimeOffset now, TimeSpan span)
+    {
+        var nowNano = now.ToUnixTimeMilliseconds() * 1_000_000L;
+        var end = nowNano - (nowNano % RollupBucketNano);
+        return new TimeWindow(end - (long)span.TotalMilliseconds * 1_000_000L, end);
+    }
+
+    // ----- rollup shaping -----
+
+    /// <summary>The ingest-rate (events/s across every signal) and freshness p95 (received to queryable, seconds)
+    /// KPIs over a recent window. Rate is null when there is no rollup to read; freshness is null when no wait was
+    /// recorded in the window.</summary>
+    public static (double? Rate, double? FreshnessP95Sec) Kpis(IReadOnlyList<IngestHealthBucket>? recent, TimeSpan window)
+    {
+        if (recent is null)
+            return (null, null);
+        var events = recent.Sum(b => b.CountBySignal.Values.Sum());
+        var admit = LatencyHistogram.Empty();
+        foreach (var b in recent)
+            LatencyHistogram.AddInto(admit, b.AdmitHist);
+        return (Math.Round(events / window.TotalSeconds, 2), P95Sec(admit));
+    }
+
+    /// <summary>
+    /// The history arrays for the charts: per-signal events/s (spans, logs, metrics, errors; replay carries a note
+    /// instead), freshness p95 and the longest raw-bucket wait per bucket. Null when there is no rollup to read.
+    /// A bucket with no recorded wait reads null (unknown), never zero.
+    /// </summary>
+    public static HealthHistory? History(
+        IReadOnlyList<IngestHealthBucket>? buckets, HistoryWindow window, HealthThresholds thresholds)
+    {
+        if (buckets is null || buckets.Count == 0)
+            return null;
+        var bucketSec = window.Span.TotalSeconds / buckets.Count;
+        List<double> Rate(Func<IngestHealthBucket, long> pick) =>
+            buckets.Select(b => Math.Round(pick(b) / bucketSec, 3)).ToList();
+
+        var throughput = new List<SignalThroughput>
+        {
+            new("span", "Spans", Rate(b => b.CountBySignal.GetValueOrDefault("span")), null),
+            new("log", "Logs", Rate(b => b.CountBySignal.GetValueOrDefault("log")), null),
+            new("metric", "Metrics", Rate(b => b.CountBySignal.GetValueOrDefault("metric")), null),
+            new("error", "Errors", Rate(b => b.ErrorCount), null),
+            new("replay", "Replay", null, ReplayNote),
+        };
+        var freshness = buckets.Select(b => P95Sec(b.AdmitHist)).ToList();
+        var waitMax = buckets.Select(b => HasSamples(b.AdmitHist) ? Math.Round(b.AdmitMaxNano / (double)NanoPerSec, 3) : (double?)null).ToList();
+
+        return new HealthHistory(
+            window.Label, buckets[0].StartUnixNano, (int)Math.Round(bucketSec), throughput, freshness, waitMax,
+            thresholds.FreshnessTargetSec, thresholds.LagThresholdSec);
+    }
+
+    private static bool HasSamples(IReadOnlyList<long> hist) => hist.Any(c => c > 0);
+
+    private static double? P95Sec(IReadOnlyList<long> hist) =>
+        HasSamples(hist) ? Math.Round(LatencyHistogram.Percentile(hist, 0.95) / NanoPerSec, 3) : null;
+
+    // ----- retention -----
+
+    private static readonly IReadOnlyDictionary<string, string> RetentionLabels = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["spans"] = "Spans",
+        ["logs"] = "Logs",
+        ["metrics"] = "Metric points",
+        ["rollup"] = "Rollup (charts, sparklines)",
+    };
+
+    /// <summary>
+    /// The retention section: per type keep window, size, oldest record and the scheduler's last and next purge.
+    /// Keep windows come only from what the scheduler reported (<paramref name="status"/>); with no report they stay
+    /// null and the section says so. A type whose oldest record is older than its keep window plus two scheduler
+    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed.
+    /// </summary>
+    public static RetentionView Retention(
+        IReadOnlyList<RetentionInventoryRow>? inventory, RetentionStatus? status, DateTimeOffset now)
+    {
+        var interval = status is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
+        var next = status?.LastRunAt is { } last && interval is { } iv ? last + iv : (DateTimeOffset?)null;
+        var overdue = next is { } n && interval is { } i2 && now > n + i2;
+
+        var rows = new List<RetentionRow>();
+        foreach (var inv in inventory ?? [])
+        {
+            int? keep = status is null ? null : inv.Type == "rollup" ? status.RollupRetentionDays : status.TelemetryRetentionDays;
+            var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
+            var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
+            rows.Add(new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note));
+        }
+
+        string schedulerStatus;
+        string? schedulerNote;
+        if (status?.LastRunAt is null)
+            (schedulerStatus, schedulerNote) = ("off", "The retention scheduler has not reported a pass yet.");
+        else if (status.LastError is not null)
+            (schedulerStatus, schedulerNote) = ("warn", $"The last pass failed: {status.LastError}");
+        else if (overdue)
+            (schedulerStatus, schedulerNote) = ("warn", "The retention scheduler has missed its last pass. Is the evaluator running?");
+        else
+            (schedulerStatus, schedulerNote) = ("ok", null);
+
+        return new RetentionView(
+            schedulerStatus, schedulerNote, status?.IntervalMinutes, status?.LastRunAt, next,
+            status is null ? null : status.LastTelemetryRemoved + status.LastRollupRemoved,
+            rows, VolumeNote);
+    }
+
+    private static (string Status, string? Note) RowStatus(int? keepDays, DateTimeOffset? oldest, TimeSpan? interval, DateTimeOffset now)
+    {
+        if (keepDays is null)
+            return ("off", "Keep window not reported yet.");
+        if (oldest is null)
+            return ("ok", "No records.");
+        var slack = 2 * (interval ?? TimeSpan.FromHours(1));
+        return now - oldest.Value > TimeSpan.FromDays(keepDays.Value) + slack
+            ? ("warn", "Holds records older than its keep window; purges may not be running.")
+            : ("ok", null);
+    }
+}

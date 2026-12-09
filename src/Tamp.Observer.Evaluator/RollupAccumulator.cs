@@ -19,6 +19,8 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         public long Event, Error, Bytes;
         public readonly long[] Lat = LatencyHistogram.Empty();
         public readonly long[] Fresh = LatencyHistogram.Empty();
+        public readonly long[] Admit = LatencyHistogram.Empty();
+        public long AdmitMax;
     }
 
     private sealed class OpAgg
@@ -36,7 +38,7 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
     private long BucketOf(long eventNano) => eventNano - (eventNano % _bucket);
 
     public void AddSpan(Guid projectId, Guid serviceId, string name, long startUnixNano, long durationNano,
-        bool isError, string? fingerprint, string? sessionId, long receivedAtNano)
+        bool isError, string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
     {
         var start = BucketOf(startUnixNano);
         var sig = Signal(projectId, serviceId, "span", start);
@@ -44,6 +46,7 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         if (isError) sig.Error++;
         LatencyHistogram.Observe(sig.Lat, Math.Max(0, durationNano));
         LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - startUnixNano));
+        ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
         var opKey = (projectId, serviceId, name, start);
         if (!_ops.TryGetValue(opKey, out var op)) _ops[opKey] = op = new OpAgg();
@@ -55,15 +58,37 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
     }
 
     public void AddLog(Guid projectId, Guid serviceId, long timeUnixNano, bool isError,
-        string? fingerprint, string? sessionId, long receivedAtNano)
+        string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
     {
         var start = BucketOf(timeUnixNano);
         var sig = Signal(projectId, serviceId, "log", start);
         sig.Event++;
         if (isError) sig.Error++;
         LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - timeUnixNano));
+        ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
         Occurrence(projectId, serviceId, fingerprint, start, sessionId, timeUnixNano);
+    }
+
+    /// <summary>Count one gauge/sum metric point into the "metric" signal (TOBS-33 throughput by signal). Metric
+    /// points carry no latency and never open Issues, so only the count, source delay and raw-bucket wait move.</summary>
+    public void AddMetric(Guid projectId, Guid serviceId, long timeUnixNano, long receivedAtNano, long admittedAtNano = 0)
+    {
+        var sig = Signal(projectId, serviceId, "metric", BucketOf(timeUnixNano));
+        sig.Event++;
+        LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - timeUnixNano));
+        ObserveAdmit(sig, receivedAtNano, admittedAtNano);
+    }
+
+    // The raw-bucket wait (TOBS-33): how long the event sat between landing in the raw bucket and being admitted,
+    // which is the "received to queryable" freshness. Skipped when either end is unknown (the backfill passes no
+    // admit time, because it cannot know when a historical event was admitted).
+    private static void ObserveAdmit(SignalAgg sig, long receivedAtNano, long admittedAtNano)
+    {
+        if (admittedAtNano <= 0 || receivedAtNano <= 0) return;
+        var wait = Math.Max(0, admittedAtNano - receivedAtNano);
+        LatencyHistogram.Observe(sig.Admit, wait);
+        if (wait > sig.AdmitMax) sig.AdmitMax = wait;
     }
 
     private SignalAgg Signal(Guid p, Guid s, string signal, long bucket)
@@ -104,7 +129,7 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
 
         var signals = new List<SignalRollupRow>(_signals.Count);
         foreach (var (k, a) in _signals)
-            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh));
+            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax));
 
         var ops = new List<OperationRollupRow>(_ops.Count);
         foreach (var (k, a) in _ops)

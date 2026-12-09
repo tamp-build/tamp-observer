@@ -120,6 +120,13 @@ public interface IObservabilityStore
     Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<MetricBucket>>([]);
 
+    /// <summary>Instance-wide ingest-health history over the window (TOBS-33): per-signal event counts, errors,
+    /// bytes and the raw-bucket wait (received to admitted), folded into <paramref name="buckets"/> dense buckets
+    /// with <see cref="IngestHealthFolder"/>. Drives the Storage and health throughput, freshness and lag charts.
+    /// Null means this provider has no rollup to serve it from (the default), which callers must tolerate.</summary>
+    Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<IngestHealthBucket>?>(null);
+
     /// <summary>The exception detail (type/message/stacktrace attributes) of the most recent occurrence carrying
     /// one for the fingerprint, or null (TOBS-27). Drives the stack-trace panel.</summary>
     Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default);

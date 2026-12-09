@@ -452,6 +452,15 @@
           "Tamp.Observer.Api"
         ],
         "operationId": "HealthOverview",
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",
@@ -2450,6 +2459,86 @@
           }
         }
       },
+      "HealthHistory": {
+        "required": [
+          "window",
+          "startUnixNano",
+          "bucketSeconds",
+          "throughput",
+          "freshnessP95Sec",
+          "rawBucketWaitMaxSec",
+          "freshnessTargetSec",
+          "lagThresholdSec"
+        ],
+        "type": "object",
+        "properties": {
+          "window": {
+            "type": "string"
+          },
+          "startUnixNano": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "bucketSeconds": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "throughput": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SignalThroughput"
+            }
+          },
+          "freshnessP95Sec": {
+            "type": "array",
+            "items": {
+              "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+              "type": [
+                "null",
+                "number",
+                "string"
+              ],
+              "format": "double"
+            }
+          },
+          "rawBucketWaitMaxSec": {
+            "type": "array",
+            "items": {
+              "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+              "type": [
+                "null",
+                "number",
+                "string"
+              ],
+              "format": "double"
+            }
+          },
+          "freshnessTargetSec": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "number",
+              "string"
+            ],
+            "format": "double"
+          },
+          "lagThresholdSec": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "number",
+              "string"
+            ],
+            "format": "double"
+          }
+        }
+      },
       "HealthKpis": {
         "required": [
           "ingestRatePerSec",
@@ -2530,7 +2619,9 @@
           "postgres",
           "duck",
           "clickHouseConfigured",
-          "components"
+          "components",
+          "history",
+          "retention"
         ],
         "type": "object",
         "properties": {
@@ -2583,6 +2674,19 @@
             "items": {
               "$ref": "#/components/schemas/ComponentHealth"
             }
+          },
+          "history": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HealthHistory"
+              }
+            ]
+          },
+          "retention": {
+            "$ref": "#/components/schemas/RetentionView"
           }
         }
       },
@@ -3452,6 +3556,125 @@
           }
         }
       },
+      "RetentionRow": {
+        "required": [
+          "type",
+          "label",
+          "keepDays",
+          "sizeBytes",
+          "oldest",
+          "status",
+          "note"
+        ],
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "keepDays": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "sizeBytes": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "oldest": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "RetentionView": {
+        "required": [
+          "status",
+          "note",
+          "intervalMinutes",
+          "lastPurgeAt",
+          "nextPurgeAt",
+          "lastPurgeRemoved",
+          "types",
+          "volumeNote"
+        ],
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "intervalMinutes": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "lastPurgeAt": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
+          },
+          "nextPurgeAt": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
+          },
+          "lastPurgeRemoved": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetentionRow"
+            }
+          },
+          "volumeNote": {
+            "type": "string"
+          }
+        }
+      },
       "RoutingRow": {
         "required": [
           "kind",
@@ -3552,6 +3775,43 @@
             "type": "string"
           },
           "namespace": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "SignalThroughput": {
+        "required": [
+          "signal",
+          "label",
+          "perSecond",
+          "note"
+        ],
+        "type": "object",
+        "properties": {
+          "signal": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "perSecond": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+              "type": [
+                "number",
+                "string"
+              ],
+              "format": "double"
+            }
+          },
+          "note": {
             "type": [
               "null",
               "string"
