@@ -47,4 +47,18 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IReplaySessionStore, MartenReplaySessionStore>();
         return services;
     }
+
+    /// <summary>
+    /// Apply every schema object (<see cref="ObserverSchema"/>) when the host starts, before any other hosted service
+    /// starts and before the server listens (TOBS-152), against the store registered by
+    /// <see cref="AddTampObserverStore"/>.
+    /// </summary>
+    public static IServiceCollection AddTampObserverSchemaStartup(this IServiceCollection services, string connectionString)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        services.AddHostedService(sp => new ObserverSchemaStartup(
+            sp.GetRequiredService<IDocumentStore>(), connectionString,
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ObserverSchemaStartup>>()));
+        return services;
+    }
 }
