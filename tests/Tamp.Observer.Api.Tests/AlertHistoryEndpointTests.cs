@@ -107,7 +107,9 @@ public sealed class AlertHistoryEndpointTests(PostgresApiFixture fx)
 
         var last = await viewer.GetFromJsonAsync<IssueLastAlertView>($"/api/projects/{project.Id}/issues/{issue}/last-alert");
         var none = await viewer.GetFromJsonAsync<IssueLastAlertView>($"/api/projects/{project.Id}/issues/{quiet}/last-alert");
-        var elsewhere = await viewer.GetFromJsonAsync<IssueLastAlertView>($"/api/projects/{Guid.NewGuid()}/issues/{issue}/last-alert");
+        // Another project that exists (an unknown one is a 404, TOBS-146) does not see this project's alerts.
+        var other = await fx.NewProjectAsync();
+        var elsewhere = await viewer.GetFromJsonAsync<IssueLastAlertView>($"/api/projects/{other.Id}/issues/{issue}/last-alert");
 
         Assert.Equal(("RegressedIssue", T0.AddHours(1), "not-routed"),
             (last!.Latest!.Kind, last.Latest.AtUtc, Assert.Single(last.Latest.Deliveries).Outcome));
