@@ -41,6 +41,7 @@ public sealed class ObserverSchemaIntegrationTests(PostgresFixture pg) : IClassF
                  {
                      RollupSchema.SignalTable, RollupSchema.Backfill(RollupSchema.SignalTable), HealthEventSchema.Table,
                      AlertHistorySchema.Table, AlertOutboxSchema.Table, IssueShortIds.LedgerTable,
+                     QuarantinePayloadSchema.Table,
                  })
             Assert.True(await TableExistsAsync(table), table);
         Assert.Equal(0L, await AdvisoryLocksHeldAsync()); // every apply released its locks
@@ -120,6 +121,7 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         Assert.Contains(AlertHistorySchema.Table, tables);
         Assert.Contains(RollupSchema.SignalTable, tables);
         Assert.Contains("mt_doc_issue", tables);
+        Assert.Contains(QuarantinePayloadSchema.Table, tables);
         foreach (var table in tables)
         {
             await using var lockCmd = new NpgsqlCommand(

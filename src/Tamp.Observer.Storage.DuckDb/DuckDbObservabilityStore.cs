@@ -18,10 +18,16 @@ namespace Tamp.Observer.Storage.DuckDb;
 /// answered here from the raw events, keyed by the rollup bucket each event falls in (<see cref="RollupGrid"/>), so
 /// they count exactly what the rollup counts on any window (TOBS-143). Percentiles are nearest-rank
 /// (<see cref="NearestRank"/>), the one definition every tier computes identically.</para>
+/// <para>Those reads key on the same chart time the rollup is bucketed by (TOBS-156, <see cref="ClockSkewTolerance"/>):
+/// <paramref name="clockSkew"/> must be the evaluator's tolerance (null: the default). Document reads (traces, logs,
+/// percentiles) stay on each event's own time.</para>
 /// </summary>
-public sealed class DuckDbObservabilityStore(string postgresConnectionString, string schema = "observer")
+public sealed class DuckDbObservabilityStore(
+    string postgresConnectionString, string schema = "observer", ClockSkewTolerance? clockSkew = null)
     : IObservabilityStore, IDisposable
 {
+    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
+
     private readonly string _attach = ToLibpq(postgresConnectionString);
     private readonly string _spans = $"pg.{schema}.mt_doc_ingestedspan";
     private readonly string _logs = $"pg.{schema}.mt_doc_ingestedlog";
@@ -795,7 +801,7 @@ GROUP BY fp, b";
 SELECT json_extract_string(data,'$.Fingerprint') AS fp,
        json_extract_string(data,'$.ServiceId') AS svc,
        json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
-       max(CAST(json_extract_string(data,'$.{timeField}') AS BIGINT)) AS last_seen
+       max({ChartTime(timeField)}) AS last_seen
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {HasIssueFingerprint}
@@ -969,20 +975,39 @@ ORDER BY at_nano DESC LIMIT 1";
     // Postgres provider's BucketIndex over its rollup rows. DuckDB's "/" is float division and CAST rounds to
     // nearest, so the integer "//" is required: "/" pushed every row in the upper half of a bucket into the next one
     // (TOBS-58). Binds $grid.
-    private static string Bucket(string timeField) => $"least(({GridStart(timeField)} - $start) // $width, $lastBucket)";
+    private string Bucket(string timeField) => $"least(({GridStart(timeField)} - $start) // $width, $lastBucket)";
 
-    // The start of the rollup bucket a row's time falls in, t - t % $grid, exactly as the evaluator's accumulator
-    // computes it (RollupGrid.BucketOf): DuckDB's integer "%" truncates toward zero, as C#'s does.
-    private static string GridStart(string timeField) =>
-        $"(CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) - CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) % $grid)";
+    // The start of the rollup bucket a row's chart time falls in, t - t % $grid, exactly as the evaluator's
+    // accumulator computes it (RollupGrid.BucketOf over ClockSkewTolerance.ChartTime): DuckDB's integer "%" truncates
+    // toward zero, as C#'s does.
+    private string GridStart(string timeField)
+    {
+        var t = ChartTime(timeField);
+        return $"({t} - {t} % $grid)";
+    }
+
+    // A row's chart time (TOBS-156): exactly ClockSkewTolerance.ChartTime over the event time in timeField and the
+    // stored ReceivedAt, the time the rollup buckets the row at. The received time is truncated to milliseconds as the
+    // evaluator truncates it: the fraction is cut to three digits in the text, so the parse never rounds, and the
+    // epoch (a double of whole milliseconds here) is rounded back to an exact integer. A missing received time reads
+    // as 0, which charts at the event time, as it does in C#.
+    private string ChartTime(string timeField)
+    {
+        var at = $"CAST(json_extract_string(data,'$.{timeField}') AS BIGINT)";
+        const string received = "coalesce(CAST(round(epoch(CAST(regexp_replace(json_extract_string(data,'$.ReceivedAt'), "
+            + @"'(\.[0-9]{3})[0-9]+', '\1') AS TIMESTAMPTZ)) * 1000) AS BIGINT) * 1000000, 0)";
+        return $"(CASE WHEN {received} <= 0 OR ({at} >= {received} - {_clockSkew.PastNano} AND {at} <= {received} + {_clockSkew.FutureNano}) "
+            + $"THEN {at} ELSE {received} END)";
+    }
 
     // The nearest-rank percentile (NearestRank, TOBS-143) of an ascending-sorted list of `count` values: the element at
     // 1-based rank (p * count + 99) // 100, integer arithmetic exactly as NearestRank.Rank computes it. NULL for none.
     private static string NearestRankSql(string sortedList, string count, int percent) =>
         $"{sortedList}[({percent} * {count} + 99) // 100]";
 
-    // The span scope: project, window and optional service. onGrid windows by the row's rollup bucket rather than its
-    // exact start, for the reads the other tiers serve from the rollup (TOBS-143); it binds $grid.
+    // The span scope: project, window and optional service. onGrid windows by the rollup bucket of the row's chart time
+    // rather than its exact start, for the reads the other tiers serve from the rollup (TOBS-143, TOBS-156); it binds
+    // $grid.
     private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query, bool onGrid = false)
     {
         var time = onGrid ? GridStart("StartUnixNano") : "CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT)";

@@ -29,6 +29,12 @@ namespace Tamp.Observer.RawBucket.Valkey;
 /// <see cref="RawBucketItem.QuarantineReason"/> naming the last error the evaluator recorded for it
 /// (<see cref="RecordFailureAsync"/>), and the evaluator quarantines it instead of blocking the stream.
 /// </para>
+/// <para>
+/// A transient failure (TOBS-133: the store was unreachable or timed out) is not counted: the next redelivery of that
+/// entry takes it back without raising its delivery count, after the same backoff, so an outage of any length never
+/// quarantines it. A redelivery clears the transient mark, so if the evaluator is then killed while handling the entry,
+/// that delivery does count.
+/// </para>
 /// </summary>
 public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucketFailureRecorder, IAsyncDisposable
 {
@@ -150,6 +156,18 @@ public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucket
         if (head.IdleTimeInMilliseconds < BackoffAfter(head.DeliveryCount).TotalMilliseconds)
             return [];
 
+        // The last failure was transient (TOBS-133): take the entry back without raising its delivery count, so it is
+        // retried for as long as the outage lasts. Deleting the mark means a delivery that is then not acknowledged,
+        // with no failure recorded (the evaluator was killed), counts as usual.
+        if (await db.KeyDeleteAsync(TransientKey(head.MessageId)))
+        {
+            var ids = pending.Select(p => p.MessageId).ToArray();
+            await db.StreamClaimIdsOnlyAsync(_streamKey, _group, _consumer, 0, ids);
+            LogRetryingTransient(_log, pending.Length, head.MessageId.ToString(), head.DeliveryCount);
+            var retried = await BodiesAsync(db, ids);
+            return retried.Count == 0 ? null : retried;
+        }
+
         // XCLAIM with the entry body raises its delivery count: this is the delivery that counts.
         var claimed = await db.StreamClaimAsync(_streamKey, _group, _consumer, 0, [head.MessageId]);
         if (claimed.Length == 0 || claimed[0].IsNull)
@@ -181,13 +199,22 @@ public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucket
         // delivery count alone: the oldest one's failures are not counted against them.
         var rest = pending.Skip(1).Select(p => p.MessageId).ToArray();
         await db.StreamClaimIdsOnlyAsync(_streamKey, _group, _consumer, 0, rest);
-        var bodies = await Task.WhenAll(rest.Select(id => db.StreamRangeAsync(_streamKey, id, id, 1)));
-        for (var i = 0; i < rest.Length; i++)
+        items.AddRange(await BodiesAsync(db, rest));
+        return items;
+    }
+
+    // The entries with these ids, in order, as items to hand out. An id no longer in the stream is acknowledged and
+    // left out.
+    private async Task<List<RawBucketItem>> BodiesAsync(IDatabase db, RedisValue[] ids)
+    {
+        var items = new List<RawBucketItem>(ids.Length);
+        var bodies = await Task.WhenAll(ids.Select(id => db.StreamRangeAsync(_streamKey, id, id, 1)));
+        for (var i = 0; i < ids.Length; i++)
         {
             if (bodies[i] is [{ IsNull: false } entry])
                 items.Add(ToItem(entry, quarantineReason: null));
             else
-                await db.StreamAcknowledgeAsync(_streamKey, _group, rest[i]);
+                await db.StreamAcknowledgeAsync(_streamKey, _group, ids[i]);
         }
         return items;
     }
@@ -287,11 +314,12 @@ public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucket
         var db = await DatabaseAsync(ct);
         await db.StreamAcknowledgeAsync(_streamKey, _group, id);
         await db.StreamDeleteAsync(_streamKey, [id]);
-        _ = db.KeyDeleteAsync(ErrorKey(id), CommandFlags.FireAndForget);
+        _ = db.KeyDeleteAsync([ErrorKey(id), TransientKey(id)], CommandFlags.FireAndForget);
     }
 
-    /// <summary>Keep the error for the quarantine reason if the entry is given up on. Never throws.</summary>
-    public async Task RecordFailureAsync(RawBucketItem item, Exception error, CancellationToken ct = default)
+    /// <summary>Keep the error for the quarantine reason if the entry is given up on, and mark a transient failure so
+    /// the next redelivery does not count (TOBS-133). Never throws.</summary>
+    public async Task RecordFailureAsync(RawBucketItem item, Exception error, bool transient, CancellationToken ct = default)
     {
         if (item.Handle is not RedisValue id)
             return;
@@ -302,6 +330,10 @@ public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucket
             if (text.Length > MaxErrorLength)
                 text = text[..MaxErrorLength];
             await db.StringSetAsync(ErrorKey(id), text, FailureMemory);
+            if (transient)
+                await db.StringSetAsync(TransientKey(id), 1, FailureMemory);
+            else
+                await db.KeyDeleteAsync(TransientKey(id));
         }
         catch (Exception ex)
         {
@@ -310,6 +342,8 @@ public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucket
     }
 
     private RedisKey ErrorKey(RedisValue id) => $"{_streamKey}:error:{id}";
+
+    private RedisKey TransientKey(RedisValue id) => $"{_streamKey}:transient:{id}";
 
     private async Task<IDatabase> DatabaseAsync(CancellationToken ct)
     {
@@ -355,6 +389,10 @@ public sealed partial class ValkeyRawBucketReader : IRawBucketReader, IRawBucket
     [LoggerMessage(Level = LogLevel.Information,
         Message = "redelivering {Count} pending raw-bucket entries, oldest {Id} (delivery {Deliveries})")]
     private static partial void LogRedelivering(ILogger logger, int count, string id, int deliveries);
+
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "redelivering {Count} pending raw-bucket entries after a transient failure on {Id}, not counted (still at delivery {Deliveries})")]
+    private static partial void LogRetryingTransient(ILogger logger, int count, string id, int deliveries);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "raw-bucket entry {Id} was delivered {Deliveries} times without being consumed; handing it out for quarantine")]

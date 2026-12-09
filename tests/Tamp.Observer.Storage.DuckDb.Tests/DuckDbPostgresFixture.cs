@@ -78,8 +78,14 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         Attributes = attrs ?? [],
         InstanceId = "host-1",
         ReceiptId = Guid.NewGuid().ToString("N"),
-        ReceivedAt = DateTimeOffset.UtcNow,
+        ReceivedAt = ReceivedWith(start),
     };
+
+    /// <summary>A receive time consistent with an honest agent clock: the event's own time, at millisecond precision.
+    /// These suites seed nanosecond timestamps near the epoch; received "now", every one of them would be a clock
+    /// skewed by decades and chart at its receipt (TOBS-156) rather than where the test put it.</summary>
+    public static DateTimeOffset ReceivedWith(long eventUnixNano) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(Math.Max(0, eventUnixNano / 1_000_000));
 
     public static IngestedLog Log(Guid project, Guid service, long time, string body,
         int severity = 9, string? trace = null, string? fingerprint = null, Dictionary<string, string>? attrs = null) => new()
@@ -96,7 +102,7 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         Attributes = attrs ?? [],
         InstanceId = "host-1",
         ReceiptId = Guid.NewGuid().ToString("N"),
-        ReceivedAt = DateTimeOffset.UtcNow,
+        ReceivedAt = ReceivedWith(time),
     };
 
     /// <summary>A stored metric point. <paramref name="attribute"/>, when given, is the point's one data point attribute

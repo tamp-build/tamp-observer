@@ -1166,6 +1166,11 @@ export interface components {
             rejected24h: number | string;
             /** Format: int64 */
             deadLetters: number | string;
+            /**
+             * Format: int64
+             * @default 0
+             */
+            rejectedRecords24h: number | string;
         };
         HealthView: {
             overallStatus: string;

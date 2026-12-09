@@ -197,7 +197,25 @@ public sealed class ClickHouseRollupTests(ClickHouseFixture fx)
         // A non-positive window falls back to the default rather than producing a zero-day TTL.
         await ClickHouseRollupSchema.EnsureAsync(conn, retentionDays: 0);
         AssertTtlDays(ClickHouseRollupSchema.DefaultRetentionDays, await EngineFullAsync(conn, ClickHouseRollupSchema.SignalTable));
+
+        // TOBS-156: rows are bucketed by chart time, up to the past clock-skew tolerance before receipt, so the TTL
+        // allows that on top of the window (the default day, or what was configured), on every table.
+        foreach (var table in RollupTables)
+            AssertTtlSeconds(86_400, await EngineFullAsync(conn, table));
+        await ClickHouseSchema.EnsureAsync(conn, rollupRetentionDays: 45,
+            clockSkew: new ClockSkewTolerance(TimeSpan.FromMinutes(90), TimeSpan.FromMinutes(15)));
+        foreach (var table in RollupTables)
+        {
+            AssertTtlDays(45, await EngineFullAsync(conn, table));
+            AssertTtlSeconds(5_400, await EngineFullAsync(conn, table));
+        }
     }
+
+    private static void AssertTtlSeconds(long seconds, string engineFull) =>
+        Assert.True(
+            engineFull.Contains($"toIntervalSecond({seconds})", StringComparison.Ordinal)
+            || engineFull.Contains($"INTERVAL {seconds} SECOND", StringComparison.Ordinal),
+            $"expected a {seconds}-second skew allowance in the TTL: {engineFull}");
 
     [Fact]
     public async Task Rows_past_the_rollup_ttl_are_dropped()

@@ -31,10 +31,14 @@ builder.Services.AddTampObserverStore(connectionString);
 // floor; only the Postgres read path is on by default, the analytical tiers are opt-in. The value matches
 // case-insensitively and an unknown one refuses to boot, read the same way as the evaluator's dials (TOBS-137).
 var storeTier = TierDials.Store(Environment.GetEnvironmentVariable(TierDials.StoreVariable));
+// The clock-skew tolerance the evaluator buckets the rollup with (TOBS-156). The tiers that answer rollup-shaped
+// reads from raw rows (DuckDB, and ClickHouse's top operations) chart those rows with it, so it must match the
+// evaluator's OBSERVER_CLOCK_SKEW_* settings.
+var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
 switch (storeTier)
 {
     case "duckdb":
-        builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString));
+        builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString, clockSkew: clockSkew));
         break;
     case "clickhouse":
         var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
@@ -42,7 +46,7 @@ switch (storeTier)
         // Metrics and the ingest-health rollup stay in Postgres on this tier (ADR 0005): the ClickHouse store reads
         // those from the Postgres floor rather than answering empty (TOBS-135).
         builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
-            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
+            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString), clockSkew));
         break;
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually

@@ -7,7 +7,9 @@ using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Evaluator;
 
-/// <summary>Outcome counts from draining the spool once.</summary>
+/// <summary>Outcome counts from draining the spool once. <paramref name="Admitted"/> counts raw items with at least one
+/// resource admitted; <paramref name="Quarantined"/> counts quarantine records written: a whole item, or one rejected
+/// resource of an item (TOBS-133). An item whose resources split counts once in each.</summary>
 public readonly record struct DrainStats(int Admitted, int Quarantined)
 {
     public int Total => Admitted + Quarantined;
@@ -18,12 +20,23 @@ public readonly record struct DrainStats(int Admitted, int Quarantined)
 /// well-formed-but-untrusted, adjudicates, and either admits (resolve + provision entities, then write
 /// the batch through <see cref="IEventSink"/>) or rejects (quarantine with a reason). Every event leaves
 /// the spool for exactly one of {store, quarantine}.
+/// <para>
+/// Judged per resource (TOBS-133). The collector's batch processor merges requests from different senders into one
+/// raw item, so one item can hold a valid project's data next to a resource naming a project that does not exist.
+/// Each resource is admitted or quarantined on its own, with its own reason, and a quarantined resource keeps its bytes
+/// as a standalone OTLP payload for replay. The admitted part and the quarantined resources of an item are one sink
+/// write. A whole item is quarantined only when it cannot be split: it does not parse, holds no resource, or the
+/// raw bucket gave up on it after repeated failures. Strings no store can hold are sanitized while parsing.
+/// </para>
+/// <para><paramref name="clockSkew"/> decides when an agent's clock is too far off to chart its events at their own
+/// time (TOBS-156); null takes <see cref="ClockSkewTolerance.Default"/>.</para>
 /// </summary>
 public sealed partial class IngestEvaluator(
     IDocumentStore store,
     IRawBucketReader bucket,
     IEventSink sink,
-    ILogger<IngestEvaluator> logger)
+    ILogger<IngestEvaluator> logger,
+    ClockSkewTolerance? clockSkew = null)
 {
     private const int BatchSize = 500;
 
@@ -35,6 +48,7 @@ public sealed partial class IngestEvaluator(
     private readonly IRawBucketReader _bucket = bucket;
     private readonly IEventSink _sink = sink;
     private readonly ILogger<IngestEvaluator> _log = logger;
+    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
 
     // New versions take their sequence from the per-Service counter (TOBS-136).
     private readonly VersionSequenceAllocator _sequences = new(store);
@@ -43,11 +57,25 @@ public sealed partial class IngestEvaluator(
     private bool _faultReported;
     private RawBucketFault? _reportedFault;
 
+    // The quarantine payload table (TOBS-133) is plain SQL, ensured the first time a whole item is quarantined here.
+    private volatile bool _quarantineReady;
+
+    // What one raw item came to: whether any of it was admitted, and how many quarantine records it produced.
+    private readonly record struct ItemOutcome(bool Admitted, int Quarantined);
+
     [LoggerMessage(Level = LogLevel.Debug, Message = "admitted receipt {ReceiptId} ({Signal})")]
     private partial void LogAdmitted(string receiptId, string signal);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "quarantined receipt {ReceiptId}: {Reason}")]
     private partial void LogQuarantined(string receiptId, string reason);
+
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "quarantined resource {Index} of receipt {ReceiptId} ({Records} records): {Reason}")]
+    private partial void LogQuarantinedResource(string receiptId, int index, int records, string reason);
+
+    [LoggerMessage(Level = LogLevel.Debug,
+        Message = "receipt {ReceiptId}: replaced {Chars} characters no store can hold with U+FFFD")]
+    private partial void LogSanitized(string receiptId, int chars);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "receipt {ReceiptId}: an Issue changed after it was read (attempt {Attempt}); re-projecting")]
     private partial void LogIssueWriteConflict(string receiptId, int attempt);
@@ -69,10 +97,10 @@ public sealed partial class IngestEvaluator(
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
-                if (await ProcessAsync(item, ct))
+                var outcome = await ProcessAsync(item, ct);
+                if (outcome.Admitted)
                     admitted++;
-                else
-                    quarantined++;
+                quarantined += outcome.Quarantined;
 
                 // Acknowledge as soon as the item is committed (TOBS-128). The admit write is the last thing
                 // ProcessAsync does (its alerts are in the outbox, committed with the Issues), so nothing slow sits
@@ -132,31 +160,33 @@ public sealed partial class IngestEvaluator(
         }
     }
 
-    /// <summary>Returns true if the event was admitted, false if quarantined.</summary>
-    private async Task<bool> ProcessAsync(RawBucketItem item, CancellationToken ct)
+    private async Task<ItemOutcome> ProcessAsync(RawBucketItem item, CancellationToken ct)
     {
-        // The bucket gave up on this item (TOBS-132): it failed or crashed the evaluator on every delivery, or it is
-        // malformed. Quarantine it with the bucket's reason so it stops blocking everything behind it.
+        // The bucket gave up on this item (TOBS-132, TOBS-133): it failed the evaluator, other than transiently, on
+        // every attempt, or it is malformed. Quarantine it whole, with its bytes and the bucket's reason, so it stops
+        // blocking everything behind it.
         if (item.QuarantineReason is { } givenUp)
         {
-            await QuarantineAsync(item, givenUp, claimedProjectKey: null, ct);
-            return false;
+            await QuarantineItemAsync(item, givenUp, CountRecords(item), ct);
+            return new ItemOutcome(Admitted: false, Quarantined: 1);
         }
 
         try
         {
             return await EvaluateAsync(item, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && _bucket is IRawBucketFailureRecorder recorder)
+        catch (Exception ex) when (!ct.IsCancellationRequested && _bucket is IRawBucketFailureRecorder recorder)
         {
             // The item stays in the bucket and is delivered again; the bucket keeps the error for the quarantine reason
-            // if the item never gets through (TOBS-132). Recording never throws, so this exception is what propagates.
-            await recorder.RecordFailureAsync(item, ex, CancellationToken.None);
+            // if the item never gets through (TOBS-132). A transient failure (the store unreachable or timed out) is
+            // retried for as long as it lasts; any other counts towards quarantine (TOBS-133). Recording never
+            // throws, so this exception is what propagates.
+            await recorder.RecordFailureAsync(item, ex, IngestFailures.IsTransient(ex, ct), CancellationToken.None);
             throw;
         }
     }
 
-    private async Task<bool> EvaluateAsync(RawBucketItem item, CancellationToken ct)
+    private async Task<ItemOutcome> EvaluateAsync(RawBucketItem item, CancellationToken ct)
     {
         IReadOnlyList<ParsedResource> resources;
         try
@@ -165,14 +195,14 @@ public sealed partial class IngestEvaluator(
         }
         catch (Exception ex)
         {
-            await QuarantineAsync(item, $"unparseable OTLP payload: {ex.Message}", claimedProjectKey: null, ct);
-            return false;
+            await QuarantineItemAsync(item, $"unparseable OTLP payload: {ex.Message}", recordCount: 0, ct);
+            return new ItemOutcome(Admitted: false, Quarantined: 1);
         }
 
         if (resources.Count == 0)
         {
-            await QuarantineAsync(item, "no resource in payload", claimedProjectKey: null, ct);
-            return false;
+            await QuarantineItemAsync(item, "no resource in payload", recordCount: 0, ct);
+            return new ItemOutcome(Admitted: false, Quarantined: 1);
         }
 
         // The projection reads each Issue at a version and the sink writes it back only at that version (TOBS-73).
@@ -194,9 +224,11 @@ public sealed partial class IngestEvaluator(
             });
     }
 
-    /// <summary>Validate, resolve, project and write one parsed event. Returns true if admitted, false if
-    /// quarantined. Throws <see cref="IssueWriteConflictException"/> when an Issue changed under the projection.</summary>
-    private async Task<bool> AdmitAsync(
+    /// <summary>Validate, resolve, project and write one parsed event, resource by resource (TOBS-133): the resources
+    /// with a known project and a service are admitted, and each other one is quarantined with its own reason, in the
+    /// same sink write. Throws <see cref="IssueWriteConflictException"/> when an Issue changed under the
+    /// projection.</summary>
+    private async Task<ItemOutcome> AdmitAsync(
         RawBucketItem item, IReadOnlyList<ParsedResource> resources,
         IDictionary<(Guid Service, string Version), long> reservedSequences, CancellationToken ct)
     {
@@ -206,30 +238,34 @@ public sealed partial class IngestEvaluator(
         var resolver = new BatchResolver(read, _sequences, reservedSequences);
         var issueProjector = new IssueProjector(read);
 
-        // Validate the trust-root Project and service grain for every resource first; if any resource
-        // fails, the whole event is quarantined and nothing is written (atomic, ADR 0004).
+        // Validate the trust-root Project and service grain of each resource. One that fails is quarantined on its
+        // own; the rest of the item is still admitted (TOBS-133). Nothing is written until the single sink write
+        // below, which carries both.
         var pending = new List<(ParsedResource Res, Project Project, string ServiceName)>(resources.Count);
-        foreach (var res in resources)
+        var rejected = new List<QuarantinedResource>();
+        var quarantinedAt = DateTimeOffset.UtcNow;
+        for (var index = 0; index < resources.Count; index++)
         {
+            var res = resources[index];
             var key = res.Attributes.Get(ResourceKeys.ProjectKey);
+            var serviceName = res.Attributes.Get(ResourceKeys.ServiceName);
             if (string.IsNullOrEmpty(key))
             {
-                await QuarantineAsync(item, $"missing {ResourceKeys.ProjectKey}", claimedProjectKey: null, ct);
-                return false;
+                rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ProjectKey}", null, serviceName, quarantinedAt));
+                continue;
             }
 
             var project = await resolver.FindProjectByKeyAsync(key, ct);
             if (project is null)
             {
-                await QuarantineAsync(item, $"unknown project '{key}'", claimedProjectKey: key, ct);
-                return false;
+                rejected.Add(RejectResource(item, res, index, $"unknown project '{key}'", key, serviceName, quarantinedAt));
+                continue;
             }
 
-            var serviceName = res.Attributes.Get(ResourceKeys.ServiceName);
             if (string.IsNullOrEmpty(serviceName))
             {
-                await QuarantineAsync(item, $"missing {ResourceKeys.ServiceName}", claimedProjectKey: project.Key, ct);
-                return false;
+                rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ServiceName}", project.Key, null, quarantinedAt));
+                continue;
             }
 
             pending.Add((res, project, serviceName));
@@ -240,12 +276,13 @@ public sealed partial class IngestEvaluator(
         var logs = new List<IngestedLog>();
         var metrics = new List<IngestedMetric>();
         // Time-bucketed rollup maintained on admit (TOBS-25): one row per (service, signal, bucket) for this event.
-        var rollup = new RollupAccumulator();
-        var receivedAtNano = item.Envelope.ReceivedAt.ToUnixTimeMilliseconds() * 1_000_000L;
+        var rollup = new RollupAccumulator(clockSkew: _clockSkew);
+        var receivedAtNano = ClockSkewTolerance.ReceivedNano(item.Envelope.ReceivedAt);
         // Admission time for the raw-bucket wait (received to queryable, TOBS-33). Taken once per raw item: the
         // whole item is committed in one transaction, so every event in it becomes queryable together.
         var admittedAtNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
 
+        var sanitized = 0;
         foreach (var (res, project, serviceName) in pending)
         {
             var attrs = res.Attributes;
@@ -294,7 +331,7 @@ public sealed partial class IngestEvaluator(
                     StatusMessage = s.StatusMessage,
                     InstanceId = instanceId,
                     // Gate credential-bearing attributes to "not captured" rather than dropping them (TOBS-28).
-                    Attributes = AttributeRedaction.Redact(new Dictionary<string, string>(s.Attributes)),
+                    Attributes = AttributeRedaction.Redact(Stamped(s.Attributes, s.SanitizedChars + res.SanitizedChars, ref sanitized)),
                     Fingerprint = fingerprint,
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
@@ -322,7 +359,7 @@ public sealed partial class IngestEvaluator(
                     TraceId = l.TraceId,
                     SpanId = l.SpanId,
                     InstanceId = instanceId,
-                    Attributes = AttributeRedaction.Redact(new Dictionary<string, string>(l.Attributes)),
+                    Attributes = AttributeRedaction.Redact(Stamped(l.Attributes, l.SanitizedChars + res.SanitizedChars, ref sanitized)),
                     Fingerprint = fingerprint,
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
@@ -344,7 +381,7 @@ public sealed partial class IngestEvaluator(
                     Value = mp.Value,
                     TimeUnixNano = mp.TimeUnixNano,
                     InstanceId = instanceId,
-                    Attributes = new Dictionary<string, string>(mp.Attributes),
+                    Attributes = Stamped(mp.Attributes, mp.SanitizedChars + res.SanitizedChars, ref sanitized),
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
@@ -369,36 +406,127 @@ public sealed partial class IngestEvaluator(
             }
         }
 
-        rollup.AttributeBytes(item.Payload.Length);
+        // The bytes of the admitted resources only: those of a rejected resource are kept with its quarantine record.
+        rollup.AttributeBytes(rejected.Count == 0
+            ? item.Payload.Length
+            : pending.Sum(p => (long)OtlpParser.EncodedSize(p.Res)));
         // New / regressed Issue alerts ride in the batch and are written to the alert outbox in the Issues' own
         // transaction (TOBS-128); the delivery worker sends them. Nothing slow sits between this write and the
-        // acknowledgement that follows it: no channel, no settings read.
+        // acknowledgement that follows it: no channel, no settings read. The rejected resources ride in the same write
+        // (TOBS-133), so the item's whole outcome commits together.
         var batch = new AdmittedBatch(
             resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
             issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions,
             BatchId: item.Envelope.ReceiptId,
-            Alerts: issueProjector.AlertIntents(item.Envelope.ReceiptId));
+            Alerts: issueProjector.AlertIntents(item.Envelope.ReceiptId),
+            Quarantined: rejected.Count == 0 ? null : rejected);
         await _sink.WriteAsync(batch, ct);
 
-        LogAdmitted(item.Envelope.ReceiptId, item.Envelope.Signal);
-        return true;
+        if (sanitized > 0)
+            LogSanitized(item.Envelope.ReceiptId, sanitized);
+        foreach (var r in rejected)
+            LogQuarantinedResource(item.Envelope.ReceiptId, r.Record.ResourceIndex ?? 0, r.Record.RecordCount, r.Record.Reason);
+        if (pending.Count > 0)
+            LogAdmitted(item.Envelope.ReceiptId, item.Envelope.Signal);
+        return new ItemOutcome(Admitted: pending.Count > 0, Quarantined: rejected.Count);
     }
 
-    private async Task QuarantineAsync(RawBucketItem item, string reason, string? claimedProjectKey, CancellationToken ct)
+    // A copy of a record's attributes, stamped with how many of its characters were sanitized when there were any.
+    private static Dictionary<string, string> Stamped(IReadOnlyDictionary<string, string> attributes, int sanitizedChars, ref int total)
     {
-        await using var session = _store.LightweightSession();
-        session.Store(new QuarantinedEvent
+        var copy = new Dictionary<string, string>(attributes);
+        if (sanitizedChars > 0)
         {
-            ReceiptId = item.Envelope.ReceiptId,
-            ReceivedAt = item.Envelope.ReceivedAt,
-            QuarantinedAt = DateTimeOffset.UtcNow,
-            Signal = item.Envelope.Signal,
-            Source = item.Envelope.Source,
-            Reason = reason,
-            ClaimedProjectKey = claimedProjectKey,
-            PayloadBytes = item.Payload.Length,
-        });
+            copy[ResourceKeys.SanitizedChars] = sanitizedChars.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            total += sanitizedChars;
+        }
+        return copy;
+    }
+
+    // One rejected resource of an item, with its bytes as a standalone payload of the item's signal (TOBS-133).
+    private static QuarantinedResource RejectResource(
+        RawBucketItem item, ParsedResource res, int index, string reason, string? claimedProjectKey, string? claimedService,
+        DateTimeOffset quarantinedAt)
+    {
+        var payload = OtlpParser.Standalone(item.Envelope.Signal, res);
+        return new QuarantinedResource(
+            Record(item, reason, claimedProjectKey, claimedService, index, res.RecordCount, payload?.Length ?? 0, quarantinedAt),
+            payload);
+    }
+
+    // Every string is sanitized: a claimed key or an error message can carry the characters the store refuses, and a
+    // quarantine record that cannot be written would block the bucket as surely as the item it is meant to clear.
+    private static QuarantinedEvent Record(
+        RawBucketItem item, string reason, string? claimedProjectKey, string? claimedService, int? index, int records,
+        int payloadBytes, DateTimeOffset quarantinedAt) => new()
+    {
+        Id = QuarantineIds.For(item.Envelope.ReceiptId, index),
+        ReceiptId = TextSanitizer.Clean(item.Envelope.ReceiptId)!,
+        ReceivedAt = item.Envelope.ReceivedAt,
+        QuarantinedAt = quarantinedAt,
+        Signal = TextSanitizer.Clean(item.Envelope.Signal)!,
+        Source = TextSanitizer.Clean(item.Envelope.Source),
+        Reason = TextSanitizer.Clean(reason)!,
+        ClaimedProjectKey = TextSanitizer.Clean(claimedProjectKey),
+        ClaimedServiceName = TextSanitizer.Clean(claimedService),
+        PayloadBytes = payloadBytes,
+        ResourceIndex = index,
+        RecordCount = records,
+    };
+
+    // The records in an item the bucket gave up on, for its quarantine record; 0 when it does not parse.
+    private static int CountRecords(RawBucketItem item)
+    {
+        try
+        {
+            return OtlpParser.Parse(item.Envelope.Signal, item.Payload).Sum(r => r.RecordCount);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>Quarantine a whole raw item, keeping its bytes for replay (TOBS-133). Written straight to the system of
+    /// record, never through the sink: the sink may be what keeps failing on it. Idempotent by receipt.</summary>
+    private async Task QuarantineItemAsync(RawBucketItem item, string reason, int recordCount, CancellationToken ct)
+    {
+        await EnsureQuarantineAsync(ct);
+        await using var session = _store.LightweightSession();
+        var record = Record(item, reason, claimedProjectKey: null, claimedService: null, index: null, recordCount,
+            item.Payload.Length, DateTimeOffset.UtcNow);
+        QuarantinePayloads.Enqueue(session, [new QuarantinedResource(record, item.Payload)]);
         await session.SaveChangesAsync(ct);
-        LogQuarantined(item.Envelope.ReceiptId, reason);
+        LogQuarantined(item.Envelope.ReceiptId, record.Reason);
+    }
+
+    private async Task EnsureQuarantineAsync(CancellationToken ct)
+    {
+        if (_quarantineReady)
+            return;
+        await using var conn = _store.Storage.Database.CreateConnection();
+        await conn.OpenAsync(ct);
+        await QuarantinePayloadSchema.EnsureAsync(conn, ct);
+        _quarantineReady = true;
+    }
+}
+
+/// <summary>
+/// Quarantine record ids derived from the raw item's receipt (TOBS-133): the whole item, or one resource of it by
+/// position. A retried write of the same outcome therefore keeps one record (and one payload) rather than adding
+/// another, which is what lets an item's outcome be written again safely.
+/// </summary>
+public static class QuarantineIds
+{
+    /// <summary>The id of the quarantine record for receipt <paramref name="receiptId"/>: the whole item when
+    /// <paramref name="resourceIndex"/> is null, else that resource.</summary>
+    public static Guid For(string receiptId, int? resourceIndex)
+    {
+        var key = resourceIndex is { } i
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"quarantine|{receiptId}|resource|{i}")
+            : $"quarantine|{receiptId}|item";
+        Span<byte> digest = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key), digest);
+        return new Guid(digest[..16]);
     }
 }

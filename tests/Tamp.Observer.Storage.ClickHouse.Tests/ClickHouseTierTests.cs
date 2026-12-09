@@ -25,21 +25,24 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
         var version = Guid.NewGuid();
+        // Times an honest agent would send, just before receipt: top operations window on chart time (TOBS-156),
+        // which for a near-epoch timestamp received now is the receipt.
+        var t = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000) * 1_000_000L;
 
         var spans = new[]
         {
-            Span(project, service, version, "trace-1", "op1", start: 1000, duration: 10, status: 0),
-            Span(project, service, version, "trace-1", "op1", 1100, 20, 0),
-            Span(project, service, version, "trace-2", "op1", 1200, 30, 0),
-            Span(project, service, version, "trace-2", "op2", 1300, 40, 2),   // error
-            Span(project, service, version, "trace-2", "op2", 1400, 50, 0),
-            Span(project, Guid.NewGuid(), version, "trace-3", "other", 1500, 999, 0), // other service
+            Span(project, service, version, "trace-1", "op1", start: t + 1000, duration: 10, status: 0),
+            Span(project, service, version, "trace-1", "op1", t + 1100, 20, 0),
+            Span(project, service, version, "trace-2", "op1", t + 1200, 30, 0),
+            Span(project, service, version, "trace-2", "op2", t + 1300, 40, 2),   // error
+            Span(project, service, version, "trace-2", "op2", t + 1400, 50, 0),
+            Span(project, Guid.NewGuid(), version, "trace-3", "other", t + 1500, 999, 0), // other service
         };
         var logs = new[] { Log(project, service, version, "trace-1", "boom") };
 
         await _sink.WriteAsync(new AdmittedBatch([], [], [], spans, logs, []));
 
-        var query = new SpanQuery(project, new TimeWindow(1000, 2000), ServiceId: service);
+        var query = new SpanQuery(project, new TimeWindow(t + 1000, t + 2000), ServiceId: service);
 
         // Percentiles pushed down natively. Assert count + monotonic + bounds (not CH's exact algorithm).
         var p = await _reads.GetLatencyPercentilesAsync(query);

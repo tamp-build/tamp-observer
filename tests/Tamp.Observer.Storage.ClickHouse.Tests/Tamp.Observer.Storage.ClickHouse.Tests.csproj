@@ -27,6 +27,7 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.ClickHouse\Tamp.Observer.Storage.ClickHouse.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Postgres\Tamp.Observer.Storage.Postgres.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Evaluator\Tamp.Observer.Evaluator.csproj" />
+    <ProjectReference Include="..\..\src\Tamp.Observer.RawBucket.FileSpool\Tamp.Observer.RawBucket.FileSpool.csproj" />
   </ItemGroup>
 
   <ItemGroup>

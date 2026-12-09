@@ -16,10 +16,16 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// record, and the raw-bucket wait the ingest-health history needs exists only in the Postgres signal rollup, so
 /// those reads are answered by <paramref name="systemOfRecord"/> (the Postgres floor's store) rather than from an
 /// empty ClickHouse table (TOBS-135).</para>
+/// <para>Reads the rollup serves are windowed by chart time (TOBS-156): <paramref name="clockSkew"/> is the tolerance
+/// the evaluator bucketed the rollup with (null: the default), and the one read here answered from raw rows instead
+/// (top operations) keys on the same chart time.</para>
 /// </summary>
-public sealed class ClickHouseObservabilityStore(string connectionString, IObservabilityStore systemOfRecord) : IObservabilityStore
+public sealed class ClickHouseObservabilityStore(
+    string connectionString, IObservabilityStore systemOfRecord, ClockSkewTolerance? clockSkew = null) : IObservabilityStore
 {
     private readonly IObservabilityStore _systemOfRecord = systemOfRecord ?? throw new ArgumentNullException(nameof(systemOfRecord));
+    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
+    private string SpanChartTime => ClickHouseSchema.ChartTimeSql("start_unix_nano", _clockSkew);
 
     // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch), so a
     // non-finite point reads exactly as on the floor: as reported in the latest read, skipped in a series (TOBS-149).
@@ -170,7 +176,9 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        var where = SpanWhere(query, out var hasService);
+        // A rollup-shaped read (the floor serves it from the operation rollup), so windowed by chart time as the
+        // rollup is bucketed (TOBS-156), not by the agent's own clock.
+        var where = SpanWhere(query, out var hasService, SpanChartTime) + " AND " + ClickHouseSchema.ReceivedBoundSql;
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
 SELECT name, count() AS c, countIf(status_code = 2) AS e
@@ -183,6 +191,9 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {{limit:UInt32}}";
         cmd.CommandText = sql;
         cmd.AddParameter("limit", "UInt32", top);
         BindSpanParams(cmd, query, hasService);
+        var (rfrom, rto) = ClickHouseSchema.ReceivedBound(query.Window.StartUnixNano, query.Window.EndUnixNano, _clockSkew);
+        cmd.AddParameter("rfrom", "Int64", rfrom);
+        cmd.AddParameter("rto", "Int64", rto);
 
         var result = new List<OperationStat>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -787,10 +798,10 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
 
     internal static int ClampBucket(long index, int buckets) => (int)Math.Clamp(index, 0, buckets - 1);
 
-    private static string SpanWhere(SpanQuery query, out bool hasService)
+    private static string SpanWhere(SpanQuery query, out bool hasService, string time = "start_unix_nano")
     {
         hasService = query.ServiceId is not null;
-        var where = "project_id = {projectId:UUID} AND start_unix_nano >= {start:Int64} AND start_unix_nano < {end:Int64}";
+        var where = $"project_id = {{projectId:UUID}} AND {time} >= {{start:Int64}} AND {time} < {{end:Int64}}";
         return hasService ? where + " AND service_id = {serviceId:UUID}" : where;
     }
 

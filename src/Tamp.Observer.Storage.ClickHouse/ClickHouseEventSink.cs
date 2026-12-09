@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ClickHouse.Client;
 using ClickHouse.Client.ADO;
 using ClickHouse.Client.Copy;
 using Tamp.Observer.Domain;
@@ -48,7 +49,39 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
     private static readonly string[] SessionRollupColumns =
         ["project_id", "service_id", "fingerprint", "session_id", "last_seen_nano"];
 
+    // Server error codes that pass on their own (TOBS-133): an overloaded, timed-out or restarting server. A write that
+    // fails with one is retried without counting against the item; any other server error is the same every time and
+    // counts towards quarantine. Codes from ClickHouse's ErrorCodes.cpp.
+    private static readonly HashSet<int> TransientServerCodes =
+    [
+        159, // TIMEOUT_EXCEEDED
+        160, // TOO_SLOW
+        202, // TOO_MANY_SIMULTANEOUS_QUERIES
+        203, // NO_FREE_CONNECTION
+        209, // SOCKET_TIMEOUT
+        210, // NETWORK_ERROR
+        241, // MEMORY_LIMIT_EXCEEDED
+        242, // TABLE_IS_READ_ONLY
+        252, // TOO_MANY_PARTS
+        999, // KEEPER_EXCEPTION
+    ];
+
+    /// <summary>True when a ClickHouse server error code says the write may succeed if simply retried.</summary>
+    internal static bool IsTransientServerCode(int code) => TransientServerCodes.Contains(code);
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
+    {
+        try
+        {
+            await WriteBatchAsync(batch, ct);
+        }
+        catch (ClickHouseServerException ex) when (IsTransientServerCode(ex.ErrorCode))
+        {
+            throw new TransientStoreException($"ClickHouse refused the write for now (code {ex.ErrorCode}): {ex.Message}", ex);
+        }
+    }
+
+    private async Task WriteBatchAsync(AdmittedBatch batch, CancellationToken ct)
     {
         var rollups = batch.Rollups ?? RollupDelta.Empty;
         if (batch.Spans.Count == 0 && batch.Logs.Count == 0 && rollups.IsEmpty)

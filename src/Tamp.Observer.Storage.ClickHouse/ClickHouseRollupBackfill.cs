@@ -16,12 +16,16 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// nothing is counted twice however the run overlaps with live admission.</item>
 /// <item><b>Idempotent.</b> Every run truncates the backfill twins and rebuilds them from the raw rows, so a second
 /// run produces the same tables rather than adding to them. It is a one-shot: do not run two at once.</item>
-/// <item><b>Bounded by rollup retention.</b> Events older than the retention window (in whole rollup buckets) are
-/// skipped; the twins carry the same TTL as the live rollup.</item>
-/// <item><b>Bounded memory.</b> Rows are streamed one event-time day at a time and each day's fold is flushed
+/// <item><b>Bounded by rollup retention.</b> Events charted before the retention window (in whole rollup buckets,
+/// with the past clock-skew tolerance on top, as the TTL allows) are skipped; the twins carry the same TTL as the
+/// live rollup.</item>
+/// <item><b>Bounded memory.</b> Rows are streamed one chart-time day at a time and each day's fold is flushed
 /// before the next. Buckets never straddle a day; a session seen on several days yields one row per day, and the
 /// reads keep the latest, as they do for the live session set.</item>
 /// </list>
+/// <para>Days are chart-time days (TOBS-156, <see cref="ClockSkewTolerance"/>): the time the fold buckets each event
+/// at, computed here by <see cref="ClickHouseSchema.ChartTimeSql"/> exactly as the fold computes it, so a skewed
+/// agent's event lands in the day its bucket is in. The tolerance must be the one the fold was built with.</para>
 /// </summary>
 public static class ClickHouseRollupBackfill
 {
@@ -29,15 +33,19 @@ public static class ClickHouseRollupBackfill
     private const long BucketNanos = 60_000_000_000L;
 
     /// <summary>Run the backfill. <paramref name="newFold"/> makes a fresh fold per day; <paramref name="nowUnixNano"/>
-    /// pins "now" for the retention bound (defaults to the wall clock).</summary>
+    /// pins "now" for the retention bound (defaults to the wall clock); <paramref name="clockSkew"/> is the tolerance
+    /// the fold charts with (null: the default).</summary>
     public static async Task<RollupBackfillResult> RunAsync(
         string connectionString, Func<RollupFold> newFold,
         int retentionDays = ClickHouseRollupSchema.DefaultRetentionDays,
-        long? nowUnixNano = null, CancellationToken ct = default)
+        long? nowUnixNano = null, ClockSkewTolerance? clockSkew = null, CancellationToken ct = default)
     {
+        var skew = clockSkew ?? ClockSkewTolerance.Default;
         var days = retentionDays > 0 ? retentionDays : ClickHouseRollupSchema.DefaultRetentionDays;
         var now = nowUnixNano ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-        var cutoff = Floor(now - days * DayNanos, BucketNanos);
+        var cutoff = Floor(now - days * DayNanos - skew.PastNano, BucketNanos);
+        var spanChart = ClickHouseSchema.ChartTimeSql("start_unix_nano", skew);
+        var logChart = ClickHouseSchema.ChartTimeSql("time_unix_nano", skew);
 
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
@@ -46,13 +54,13 @@ public static class ClickHouseRollupBackfill
             await ExecAsync(conn, $"TRUNCATE TABLE {ClickHouseRollupSchema.Backfill(table)}", ct);
 
         long spans = 0, logs = 0, rows = 0;
-        foreach (var day in await PendingDaysAsync(conn, cutoff, ct))
+        foreach (var day in await PendingDaysAsync(conn, cutoff, spanChart, logChart, ct))
         {
             var from = Math.Max(day * DayNanos, cutoff);
             var to = (day + 1) * DayNanos;
             var fold = newFold();
-            spans += await StreamSpansAsync(conn, from, to, fold.AddSpan, ct);
-            logs += await StreamLogsAsync(conn, from, to, fold.AddLog, ct);
+            spans += await StreamSpansAsync(conn, from, to, spanChart, fold.AddSpan, ct);
+            logs += await StreamLogsAsync(conn, from, to, logChart, fold.AddLog, ct);
             rows += await WriteAsync(conn, fold.Build(), ct);
         }
         return new RollupBackfillResult(spans, logs, rows, cutoff);
@@ -60,18 +68,19 @@ public static class ClickHouseRollupBackfill
 
     internal static long Floor(long value, long step) => value - (((value % step) + step) % step);
 
-    // The event-time days (Unix day numbers) holding at least one not-yet-rolled-up span or log inside retention.
-    private static async Task<List<long>> PendingDaysAsync(ClickHouseConnection conn, long cutoff, CancellationToken ct)
+    // The chart-time days (Unix day numbers) holding at least one not-yet-rolled-up span or log inside retention.
+    private static async Task<List<long>> PendingDaysAsync(
+        ClickHouseConnection conn, long cutoff, string spanChart, string logChart, CancellationToken ct)
     {
         var days = new List<long>();
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
 SELECT DISTINCT d FROM (
-    SELECT intDiv(start_unix_nano, {{day:Int64}}) AS d FROM {ClickHouseSchema.SpansTable}
-    WHERE rolled_up = 0 AND start_unix_nano >= {{cutoff:Int64}}
+    SELECT intDiv({spanChart}, {{day:Int64}}) AS d FROM {ClickHouseSchema.SpansTable}
+    WHERE rolled_up = 0 AND {spanChart} >= {{cutoff:Int64}}
     UNION ALL
-    SELECT intDiv(time_unix_nano, {{day:Int64}}) AS d FROM {ClickHouseSchema.LogsTable}
-    WHERE rolled_up = 0 AND time_unix_nano >= {{cutoff:Int64}}
+    SELECT intDiv({logChart}, {{day:Int64}}) AS d FROM {ClickHouseSchema.LogsTable}
+    WHERE rolled_up = 0 AND {logChart} >= {{cutoff:Int64}}
 ) ORDER BY d";
         cmd.AddParameter("cutoff", "Int64", cutoff);
         cmd.AddParameter("day", "Int64", DayNanos);
@@ -82,14 +91,14 @@ SELECT DISTINCT d FROM (
     }
 
     private static async Task<long> StreamSpansAsync(
-        ClickHouseConnection conn, long from, long to, Action<IngestedSpan> add, CancellationToken ct)
+        ClickHouseConnection conn, long from, long to, string chart, Action<IngestedSpan> add, CancellationToken ct)
     {
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
 SELECT project_id, service_id, name, start_unix_nano, duration_nano, status_code, fingerprint,
        JSONExtractString(attributes, 'tamp.session.id') AS sid, received_at
 FROM {ClickHouseSchema.SpansTable}
-WHERE rolled_up = 0 AND start_unix_nano >= {{from:Int64}} AND start_unix_nano < {{to:Int64}}";
+WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
         cmd.AddParameter("from", "Int64", from);
         cmd.AddParameter("to", "Int64", to);
         long n = 0;
@@ -117,14 +126,14 @@ WHERE rolled_up = 0 AND start_unix_nano >= {{from:Int64}} AND start_unix_nano < 
     }
 
     private static async Task<long> StreamLogsAsync(
-        ClickHouseConnection conn, long from, long to, Action<IngestedLog> add, CancellationToken ct)
+        ClickHouseConnection conn, long from, long to, string chart, Action<IngestedLog> add, CancellationToken ct)
     {
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
 SELECT project_id, service_id, time_unix_nano, severity_number, fingerprint,
        JSONExtractString(attributes, 'tamp.session.id') AS sid, received_at
 FROM {ClickHouseSchema.LogsTable}
-WHERE rolled_up = 0 AND time_unix_nano >= {{from:Int64}} AND time_unix_nano < {{to:Int64}}";
+WHERE rolled_up = 0 AND {chart} >= {{from:Int64}} AND {chart} < {{to:Int64}}";
         cmd.AddParameter("from", "Int64", from);
         cmd.AddParameter("to", "Int64", to);
         long n = 0;

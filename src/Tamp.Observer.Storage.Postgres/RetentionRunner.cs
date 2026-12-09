@@ -5,9 +5,23 @@ namespace Tamp.Observer.Storage.Postgres;
 
 /// <summary>The retention windows and cadence the scheduler runs with (TOBS-24). <paramref name="HealthEvents"/> is
 /// the keep window of the health-event log (TOBS-33) and <paramref name="Alerts"/> that of the alert history
-/// (TOBS-99); null leaves that table unpruned.</summary>
+/// (TOBS-99); null leaves that table unpruned. <paramref name="ClockSkew"/> is the tolerance the rollup was bucketed
+/// with (TOBS-156); null means <see cref="ClockSkewTolerance.Default"/>. <paramref name="QuarantinePayloads"/> is the
+/// keep window of the bytes kept with quarantined items and resources, and <paramref name="QuarantinePayloadMaxBytes"/>
+/// the most they may hold (TOBS-133); null window leaves them unpruned.</summary>
 public sealed record RetentionPolicy(
-    TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null);
+    TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null,
+    ClockSkewTolerance? ClockSkew = null, TimeSpan? QuarantinePayloads = null,
+    long QuarantinePayloadMaxBytes = long.MaxValue)
+{
+    /// <summary>The rollup cutoff ending at <paramref name="now"/>, in Unix nanos. Rollup rows are bucketed by chart
+    /// time, which is never more than <see cref="ClockSkewTolerance.Past"/> before the events were received, so
+    /// allowing that on top of the window keeps every row for at least <see cref="Rollup"/> after its events were
+    /// received: rollup retention is measured in received time, as raw retention is (TOBS-137, TOBS-156), and a
+    /// slow agent's rollup cannot be pruned while its raw events are still kept.</summary>
+    public long RollupCutoffNano(DateTimeOffset now) =>
+        RetentionRunner.CutoffNano(now, Rollup + (ClockSkew ?? ClockSkewTolerance.Default).Past);
+}
 
 /// <summary>
 /// One retention pass (TOBS-24): prune raw telemetry and the rollup past their windows, clear Areas left under
@@ -45,7 +59,7 @@ public static class RetentionRunner
         }
         try
         {
-            status.LastRollupRemoved = await RollupSchema.PruneAsync(connectionString, CutoffNano(now, policy.Rollup), ct);
+            status.LastRollupRemoved = await RollupSchema.PruneAsync(connectionString, policy.RollupCutoffNano(now), ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -81,6 +95,19 @@ public static class RetentionRunner
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 errors.Add($"alert outbox prune failed: {ex.Message}");
+            }
+        }
+        if (policy.QuarantinePayloads is { } keepPayloads)
+        {
+            try
+            {
+                // The bytes kept for replay (TOBS-133), by age and then by total size. Bookkeeping: the quarantine
+                // records stay, so not counted as removed rows.
+                await QuarantinePayloadSchema.PruneAsync(connectionString, now - keepPayloads, policy.QuarantinePayloadMaxBytes, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"quarantine payload prune failed: {ex.Message}");
             }
         }
         try

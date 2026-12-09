@@ -49,6 +49,19 @@ var spoolOrphanGrace = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_ORPHAN_GRACE_SEC"), out var og) && og > 0
         ? Math.Max(og, 60)
         : (int)FileSpoolRawBucketReader.DefaultOrphanGrace.TotalSeconds);
+// File spool only (TOBS-133), the counterpart of OBSERVER_VALKEY_MAX_DELIVERIES: an event the evaluator fails to consume
+// this many times, not counting transient failures (the store unreachable or timed out), is quarantined with its last
+// error instead of stopping the spool. Default 10, the same as the Valkey tier.
+var spoolMaxAttempts =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_MAX_ATTEMPTS"), out var sma) && sma > 0
+        ? sma
+        : FileSpoolRawBucketReader.DefaultMaxAttempts;
+// Quarantined bytes kept for replay (TOBS-133): pruned past this many days, and past this many MB in total (oldest
+// first). The quarantine records themselves are kept.
+var quarantinePayloadRetentionDays =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS"), out var qd) && qd > 0 ? qd : 30;
+var quarantinePayloadMaxMb =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_MAX_MB"), out var qm) && qm > 0 ? qm : 1024;
 // Retention windows (TOBS-24 raw telemetry + TOBS-25 rollup). Raw spans/logs/metrics default to 30 days; the
 // rollup is kept longer (default 90) so aggregates outlive the raw events. Used by both the ClickHouse TTL and
 // the Postgres prune service below.
@@ -58,6 +71,11 @@ var rollupRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSER
 var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_RETENTION_DAYS"), out var hd) && hd > 0 ? hd : 30;
 // Keep window of the alert history (TOBS-99): alerts fired longer ago than this are pruned.
 var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ALERT_HISTORY_RETENTION_DAYS"), out var ad) && ad > 0 ? ad : 30;
+// How far an event's own time may sit from when the collector received it before the agent's clock is taken to be
+// wrong and the event is charted at its received time instead (TOBS-156): OBSERVER_CLOCK_SKEW_PAST_MINUTES (default a
+// day) and OBSERVER_CLOCK_SKEW_FUTURE_MINUTES (default 15). The rollup is bucketed with it, its retention allows the
+// past bound on top of the window, and the API must be given the same values for the reads it answers from raw rows.
+var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
 
 // The admin one-shots below apply the schema too, so after an upgrade one of them may be the first process to start
 // and so the one that performs the version sequence repair (TOBS-136): log it as the hosts do (TOBS-157).
@@ -109,9 +127,9 @@ if (args.Length >= 2 && args[0] == "allow-user")
 // re-run at any time, including while the evaluator is admitting. Events older than the rollup retention
 // (OBSERVER_ROLLUP_RETENTION_DAYS) are skipped. Usage: rollup-backfill (Postgres floor), or
 // OBSERVER_SINK=clickhouse rollup-backfill (ClickHouse tier, where the raw spans/logs live in ClickHouse).
-static RollupFold NewRollupFold()
+RollupFold NewRollupFold()
 {
-    var fold = new RollupAccumulator();
+    var fold = new RollupAccumulator(clockSkew: clockSkew);
     return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
 }
 
@@ -119,8 +137,8 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse"
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
-    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays);
-    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays);
+    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew);
+    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill (clickhouse): folded {result.Spans} spans + {result.Logs} logs into "
         + $"{result.RollupRows} rollup rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
@@ -130,7 +148,7 @@ if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
     await ApplySchemaAsync(store, connectionString);
-    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
+    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
@@ -156,7 +174,7 @@ if (sinkTier == "clickhouse")
     // Retry briefly so a just-started ClickHouse that is healthy but not yet query-ready does not crash boot.
     for (var attempt = 1; ; attempt++)
     {
-        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays); break; }
+        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew); break; }
         catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
     }
 }
@@ -189,9 +207,11 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
     // "file", the only other value TierDials admits. A consumed spool file that cannot be deleted is held, never
     // admitted twice, and logged here (TOBS-116); orphans past the grace period are removed and unreadable files
     // skipped (TOBS-118).
+    // An event that keeps failing is quarantined after OBSERVER_SPOOL_MAX_ATTEMPTS (TOBS-133).
     _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
     {
         OrphanGrace = spoolOrphanGrace,
+        MaxAttempts = spoolMaxAttempts,
     },
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
@@ -242,16 +262,20 @@ builder.Services.AddSingleton(sp => new AlertDelivery(
     sp.GetRequiredService<ILogger<AlertDelivery>>(),
     publicUrl));
 builder.Services.AddHostedService<AlertDeliveryWorker>();
+builder.Services.AddSingleton(clockSkew);
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
-// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history), pruned hourly.
-// Windows are configured at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health
-// events and the alert history to 30. Issues/entities/auth are never pruned.
+// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history + TOBS-133
+// quarantined bytes), pruned hourly. Windows are configured at the top; raw spans/logs/metrics default to 30 days, the
+// rollup to 90, closed health events, the alert history and quarantined bytes to 30 (the bytes also to 1024 MB in
+// total). Issues/entities/auth and quarantine records are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
-        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
+        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays), clockSkew,
+        QuarantinePayloads: TimeSpan.FromDays(quarantinePayloadRetentionDays),
+        QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L)));
 
 var host = builder.Build();
 
