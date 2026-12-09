@@ -10,7 +10,7 @@ using Tamp.SonarScanner.V10;
 /// Run via <c>dotnet run --project build -- &lt;target&gt;</c>, or, after
 /// <c>dotnet tool install -g Tamp.Cli</c>, via <c>tamp &lt;target&gt;</c>.
 /// </summary>
-class Build : TampBuild
+partial class Build : TampBuild
 {
     public static int Main(string[] args)
     {

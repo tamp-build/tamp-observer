@@ -13,6 +13,12 @@
 #
 # AuthN is always external (ADR 0013): set OBSERVER_OIDC_AUTHORITY/AUDIENCE to your IdP to reach /api. The SPA,
 # /health, and /openapi are anonymous.
+
+# The spool group (TOBS-112): the collector (uid 65532) writes the shared spool and the evaluator (uid 1654) reads and
+# deletes from it. Neither owns the other's files, so both join this group and spool-init makes the volume group
+# writable. One value, used by spool-init and by every service that mounts the spool; `ComposeLint` checks they agree.
+x-spool-gid: &spool-gid "10001"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -42,6 +48,25 @@ services:
       - "5556:5556"
     restart: unless-stopped
 
+  # One-shot permission fix for the shared spool volume (TOBS-112). Docker creates a named volume root-owned 0755,
+  # and neither the collector nor the evaluator runs as root, so on its own the spool is writable by nobody. This
+  # runs once per `up`, before either of them: it hands the volume to the spool group, group writable, setgid so
+  # every file created in it keeps the group. Idempotent, and it also repairs a spool volume left root-owned by an
+  # older release. Runs as root with only the capabilities it needs and no network; nothing runs as root after it.
+  spool-init:
+    image: busybox:1.37
+    container_name: tamp-observer-spool-init
+    environment:
+      SPOOL_GID: *spool-gid
+    command: ["sh", "-c", "chown 0:$$SPOOL_GID /spool && chmod 2770 /spool"]
+    volumes:
+      - observer-spool:/spool
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FSETID]
+    restart: "no"
+
   collector:
     build:
       context: .
@@ -69,6 +94,11 @@ services:
       - "${OBSERVER_OTLP_BIND:-127.0.0.1}:4318:4318"
     volumes:
       - observer-spool:/spool
+    # Writes, renames and deletes in the spool through the spool group (see spool-init).
+    group_add: [*spool-gid]
+    depends_on:
+      spool-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   evaluator:
@@ -85,9 +115,13 @@ services:
       OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
     volumes:
       - observer-spool:/spool
+    # Reads and deletes in the spool through the spool group (see spool-init).
+    group_add: [*spool-gid]
     depends_on:
       postgres:
         condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   api:
