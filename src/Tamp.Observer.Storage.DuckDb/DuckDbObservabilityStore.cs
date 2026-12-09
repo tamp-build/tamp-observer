@@ -13,7 +13,10 @@ namespace Tamp.Observer.Storage.DuckDb;
 /// idle again. Zero standing infra, zero idle cost. Third translator of the capability interface (ADR 0006).
 ///
 /// Note: the postgres extension and (first run) its download require network; an air-gapped deployment
-/// pre-bundles the extension. The span/log fields are read out of Marten's jsonb `data` column.
+/// pre-bundles the extension. The span/log fields are read out of Marten's jsonb `data` column. Every read of the span,
+/// log and metric documents runs its selection in Postgres (postgres_query, TOBS-174, TOBS-187, TOBS-199), through the
+/// floor's own predicates and indexes, so only the selected rows cross into DuckDB; the rollups are read through the
+/// attach.
 /// <para>The top operations and the operation series are read from the Postgres floor's operation rollup over the
 /// attach (TOBS-172), as the other tiers read their own, so they see as far back as the rollup is kept (longer than raw
 /// spans) and agree with each other on every window. The span and issue series are answered here from the raw events,
@@ -32,8 +35,11 @@ public sealed class DuckDbObservabilityStore(
     private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
 
     private readonly string _attach = ToLibpq(postgresConnectionString);
-    private readonly string _spans = $"pg.{schema}.mt_doc_ingestedspan";
-    private readonly string _logs = $"pg.{schema}.mt_doc_ingestedlog";
+    // The span and log document tables in Postgres. Every read of them runs its selection inside Postgres (postgres_query,
+    // TOBS-174, TOBS-199): read through the attach, their predicates are JSON expressions the attach does not push into
+    // Postgres (it pushes plain column comparisons only), so each read copied the whole table into DuckDB to narrow it.
+    private const string SpanTable = "mt_doc_ingestedspan";
+    private const string LogTable = "mt_doc_ingestedlog";
     // The signal rollup and its backfill twin (RollupSchema on the Postgres floor): plain tables, not documents.
     private readonly string _signalRollup = $"pg.{schema}.observer_rollup_signal";
     private readonly string _signalRollupBackfill = $"pg.{schema}.observer_rollup_signal_backfill";
@@ -60,6 +66,10 @@ public sealed class DuckDbObservabilityStore(
     /// attach fails.</summary>
     internal Func<DuckDBConnection> ConnectionFactory { get; init; } = static () => new DuckDBConnection("DataSource=:memory:");
 
+    /// <summary>Handed the text of every query this reader sends Postgres through postgres_query, as it is built. Test
+    /// seam for the plan checks; production code never sets it.</summary>
+    internal Action<string>? OnRemoteQuery { get; init; }
+
     private sealed class Lease(SemaphoreSlim gate, DuckDBConnection conn) : IAsyncDisposable
     {
         public DuckDBConnection Conn => conn;
@@ -72,20 +82,20 @@ public sealed class DuckDbObservabilityStore(
 
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
-        // Raw spans in the exact window, percentiles nearest-rank (TOBS-143) over the sorted durations.
-        var (where, bind) = SpanWhere(query);
+        // Raw spans in the exact window, percentiles nearest-rank (TOBS-143) over the sorted durations. Postgres selects
+        // the window's spans through the StartUnixNano index and hands over the two fields ranked here (TOBS-199).
         var sql = $@"
 SELECT c, e, {NearestRankSql("s", "c", 50)} AS p50, {NearestRankSql("s", "c", 95)} AS p95, {NearestRankSql("s", "c", 99)} AS p99
 FROM (
     SELECT count(*) AS c,
            count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e,
            list_sort(list(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT))) AS s
-    FROM {_spans} WHERE {where}
+    FROM {Remote(SpanTable, PgSpanWhere(query), PgFields(["DurationNano", "StatusCode"]))}
 )";
 
         var result = new LatencyPercentiles(0, 0, 0, 0);
         await using var lease = await OpenAsync(ct);
-        await ReadAsync(lease.Conn, sql, bind, r =>
+        await ReadRemoteAsync(lease.Conn, sql, [], r =>
         {
             var count = Convert.ToInt64(r["c"]);
             if (count > 0)
@@ -155,21 +165,20 @@ FROM (
 
     public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
     {
-        // Error occurrences grouped natively by (operation, fingerprint); the top-per-operation pick is shared.
-        var (where, bind) = SpanWhere(query);
+        // Error occurrences grouped natively by (operation, fingerprint); the top-per-operation pick is shared. Postgres
+        // selects the window's error spans as the floor does, with a name (TOBS-199).
+        var where = PgSpanWhere(query) + $" AND {PgHasIssueFingerprint} AND data ->> 'Name' IS NOT NULL";
         var sql = $@"
 SELECT json_extract_string(data,'$.Name') AS name,
        json_extract_string(data,'$.Fingerprint') AS fp,
        count(*) AS c
-FROM {_spans} WHERE {where} AND {HasIssueFingerprint}
+FROM {Remote(SpanTable, where, PgFields(["Name", "Fingerprint"]))}
 GROUP BY name, fp";
 
         await using var lease = await OpenAsync(ct);
-        await using var cmd = Command(lease.Conn, sql, bind);
         var rows = new List<(string, string, long)>();
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            rows.Add(((string)reader["name"], (string)reader["fp"], Convert.ToInt64(reader["c"])));
+        await ReadRemoteAsync(lease.Conn, sql, [],
+            r => rows.Add(((string)r["name"], (string)r["fp"], Convert.ToInt64(r["c"]))), ct);
         return OperationIssue.TopPerOperation(rows);
     }
 
@@ -177,17 +186,17 @@ GROUP BY name, fp";
     {
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
-        (string, object)[] bind = [("projectId", projectId.ToString()), ("traceId", traceId)];
-        const string match = "json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.TraceId') = $traceId";
+        // The trace's documents, selected in Postgres through the TraceId index (TOBS-199), as the floor selects them.
+        var match = $"{PgProject} = {PgGuid(projectId)} AND data ->> 'TraceId' = {PgText(traceId)}";
 
         // Every field of the document (TOBS-143), in the order every tier uses: spans by start, then span id, then
         // document id; logs by time, then document id. Ids compare as their canonical text, as a Postgres uuid does.
         var spans = new List<IngestedSpan>();
-        await ReadAsync(conn, $"SELECT {SpanColumns} FROM {_spans} WHERE {match} ORDER BY start_nano, span_id, id", bind,
+        await ReadRemoteAsync(conn, $"SELECT {SpanColumns} FROM {Remote(SpanTable, match)} ORDER BY start_nano, span_id, id", [],
             r => spans.Add(MapSpan(r)), ct);
 
         var logs = new List<IngestedLog>();
-        await ReadAsync(conn, $"SELECT {LogColumns} FROM {_logs} WHERE {match} ORDER BY time_nano, id", bind,
+        await ReadRemoteAsync(conn, $"SELECT {LogColumns} FROM {Remote(LogTable, match)} ORDER BY time_nano, id", [],
             r => logs.Add(MapLog(r)), ct);
 
         return new TraceView(spans, logs);
@@ -287,36 +296,40 @@ GROUP BY name, fp";
     public async Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default)
     {
         await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-                  + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start"
-                  + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end";
-        var bind = new List<(string, object)>
-        {
-            ("projectId", query.ProjectId.ToString()),
-            ("start", query.Window.StartUnixNano),
-            ("end", query.Window.EndUnixNano),
-        };
-        where += NarrowLogs(query, bind);
-        if (query.Before is { } before)
-        {
-            // Keyset on (time, id) (TOBS-150): strictly before the last row served. The id is Marten's lowercase text,
-            // compared as text like the order.
-            where += " AND (CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $before"
-                   + " OR (CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) = $before"
-                   + " AND json_extract_string(data,'$.Id') < $beforeId))";
-            bind.Add(("before", before.TimeUnixNano));
-            bind.Add(("beforeId", before.Id.ToString()));
-        }
-        // Ties on time break on the document id, the same way on every tier (TOBS-143).
+        // The whole read runs inside Postgres (postgres_query, TOBS-199): the window, the narrowing filters, the keyset,
+        // the order and the limit, as the floor runs them (MartenObservabilityStore.GetLogsAsync). Postgres reads the
+        // window through the floor's TimeUnixNano index and stops at the limit, so a search over a window copies at most a
+        // page into DuckDB; filtered here instead, every log of every project crossed the attach on every page. Only the
+        // page is re-sorted here, since the rows of a table function carry no order. Ties on time break on the document
+        // id, the same way on every tier (TOBS-143): Marten's lowercase text, which orders as the uuid does.
         var order = query.Ascending ? "ASC" : "DESC";
         var sql = $@"
 SELECT {LogColumns}
-FROM {_logs} WHERE {where}
-ORDER BY time_nano {order}, id {order} LIMIT {LogLimit(query.Limit)}";
+FROM {PostgresQuery(LogWindowRemoteSql(query))}
+ORDER BY time_nano {order}, id {order}";
         var logs = new List<IngestedLog>();
-        await ReadAsync(conn, sql, bind.ToArray(), r => logs.Add(MapLog(r)), ct);
+        await ReadRemoteAsync(lease.Conn, sql, [], r => logs.Add(MapLog(r)), ct);
         return logs;
+    }
+
+    /// <summary>
+    /// A window read as Postgres runs it (TOBS-199): the project's logs in the window, narrowed by the explorer's filters,
+    /// strictly before the keyset when paging (TOBS-150), newest (or oldest) first by time and then id, at most a page.
+    /// The same predicates, order and limit as the floor's window read, through the expressions its TimeUnixNano index is
+    /// built over, with the plain time bound beside the keyset as the floor writes it, so the index stays in play.
+    /// </summary>
+    private string LogWindowRemoteSql(LogQuery query)
+    {
+        var time = PgTime("TimeUnixNano");
+        var where = $"{PgProject} = {PgGuid(query.ProjectId)}"
+                  + $" AND {time} >= {PgBigint(query.Window.StartUnixNano)} AND {time} < {PgBigint(query.Window.EndUnixNano)}"
+                  + PgNarrowLogs(query);
+        if (query.Before is { } before)
+            where += $" AND {time} <= {PgBigint(before.TimeUnixNano)}"
+                   + $" AND ({time} < {PgBigint(before.TimeUnixNano)} OR id < {PgGuid(before.Id)})";
+        var order = query.Ascending ? "ASC" : "DESC";
+        return RawSql(LogTable, where,
+            rest: $" ORDER BY {time} {order}, id {order} LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}");
     }
 
     public async Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default)
@@ -331,26 +344,17 @@ ORDER BY time_nano {order}, id {order} LIMIT {LogLimit(query.Limit)}";
         // a table function carry no order.
         var sql = $@"
 SELECT {LogColumns}, epoch_us(received) AS received_us
-FROM postgres_query('pg', '{TailRemoteSql(query).Replace("'", "''")}')
+FROM {PostgresQuery(TailRemoteSql(query))}
 ORDER BY received_us, id";
         var logs = new List<IngestedLog>();
         LogReceipt? last = null;
-        try
+        // No log stored yet (Marten creates the table on first write) reads as nothing to tail, as on the floor.
+        await ReadRemoteAsync(conn, sql, [], r =>
         {
-            await using var cmd = Command(conn, sql, []);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-            {
-                var log = MapLog(reader);
-                logs.Add(log);
-                last = new LogReceipt(Convert.ToInt64(reader["received_us"]), log.Id);
-            }
-        }
-        catch (DuckDBException ex) when (ex.Message.Contains("does not exist", StringComparison.Ordinal))
-        {
-            // No log has been stored yet (Marten creates the table on first write): nothing to tail, as on the floor.
-            return new LogTailPage([], null);
-        }
+            var log = MapLog(r);
+            logs.Add(log);
+            last = new LogReceipt(Convert.ToInt64(r["received_us"]), log.Id);
+        }, ct);
         return new LogTailPage(logs, last);
     }
 
@@ -367,21 +371,32 @@ ORDER BY received_us, id";
     /// </summary>
     internal string TailRemoteSql(LogTailQuery query)
     {
-        var received = $"{schema}.mt_immutable_timestamptz(data ->> 'ReceivedAt')";
         var from = query.After.ReceivedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture);
         var after = $"'{from}+00'::timestamptz";
-        var f = query.Filters;
-        var where = $"{received} >= {after} AND ({received} > {after} OR id > '{query.After.Id:D}'::uuid)"
-                  + $" AND {PgProject} = '{query.ProjectId:D}'::uuid";
-        // The id filters compare as uuid, the way Marten compares a Guid member on the floor and the expression its
-        // ServiceId and VersionId indexes are built over (TOBS-197), so a narrowed poll can use them. Compared as text,
-        // no index matched and the poll walked the project's rows to find the matching ones.
+        var where = $"{PgReceived} >= {after} AND ({PgReceived} > {after} OR id > {PgGuid(query.After.Id)})"
+                  + $" AND {PgProject} = {PgGuid(query.ProjectId)}"
+                  + PgNarrowLogs(query.Filters);
+        return $"SELECT data::text AS data, {PgReceived} AS received FROM {schema}.{LogTable}"
+             + $" WHERE {where} ORDER BY {PgReceived}, id LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+    }
+
+    /// <summary>
+    /// The explorer's narrowing filters as Postgres compares them, shared by the window read and the tail as the floor
+    /// shares its Narrow. The id filters compare as uuid, the way Marten compares a Guid member on the floor and the
+    /// expression its ServiceId and VersionId indexes are built over (TOBS-197), so a narrowed read can use them; compared
+    /// as text, no index matched. The search is literal and case-insensitive, lowered the way the floor lowers it
+    /// (ToLowerInvariant, then a substring of Postgres's lower() of the body): strpos has no wildcards, so '%', '_' and
+    /// '\' match only themselves (TOBS-124).
+    /// </summary>
+    private static string PgNarrowLogs(LogQuery f)
+    {
+        var where = "";
         if (f.ServiceId is Guid serviceId)
-            where += $" AND {PgUuid("ServiceId")} = '{serviceId:D}'::uuid";
+            where += $" AND {PgUuid("ServiceId")} = {PgGuid(serviceId)}";
         if (f.EnvironmentId is Guid envId)
-            where += $" AND {PgUuid("EnvironmentId")} = '{envId:D}'::uuid";
+            where += $" AND {PgUuid("EnvironmentId")} = {PgGuid(envId)}";
         if (f.VersionId is Guid verId)
-            where += $" AND {PgUuid("VersionId")} = '{verId:D}'::uuid";
+            where += $" AND {PgUuid("VersionId")} = {PgGuid(verId)}";
         if (f.MinSeverityNumber is int min)
             where += $" AND CAST(data ->> 'SeverityNumber' as integer) >= {min.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
         if (f.TraceId is { Length: > 0 } traceId)
@@ -389,20 +404,20 @@ ORDER BY received_us, id";
         if (f.Category is { Length: > 0 } category)
             where += $" AND data -> 'Attributes' ->> 'log.category' = {PgText(category)}";
         if (f.SessionId is { Length: > 0 } sessionId)
-            where += $" AND data -> 'Attributes' ->> 'tamp.session.id' = {PgText(sessionId)}";
+            where += $" AND {PgSession} = {PgText(sessionId)}";
         if (f.Search is { Length: > 0 } search)
-            // Literal and case-insensitive, lowered the way the floor lowers it (ToLowerInvariant, then a substring of
-            // Postgres's lower() of the body): strpos has no wildcards, so '%', '_' and '\' match only themselves.
             where += $" AND strpos(lower(data ->> 'Body'), {PgText(search.ToLowerInvariant())}) > 0";
-        return $"SELECT data::text AS data, {received} AS received FROM {schema}.mt_doc_ingestedlog"
-             + $" WHERE {where} ORDER BY {received}, id LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        return where;
     }
 
     /// <summary>A text value as a Postgres expression that cannot be read any other way: its UTF-8 bytes in hex, decoded
     /// by Postgres. Only hex digits sit inside the quotes, whatever the text holds and whatever the server's string
-    /// settings are.</summary>
+    /// settings are. convert_from takes its collation from its encoding argument, a name, whose collation is "C"; a
+    /// comparison with a document member (the database default) then has no collation of its own, and no index built over
+    /// the member matches it, so the value is given the default collation, as a bound parameter has (TOBS-199). Equality
+    /// and substring matching are bytewise under both, so the rows selected are the same.</summary>
     private static string PgText(string value) =>
-        $"convert_from(decode('{Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(value))}', 'hex'), 'UTF8')";
+        $"(convert_from(decode('{Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(value))}', 'hex'), 'UTF8') COLLATE \"default\")";
 
     /// <summary>A telemetry row's project as the floor compares it and as its (project, ...) indexes lead with it
     /// (TelemetryIndexes on the Postgres tier, TOBS-167 and TOBS-188), so a remote predicate on it is an index range.</summary>
@@ -412,121 +427,111 @@ ORDER BY received_us, id";
     /// computed index on <c>CAST(data ->> 'Member' as uuid)</c>), so a remote predicate on it can use that index.</summary>
     private static string PgUuid(string member) => $"CAST(data ->> '{member}' as uuid)";
 
+    /// <summary>A Guid as a Postgres uuid literal, formatted from the typed value.</summary>
+    private static string PgGuid(Guid value) => $"'{value:D}'::uuid";
+
+    /// <summary>A numeric member of a telemetry row as Marten builds its computed index over it (its StartUnixNano and
+    /// TimeUnixNano indexes), so a range on it is an index range.</summary>
+    private static string PgTime(string member) => $"CAST(data ->> '{member}' as bigint)";
+
+    /// <summary>A row's received time as the floor compares it and as Marten's ReceivedAt index (and the log table's
+    /// (project, received) index) is built over it.</summary>
+    private string PgReceived => $"{schema}.mt_immutable_timestamptz(data ->> 'ReceivedAt')";
+
+    /// <summary>A row's session id, an attribute, as the floor reads a dictionary member.</summary>
+    private const string PgSession = "data -> 'Attributes' ->> 'tamp.session.id'";
+
+    /// <summary>An occurrence belongs to an issue only when its fingerprint is non-empty (TOBS-76): "&lt;&gt; ''" is NULL,
+    /// and so false, for a missing fingerprint too, as on the floor.</summary>
+    private const string PgHasIssueFingerprint = "data ->> 'Fingerprint' <> ''";
+
     /// <summary>A number as a Postgres bigint expression, formatted invariantly. Spelled as a cast, so a negative value
     /// written after a minus sign cannot read as a comment.</summary>
     private static string PgBigint(long value) =>
         $"CAST({value.ToString(System.Globalization.CultureInfo.InvariantCulture)} AS bigint)";
 
+    /// <summary>An instant in Unix nanoseconds as a Postgres timestamptz literal, to the microsecond (truncated).</summary>
+    private static string PgTimestamp(long unixNano) =>
+        $"'{DateTime.UnixEpoch.AddTicks(unixNano / 100).ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture)}+00'::timestamptz";
+
+    /// <summary>
+    /// The members of a document a read uses, as a JSON object holding only those, so the rows Postgres hands over are no
+    /// wider than the read needs and DuckDB reads them by the same paths it reads a whole document by. A member the row
+    /// lacks comes back as JSON null, which reads as NULL there, as a missing member does. <paramref name="attributes"/>
+    /// names the attributes kept under Attributes.
+    /// </summary>
+    private static string PgFields(string[] members, string[]? attributes = null)
+    {
+        var pairs = members.Select(m => $"'{m}', data -> '{m}'").ToList();
+        if (attributes is { Length: > 0 })
+            pairs.Add("'Attributes', jsonb_build_object("
+                      + string.Join(", ", attributes.Select(a => $"'{a}', data -> 'Attributes' -> '{a}'")) + ")");
+        return $"jsonb_build_object({string.Join(", ", pairs)})::text";
+    }
+
+    /// <summary>A selection of a document table as Postgres runs it: <paramref name="fields"/> (the whole document by
+    /// default) as one text column, data, of the rows <paramref name="where"/> selects, then <paramref name="rest"/> (an
+    /// order and limit). Every value in the predicate is written into the text, formatted from a typed value or
+    /// hex-encoded (<see cref="PgText"/>), since postgres_query takes no parameters.</summary>
+    private string RawSql(string table, string where, string fields = "data::text", string rest = "") =>
+        $"SELECT {fields} AS data FROM {schema}.{table} WHERE {where}{rest}";
+
+    /// <summary>A Postgres selection as a DuckDB table function: postgres_query, which runs the text in Postgres as given
+    /// (TOBS-174, TOBS-187, TOBS-199), so its predicates, order and limit are Postgres's, served by Postgres's indexes,
+    /// and only its result crosses into DuckDB. postgres_query asks Postgres itself, so the attached catalog's cache
+    /// (TOBS-59, TOBS-85) plays no part.</summary>
+    private string PostgresQuery(string remoteSql)
+    {
+        OnRemoteQuery?.Invoke(remoteSql);
+        return $"postgres_query('pg', '{remoteSql.Replace("'", "''")}')";
+    }
+
+    // A document table's selection as a DuckDB table function (RawSql through PostgresQuery).
+    private string Remote(string table, string where, string fields = "data::text", string rest = "") =>
+        PostgresQuery(RawSql(table, where, fields, rest));
+
     private static int LogLimit(int limit) => limit <= 0 ? 200 : limit;
 
-    // The explorer's narrowing filters as a WHERE suffix, binding each one used, for the window read. The tail writes
-    // the same filters into its Postgres query instead (TailRemoteSql, TOBS-174).
-    private static string NarrowLogs(LogQuery query, List<(string, object)> bind)
-    {
-        var where = "";
-        if (query.ServiceId is Guid serviceId)
-        {
-            where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
-            bind.Add(("serviceId", serviceId.ToString()));
-        }
-        if (query.EnvironmentId is Guid envId)
-        {
-            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
-            bind.Add(("envId", envId.ToString()));
-        }
-        if (query.VersionId is Guid verId)
-        {
-            where += " AND json_extract_string(data,'$.VersionId') = $verId";
-            bind.Add(("verId", verId.ToString()));
-        }
-        if (query.MinSeverityNumber is int min)
-        {
-            where += " AND CAST(json_extract_string(data,'$.SeverityNumber') AS INTEGER) >= $minSev";
-            bind.Add(("minSev", min));
-        }
-        if (query.TraceId is { Length: > 0 } traceId)
-        {
-            where += " AND json_extract_string(data,'$.TraceId') = $traceId";
-            bind.Add(("traceId", traceId));
-        }
-        if (query.Category is { Length: > 0 } category)
-        {
-            where += " AND json_extract_string(data,'$.Attributes.\"log.category\"') = $category";
-            bind.Add(("category", category));
-        }
-        if (query.SessionId is { Length: > 0 } sessionId)
-        {
-            where += " AND json_extract_string(data,'$.Attributes.\"tamp.session.id\"') = $sessionId";
-            bind.Add(("sessionId", sessionId));
-        }
-        if (query.Search is { Length: > 0 } search)
-        {
-            // Case-insensitive substring over the body. The text is literal (TOBS-124): contains() has no wildcards,
-            // so a '%', '_' or '\' in it matches only itself, as on the Postgres floor (Marten escapes its LIKE
-            // pattern) and on ClickHouse (positionCaseInsensitiveUTF8).
-            where += " AND contains(lower(json_extract_string(data,'$.Body')), lower($search))";
-            bind.Add(("search", search));
-        }
-        return where;
-    }
+    // The occurrence reads (TOBS-199) select in Postgres, as the floor selects them: the project, the match and "has a
+    // fingerprint" where the floor asks for one, and the newest (or oldest) first with the limit, so at most the rows
+    // served cross into DuckDB rather than both whole tables. No index serves a fingerprint or a session on either tier;
+    // the trace match reads through the TraceId index.
+    private static readonly (string Table, string TimeField, string Source)[] Signals =
+        [(SpanTable, "StartUnixNano", "span"), (LogTable, "TimeUnixNano", "log")];
 
-    public async Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
-    {
-        const string match = "json_extract_string(data,'$.Fingerprint') = $match";
-        await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        var span = await LatestOccurrence(conn, _spans, "StartUnixNano", "span", projectId, match, fingerprint, ct);
-        var log = await LatestOccurrence(conn, _logs, "TimeUnixNano", "log", projectId, match, fingerprint, ct);
-        if (span is null) return log;
-        if (log is null) return span;
-        return span.AtUnixNano >= log.AtUnixNano ? span : log;
-    }
+    public async Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
+        await LatestOccurrenceAsync(projectId, $"data ->> 'Fingerprint' = {PgText(fingerprint)}", ct);
 
-    public async Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default)
-    {
+    public async Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
         // Latest error occurrence (has a fingerprint) carrying this session id.
-        const string match = "json_extract_string(data,'$.Attributes.\"tamp.session.id\"') = $match"
-                           + " AND " + HasIssueFingerprint;
-        await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        var span = await LatestOccurrence(conn, _spans, "StartUnixNano", "span", projectId, match, sessionId, ct);
-        var log = await LatestOccurrence(conn, _logs, "TimeUnixNano", "log", projectId, match, sessionId, ct);
-        if (span is null) return log;
-        if (log is null) return span;
-        return span.AtUnixNano >= log.AtUnixNano ? span : log;
-    }
+        await LatestOccurrenceAsync(projectId, $"{PgSession} = {PgText(sessionId)} AND {PgHasIssueFingerprint}", ct);
 
     public async Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(
         Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default)
     {
         var take = limit <= 0 ? 100 : Math.Min(limit, 1000);
         await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
         var found = new List<IssueOccurrence>();
-        foreach (var (table, timeField, source) in new[] { (_spans, "StartUnixNano", "span"), (_logs, "TimeUnixNano", "log") })
+        foreach (var (table, timeField, source) in Signals)
         {
+            var where = $"{PgProject} = {PgGuid(projectId)} AND {PgSession} = {PgText(sessionId)} AND {PgHasIssueFingerprint}";
+            var rest = $" ORDER BY {PgTime(timeField)} ASC LIMIT {take.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
             var sql = $@"
 SELECT json_extract_string(data,'$.TraceId') AS trace_id,
        json_extract_string(data,'$.SpanId') AS span_id,
        json_extract_string(data,'$.ServiceId') AS service_id,
        json_extract_string(data,'$.Fingerprint') AS fingerprint,
        CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
-FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') = $session
-  AND {HasIssueFingerprint}
-ORDER BY at_nano ASC LIMIT {take}";
-            await using var cmd = Command(conn, sql, [("projectId", projectId.ToString()), ("session", sessionId)]);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
+FROM {Remote(table, where, PgFields(["TraceId", "SpanId", "ServiceId", "Fingerprint", timeField]), rest)}";
+            await ReadRemoteAsync(lease.Conn, sql, [], r =>
                 found.Add(new IssueOccurrence(
                     source,
-                    Convert.ToInt64(reader["at_nano"]),
-                    reader["trace_id"] as string,
-                    reader["span_id"] as string,
+                    Convert.ToInt64(r["at_nano"]),
+                    r["trace_id"] as string,
+                    r["span_id"] as string,
                     sessionId,
-                    Guid.Parse((string)reader["service_id"]),
-                    reader["fingerprint"] as string));
+                    Guid.Parse((string)r["service_id"]),
+                    r["fingerprint"] as string)), ct);
         }
         return found.OrderBy(o => o.AtUnixNano).Take(take).ToList();
     }
@@ -538,30 +543,23 @@ ORDER BY at_nano ASC LIMIT {take}";
         if (sessionIds.Count == 0)
             return counts;
 
-        // Distinct fingerprints per session, natively over both signals. The ids are bound, never inlined.
-        var bind = new List<(string, object)> { ("projectId", projectId.ToString()) };
-        var names = new List<string>();
-        foreach (var id in sessionIds)
-        {
-            var name = $"s{names.Count}";
-            names.Add("$" + name);
-            bind.Add((name, id));
-        }
-        var inList = string.Join(", ", names);
-        string Leg(string table) => $@"
-SELECT json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
-       json_extract_string(data,'$.Fingerprint') AS fp
-FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND {HasIssueFingerprint}
-  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') IN ({inList})";
-        var sql = $"SELECT sid, count(DISTINCT fp) AS n FROM ({Leg(_spans)} UNION ALL {Leg(_logs)}) GROUP BY sid";
-
+        // Distinct fingerprints per session over both signals. Postgres selects the sessions' error occurrences (TOBS-199),
+        // each id written hex-encoded (PgText), and DuckDB hands back each signal's distinct (session, fingerprint) pairs,
+        // one read per signal so a table not written yet reads as no rows without hiding the other.
+        var where = $"{PgProject} = {PgGuid(projectId)} AND {PgHasIssueFingerprint}"
+                  + $" AND {PgSession} IN ({string.Join(", ", sessionIds.Select(PgText))})";
+        var pairs = new HashSet<(string Sid, string Fp)>();
         await using var lease = await OpenAsync(ct);
-        await using var cmd = Command(lease.Conn, sql, bind.ToArray());
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            counts[(string)reader["sid"]] = Convert.ToInt32(reader["n"]);
+        foreach (var (table, _, _) in Signals)
+        {
+            var sql = $@"
+SELECT DISTINCT json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
+       json_extract_string(data,'$.Fingerprint') AS fp
+FROM {Remote(table, where, PgFields(["Fingerprint"], ["tamp.session.id"]))}";
+            await ReadRemoteAsync(lease.Conn, sql, [], r => pairs.Add(((string)r["sid"], (string)r["fp"])), ct);
+        }
+        foreach (var group in pairs.GroupBy(p => p.Sid, StringComparer.Ordinal))
+            counts[group.Key] = group.Count();
         return counts;
     }
 
@@ -569,8 +567,15 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
     {
         // Narrowed by the spans' own Environment and Version, as the rollup tiers' rollup is keyed (TOBS-161).
         var fold = new SeriesFold(query.Window, buckets);
-        var (where, spanBind) = SpanWhere(query, onGrid: true);
-        var bind = spanBind.Append(("width", (object)fold.WidthNano)).Append(("lastBucket", (object)(long)(fold.Buckets - 1))).ToArray();
+        (string, object)[] bind =
+        [
+            ("start", query.Window.StartUnixNano), ("end", query.Window.EndUnixNano), ("grid", RollupBucketNanos),
+            ("width", fold.WidthNano), ("lastBucket", (long)(fold.Buckets - 1)),
+        ];
+        // Postgres selects the scope's spans that can chart in the window (TOBS-199, PgChartWindow); the exact window, on
+        // the rollup bucket of each span's chart time, is applied here.
+        var remote = Remote(SpanTable, PgSpanScope(query) + " AND " + PgChartWindow("StartUnixNano", query.Window),
+            PgFields(["StartUnixNano", "DurationNano", "StatusCode", "ReceivedAt"]));
         // Volume, errors and the latency histogram per output bucket, keyed by rollup bucket so they match the rollup the
         // other tiers read (TOBS-143). The p95 is the rollup's estimate over the same histogram and maximum (TOBS-159),
         // so it agrees with the other tiers to the nanosecond rather than being a different, exact statistic. Folded by
@@ -578,10 +583,10 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         var sql = $@"
 SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE err) AS e, max(d) AS mx FROM (
     SELECT {Bucket("StartUnixNano")} AS b, {SpanDuration} AS d, {SpanIsError} AS err
-    FROM {_spans} WHERE {where}
+    FROM {remote} WHERE {OnGrid("StartUnixNano")}
 ) GROUP BY b, h";
         await using (var lease = await OpenAsync(ct))
-            await ReadAsync(lease.Conn, sql, bind, r => fold.AddBand(Convert.ToInt32(r["b"]), Convert.ToInt32(r["h"]),
+            await ReadRemoteAsync(lease.Conn, sql, bind, r => fold.AddBand(Convert.ToInt32(r["b"]), Convert.ToInt32(r["h"]),
                 Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), Convert.ToInt64(r["mx"])), ct);
         return fold.Series();
     }
@@ -735,19 +740,10 @@ SELECT json_extract_string(data,'$.Name') AS name,
        CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
        json_extract_string(data,'$.Kind') AS kind,
        {SeriesColumns}
-FROM postgres_query('pg', '{remoteSql.Replace("'", "''")}')";
+FROM {PostgresQuery(remoteSql)}";
         await using var lease = await OpenAsync(ct);
-        try
-        {
-            await using var cmd = Command(lease.Conn, sql, []);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                row(reader);
-        }
-        catch (DuckDBException ex) when (ex.Message.Contains("does not exist", StringComparison.Ordinal))
-        {
-            // No metric has been stored yet (Marten creates the table on first write): no rows, as on the floor.
-        }
+        // No metric stored yet (Marten creates the table on first write) reads as no rows, as on the floor.
+        await ReadRemoteAsync(lease.Conn, sql, [], row, ct);
     }
 
     // The columns a metric row's series is built from (TOBS-158), read back by SeriesKey.
@@ -874,37 +870,33 @@ FROM (
         Guid projectId, TimeWindow window, int buckets, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);
-        var (dims, dimsBind) = DimensionWhere(environmentId, versionId);
         var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
         var byFp = new Dictionary<string, long[]>();
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
 
-        // Occurrences keyed by rollup bucket, as the other tiers' issue rollup is (TOBS-143).
-        async Task Bucketize(string table, string timeField)
+        // Occurrences keyed by rollup bucket, as the other tiers' issue rollup is (TOBS-143). Postgres selects the error
+        // occurrences in scope that can chart in the window (TOBS-199, PgChartWindow); the exact window is applied here.
+        foreach (var (table, timeField, _) in Signals)
         {
+            var where = $"{PgProject} = {PgGuid(projectId)} AND {PgHasIssueFingerprint}{PgDimensions(environmentId, versionId)}"
+                      + $" AND {PgChartWindow(timeField, window)}";
             var sql = $@"
 SELECT json_extract_string(data,'$.Fingerprint') AS fp,
        {Bucket(timeField)} AS b,
        count(*) AS c
-FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND {HasIssueFingerprint}
-  AND {GridStart(timeField)} >= $start
-  AND {GridStart(timeField)} < $end{dims}
+FROM {Remote(table, where, PgFields(["Fingerprint", timeField, "ReceivedAt"]))}
+WHERE {OnGrid(timeField)}
 GROUP BY fp, b";
-            await ReadAsync(conn, sql,
-                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
-                 ("lastBucket", (long)(buckets - 1)), ("grid", RollupBucketNanos), .. dimsBind], r =>
+            await ReadRemoteAsync(conn, sql,
+                [("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
+                 ("lastBucket", (long)(buckets - 1)), ("grid", RollupBucketNanos)], r =>
                 {
                     var fp = (string)r["fp"];
                     if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
                     arr[Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1)] += Convert.ToInt64(r["c"]);
                 }, ct);
         }
-
-        await Bucketize(_spans, "StartUnixNano");
-        await Bucketize(_logs, "TimeUnixNano");
 
         var sessions = (await SessionsInWindowAsync(conn, projectId, window, environmentId, versionId, ct))
             .GroupBy(k => k.Fp, StringComparer.Ordinal)
@@ -924,82 +916,75 @@ GROUP BY fp, b";
 
     /// <summary>The (fingerprint, service, session) triples whose LAST occurrence (spans and logs together) falls in
     /// the window: the windowing of the Postgres provider's session dedup set. Only the occurrences in the Environment
-    /// and Version, when given, are seen (TOBS-161), as the rollup tiers' session set is keyed by them.</summary>
+    /// and Version, when given, are seen (TOBS-161), as the rollup tiers' session set is keyed by them. Postgres selects
+    /// the error occurrences with a session that can chart at or after the window start (TOBS-199, PgChartFrom): an
+    /// earlier one cannot be a triple's last occurrence in the window, nor move a later one, as the floor skips rows
+    /// before the window before grouping.</summary>
     private async Task<List<(string Fp, string Svc, string Sid)>> SessionsInWindowAsync(
         DuckDBConnection conn, Guid projectId, TimeWindow window, Guid? environmentId, Guid? versionId, CancellationToken ct)
     {
-        var (dims, dimsBind) = DimensionWhere(environmentId, versionId);
         var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
-
-        async Task LastSeen(string table, string timeField)
+        foreach (var (table, timeField, _) in Signals)
         {
+            var where = $"{PgProject} = {PgGuid(projectId)} AND {PgHasIssueFingerprint} AND {PgSession} <> ''"
+                      + $"{PgDimensions(environmentId, versionId)} AND {PgChartFrom(timeField, window.StartUnixNano)}";
             var sql = $@"
 SELECT json_extract_string(data,'$.Fingerprint') AS fp,
        json_extract_string(data,'$.ServiceId') AS svc,
        json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
        max({ChartTime(timeField)}) AS last_seen
-FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND {HasIssueFingerprint}
-  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') <> ''{dims}
+FROM {Remote(table, where, PgFields(["Fingerprint", "ServiceId", timeField, "ReceivedAt"], ["tamp.session.id"]))}
 GROUP BY fp, svc, sid";
-            await ReadAsync(conn, sql, [("projectId", projectId.ToString()), .. dimsBind], r =>
+            await ReadRemoteAsync(conn, sql, [], r =>
             {
                 var key = ((string)r["fp"], (string)r["svc"], (string)r["sid"]);
                 var t = Convert.ToInt64(r["last_seen"]);
                 if (!lastSeen.TryGetValue(key, out var prev) || t > prev) lastSeen[key] = t;
             }, ct);
         }
-
-        await LastSeen(_spans, "StartUnixNano");
-        await LastSeen(_logs, "TimeUnixNano");
         return lastSeen
             .Where(kv => kv.Value >= window.StartUnixNano && kv.Value < window.EndUnixNano)
             .Select(kv => kv.Key)
             .ToList();
     }
 
-    public async Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
-    {
-        const string match = "json_extract_string(data,'$.TraceId') = $match"
-                           + " AND " + HasIssueFingerprint;
-        await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        var span = await LatestOccurrence(conn, _spans, "StartUnixNano", "span", projectId, match, traceId, ct);
-        var log = await LatestOccurrence(conn, _logs, "TimeUnixNano", "log", projectId, match, traceId, ct);
-        if (span is null) return log;
-        if (log is null) return span;
-        return span.AtUnixNano >= log.AtUnixNano ? span : log;
-    }
+    public async Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) =>
+        await LatestOccurrenceAsync(projectId, $"data ->> 'TraceId' = {PgText(traceId)} AND {PgHasIssueFingerprint}", ct);
 
     public async Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
     {
         await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        var span = await LatestException(conn, _spans, "StartUnixNano", projectId, fingerprint, ct);
-        var log = await LatestException(conn, _logs, "TimeUnixNano", projectId, fingerprint, ct);
-        if (span is null) return log?.Detail;
-        if (log is null) return span?.Detail;
-        return span.Value.At >= log.Value.At ? span.Value.Detail : log.Value.Detail;
+        (ExceptionDetail Detail, long At)? latest = null;
+        // The newest occurrence's exception attributes; a span wins a tie, as on the floor.
+        foreach (var (table, timeField, _) in Signals)
+        {
+            var where = $"{PgProject} = {PgGuid(projectId)} AND data ->> 'Fingerprint' = {PgText(fingerprint)}";
+            var fields = PgFields(["ServiceId", "VersionId", timeField], ["exception.type", "exception.message", "exception.stacktrace"]);
+            var sql = $@"
+SELECT json_extract_string(data,'$.Attributes.""exception.type""') AS etype,
+       json_extract_string(data,'$.Attributes.""exception.message""') AS emsg,
+       json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
+       json_extract_string(data,'$.ServiceId') AS service_id,
+       json_extract_string(data,'$.VersionId') AS version_id,
+       CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
+FROM {Remote(table, where, fields, $" ORDER BY {PgTime(timeField)} DESC LIMIT 1")}";
+            await ReadRemoteAsync(lease.Conn, sql, [], r =>
+            {
+                var at = Convert.ToInt64(r["at_nano"]);
+                if (latest is null || at > latest.Value.At)
+                    latest = (new ExceptionDetail(
+                        r["etype"] as string, r["emsg"] as string, r["estack"] as string,
+                        ParseGuid(r["service_id"] as string), ParseGuid(r["version_id"] as string)), at);
+            }, ct);
+        }
+        return latest?.Detail;
     }
 
-    // The Environment and Version narrowing of a raw issue read (TOBS-161), for the rollup tiers' keyed issue rollup.
-    private static (string Where, (string, object)[] Bind) DimensionWhere(Guid? environmentId, Guid? versionId)
-    {
-        var where = "";
-        var bind = new List<(string, object)>();
-        if (environmentId is Guid env)
-        {
-            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
-            bind.Add(("envId", env.ToString()));
-        }
-        if (versionId is Guid ver)
-        {
-            where += " AND json_extract_string(data,'$.VersionId') = $verId";
-            bind.Add(("verId", ver.ToString()));
-        }
-        return (where, bind.ToArray());
-    }
+    // The Environment and Version narrowing of a raw issue read (TOBS-161), for the rollup tiers' keyed issue rollup,
+    // compared as uuid as Marten compares a Guid member (and builds its VersionId index).
+    private static string PgDimensions(Guid? environmentId, Guid? versionId) =>
+        (environmentId is Guid env ? $" AND {PgUuid("EnvironmentId")} = {PgGuid(env)}" : "")
+        + (versionId is Guid ver ? $" AND {PgUuid("VersionId")} = {PgGuid(ver)}" : "");
 
     public async Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(
         Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
@@ -1007,22 +992,17 @@ GROUP BY fp, svc, sid";
         var counts = new EnvironmentFingerprintCounts();
         if (environmentIds.Count == 0)
             return counts;
-        var envs = environmentIds.Distinct().ToList();
-        var inList = string.Join(", ", envs.Select((_, i) => $"$env{i}"));
-        var bind = envs.Select((e, i) => ($"env{i}", (object)e.ToString()))
-            .Prepend(("projectId", projectId.ToString()))
-            .ToArray();
+        var envs = string.Join(", ", environmentIds.Distinct().Select(PgGuid));
+        var where = $"{PgProject} = {PgGuid(projectId)} AND {PgUuid("EnvironmentId")} IN ({envs}) AND {PgHasIssueFingerprint}";
         await using var lease = await OpenAsync(ct);
-        // One read per signal, so a table not written yet reads as no rows without hiding the other (ReadAsync).
-        foreach (var table in new[] { _spans, _logs })
+        // One read per signal, so a table not written yet reads as no rows without hiding the other (ReadRemoteAsync).
+        foreach (var (table, _, _) in Signals)
         {
             var sql = $@"
-SELECT json_extract_string(data,'$.Fingerprint') AS fp, count(*) AS c FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND json_extract_string(data,'$.EnvironmentId') IN ({inList})
-  AND {HasIssueFingerprint}
+SELECT json_extract_string(data,'$.Fingerprint') AS fp, count(*) AS c
+FROM {Remote(table, where, PgFields(["Fingerprint"]))}
 GROUP BY fp";
-            await ReadAsync(lease.Conn, sql, bind, r => counts.Tally((string)r["fp"], Convert.ToInt64(r["c"])), ct);
+            await ReadRemoteAsync(lease.Conn, sql, [], r => counts.Tally((string)r["fp"], Convert.ToInt64(r["c"])), ct);
         }
         return counts;
     }
@@ -1030,37 +1010,31 @@ GROUP BY fp";
     public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
         Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
     {
-        var sql = $@"
-SELECT env, count(*) AS c FROM (
-    SELECT json_extract_string(data,'$.EnvironmentId') AS env FROM {_spans}
-    WHERE json_extract_string(data,'$.ProjectId') = $projectId
-      AND json_extract_string(data,'$.Fingerprint') = $fingerprint
-      AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) >= $start
-      AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) < $end
-    UNION ALL
-    SELECT json_extract_string(data,'$.EnvironmentId') AS env FROM {_logs}
-    WHERE json_extract_string(data,'$.ProjectId') = $projectId
-      AND json_extract_string(data,'$.Fingerprint') = $fingerprint
-      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
-      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end
-) GROUP BY env";
-        await using var lease = await OpenAsync(ct);
-        var result = new List<EnvironmentCount>();
+        // The issue's occurrences in the window, selected in Postgres through the time index (TOBS-199) as the floor
+        // selects them, counted per environment here; one read per signal, so a table not written yet reads as no rows
+        // without hiding the other.
+        var byEnv = new Dictionary<Guid, long>();
         long unassigned = 0;
-        // Through ReadAsync (TOBS-59/60): a table created after attach is picked up, and one not written yet reads
-        // as no rows instead of failing the endpoint.
-        await ReadAsync(lease.Conn, sql,
-        [
-            ("projectId", projectId.ToString()), ("fingerprint", fingerprint),
-            ("start", window.StartUnixNano), ("end", window.EndUnixNano),
-        ], r =>
+        await using var lease = await OpenAsync(ct);
+        foreach (var (table, timeField, _) in Signals)
         {
-            var n = Convert.ToInt64(r["c"]);
-            if (r["env"] is string s && Guid.TryParse(s, out var env))
-                result.Add(new EnvironmentCount(env, n));
-            else
-                unassigned += n;
-        }, ct);
+            var time = PgTime(timeField);
+            var where = $"{time} >= {PgBigint(window.StartUnixNano)} AND {time} < {PgBigint(window.EndUnixNano)}"
+                      + $" AND {PgProject} = {PgGuid(projectId)} AND data ->> 'Fingerprint' = {PgText(fingerprint)}";
+            var sql = $@"
+SELECT json_extract_string(data,'$.EnvironmentId') AS env, count(*) AS c
+FROM {Remote(table, where, PgFields(["EnvironmentId"]))}
+GROUP BY env";
+            await ReadRemoteAsync(lease.Conn, sql, [], r =>
+            {
+                var n = Convert.ToInt64(r["c"]);
+                if (r["env"] is string s && Guid.TryParse(s, out var env))
+                    byEnv[env] = byEnv.GetValueOrDefault(env) + n;
+                else
+                    unassigned += n;
+            }, ct);
+        }
+        var result = byEnv.Select(kv => new EnvironmentCount(kv.Key, kv.Value)).ToList();
         if (unassigned > 0)
             result.Add(new EnvironmentCount(null, unassigned));
         return result.OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId).ToList();
@@ -1069,85 +1043,66 @@ SELECT env, count(*) AS c FROM (
     public async Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
     {
         limit = Math.Clamp(limit, 1, 1000);
+        var take = limit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Distinct stacks, newest first, deduplicated in Postgres per signal (TOBS-199) exactly as the floor deduplicates
+        // them, through the VersionId index: only each signal's newest distinct stacks cross into DuckDB, never one row per
+        // occurrence. The newest of both signals' sets are the newest overall, so the two merge here by their latest time.
+        // One read per signal, so a table not written yet reads as no rows without hiding the other.
+        var latest = new Dictionary<string, long>(StringComparer.Ordinal);
         await using var lease = await OpenAsync(ct);
-        var sql = $@"
-SELECT estack FROM (
-  SELECT json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
-         CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) AS at_nano
-  FROM {_spans}
-  WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.VersionId') = $versionId
-  UNION ALL
-  SELECT json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
-         CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS at_nano
-  FROM {_logs}
-  WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.VersionId') = $versionId
-) t
-WHERE estack IS NOT NULL AND trim(estack) <> ''
-GROUP BY estack
-ORDER BY max(at_nano) DESC
-LIMIT {limit}";
-        var stacks = new List<string>();
-        await ReadAsync(lease.Conn, sql, [("projectId", projectId.ToString()), ("versionId", versionId.ToString())],
-            r => stacks.Add((string)r["estack"]), ct);
-        return stacks;
-    }
-
-    private async Task<(ExceptionDetail Detail, long At)?> LatestException(
-        DuckDBConnection conn, string table, string timeField, Guid projectId, string fingerprint, CancellationToken ct)
-    {
-        var sql = $@"
-SELECT json_extract_string(data,'$.Attributes.""exception.type""') AS etype,
-       json_extract_string(data,'$.Attributes.""exception.message""') AS emsg,
-       json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
-       json_extract_string(data,'$.ServiceId') AS service_id,
-       json_extract_string(data,'$.VersionId') AS version_id,
-       CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
-FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND json_extract_string(data,'$.Fingerprint') = $fingerprint
-ORDER BY at_nano DESC LIMIT 1";
-        (ExceptionDetail Detail, long At)? found = null;
-        await ReadAsync(conn, sql, [("projectId", projectId.ToString()), ("fingerprint", fingerprint)], r =>
-            found = (new ExceptionDetail(
-                    r["etype"] as string, r["emsg"] as string, r["estack"] as string,
-                    ParseGuid(r["service_id"] as string), ParseGuid(r["version_id"] as string)),
-                Convert.ToInt64(r["at_nano"])), ct);
-        return found;
+        foreach (var (table, timeField, _) in Signals)
+        {
+            var remote = "SELECT estack, max(at_nano) AS at_nano FROM ("
+                + $"SELECT data -> 'Attributes' ->> 'exception.stacktrace' AS estack, {PgTime(timeField)} AS at_nano"
+                + $" FROM {schema}.{table} WHERE {PgUuid("VersionId")} = {PgGuid(versionId)} AND {PgProject} = {PgGuid(projectId)}"
+                + ") t WHERE estack IS NOT NULL AND btrim(estack) <> '' GROUP BY estack"
+                + $" ORDER BY max(at_nano) DESC LIMIT {take}";
+            await ReadRemoteAsync(lease.Conn, $"SELECT estack, at_nano FROM {PostgresQuery(remote)}", [], r =>
+            {
+                var (stack, at) = ((string)r["estack"], Convert.ToInt64(r["at_nano"]));
+                if (!latest.TryGetValue(stack, out var prev) || at > prev)
+                    latest[stack] = at;
+            }, ct);
+        }
+        return latest.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Take(limit).Select(kv => kv.Key).ToList();
     }
 
     private static Guid? ParseGuid(string? value) => Guid.TryParse(value, out var g) ? g : null;
 
-    private async Task<IssueOccurrence?> LatestOccurrence(
-        DuckDBConnection conn, string table, string timeField, string source, Guid projectId, string matchSql, string matchValue, CancellationToken ct)
+    // The newest occurrence (TOBS-199) of the project's documents matching `match` (a Postgres predicate), from both
+    // signals; a span wins a tie, as on the floor.
+    private async Task<IssueOccurrence?> LatestOccurrenceAsync(Guid projectId, string match, CancellationToken ct)
     {
-        var sql = $@"
+        await using var lease = await OpenAsync(ct);
+        IssueOccurrence? latest = null;
+        foreach (var (table, timeField, source) in Signals)
+        {
+            var fields = PgFields(["TraceId", "SpanId", "ServiceId", "Fingerprint", timeField], ["tamp.session.id"]);
+            var sql = $@"
 SELECT json_extract_string(data,'$.TraceId') AS trace_id,
        json_extract_string(data,'$.SpanId') AS span_id,
        json_extract_string(data,'$.Attributes.""tamp.session.id""') AS session_id,
        json_extract_string(data,'$.ServiceId') AS service_id,
        json_extract_string(data,'$.Fingerprint') AS fingerprint,
        CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
-FROM {table}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND {matchSql}
-ORDER BY at_nano DESC LIMIT 1";
-        IssueOccurrence? found = null;
-        await ReadAsync(conn, sql, [("projectId", projectId.ToString()), ("match", matchValue)], reader =>
-            found = new IssueOccurrence(
-                source,
-                Convert.ToInt64(reader["at_nano"]),
-                reader["trace_id"] as string,
-                reader["span_id"] as string,
-                reader["session_id"] as string,
-                Guid.Parse((string)reader["service_id"]),
-                reader["fingerprint"] as string), ct);
-        return found;
+FROM {Remote(table, $"{PgProject} = {PgGuid(projectId)} AND {match}", fields, $" ORDER BY {PgTime(timeField)} DESC LIMIT 1")}";
+            await ReadRemoteAsync(lease.Conn, sql, [], r =>
+            {
+                var found = new IssueOccurrence(
+                    source,
+                    Convert.ToInt64(r["at_nano"]),
+                    r["trace_id"] as string,
+                    r["span_id"] as string,
+                    r["session_id"] as string,
+                    Guid.Parse((string)r["service_id"]),
+                    r["fingerprint"] as string);
+                if (latest is null || found.AtUnixNano > latest.AtUnixNano)
+                    latest = found;
+            }, ct);
+        }
+        return latest;
     }
-
-    // An occurrence belongs to an issue only when its fingerprint is non-empty: the admit path's rollup skips null
-    // and empty fingerprints, so the Postgres floor never sees them as issues (TOBS-76). "<> ''" is NULL, and so
-    // false, for a missing fingerprint too.
-    private const string HasIssueFingerprint = "json_extract_string(data,'$.Fingerprint') <> ''";
 
     // The bucket a row falls in: floor((g - start) / width) where g is the start of the row's rollup bucket (the
     // grid the other tiers' rollup is keyed by, TOBS-143), clamped to the last bucket so rows past the final
@@ -1166,6 +1121,10 @@ ORDER BY at_nano DESC LIMIT 1";
         return $"({t} - {t} % $grid)";
     }
 
+    // The window of a read the other tiers serve from the rollup (TOBS-143, TOBS-156): the rollup bucket of the row's
+    // chart time in [$start, $end). Binds $grid.
+    private string OnGrid(string timeField) => $"{GridStart(timeField)} >= $start AND {GridStart(timeField)} < $end";
+
     // A row's chart time (TOBS-156): exactly ClockSkewTolerance.ChartTime over the event time in timeField and the
     // stored ReceivedAt, the time the rollup buckets the row at. The received time is truncated to milliseconds as the
     // evaluator truncates it: the fraction is cut to three digits in the text, so the parse never rounds, and the
@@ -1180,44 +1139,55 @@ ORDER BY at_nano DESC LIMIT 1";
             + $"THEN {at} ELSE {received} END)";
     }
 
+    // Slack on the Postgres-side chart time bounds: a second, far wider than anything between the received time Postgres
+    // compares (rounded to the microsecond) and the one ChartTime reads (truncated to the millisecond).
+    private const long ReceivedSlackNano = 1_000_000_000;
+
+    /// <summary>
+    /// A Postgres predicate that keeps every row <see cref="OnGrid"/> can keep for <paramref name="window"/> (TOBS-199),
+    /// through the floor's indexes. A row's chart time is either its event time or its received time (<see cref="ChartTime"/>),
+    /// and a rollup bucket starting in the window holds chart times within one grid width of it, so the row's event time
+    /// or its received time is in the window widened by a grid width and <see cref="ReceivedSlackNano"/>: a range over
+    /// the event time index or over the ReceivedAt index. The rows it keeps beyond the window are dropped by OnGrid.
+    /// </summary>
+    private string PgChartWindow(string timeField, TimeWindow window)
+    {
+        var slack = Saturating((Int128)RollupBucketNanos + ReceivedSlackNano);
+        var (lo, hi) = (Saturating((Int128)window.StartUnixNano - slack), Saturating((Int128)window.EndUnixNano + slack));
+        var at = PgTime(timeField);
+        return $"(({at} >= {PgBigint(lo)} AND {at} < {PgBigint(hi)})"
+             + $" OR ({PgReceived} >= {PgTimestamp(lo)} AND {PgReceived} < {PgTimestamp(hi)}))";
+    }
+
+    /// <summary>A Postgres predicate that keeps every row whose chart time can be at or after <paramref name="from"/>
+    /// (TOBS-199): its event time or its received time is, less <see cref="ReceivedSlackNano"/>.</summary>
+    private string PgChartFrom(string timeField, long from)
+    {
+        var lo = Saturating((Int128)from - ReceivedSlackNano);
+        return $"({PgTime(timeField)} >= {PgBigint(lo)} OR {PgReceived} >= {PgTimestamp(lo)})";
+    }
+
+    private static long Saturating(Int128 value) => (long)Int128.Clamp(value, long.MinValue, long.MaxValue);
+
     // The nearest-rank percentile (NearestRank, TOBS-143) of an ascending-sorted list of `count` values: the element at
     // 1-based rank (p * count + 99) // 100, integer arithmetic exactly as NearestRank.Rank computes it. NULL for none.
     private static string NearestRankSql(string sortedList, string count, int percent) =>
         $"{sortedList}[({percent} * {count} + 99) // 100]";
 
-    // The span scope: project, window and optional service. onGrid windows by the rollup bucket of the row's chart time
-    // rather than its exact start, for the reads the other tiers serve from the rollup (TOBS-143, TOBS-156); it binds
-    // $grid.
-    private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query, bool onGrid = false)
+    // The span scope as Postgres compares it (TOBS-199): the project and the optional service, environment and version,
+    // compared as uuid as Marten compares a Guid member, so the ServiceId and VersionId indexes can serve them.
+    private static string PgSpanScope(SpanQuery query) =>
+        $"{PgProject} = {PgGuid(query.ProjectId)}"
+        + (query.ServiceId is Guid serviceId ? $" AND {PgUuid("ServiceId")} = {PgGuid(serviceId)}" : "")
+        + PgDimensions(query.EnvironmentId, query.VersionId);
+
+    // The span scope in the exact window of each span's own start, through the StartUnixNano index, as the floor
+    // writes the document reads' window (its percentiles and operation issues).
+    private static string PgSpanWhere(SpanQuery query)
     {
-        var time = onGrid ? GridStart("StartUnixNano") : "CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT)";
-        var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-                  + $" AND {time} >= $start"
-                  + $" AND {time} < $end";
-        var bind = new List<(string, object)>
-        {
-            ("projectId", query.ProjectId.ToString()),
-            ("start", query.Window.StartUnixNano),
-            ("end", query.Window.EndUnixNano),
-        };
-        if (onGrid)
-            bind.Add(("grid", RollupBucketNanos));
-        if (query.ServiceId is Guid serviceId)
-        {
-            where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
-            bind.Add(("serviceId", serviceId.ToString()));
-        }
-        if (query.EnvironmentId is Guid envId)
-        {
-            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
-            bind.Add(("envId", envId.ToString()));
-        }
-        if (query.VersionId is Guid verId)
-        {
-            where += " AND json_extract_string(data,'$.VersionId') = $verId";
-            bind.Add(("verId", verId.ToString()));
-        }
-        return (where, bind.ToArray());
+        var time = PgTime("StartUnixNano");
+        return $"{time} >= {PgBigint(query.Window.StartUnixNano)} AND {time} < {PgBigint(query.Window.EndUnixNano)} AND "
+             + PgSpanScope(query);
     }
 
     // Acquire the shared connection under the gate, (re)building it if absent or broken. The returned lease
@@ -1275,42 +1245,32 @@ ORDER BY at_nano DESC LIMIT 1";
         _gate.Dispose();
     }
 
-    // Run a read, handing each row to `row`. The postgres extension caches the attached catalog for the life of the
-    // connection, so a table Marten creates after the long-lived connection attached (fresh install: first metric,
-    // span or log write) stays invisible until a restart. On a missing-table error, refresh the attached catalog and
-    // retry once (TOBS-59). Binding fails before any row is produced, so the retry never double-counts. A table that
-    // is still missing after the refresh genuinely does not exist yet and reads as no rows, as on the Postgres
-    // provider, where Marten creates a document table on first query and the rollup reads tolerate 42P01 (TOBS-60).
-    private async Task ReadAsync(
+    // Run a read of a Postgres selection (PostgresQuery), handing each row to `row`. A document table Marten has not
+    // created yet (it creates one on first write: a fresh install, or no metric sent) reads as no rows, as on the floor,
+    // where Marten creates a document table on first query (TOBS-60). That is Postgres's own error here, raised before any
+    // row is produced, so a read never half-completes. Any other error, an unreachable Postgres included, is thrown: only
+    // a missing relation reads as empty, never a fault in the query. postgres_query asks Postgres itself, so a table
+    // created after the attach is seen on the very next read with no catalog refresh (TOBS-59, TOBS-85).
+    private static async Task ReadRemoteAsync(
         DuckDBConnection conn, string sql, (string Name, object Value)[] bind, Action<DbDataReader> row, CancellationToken ct)
     {
-        for (var attempt = 0; ; attempt++)
+        try
         {
             await using var cmd = Command(conn, sql, bind);
-            DbDataReader reader;
-            try
-            {
-                reader = await cmd.ExecuteReaderAsync(ct);
-            }
-            catch (DuckDBException ex) when (IsMissingTable(ex))
-            {
-                // TOBS-85: a table that never exists (no metrics sent) must not clear the cached schema of every
-                // table on every read. Ask Postgres directly whether the table exists now (one catalog lookup that
-                // leaves the cache alone) and refresh only when it does, so a table created after the attach is
-                // still seen on the very next read (TOBS-59).
-                if (attempt > 0)
-                    return;
-                if (MissingTableName(ex) is { } table && !await ExistsInPostgresAsync(conn, table, ct))
-                    return;
-                await RefreshCatalogAsync(conn, ct);
-                continue;
-            }
-            await using (reader)
-                while (await reader.ReadAsync(ct))
-                    row(reader);
-            return;
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                row(reader);
+        }
+        catch (DuckDBException ex) when (IsMissingRelation(ex))
+        {
         }
     }
+
+    // Postgres's 42P01, 'relation "observer.mt_doc_ingestedlog" does not exist', as postgres_query reports it. A missing
+    // schema (a database Marten has not written to at all) reads the same in a query's FROM clause.
+    internal static bool IsMissingRelation(DuckDBException ex) =>
+        ex.Message.Contains("relation \"", StringComparison.Ordinal)
+        && ex.Message.Contains("does not exist", StringComparison.Ordinal);
 
     /// <summary>Number of catalog refreshes (pg_clear_cache) issued. Test seam.</summary>
     internal int CatalogRefreshCount => Volatile.Read(ref _refreshes);
