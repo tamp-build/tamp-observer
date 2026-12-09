@@ -169,7 +169,7 @@ public sealed class ClickHouseRollupTests(ClickHouseFixture fx)
     {
         // A database the evaluator never ensured: reads must not throw (Postgres treats 42P01 the same way).
         var conn = await CreateDatabaseAsync($"bare_{Guid.NewGuid():N}");
-        var reads = new ClickHouseObservabilityStore(conn);
+        var reads = new ClickHouseObservabilityStore(conn, NoSystemOfRecord.Instance);
         var window = new TimeWindow(0, Bucket);
 
         var spans = await reads.GetSpanSeriesAsync(new SpanQuery(Guid.NewGuid(), window), 4);
@@ -205,7 +205,7 @@ public sealed class ClickHouseRollupTests(ClickHouseFixture fx)
         var conn = await CreateDatabaseAsync($"expire_{Guid.NewGuid():N}");
         await ClickHouseSchema.EnsureAsync(conn, rollupRetentionDays: 30);
         var sink = new ClickHouseEventSink(conn);
-        var reads = new ClickHouseObservabilityStore(conn);
+        var reads = new ClickHouseObservabilityStore(conn, NoSystemOfRecord.Instance);
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
         var recent = Recent;

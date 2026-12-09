@@ -155,14 +155,14 @@ public static class HealthReport
         var dominant = valkey?.Streams.OrderByDescending(s => s.Pending).FirstOrDefault();
 
         // Ingest rate, freshness and their history from the signal rollup (TOBS-25, TOBS-33), read through the
-        // store; a store with no rollup read of its own falls back to the Postgres floor, where the evaluator
-        // keeps the rollup whatever the read tier.
+        // store. Every tier serves it (TOBS-135): the evaluator keeps the rollup in Postgres whatever the read tier,
+        // and the DuckDB and ClickHouse stores read it from there.
         var (ingestRate, freshnessP95Sec) = HealthLogic.Kpis(
-            await IngestSeriesAsync(store, pgConn, HealthLogic.CompleteWindow(now, HealthLogic.KpiWindow), 1, ct),
+            await IngestSeriesAsync(store, HealthLogic.CompleteWindow(now, HealthLogic.KpiWindow), 1, ct),
             HealthLogic.KpiWindow);
         var historyWindow = HealthLogic.Window(window);
         var history = HealthLogic.History(
-            await IngestSeriesAsync(store, pgConn, HealthLogic.CompleteWindow(now, historyWindow.Span), historyWindow.Buckets, ct),
+            await IngestSeriesAsync(store, HealthLogic.CompleteWindow(now, historyWindow.Span), historyWindow.Buckets, ct),
             historyWindow, thresholds);
         var retention = HealthLogic.Retention(await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now);
 
@@ -181,15 +181,14 @@ public static class HealthReport
             new DuckTier(storeTier == "duckdb", storeTier), clickHouse, components, history, retention);
     }
 
-    // The rollup series through the store abstraction, falling back to the Postgres floor when the store has no
-    // rollup read (null). Any failure reads as "no rollup", so the page shows "not collected" instead of failing.
+    // The rollup series through the store abstraction. Null (no rollup yet) and any failure both read as "no
+    // rollup", so the page shows "not collected" instead of failing.
     private static async Task<IReadOnlyList<IngestHealthBucket>?> IngestSeriesAsync(
-        IObservabilityStore store, string pgConn, TimeWindow window, int buckets, CancellationToken ct)
+        IObservabilityStore store, TimeWindow window, int buckets, CancellationToken ct)
     {
         try
         {
-            return await store.GetIngestHealthSeriesAsync(window, buckets, ct)
-                ?? await RollupReads.IngestHealthSeriesAsync(pgConn, window, buckets, ct);
+            return await store.GetIngestHealthSeriesAsync(window, buckets, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
