@@ -31,6 +31,7 @@
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { areasFrom, nextSort, setTerm, tabFor, termValues, type IssueSortKey, type QueryKey } from "../issueQuery";
   import { PHONE_QUERY, regressionRelease } from "../mobile";
+  import { problemMessage } from "../net";
 
   interface Props {
     projectId: string;
@@ -190,7 +191,7 @@
     else if (list.response.status === 400) {
       // The server names the term it could not use; show it at the field instead of a page error.
       issues = [];
-      queryError = typeof list.error === "string" && list.error ? list.error : "The query could not be understood.";
+      queryError = problemMessage(list.error) ?? "The query could not be understood.";
     } else error = `${list.response.status} ${list.response.statusText}`;
     if (c.data) counts = c.data;
     // Name the release behind the regressions in the callout, when one accounts for them.

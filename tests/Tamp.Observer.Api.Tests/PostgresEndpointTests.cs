@@ -605,6 +605,45 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
     }
 
+    [Fact]
+    public async Task An_unknown_project_is_not_found_and_a_new_one_is_found_at_once()
+    {
+        // TOBS-146: against the real project directory. A miss is never remembered, so a project stored after one is
+        // found on the very next request.
+        var unknown = Guid.NewGuid();
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var issues = await viewer.GetAsync($"/api/projects/{unknown}/issues");
+        var counts = await viewer.GetAsync($"/api/projects/{unknown}/issues/counts");
+        await fx.StoreAsync(new Project
+        {
+            Id = unknown, Key = "key-" + Guid.NewGuid().ToString("N"), Name = "late", CreatedAtUtc = DateTimeOffset.UtcNow,
+        });
+        var after = await viewer.GetAsync($"/api/projects/{unknown}/issues");
+
+        Assert.Equal(HttpStatusCode.NotFound, issues.StatusCode);
+        Assert.Equal("application/problem+json", issues.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(HttpStatusCode.NotFound, counts.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, after.StatusCode);
+        Assert.Equal("[]", await after.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Missing_traces_and_unaddressable_sessions_are_not_found()
+    {
+        // TOBS-146: the real file blob store throws on a session id that is not a UUID; the API answers 404 first.
+        var project = await fx.NewProjectAsync();
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var trace = await viewer.GetAsync($"/api/projects/{project.Id}/traces/{Guid.NewGuid():N}");
+        var badSession = await viewer.GetAsync($"/api/projects/{project.Id}/sessions/not-a-uuid/events");
+        var emptySession = await viewer.GetAsync($"/api/projects/{project.Id}/sessions/{Guid.NewGuid()}/events");
+
+        Assert.Equal(HttpStatusCode.NotFound, trace.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, badSession.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, emptySession.StatusCode);
+    }
+
     private static Issue NewIssue(Guid projectId, IssueStatus status) => new()
     {
         Id = Guid.NewGuid(),

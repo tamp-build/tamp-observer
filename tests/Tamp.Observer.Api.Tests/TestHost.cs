@@ -262,6 +262,16 @@ public sealed class FakeIssueStore : IIssueStore
     }
 }
 
+/// <summary>A project directory where every project exists unless a test lists it as missing (TOBS-146), so the
+/// project-scope check runs without a database and a test can ask for a project that is not there.</summary>
+public sealed class FakeProjectDirectory : IProjectDirectory
+{
+    public HashSet<Guid> Missing { get; } = [];
+
+    public Task<bool> ExistsAsync(Guid projectId, CancellationToken ct = default) =>
+        Task.FromResult(!Missing.Contains(projectId));
+}
+
 /// <summary>In-memory replay session metadata (ADR 0010), keyed by (project, session).</summary>
 public sealed class FakeReplaySessionStore : IReplaySessionStore
 {
@@ -350,6 +360,7 @@ public sealed class ApiFactory(
     public FakeAlertHistoryReader AlertHistory { get; } = new();
     public FakeHealthEventReader HealthEvents { get; } = new();
     public FakeAlertRecorder Recorded { get; } = new();
+    public FakeProjectDirectory Projects { get; } = new();
 
     /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
     public HttpClient CreateAuthedClient(string subject = "user-123")
@@ -380,6 +391,7 @@ public sealed class ApiFactory(
             services.AddSingleton<IAlertHistoryReader>(AlertHistory);
             services.AddSingleton<IHealthEventReader>(HealthEvents);
             services.AddSingleton<IAlertRecorder>(Recorded);
+            services.AddSingleton<IProjectDirectory>(Projects);
         });
     }
 }

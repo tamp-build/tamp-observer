@@ -12,6 +12,7 @@
   import LoadingState from "../components/ui/LoadingState.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
   import ErrorState from "../components/ui/ErrorState.svelte";
+  import NotFoundState from "../components/ui/NotFoundState.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import { int64, timeAgo } from "../format";
   import { guard, timeout } from "../net";
@@ -48,6 +49,8 @@
   let detailError = $state<string | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  // The API answers 404 for a session with nothing stored (or an id no session can have, TOBS-146): not a retry.
+  let notFound = $state(false);
   let query = $state("");
   let errorsOnly = $state(false);
 
@@ -126,6 +129,7 @@
     events = null;
     detail = null;
     detailError = null;
+    notFound = false;
     const meta = loadDetail(id);
     error = await guard("load session events", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/sessions/{sessionId}/events", {
@@ -134,8 +138,10 @@
         ...timeout(),
       });
       if (response.ok) events = (data as unknown as unknown[]) ?? [];
+      notFound = response.status === 404;
       return response;
     });
+    if (notFound) error = null;
     await meta;
     loading = false;
   }
@@ -184,6 +190,15 @@
 
   {#if loading}
     <section class="panel pad"><LoadingState rows={3} /></section>
+  {:else if notFound}
+    <section class="panel pad">
+      <NotFoundState
+        title="Session not found"
+        message={`No replay is stored for session ${sessionId} in this project. It may be older than the retention window, or was never recorded.`}
+        href={router.projectHref(projectId, "/replay")}
+        linkLabel="All sessions"
+      />
+    </section>
   {:else if error}
     <section class="panel pad"><ErrorState message={`Could not load session (${error}).`} onretry={() => loadSession(sessionId)} /></section>
   {:else if events}

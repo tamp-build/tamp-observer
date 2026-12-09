@@ -10,6 +10,7 @@
   import LoadingState from "../components/ui/LoadingState.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
   import ErrorState from "../components/ui/ErrorState.svelte";
+  import NotFoundState from "../components/ui/NotFoundState.svelte";
   import Panel from "../components/ui/Panel.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import CorrelationWalk from "../components/CorrelationWalk.svelte";
@@ -30,6 +31,8 @@
   let trace = $state<Trace | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  // The API answers 404 for a trace with nothing stored under it (TOBS-146); that is not an error to retry.
+  let notFound = $state(false);
   let selectedId = $state<string | null>(null);
   // The Issue resolved from the selected error span's fingerprint (TOBS-28), for the exception->issue link. Its short
   // id, when it has one, names and addresses it (TOBS-98).
@@ -88,10 +91,12 @@
   async function load() {
     loading = true;
     error = null;
+    notFound = false;
     const { data, response } = await api.GET("/api/projects/{projectId}/traces/{traceId}", {
       params: { path: { projectId, traceId } },
     });
     if (data) trace = data;
+    else if (response.status === 404) notFound = true;
     else error = `${response.status} ${response.statusText}`;
     loading = false;
   }
@@ -121,6 +126,13 @@
 
 {#if loading}
   <LoadingState rows={6} />
+{:else if notFound}
+  <NotFoundState
+    title="Trace not found"
+    message={`Nothing is stored for trace ${traceId} in this project. It may be older than the retention window, or belong to another project.`}
+    href={router.projectHref(projectId, "/logs")}
+    linkLabel="Go to logs"
+  />
 {:else if error}
   <ErrorState message={`Could not load trace (${error}).`} onretry={load} />
 {:else if trace}

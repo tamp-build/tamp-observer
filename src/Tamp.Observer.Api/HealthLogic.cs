@@ -307,6 +307,10 @@ public static class HealthLogic
         _ => new HistoryWindow("1h", TimeSpan.FromHours(1), 60),
     };
 
+    /// <summary>Whether <paramref name="label"/> names one of the chart windows <see cref="Window"/> knows (TOBS-146):
+    /// anything else is refused rather than silently drawn as the default hour.</summary>
+    public static bool IsWindow(string label) => label.Trim().ToLowerInvariant() is "1h" or "6h" or "24h";
+
     /// <summary>A window of <paramref name="span"/> ending on the last whole rollup bucket before
     /// <paramref name="now"/>, so the in-progress bucket is excluded.</summary>
     public static TimeWindow CompleteWindow(DateTimeOffset now, TimeSpan span)

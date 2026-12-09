@@ -25,8 +25,8 @@ public sealed class IssueEndpointTests
     [Theory]
     [InlineData("resolved", IssueStatus.Resolved)]
     [InlineData("REGRESSED", IssueStatus.Regressed)]
-    [InlineData("not-a-status", null)]
-    public async Task Issue_list_parses_status_case_insensitively_and_ignores_unknown_values(string status, IssueStatus? expected)
+    [InlineData("", null)]
+    public async Task Issue_list_parses_status_case_insensitively_and_treats_an_empty_one_as_omitted(string status, IssueStatus? expected)
     {
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
