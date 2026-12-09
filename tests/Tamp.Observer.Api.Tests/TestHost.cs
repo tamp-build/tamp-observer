@@ -40,8 +40,10 @@ public sealed class TestAuthHandler(
         var email = Request.Headers.TryGetValue(EmailHeader, out var e) && !string.IsNullOrEmpty(e)
             ? e.ToString()
             : $"{sub}@test.local";
+        // The IdP vouches for the email, as a real login does (TOBS-129: admission requires it).
         var identity = new ClaimsIdentity(
-            [new Claim(ClaimTypes.NameIdentifier, sub!), new Claim("email", email)], SchemeName);
+            [new Claim(ClaimTypes.NameIdentifier, sub!), new Claim("email", email),
+             new Claim(EmailVerification.ClaimType, "true", ClaimValueTypes.Boolean)], SchemeName);
         var ticket = new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName);
         return Task.FromResult(AuthenticateResult.Success(ticket));
     }
