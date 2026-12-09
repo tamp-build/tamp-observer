@@ -69,7 +69,9 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
     [Fact]
     public async Task Events_older_than_the_rollup_retention_are_not_folded()
     {
-        var db = await fx.CreateEnsuredDatabaseAsync("backfill_retention");
+        // Raw rows are kept by receipt (TOBS-137): a long raw window keeps the 40-day-old receipt below, so only the
+        // rollup cutoff decides whether it is folded.
+        var db = await fx.CreateEnsuredDatabaseAsync("backfill_retention", retentionDays: 90);
         var sink = new ClickHouseEventSink(db);
         var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
         var project = Guid.NewGuid();
