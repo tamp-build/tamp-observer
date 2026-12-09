@@ -469,8 +469,9 @@ class Build : TampBuild
             ["logAgent.enabled"] = "true",
         }),
         // CI source-map upload clients (ADR 0019): the value is rendered into the API container env. Commas
-        // would need escaping for helm --set, so use a single client with a single project here.
-        ("symbol-upload-clients", new()
+        // would need escaping for helm --set, so use a single client with a single project here. Ingest auth
+        // stays off, so the api gets no token.
+        ("symbol-upload-clients", false, new()
         {
             ["api.symbolUploadClients"] = "lint-ci=lint-project",
         }),
