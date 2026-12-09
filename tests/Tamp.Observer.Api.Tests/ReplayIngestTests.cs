@@ -122,6 +122,59 @@ public sealed class ReplayIngestTests
     }
 
     [Fact]
+    public async Task A_non_string_attribute_is_dropped_not_fatal_to_the_chunk()
+    {
+        // Bound the way the front door binds it (web defaults, read from a stream in small buffers, so the converter
+        // sees a partial reader): the number, boolean, null and nested values are dropped, the string claim
+        // survives, and the chunk is stored.
+        const string json = $$$"""
+            {"sessionId":"{{{Session}}}","events":[{"type":4}],
+             "attributes":{"tamp.masking.level":"inputs","browser.viewport":1280,"service.version":2,
+                           "deployment.environment":true,"tamp.identity.mode":null,"x":{"y":"z"},"w":["v"]}}
+            """;
+        using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json));
+        var body = (await JsonSerializer.DeserializeAsync<ReplayChunkRequest>(stream,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web) { DefaultBufferSize = 16 }))!;
+
+        Assert.Equal(new Dictionary<string, string> { [ReplaySessionAttributes.Masking] = "inputs" }, body.Attributes);
+        Assert.Null(ReplayIngest.Validate(body));
+        var blobs = new BlobStore();
+        var s = await ReplayIngest.AcceptAsync(Project, body, blobs, new SessionStore(), T0, default);
+        Assert.Single(blobs.Chunks);
+        Assert.Equal(1, s.ChunkCount);
+        Assert.Equal("inputs", Assert.Single(s.Attributes).Value);
+    }
+
+    [Theory]
+    [InlineData("\"attributes\":\"inputs\"")]
+    [InlineData("\"attributes\":[\"inputs\"]")]
+    [InlineData("\"attributes\":42")]
+    [InlineData("\"attributes\":null")]
+    public void Attributes_that_are_not_an_object_read_as_none(string attributes)
+    {
+        var body = JsonSerializer.Deserialize<ReplayChunkRequest>(
+            $"{{\"sessionId\":\"{Session}\",\"events\":[],{attributes}}}", new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+        Assert.Null(body.Attributes);
+        Assert.Null(ReplayIngest.Validate(body));
+    }
+
+    [Fact]
+    public async Task Ingest_route_binds_a_non_string_attribute_instead_of_answering_400()
+    {
+        // No project key, so a body that binds reaches the handler and gets 401. A body the binder rejected would
+        // never reach it and would answer 400: this pins the real pipeline, not just the converter.
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+
+        var response = await client.PostAsync("/ingest/replay", new StringContent(
+            $"{{\"sessionId\":\"{Session}\",\"events\":[],\"attributes\":{{\"browser.viewport\":1280,\"x\":{{\"y\":[1]}},\"tamp.masking.level\":\"inputs\"}}}}",
+            System.Text.Encoding.UTF8, "application/json"));
+
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Ingest_route_refuses_without_a_project_key()
     {
         using var app = new ApiFactory();
