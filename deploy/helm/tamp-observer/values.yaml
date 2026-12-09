@@ -202,6 +202,11 @@ api:
     persistence:
       size: 20Gi
       storageClass: ""
+    # Replay retention (TOBS-126): the api removes sessions whose last chunk arrived more than retentionDays ago,
+    # metadata and blobs, hourly. Empty follows evaluator.retention.telemetryDays. retentionEnabled: false turns it off
+    # and the replay volume then grows without bound.
+    retentionDays: ""
+    retentionEnabled: true
   # Pod securityContext (TOBS-115). The api runs as the image's non-root user, uid 1654 in group 1654, and writes
   # replay chunks to the replay PVC above. fsGroup has the kubelet give the mounted volume to group 1654 (group
   # writable, setgid), so the api can write it even when the storage class provisions it root-owned; nothing runs

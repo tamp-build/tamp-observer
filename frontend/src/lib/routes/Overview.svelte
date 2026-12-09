@@ -21,7 +21,7 @@
   import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
   import { issueKey, issuePath } from "../issueKey";
   import IssueKey from "../components/issue/IssueKey.svelte";
-  import { requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "../overview";
+  import { finiteSeries, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "../overview";
   import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
   import { versionText } from "../issueDetail";
   import ErrorState from "../components/ui/ErrorState.svelte";
@@ -134,7 +134,7 @@
         const r = await api.GET("/api/projects/{projectId}/metrics/series", {
           params: { path: { projectId }, query: { start, end, name, buckets: 48 } },
         });
-        seriesMap[name] = (r.data ?? []).map((b) => Number(b.value));
+        seriesMap[name] = finiteSeries(r.data);
       }),
     );
     metricSeries = seriesMap;
@@ -252,7 +252,8 @@
               <Sparkline values={metricSeries[name] ?? []} />
               <span class="mvals">
                 {#each metrics.filter((m) => m.name === name) as m (m.serviceId)}
-                  <span class="mono muted">{services.name(projectId, m.serviceId)} <b class="mono">{Number(m.value)}</b></span>
+                  {@const reading = metricReading(m.value)}
+                  <span class="mono muted">{services.name(projectId, m.serviceId)} <b class="mono" class:nonfinite={!reading.finite} title={reading.title}>{reading.text}</b></span>
                 {/each}
               </span>
             </div>
@@ -384,6 +385,7 @@
   .atitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .metric-row { display: flex; align-items: center; gap: var(--gap-3); padding: 6px var(--gap-4); border-top: 1px solid var(--divider); }
   .metric-row .opname { min-width: 180px; }
+  .metric-row .nonfinite { color: var(--muted); font-style: italic; }
   .mvals { display: flex; flex-wrap: wrap; gap: var(--gap-3); margin-left: auto; font-size: var(--fs-label); }
   .mvals b { color: var(--text-1); }
 </style>

@@ -11,6 +11,7 @@ using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.ClickHouse;
 using Tamp.Observer.Storage.DuckDb;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -108,6 +109,30 @@ public sealed class StartupConfigTests
         using var app = new BareFactory();
 
         Assert.IsType<DuckDbObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+    }
+
+    [Fact]
+    public async Task The_store_tier_matches_case_insensitively_and_reports_its_canonical_name()
+    {
+        // TOBS-137: the API and the evaluator read their tier dials the same way.
+        using var env = new EnvScope(("OBSERVER_STORE", "DuckDB"), ("OBSERVER_CLICKHOUSE", null));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+
+        var health = await client.GetFromJsonAsync<StorageHealth>("/api/health/storage");
+
+        Assert.IsType<DuckDbObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+        Assert.Equal(new StorageHealth("postgres", "duckdb", false), health);
+    }
+
+    [Fact]
+    public void A_blank_store_tier_reads_from_postgres()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", " "));
+        using var app = new BareFactory();
+
+        Assert.IsType<Storage.Postgres.MartenObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
     }
 
     [Fact]
@@ -312,6 +337,8 @@ public sealed class StartupConfigTests
     {
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0") // TOBS-131: no background database work
+                .UseSetting(ObserverSchemaStartup.EnabledKey, "0") // TOBS-152: no schema apply either
+                .UseSetting(ReplayRetentionSettings.EnabledKey, "0")
                 .ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)

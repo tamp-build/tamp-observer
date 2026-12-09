@@ -256,7 +256,8 @@ public sealed partial class IngestEvaluator(
             var version = await resolver.ResolveVersionAsync(
                 project.Id, service.Id, attrs.Get(ResourceKeys.ServiceVersion), item.Envelope.ReceivedAt, ct);
 
-            var instanceId = attrs.Get(ResourceKeys.ServiceInstanceId) ?? Synthetic.UnknownInstance;
+            // An empty or blank service.instance.id names no instance, so it joins the unknown bucket (TOBS-137).
+            var instanceId = InstanceId.ValueOrUnknown(attrs.Get(ResourceKeys.ServiceInstanceId));
 
             // An exception recorded the OTel way (a span event) is promoted onto the span's attributes before anything
             // reads them, so it fingerprints, projects and stores exactly like the attribute form (TOBS-91).

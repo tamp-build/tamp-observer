@@ -350,5 +350,11 @@ public sealed class ReplayIngestTests
 
         public Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<byte[]>>(Chunks);
+
+        public Task<int> DeleteChunksAsync(Guid projectId, string sessionId, DateTimeOffset receivedBefore, CancellationToken ct = default) =>
+            Task.FromResult(0);
+
+        public IAsyncEnumerable<ReplayBlobSession> ListSessionsAsync(DateTimeOffset receivedBefore, CancellationToken ct = default) =>
+            AsyncEnumerable.Empty<ReplayBlobSession>();
     }
 }

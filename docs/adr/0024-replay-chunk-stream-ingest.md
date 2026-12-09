@@ -57,7 +57,8 @@ the blobs on the named volume `observer-replay` (`docker-compose.yml`, TOBS-117)
 
 **Retention.** The evaluator's retention pass (`src/Tamp.Observer.Storage.Postgres/RetentionRunner.cs`) prunes raw
 telemetry, the rollup, health events and alert history. Nothing prunes replay sessions or their blobs, and the
-retention inventory (`RetentionInventory.cs`) has no replay row. Replay grows without bound.
+retention inventory (`RetentionInventory.cs`) has no replay row. Replay grows without bound. (Since closed by TOBS-126: see the
+note under section 6.)
 
 **Limits.** `/ingest/replay` sets no body limit of its own, so Kestrel's default (30,000,000 bytes) applies. The
 body is bound whole into a `JsonElement`, then copied again by `GetRawText` and `Encoding.UTF8.GetBytes` before it is
@@ -218,6 +219,25 @@ The pass should report through the existing retention view (add a replay row to 
 `RetentionStatus`) so the Storage and health page shows it like every other type.
 
 **Recommended: 6a with one installation-wide window first, 6c later, 6b optional as a backstop with a longer window.**
+
+> **Note (TOBS-126, implemented ahead of the decision):** 6a with one installation-wide window is built, as the floor
+> needed it now. The API runs an hourly pass (`src/Tamp.Observer.Storage.Postgres/ReplayRetention.cs`, hosted by
+> `src/Tamp.Observer.Api/ReplayRetentionService.cs`) under a Postgres advisory lock, with
+> `OBSERVER_REPLAY_RETENTION_DAYS` (default 30, the raw telemetry default). Two points differ from the option as
+> written above:
+>
+> * **Order is metadata first, then blobs**, not blobs first. There is no ledger yet, so a pass that stops between
+>   the steps would otherwise leave metadata listing a session whose payload is gone. Metadata first leaves only
+>   orphan blobs, and the same pass removes blobs that have no metadata and whose newest chunk is older than the
+>   window. Metadata is deleted in batches of at most 500 sessions per transaction.
+> * **The blob store lists sessions** (`IReplayBlobStore.ListSessionsAsync`) to find those orphans, against section
+>   5's "no listing". With the ledger of 2b, the ledger becomes the manifest and the listing can go.
+>
+> Age is the server's receive time on both sides: `ReplaySession.LastEventAtUtc` is stamped by the front door, and
+> the file store reads each chunk's arrival from its key. A blob delete removes only chunks received before the
+> cutoff, so a chunk that arrives while its session is being removed survives. The status is a
+> `ReplayRetentionStatus` document of its own rather than fields on `RetentionStatus`, because the evaluator rewrites
+> that document whole on every pass; the retention inventory has a replay row. This ADR stays Proposed.
 
 ### 7. Who writes: the API, or the evaluator
 
