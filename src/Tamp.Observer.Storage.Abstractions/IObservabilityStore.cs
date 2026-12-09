@@ -127,6 +127,15 @@ public interface IObservabilityStore
     /// one for the fingerprint, or null (TOBS-27). Drives the stack-trace panel.</summary>
     Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default);
 
+    /// <summary>
+    /// The distinct exception stack traces captured on error occurrences (spans and logs) of one release, most
+    /// recently seen first, at most <paramref name="limit"/> (TOBS-70). The Symbols settings page derives the
+    /// scripts that have no source map from these. Null when the provider cannot answer (its tier does not keep
+    /// the exception attributes), which the page reports as such rather than as "nothing missing".
+    /// </summary>
+    Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<string>?>(null);
+
     /// <summary>The latest error occurrence tied to a session id, or null. Anchors the correlation walk on a
     /// session (the replay page) and resolves back to its Issue via the occurrence fingerprint.</summary>
     Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default);

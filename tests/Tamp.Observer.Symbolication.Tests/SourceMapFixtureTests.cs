@@ -25,6 +25,9 @@ public sealed class SourceMapFixtureTests
         }
 
         public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid p, Guid? v = null, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>([]);
+        public Task<bool> DeleteAsync(Guid p, Guid s, Guid v, string file, CancellationToken ct = default) => Task.FromResult(false);
     }
 
     private static SymbolArtifact Map(string file = "app.min.js", string? content = null, Guid? version = null) => new()

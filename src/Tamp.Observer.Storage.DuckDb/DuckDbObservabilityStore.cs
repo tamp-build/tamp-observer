@@ -570,6 +570,34 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         return span.Value.At >= log.Value.At ? span.Value.Detail : log.Value.Detail;
     }
 
+    public async Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, 1000);
+        await using var lease = await OpenAsync(ct);
+        var sql = $@"
+SELECT estack FROM (
+  SELECT json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
+         CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) AS at_nano
+  FROM {_spans}
+  WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.VersionId') = $versionId
+  UNION ALL
+  SELECT json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
+         CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS at_nano
+  FROM {_logs}
+  WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.VersionId') = $versionId
+) t
+WHERE estack IS NOT NULL AND trim(estack) <> ''
+GROUP BY estack
+ORDER BY max(at_nano) DESC
+LIMIT {limit}";
+        await using var cmd = Command(lease.Conn, sql, [("projectId", projectId.ToString()), ("versionId", versionId.ToString())]);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        var stacks = new List<string>();
+        while (await r.ReadAsync(ct))
+            stacks.Add((string)r["estack"]);
+        return stacks;
+    }
+
     private async Task<(ExceptionDetail Detail, long At)?> LatestException(
         DuckDBConnection conn, string table, string timeField, Guid projectId, string fingerprint, CancellationToken ct)
     {

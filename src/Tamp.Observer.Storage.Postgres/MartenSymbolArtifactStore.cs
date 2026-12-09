@@ -29,8 +29,38 @@ public sealed class MartenSymbolArtifactStore(IDocumentStore store) : ISymbolArt
         if (artifact.UploadedAtUtc == default)
             artifact.UploadedAtUtc = DateTimeOffset.UtcNow;
 
+        if (artifact.Bytes == 0)
+            artifact.Bytes = System.Text.Encoding.UTF8.GetByteCount(artifact.Content);
+
         await using var session = store.LightweightSession();
         session.Store(artifact);
         await session.SaveChangesAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid projectId, Guid? versionId = null, CancellationToken ct = default)
+    {
+        await using var session = store.QuerySession();
+        var query = session.Query<SymbolArtifact>().Where(a => a.ProjectId == projectId);
+        if (versionId is Guid v)
+            query = query.Where(a => a.VersionId == v);
+        // Project the listing columns only: a map can be megabytes and the page never needs it.
+        var rows = await query
+            .Select(a => new { a.Id, a.ServiceId, a.VersionId, a.GeneratedFile, a.Bytes, a.UploadedAtUtc, a.UploadedBy })
+            .ToListAsync(ct);
+        return rows
+            .Select(a => new SymbolArtifactInfo(a.Id, a.ServiceId, a.VersionId, a.GeneratedFile, a.Bytes, a.UploadedAtUtc, a.UploadedBy))
+            .OrderBy(a => a.GeneratedFile, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    public async Task<bool> DeleteAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default)
+    {
+        var existing = await FindAsync(projectId, serviceId, versionId, generatedFile, ct);
+        if (existing is null)
+            return false;
+        await using var session = store.LightweightSession();
+        session.Delete<SymbolArtifact>(existing.Id);
+        await session.SaveChangesAsync(ct);
+        return true;
     }
 }

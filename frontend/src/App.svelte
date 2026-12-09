@@ -24,6 +24,7 @@
   import Logs from "./lib/routes/Logs.svelte";
   import Replay from "./lib/routes/Replay.svelte";
   import Alerts from "./lib/routes/Alerts.svelte";
+  import Symbols from "./lib/routes/Symbols.svelte";
   import Users from "./lib/routes/admin/Users.svelte";
   import Channels from "./lib/routes/admin/Channels.svelte";
   import Enforcement from "./lib/routes/admin/Enforcement.svelte";
@@ -135,6 +136,8 @@
       <Replay {projectId} sessionId={route.params.sessionId} />
     {:else if route.name === "alerts"}
       <Alerts {projectId} />
+    {:else if route.name === "settings-symbols"}
+      <Symbols {projectId} />
     {:else if route.name === "admin-users"}
       <Users />
     {:else if route.name === "admin-channels"}

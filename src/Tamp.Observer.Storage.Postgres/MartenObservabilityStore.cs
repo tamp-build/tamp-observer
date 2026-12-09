@@ -316,6 +316,46 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             fromSpan ? span!.VersionId : log!.VersionId);
     }
 
+    public async Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, 1000);
+        // Distinct stacks, newest first, deduplicated in the database so one noisy error cannot crowd out the
+        // rest, and occurrences without a captured stack never count against the limit. The VersionId cast
+        // matches the Marten computed index on that field.
+        const string sql = """
+            SELECT estack FROM (
+              SELECT data -> 'Attributes' ->> 'exception.stacktrace' AS estack, (data ->> 'StartUnixNano')::bigint AS at_nano
+              FROM observer.mt_doc_ingestedspan
+              WHERE CAST(data ->> 'VersionId' as uuid) = @v AND CAST(data ->> 'ProjectId' as uuid) = @p
+              UNION ALL
+              SELECT data -> 'Attributes' ->> 'exception.stacktrace' AS estack, (data ->> 'TimeUnixNano')::bigint AS at_nano
+              FROM observer.mt_doc_ingestedlog
+              WHERE CAST(data ->> 'VersionId' as uuid) = @v AND CAST(data ->> 'ProjectId' as uuid) = @p
+            ) t
+            WHERE estack IS NOT NULL AND btrim(estack) <> ''
+            GROUP BY estack
+            ORDER BY max(at_nano) DESC
+            LIMIT @n
+            """;
+        var stacks = new List<string>();
+        try
+        {
+            await using var conn = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("p", projectId);
+            cmd.Parameters.AddWithValue("v", versionId);
+            cmd.Parameters.AddWithValue("n", limit);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                stacks.Add(reader.GetString(0));
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // A telemetry table not created yet (Marten creates it on first write): nothing captured.
+        }
+        return stacks;
+    }
+
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();

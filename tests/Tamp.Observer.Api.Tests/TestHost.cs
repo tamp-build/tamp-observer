@@ -76,6 +76,48 @@ public sealed class FakeObservabilityStore : IObservabilityStore
 
     public Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
         Task.FromResult<ExceptionDetail?>(null);
+
+    /// <summary>The stacks GetExceptionStacktracesAsync answers with; null models a tier that cannot answer.</summary>
+    public IReadOnlyList<string>? Stacktraces { get; set; }
+
+    /// <summary>The (version, limit) of the last GetExceptionStacktracesAsync call.</summary>
+    public (Guid VersionId, int Limit)? LastStacktraceQuery { get; private set; }
+
+    public Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
+    {
+        LastStacktraceQuery = (versionId, limit);
+        return Task.FromResult(Stacktraces);
+    }
+}
+
+/// <summary>An in-memory symbol artifact store with the Marten store's semantics: one artifact per release file,
+/// saving the same key again replaces it.</summary>
+public class InMemorySymbolArtifactStore : ISymbolArtifactStore
+{
+    public List<SymbolArtifact> Items { get; } = [];
+
+    public Task<SymbolArtifact?> FindAsync(Guid p, Guid s, Guid v, string file, CancellationToken ct = default) =>
+        Task.FromResult(Items.FirstOrDefault(a => a.ProjectId == p && a.ServiceId == s && a.VersionId == v && a.GeneratedFile == file));
+
+    public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default)
+    {
+        Items.RemoveAll(a => a.ProjectId == artifact.ProjectId && a.ServiceId == artifact.ServiceId
+            && a.VersionId == artifact.VersionId && a.GeneratedFile == artifact.GeneratedFile);
+        if (artifact.Id == Guid.Empty)
+            artifact.Id = Guid.NewGuid();
+        Items.Add(artifact);
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid projectId, Guid? versionId = null, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>(Items
+            .Where(a => a.ProjectId == projectId && (versionId is null || a.VersionId == versionId))
+            .Select(a => new SymbolArtifactInfo(a.Id, a.ServiceId, a.VersionId, a.GeneratedFile, a.Bytes, a.UploadedAtUtc, a.UploadedBy))
+            .ToList());
+
+    public Task<bool> DeleteAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default) =>
+        Task.FromResult(Items.RemoveAll(a => a.ProjectId == projectId && a.ServiceId == serviceId
+            && a.VersionId == versionId && a.GeneratedFile == generatedFile) > 0);
 }
 
 /// <summary>A controllable admission list: the role drives the caller's capabilities, so allow/deny and

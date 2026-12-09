@@ -32,6 +32,7 @@
     { name: "logs", label: "Logs", icon: "list", href: `${base}/logs`, cap: "ViewLogs", built: true },
     { name: "replay", label: "Session replay", icon: "play", href: `${base}/replay`, cap: "ViewReplay", built: true },
     { name: "alerts", label: "Alerts", icon: "bell", href: `${base}/alerts`, cap: "ViewErrors", built: true, count: alertCount, alert: true },
+    { name: "settings-symbols", label: "Symbols", icon: "settings", href: `${base}/settings/symbols`, cap: "ViewErrors", built: true },
   ]);
 
   const adminItems: NavItem[] = [

@@ -18,20 +18,7 @@ public sealed class StackTraceSymbolicationTests
     private static readonly Guid P = Guid.NewGuid(), S = Guid.NewGuid(), V = Guid.NewGuid();
     private static readonly ReleaseScope Release = new(P, S, V, "1.4.2");
 
-    private sealed class Artifacts : ISymbolArtifactStore
-    {
-        public List<SymbolArtifact> Items { get; } = [];
-
-        public Task<SymbolArtifact?> FindAsync(Guid p, Guid s, Guid v, string file, CancellationToken ct = default) =>
-            Task.FromResult(Items.FirstOrDefault(a => a.ProjectId == p && a.ServiceId == s && a.VersionId == v && a.GeneratedFile == file));
-
-        public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default)
-        {
-            artifact.Id = Guid.NewGuid();
-            Items.Add(artifact);
-            return Task.CompletedTask;
-        }
-    }
+    private sealed class Artifacts : InMemorySymbolArtifactStore;
 
     /// <summary>Fails the test if consulted: proves a stack with nothing to de-minify never reaches the store.</summary>
     private sealed class UnusedSymbolicator : ISymbolicator
