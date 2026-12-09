@@ -53,6 +53,13 @@ namespace Tamp.Observer.RawBucket.FileSpool;
 /// outage of any length quarantines nothing. The counts are kept in memory: a restart starts them again, and an event
 /// that kills the evaluator outright is not counted (the Valkey tier counts that case through its delivery
 /// count).</para>
+/// <para>A read never loads the backlog (TOBS-168). The arrival order is the envelope's received-at (then receipt id),
+/// so every envelope is read once, parsed and remembered by path (with the length and last write time it had) until
+/// its file leaves the spool; later reads order from that memory without opening it again. Payloads are read only for
+/// the events a read hands out, in order, so memory for payload bytes is bounded by the batch whatever the size of the
+/// backlog, and draining N events reads each file once instead of once per batch. What stays per event is its envelope
+/// metadata, the same order of size as the directory listing every pass already holds. A payload that cannot be read is
+/// found when its event comes up to be handed out, and is reported as unreadable until a read succeeds.</para>
 /// </remarks>
 public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBucketFaultSource, IRawBucketFailureRecorder
 {
@@ -118,6 +125,42 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     private sealed record FileHandle(string EnvelopePath, string PayloadPath);
+
+    // Serializes read passes: the envelope memory below is only touched by a pass.
+    private readonly Lock _passGate = new();
+    // Envelopes already read, by envelope path (TOBS-168). An entry goes when its file leaves the listing, or when the
+    // file's length or last write time no longer match.
+    private readonly Dictionary<string, KnownEnvelope> _envelopes = new(StringComparer.Ordinal);
+    // Envelope paths whose payload could not be read on the last attempt; still reported while not attempted again.
+    private readonly HashSet<string> _unreadablePayloads = new(StringComparer.Ordinal);
+
+    private enum EnvelopeKind
+    {
+        Ready,     // a valid envelope; PayloadPath is its resolved payload
+        Malformed, // never deliverable; PayloadPath is the payload it names, when that resolves inside the spool
+        Unsafe,    // names a payload outside the spool; UnsafePayloadFile is what it names
+    }
+
+    // What one envelope file said, kept so a later pass need not read it again.
+    private sealed record KnownEnvelope(
+        long Length, DateTime LastWriteUtc, EnvelopeKind Kind, RawEnvelope? Envelope, string? PayloadPath, string? UnsafePayloadFile);
+
+    // An event a pass may hand out: its payload is not read until it is.
+    private readonly record struct Candidate(string EnvelopePath, string PayloadPath, RawEnvelope Envelope);
+
+    // Arrival order (ADR 0008): received-at, then receipt id, then envelope path so equal keys still sort the same way.
+    private sealed class ArrivalOrder : IComparer<Candidate>
+    {
+        public static readonly ArrivalOrder Instance = new();
+
+        public int Compare(Candidate x, Candidate y)
+        {
+            var c = x.Envelope.ReceivedAt.CompareTo(y.Envelope.ReceivedAt);
+            if (c == 0)
+                c = string.CompareOrdinal(x.Envelope.ReceiptId, y.Envelope.ReceiptId);
+            return c != 0 ? c : string.CompareOrdinal(x.EnvelopePath, y.EnvelopePath);
+        }
+    }
 
     // What one pass could not use (TOBS-118, TOBS-123).
     private struct PassCounts
@@ -250,17 +293,10 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         // A full hold (room <= 0) pauses admission only: the pass still runs, so orphans are removed and read errors,
         // malformed envelopes and unsafe payload paths are tracked while paused (TOBS-123).
         IReadOnlyList<RawBucketItem> ordered = [];
-        if (TryList(out var files))
+        lock (_passGate)
         {
-            var items = Pass(files, ct);
-            if (room > 0)
-            {
-                ordered = ApplyFailures(items
-                    .OrderBy(i => i.At)
-                    .ThenBy(i => i.Receipt, StringComparer.Ordinal)
-                    .Take(Math.Min(maxItems, room))
-                    .Select(i => i.Item));
-            }
+            if (TryList(out var files))
+                ordered = Pass(files, Math.Min(maxItems, room), ct);
         }
 
         if (room <= 0)
@@ -271,34 +307,66 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         return Task.FromResult(ordered);
     }
 
+    // Hands out up to <paramref name="take"/> candidates in arrival order, reading the payload of each as it goes
+    // (TOBS-168): nothing past the batch is read. A payload that cannot be read is skipped and the next one taken.
     // TOBS-133: an event that has failed too often goes out flagged for quarantine; one still waiting out its backoff
     // holds back itself and everything after it, so arrival order holds.
-    private List<RawBucketItem> ApplyFailures(IEnumerable<RawBucketItem> ordered)
+    private List<RawBucketItem> TakeInOrder(List<Candidate> candidates, int take, ref int unreadable, CancellationToken ct)
     {
         var result = new List<RawBucketItem>();
-        lock (_gate)
+        var attempted = new HashSet<string>(StringComparer.Ordinal);
+        if (take > 0 && candidates.Count > 0)
         {
-            var now = _time.GetUtcNow();
+            // Heapify is linear, and each event taken costs a log: no full sort of the backlog per batch.
+            var queue = new PriorityQueue<Candidate, Candidate>(candidates.Select(c => (c, c)), ArrivalOrder.Instance);
             var limit = Math.Max(1, MaxAttempts);
-            foreach (var item in ordered)
+            var now = _time.GetUtcNow();
+            while (result.Count < take && queue.TryDequeue(out var next, out _))
             {
-                if (item.Handle is FileHandle h && _failed.TryGetValue(h.EnvelopePath, out var failed))
+                ct.ThrowIfCancellationRequested();
+                attempted.Add(next.EnvelopePath);
+                if (!TryRead(next.PayloadPath, ref unreadable, out var payload, out var failedToRead))
                 {
-                    if (failed.Counted >= limit)
+                    if (failedToRead)
+                        _unreadablePayloads.Add(next.EnvelopePath);
+                    else
+                        _unreadablePayloads.Remove(next.EnvelopePath);
+                    continue;
+                }
+                _unreadablePayloads.Remove(next.EnvelopePath);
+
+                var item = new RawBucketItem(next.Envelope, payload, new FileHandle(next.EnvelopePath, next.PayloadPath));
+                lock (_gate)
+                {
+                    if (_failed.TryGetValue(next.EnvelopePath, out var failed))
                     {
-                        LogGivingUp(item.Envelope.ReceiptId, failed.Counted);
-                        result.Add(item with
+                        if (failed.Counted >= limit)
                         {
-                            QuarantineReason = $"failed {failed.Counted} times without being consumed (limit {limit}); "
-                                + $"last error: {failed.LastError}",
-                        });
-                        continue;
+                            LogGivingUp(item.Envelope.ReceiptId, failed.Counted);
+                            result.Add(item with
+                            {
+                                QuarantineReason = $"failed {failed.Counted} times without being consumed (limit {limit}); "
+                                    + $"last error: {failed.LastError}",
+                            });
+                            continue;
+                        }
+                        if (now - failed.LastFailedAt < BackoffAfter(failed.Counted))
+                            break; // it holds back itself and everything after it
                     }
-                    if (now - failed.LastFailedAt < BackoffAfter(failed.Counted))
-                        break;
                 }
                 result.Add(item);
             }
+        }
+
+        // A payload that failed before and was not attempted this pass is still unreadable as far as anyone knows.
+        if (_unreadablePayloads.Count == 0)
+            return result;
+        var stillCandidates = new HashSet<string>(candidates.Select(c => c.EnvelopePath), StringComparer.Ordinal);
+        _unreadablePayloads.RemoveWhere(p => !stillCandidates.Contains(p));
+        foreach (var path in _unreadablePayloads)
+        {
+            if (!attempted.Contains(path))
+                unreadable++;
         }
         return result;
     }
@@ -359,18 +427,20 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         }
     }
 
-    // One pass over a listing: reads every ready event, and records this pass's faults and removes its orphans.
-    private List<(DateTimeOffset At, string Receipt, RawBucketItem Item)> Pass(IReadOnlyList<FileInfo> files, CancellationToken ct)
+    // One pass over a listing: orders every ready event from its envelope, hands out up to <paramref name="take"/> of
+    // them with their payloads, and records this pass's faults and removes its orphans. Caller holds _passGate.
+    private List<RawBucketItem> Pass(IReadOnlyList<FileInfo> files, int take, CancellationToken ct)
     {
-        var items = new List<(DateTimeOffset At, string Receipt, RawBucketItem Item)>();
         if (files.Count == 0)
         {
+            _envelopes.Clear();
+            _unreadablePayloads.Clear();
             lock (_gate)
             {
                 _failed.Clear();
                 EndPass([], default);
             }
-            return items;
+            return [];
         }
 
         var listed = new HashSet<string>(files.Select(f => f.FullName), StringComparer.Ordinal);
@@ -382,6 +452,7 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         var pairedPayloads = new HashSet<string>(StringComparer.Ordinal);
         // Payloads named by malformed envelopes being removed as orphans; removed too unless another envelope claims them.
         var malformedPayloads = new List<string>();
+        var candidates = new List<Candidate>();
 
         foreach (var file in files)
         {
@@ -396,16 +467,16 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
                 continue; // consumed already; only its delete is outstanding
             }
 
-            if (!TryRead(envPath, ref counts.Unreadable, out var envBytes))
+            if (Know(file, ref counts.Unreadable) is not { } known)
             {
                 pairedPayloads.Add(sameNamePayload);
                 continue;
             }
 
-            if (ParseEnvelope(envBytes, out var named) is not { } env)
+            if (known.Kind == EnvelopeKind.Malformed)
             {
                 // Malformed: never deliverable. Reported until past the grace period, then removed as an orphan.
-                var namedPath = named is not null && TryResolvePayload(named, out var p) ? p : null;
+                var namedPath = known.PayloadPath;
                 if (IsPastGrace(file, now))
                 {
                     orphans.Add(envPath);
@@ -429,7 +500,7 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
                 continue;
             }
 
-            if (!TryResolvePayload(env.PayloadFile, out var payloadPath))
+            if (known.Kind == EnvelopeKind.Unsafe)
             {
                 // Rejected: its payload is never read or deleted, and the envelope stays for an operator to inspect.
                 pairedPayloads.Add(sameNamePayload);
@@ -438,14 +509,16 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
                 {
                     _lastError = $"spool envelope {file.Name} names a payload outside the spool directory";
                     if (_unsafeLog.TryEnter(now, ErrorLogInterval) is { } unlogged)
-                        LogUnsafePayloadPath(file.FullName, env.PayloadFile, unlogged);
+                        LogUnsafePayloadPath(file.FullName, known.UnsafePayloadFile ?? "", unlogged);
                 }
                 continue;
             }
 
+            var payloadPath = known.PayloadPath!;
             pairedPayloads.Add(sameNamePayload);
             pairedPayloads.Add(payloadPath);
-            if (!File.Exists(payloadPath) && !listed.Contains(payloadPath))
+            // The listing answers for nearly every payload; only one it does not show is looked up on disk.
+            if (!listed.Contains(payloadPath) && !File.Exists(payloadPath))
             {
                 // The payload is always written before its envelope, so it is gone, not late.
                 if (IsPastGrace(file, now))
@@ -453,11 +526,17 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
                 continue;
             }
 
-            if (!TryRead(payloadPath, ref counts.Unreadable, out var payload))
-                continue;
-            var item = new RawBucketItem(env, payload, new FileHandle(envPath, payloadPath));
-            items.Add((env.ReceivedAt, env.ReceiptId, item));
+            candidates.Add(new Candidate(envPath, payloadPath, known.Envelope!));
         }
+
+        // Forget envelopes that left the spool, so the memory follows the spool and not its history.
+        if (_envelopes.Count > 0)
+        {
+            foreach (var path in _envelopes.Keys.Where(p => !listed.Contains(p)).ToList())
+                _envelopes.Remove(path);
+        }
+
+        var items = TakeInOrder(candidates, take, ref counts.Unreadable, ct);
 
         // Only a listed payload file (never another envelope, never a file outside the listing) that no other envelope
         // claims goes with its malformed envelope.
@@ -484,6 +563,50 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
             EndPass(orphans.Distinct(StringComparer.Ordinal).ToList(), counts);
         }
         return items;
+    }
+
+    // What an envelope file says: remembered from an earlier pass while its length and last write time are unchanged,
+    // read and parsed otherwise (TOBS-168). Null when it could not be read this pass (vanished, or counted unreadable);
+    // such a file is not remembered, so the next pass reads it again.
+    private KnownEnvelope? Know(FileInfo file, ref int unreadable)
+    {
+        var path = file.FullName;
+        var stamp = Stamp(file);
+        if (stamp is { } s && _envelopes.TryGetValue(path, out var known)
+            && known.Length == s.Length && known.LastWriteUtc == s.LastWriteUtc)
+            return known;
+
+        _envelopes.Remove(path);
+        if (!TryRead(path, ref unreadable, out var bytes, out _))
+            return null;
+
+        if (ParseEnvelope(bytes, out var named) is not { } env)
+        {
+            var namedPath = named is not null && TryResolvePayload(named, out var p) ? p : null;
+            known = new KnownEnvelope(0, default, EnvelopeKind.Malformed, null, namedPath, null);
+        }
+        else if (!TryResolvePayload(env.PayloadFile, out var payloadPath))
+            known = new KnownEnvelope(0, default, EnvelopeKind.Unsafe, null, null, env.PayloadFile);
+        else
+            known = new KnownEnvelope(0, default, EnvelopeKind.Ready, env, payloadPath, null);
+
+        // Remembered only against a stamp taken before the read: a file rewritten since is read again next pass.
+        if (stamp is { } before)
+            _envelopes[path] = known with { Length = before.Length, LastWriteUtc = before.LastWriteUtc };
+        return known;
+    }
+
+    // The listing's length and last write time for a file, or null when they cannot be had (it vanished).
+    private static (long Length, DateTime LastWriteUtc)? Stamp(FileInfo file)
+    {
+        try
+        {
+            return (file.Length, file.LastWriteTimeUtc);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     // The envelope, or null when it is malformed: not JSON, not an envelope, or naming no payload. For a malformed one,
@@ -580,9 +703,10 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
     }
 
     // Reads one file. False when it is skipped this pass: it vanished since the listing (quietly), or it could not be
-    // read (counted as unreadable and logged).
-    private bool TryRead(string path, ref int unreadable, out byte[] bytes)
+    // read (counted as unreadable and logged, and <paramref name="failed"/> set).
+    private bool TryRead(string path, ref int unreadable, out byte[] bytes, out bool failed)
     {
+        failed = false;
         try
         {
             bytes = _readFile(path);
@@ -594,6 +718,7 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            failed = true;
             unreadable++;
             lock (_gate)
             {

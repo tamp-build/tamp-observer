@@ -107,11 +107,10 @@ never sent (the second pass found the Issue already existing).
   the alert history's keep window, so a second write of the same alert is not sent again.
 
 What remains: no channel takes an idempotency key, so a channel that accepted an alert just before its worker died
-(before the success was saved), or one that ignored the timeout and finished anyway, is sent it again. And admission
-itself is still not idempotent by receipt: an evaluator that dies (or fails to acknowledge) between the admit commit
-and the acknowledgement processes the item again, duplicating its telemetry and Issue count; that window is now only
-the acknowledgement itself, and the alert is not affected (it was committed with the first pass, and the second pass
-raises none because the Issue already exists).
+(before the success was saved), or one that ignored the timeout and finished anyway, is sent it again. An evaluator
+that dies (or fails to acknowledge) between the admit commit and the acknowledgement is handed the item again; since
+TOBS-134 the admission ledger (ADR 0004 section 8) makes that delivery an acknowledgement alone, so neither the
+telemetry, the Issue count nor the alert is duplicated.
 
 ## Consequences
 

@@ -26,7 +26,7 @@ public sealed partial class SpoolIngestWorker(
             {
                 var stats = await evaluator.DrainAsync(stoppingToken);
                 if (stats.Total > 0)
-                    LogDrained(stats.Total, stats.Admitted, stats.Quarantined);
+                    LogDrained(stats.Total, stats.Admitted, stats.Quarantined, stats.AlreadyAdmitted);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -47,8 +47,8 @@ public sealed partial class SpoolIngestWorker(
     [LoggerMessage(Level = LogLevel.Information, Message = "spool ingest worker started (interval {Interval})")]
     private partial void LogStarted(TimeSpan interval);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "drained {Total} (admitted {Admitted}, quarantined {Quarantined})")]
-    private partial void LogDrained(int total, int admitted, int quarantined);
+    [LoggerMessage(Level = LogLevel.Information, Message = "drained {Total} (admitted {Admitted}, quarantined {Quarantined}, already admitted {AlreadyAdmitted})")]
+    private partial void LogDrained(int total, int admitted, int quarantined, int alreadyAdmitted);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "spool drain failed; will retry next interval")]
     private partial void LogDrainFailed(Exception ex);
