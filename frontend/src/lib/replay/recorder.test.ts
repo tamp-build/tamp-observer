@@ -1,0 +1,87 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// rrweb needs a DOM; the recorder's wiring (attributes on every chunk, console/network breadcrumbs, unhook on
+// stop) does not, so rrweb is replaced by a recorder double.
+const rr = vi.hoisted(() => {
+  const state = { emit: null as null | ((e: unknown) => void), options: null as unknown, stopped: false };
+  const record = Object.assign(
+    vi.fn((opts: { emit: (e: unknown) => void }) => {
+      state.emit = opts.emit;
+      state.options = opts;
+      return () => {
+        state.stopped = true;
+      };
+    }),
+    { addCustomEvent: vi.fn((tag: string, payload: unknown) => state.emit?.({ type: 5, data: { tag, payload } })) },
+  );
+  return { state, record };
+});
+vi.mock("rrweb", () => ({ record: rr.record }));
+
+const ORIGIN = "https://observer.example";
+
+describe("startRecording", () => {
+  let posted: { url: string; body: Record<string, unknown> }[];
+  let consoleWarn: typeof console.warn;
+
+  beforeEach(() => {
+    posted = [];
+    consoleWarn = console.warn;
+    console.warn = () => {};
+    vi.stubGlobal("window", {
+      innerWidth: 1280,
+      innerHeight: 720,
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues`, origin: ORIGIN });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      // The final flush runs after stop() has unhooked, so it arrives as a plain url + init.
+      const url = input instanceof Request ? input.url : String(input);
+      const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
+      if (url.endsWith("/ingest/replay")) posted.push({ url, body: JSON.parse(text) });
+      return new Response(null, { status: 200 });
+    });
+  });
+
+  afterEach(() => {
+    console.warn = consoleWarn;
+    vi.unstubAllGlobals();
+  });
+
+  it("masks inputs, states its attributes and records console and network until stopped", async () => {
+    const { startRecording, currentSessionId } = await import("./recorder");
+    const rec = startRecording("key", { environment: "prod", version: "0.1.0" });
+
+    expect(currentSessionId()).toBe(rec.sessionId);
+    expect(rr.state.options).toMatchObject({ maskAllInputs: true });
+
+    console.warn("cache stale for", "someone@example.com");
+    await fetch(`${ORIGIN}/api/me?x=1`);
+    rec.stop();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    // After stop, nothing is recorded any more.
+    console.warn("after stop");
+    await fetch(`${ORIGIN}/api/me`);
+
+    const body = posted[0].body;
+    expect(body.attributes).toEqual({
+      "tamp.masking.level": "inputs",
+      "tamp.identity.mode": "off",
+      "deployment.environment": "prod",
+      "service.version": "0.1.0",
+      "browser.viewport": "1280x720",
+    });
+    const custom = (body.events as { data: { tag: string; payload: Record<string, unknown> } }[]).map((e) => e.data);
+    expect(custom).toHaveLength(2);
+    expect(custom[0]).toEqual({ tag: "tamp.console", payload: { level: "warn", message: "cache stale for [email]" } });
+    expect(custom[1].tag).toBe("tamp.network");
+    expect(custom[1].payload).toMatchObject({ method: "GET", url: "/api/me", status: 200 });
+    expect(custom[1].payload.traceId).toMatch(/^[\da-f]{32}$/);
+    expect(rr.state.stopped).toBe(true);
+    expect(currentSessionId()).toBeNull();
+  });
+});

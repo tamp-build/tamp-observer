@@ -1,5 +1,6 @@
 import { record } from "rrweb";
 import { captureAttributes, type CaptureContext } from "./session-attributes";
+import { CONSOLE_TAG, NETWORK_TAG, hookConsole, hookFetch, type ConsoleTarget, type FetchHolder } from "./capture";
 
 // Client-side session recording (ADR 0010): rrweb captures the DOM as a structured event log, batched into
 // bursty chunks shipped to the session front door over the session's life (ADR 0010 section 2). Masking is
@@ -68,6 +69,16 @@ export function startRecording(projectKey: string, context: Pick<CaptureContext,
     maskAllInputs: true,
   });
 
+  // Console and network breadcrumbs as rrweb custom events (TOBS-64): masked and bounded by capture.ts, and
+  // unhooked on stop so nothing is recorded outside a session.
+  const unhooks = [
+    hookFetch(globalThis as unknown as FetchHolder, (r) => record.addCustomEvent(NETWORK_TAG, r), {
+      origin: location.origin,
+      base: location.href,
+    }),
+    hookConsole(console as unknown as ConsoleTarget, (level, message) => record.addCustomEvent(CONSOLE_TAG, { level, message })),
+  ];
+
   const timer = window.setInterval(() => void flush(), FLUSH_MS);
   const onUnload = () => void flush(true);
   window.addEventListener("beforeunload", onUnload);
@@ -77,6 +88,7 @@ export function startRecording(projectKey: string, context: Pick<CaptureContext,
     stop() {
       window.clearInterval(timer);
       window.removeEventListener("beforeunload", onUnload);
+      for (const unhook of unhooks) unhook();
       stopRecord?.();
       void flush(true);
       activeSessionId = null;
