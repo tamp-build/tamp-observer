@@ -68,7 +68,19 @@ class Build : TampBuild
     AbsolutePath Collector => RootDirectory / "src" / "collector";
     AbsolutePath CollectorDist => Collector / "_dist";
     AbsolutePath Artifacts => RootDirectory / "artifacts";
-    AbsolutePath GoCoverage => CoverageDir / "go" / "rawfileexporter.coverage.out";
+    AbsolutePath GoCoverageDir => CoverageDir / "go";
+
+    // Every Go module under src/collector (each exporter is its own module, so there is no single `./...`
+    // that spans them). Discovered rather than listed so a new exporter is tested and covered without a
+    // build change. _dist is the ocb-generated distribution, not ours to test.
+    AbsolutePath[] CollectorModules => Collector.EnumerateDirectories()
+        .Where(d => System.IO.File.Exists((d / "go.mod").Value))
+        .Where(d => !System.IO.Path.GetFileName(d.Value).StartsWith('_'))
+        .OrderBy(d => d.Value, StringComparer.Ordinal)
+        .ToArray();
+
+    AbsolutePath GoCoverageOf(AbsolutePath module) =>
+        GoCoverageDir / $"{System.IO.Path.GetFileName(module.Value)}.coverage.out";
     string HostCollector => OperatingSystem.IsWindows() ? "tamp-observer-collector.exe" : "tamp-observer-collector";
 
     Target Info => _ => _
@@ -157,7 +169,13 @@ class Build : TampBuild
                 //                       duplication across design mockups answers no question anyone has.
                 "build/**,src/Tamp.Observer.TestIngestor/**,design/**")
             .SetProperty("sonar.cs.opencover.reportsPaths", $"{CoverageDir.Value}/**/coverage.opencover.xml")
-            .SetProperty("sonar.go.coverage.reportPaths", GoCoverage.Value)
+            .SetProperty("sonar.go.coverage.reportPaths",
+                string.Join(",", CollectorModules.Select(m => GoCoverageOf(m).Value)))
+            // Go tests are not lines to cover. SonarScanner for .NET computes sonar.sources/sonar.tests itself
+            // (it ignores both if set) and only recognizes JS/TS *.test.*/*.spec.* files as tests, so every
+            // *_test.go lands in the main sources and is counted as uncovered code (TOBS-62). Excluding them from
+            // coverage is the classification this scanner allows.
+            .SetProperty("sonar.coverage.exclusions", "**/*_test.go")
             // The SPA's vitest coverage (FrontendTest). Its SF paths are repo-relative (frontend/src/...),
             // matching the files the scan indexes from the repo root.
             .SetProperty("sonar.javascript.lcov.reportPaths", FrontendLcov.Value)
@@ -193,16 +211,16 @@ class Build : TampBuild
             .AddPackage(".")));
 
     Target CollectorTest => _ => _
-        .Description("Run the Go collector unit tests with coverage (feeds SonarCloud Go coverage).")
+        .Description("Run every collector module's Go unit tests with coverage (feeds SonarCloud Go coverage).")
         .Executes(() =>
         {
-            System.IO.Directory.CreateDirectory((CoverageDir / "go").Value);
-            return Go.Test(GoBin, s => s
-                .SetWorkingDirectory(Collector / "rawfileexporter")
+            System.IO.Directory.CreateDirectory(GoCoverageDir.Value);
+            return CollectorModules.Select(module => Go.Test(GoBin, s => s
+                .SetWorkingDirectory(module)
                 .SetCover()
                 .SetCoverMode("atomic")
-                .SetCoverProfile(GoCoverage.Value)
-                .AllPackages());
+                .SetCoverProfile(GoCoverageOf(module).Value)
+                .AllPackages())).ToList();
         });
 
     Target CollectorCoverageMap => _ => _
@@ -211,13 +229,17 @@ class Build : TampBuild
         .Executes(() =>
         {
             // go writes coverage paths as module import paths; rewrite the module prefix to the
-            // repo-relative source path so SonarCloud maps coverage onto the indexed Go files.
-            var cov = GoCoverage.Value;
-            var text = System.IO.File.ReadAllText(cov).Replace(
-                "github.com/tamp-build/tamp-observer/collector/rawfileexporter/",
-                "src/collector/rawfileexporter/",
-                StringComparison.Ordinal);
-            System.IO.File.WriteAllText(cov, text);
+            // repo-relative source path so SonarCloud maps coverage onto the indexed Go files. Every
+            // collector module is github.com/tamp-build/tamp-observer/collector/<dir>.
+            foreach (var module in CollectorModules)
+            {
+                var cov = GoCoverageOf(module).Value;
+                var text = System.IO.File.ReadAllText(cov).Replace(
+                    "github.com/tamp-build/tamp-observer/collector/",
+                    "src/collector/",
+                    StringComparison.Ordinal);
+                System.IO.File.WriteAllText(cov, text);
+            }
         });
 
     Target CollectorBuildLinux => _ => _
