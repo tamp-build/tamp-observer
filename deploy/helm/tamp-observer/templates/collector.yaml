@@ -1,6 +1,7 @@
 {{- $collectorName := include "tamp-observer.collectorHost" . }}
 {{- $ingestAuth := .Values.collector.ingestAuth }}
-{{- $valkey := eq .Values.collector.rawBucket "valkey" }}
+{{- /* Valkey is the only raw bucket on Kubernetes; the helper fails the render on anything else (TOBS-115). */}}
+{{- $rawBucket := include "tamp-observer.rawBucket" . }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -46,18 +47,15 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--config"
-            - {{ ternary "/etc/observer/collector.valkey.yaml" "/etc/observer/collector.yaml" $valkey | quote }}
+            - {{ printf "/etc/observer/collector.%s.yaml" $rawBucket | quote }}
             {{- if $ingestAuth.enabled }}
             # OTLP ingest auth (ADR 0020): merge the bearer-token fragment over the gateway config.
             - "--config"
             - "/etc/observer/ingest-auth.bearer.yaml"
             {{- end }}
-          {{- if or $valkey $ingestAuth.enabled }}
           env:
-            {{- if $valkey }}
             - name: OBSERVER_VALKEY_ADDR
               value: {{ printf "%s:6379" (include "tamp-observer.valkeyHost" .) | quote }}
-            {{- end }}
             {{- if $ingestAuth.enabled }}
             {{- include "tamp-observer.ingestAuthTokenEnv" . | nindent 12 }}
             # Optional: absent means "current token only". A present but empty key stops the collector starting.
@@ -68,7 +66,6 @@ spec:
                   key: {{ $ingestAuth.previousTokenKey }}
                   optional: true
             {{- end }}
-          {{- end }}
           ports:
             - name: otlp-grpc
               containerPort: 4317
