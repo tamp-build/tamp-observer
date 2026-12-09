@@ -16,8 +16,15 @@ public class RetentionStatus
     /// <summary>Raw spans, logs and metric points older than this many days are purged.</summary>
     public int TelemetryRetentionDays { get; set; }
 
-    /// <summary>Rollup rows older than this many days are purged.</summary>
+    /// <summary>The rollup keep window in days. Rows are bucketed by chart time, which may sit up to the past clock-skew
+    /// bound before the events were received (TOBS-156), so the prune keeps each row for this many days plus
+    /// <see cref="RollupClockSkewPastMinutes"/>: the window measured from when the events were received.</summary>
     public int RollupRetentionDays { get; set; }
+
+    /// <summary>The past clock-skew bound, in minutes (rounded up), the rollup prune allows on top of
+    /// <see cref="RollupRetentionDays"/> (TOBS-173). Null when the evaluator that wrote this report did not say, which the
+    /// page reads as the default bound every evaluator since TOBS-156 applies unless configured otherwise.</summary>
+    public int? RollupClockSkewPastMinutes { get; set; }
 
     /// <summary>Closed health events (TOBS-33) older than this many days are purged. 0 when the evaluator that
     /// wrote this report predates the health-event log, which the page shows as "not reported".</summary>
@@ -31,6 +38,15 @@ public class RetentionStatus
     /// kept for them. 0 when the evaluator that wrote this report kept quarantine records forever, which the page shows
     /// as "not reported".</summary>
     public int QuarantineRetentionDays { get; set; }
+
+    /// <summary>The bytes kept with quarantine records (TOBS-133) quarantined more than this many days ago are purged.
+    /// 0 when the evaluator that wrote this report left them unpruned or predates reporting it (TOBS-173), which the
+    /// page shows as "not reported".</summary>
+    public int QuarantinePayloadRetentionDays { get; set; }
+
+    /// <summary>The most bytes the kept quarantine payloads may hold in total (<c>OBSERVER_QUARANTINE_PAYLOAD_MAX_MB</c>);
+    /// past it the oldest go first. 0 when not reported (TOBS-173).</summary>
+    public long QuarantinePayloadMaxBytes { get; set; }
 
     /// <summary>How often the scheduler runs, in minutes.</summary>
     public int IntervalMinutes { get; set; }
