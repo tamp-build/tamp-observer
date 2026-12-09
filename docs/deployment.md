@@ -101,6 +101,8 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
+| `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
+| `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 
 > `OBSERVER_DB` is an **Npgsql** connection string, not a URL:
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at
@@ -108,6 +110,15 @@ The overlays set these; you can also set them directly.
 
 Absent env selects the Postgres floor. Unknown values, or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail
 loud at startup rather than silently falling back.
+
+The two health thresholds are the exception: they only position the dashed target and threshold lines on the
+Storage & health charts, so a missing, non-numeric, zero or negative value falls back to the default instead of
+failing startup. With the Helm chart, set them as `api.health.freshnessTargetSec` and `api.health.lagThresholdSec`:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer \
+  --set api.health.freshnessTargetSec=5 --set api.health.lagThresholdSec=60
+```
 
 ## Verifying a variant
 
