@@ -8,8 +8,10 @@ public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 /// <summary>Scope for an analytical span query: a Project, a window, and an optional Service filter.</summary>
 public sealed record SpanQuery(Guid ProjectId, TimeWindow Window, Guid? ServiceId = null);
 
-/// <summary>Latency percentiles over a set of spans (nanoseconds).</summary>
-public sealed record LatencyPercentiles(long Count, double P50, double P95, double P99);
+/// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
+/// many of those spans failed (OTLP status code 2). The Overview's requests and error-rate tiles both read Count and
+/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140).</summary>
+public sealed record LatencyPercentiles(long Count, double P50, double P95, double P99, long ErrorCount = 0);
 
 /// <summary>Per-operation frequency and error count.</summary>
 public sealed record OperationStat(string Operation, long Count, long ErrorCount);
@@ -151,6 +153,12 @@ public interface IObservabilityStore
     /// <summary>Per-Issue occurrence series over the window: for each fingerprint, a dense bucket count plus the
     /// number of distinct sessions that hit it (TOBS-25). Drives the per-issue sparkline and session counts.</summary>
     Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default);
+
+    /// <summary>The number of distinct sessions that hit any Issue over the window (TOBS-140). The same membership as
+    /// <see cref="IssueSeries.Sessions"/> (a session counts for an Issue when its latest hit of it, per service, falls
+    /// in the window), but a session that hit several Issues counts once, so it is not the sum of the per-Issue
+    /// counts. Drives the Overview's "sessions hit an error". Null when the provider cannot answer.</summary>
+    Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>Top operations over the window with calls/errors, p95 latency, and a dense call-volume series each
     /// (TOBS-25). Providers back this from their rollup.</summary>

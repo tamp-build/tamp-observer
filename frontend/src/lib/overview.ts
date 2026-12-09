@@ -13,3 +13,27 @@ export function topIssueCell(errorCount: number, issuesFailed: boolean): TopIssu
 export function requestFailed(res: { data?: unknown; error?: unknown; response?: { ok: boolean } }): boolean {
   return res.error !== undefined || res.response?.ok === false || res.data === undefined;
 }
+
+type Int64 = number | string;
+
+/** The requests and error-rate tiles' numbers (TOBS-140). Both come from the one latency read over ALL traffic in
+ *  the window: summing the operations table (the top 10 operations only) undercounted the failures beside a
+ *  request count that covered everything ("168 failed of 541" next to "564 requests"). */
+export function requestTotals(latency: { count?: Int64; errorCount?: Int64 } | null | undefined): {
+  requests: number;
+  errors: number;
+  ratePct: number;
+} {
+  const requests = Number(latency?.count ?? 0) || 0;
+  const errors = Number(latency?.errorCount ?? 0) || 0;
+  return { requests, errors, ratePct: requests > 0 ? (errors / requests) * 100 : 0 };
+}
+
+/** The open-issues tile's footnote (TOBS-140): distinct sessions that hit any Issue, which the API counts once per
+ *  session. Null when the storage tier cannot answer (or the read failed), so the tile says nothing rather than 0. */
+export function sessionsHitLabel(sessions: Int64 | null | undefined): string | null {
+  if (sessions == null) return null;
+  const n = Number(sessions);
+  if (!Number.isFinite(n)) return null;
+  return `${n.toLocaleString()} session${n === 1 ? "" : "s"} hit an error`;
+}
