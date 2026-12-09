@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -13,10 +12,9 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// an atomic upsert, and GetSpanSeriesAsync serves counts/errors/p95/bytes from it, summed over the window.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class RollupIntegrationTests : IAsyncLifetime
+public sealed class RollupIntegrationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
     private const long Bucket = 60_000_000_000L; // 60s
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private MartenEventSink _sink = null!;
     private MartenObservabilityStore _reads = null!;
@@ -24,8 +22,7 @@ public sealed class RollupIntegrationTests : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _conn = _postgres.GetConnectionString();
+        _conn = await pg.CreateDatabaseAsync();
         await RollupSchema.EnsureAsync(_conn);
         _store = ObserverStore.For(_conn);
         _sink = new MartenEventSink(_store);
@@ -35,7 +32,7 @@ public sealed class RollupIntegrationTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     private static long[] Hist(long durationNano, long count)

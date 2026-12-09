@@ -10,7 +10,6 @@ using Tamp.Observer.Evaluator;
 using Tamp.Observer.Evaluator.Otlp;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Evaluator.Tests;
@@ -22,19 +21,20 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// same wire-compatible schema the evaluator reads (field numbers match real collector output).
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class SpoolEvaluationTests : IAsyncLifetime
+public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private string _spoolDir = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
+        // A database of its own per test: the tests read back every project, version, Issue and span stored.
+        _conn = await pg.CreateDatabaseAsync();
         // Admit upserts the materialized rollup (TOBS-25) in the same transaction as the docs, so the rollup
         // tables + observer_hist_add() must exist before the first DrainAsync, or the upsert 42P01s.
-        await RollupSchema.EnsureAsync(_postgres.GetConnectionString());
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        await RollupSchema.EnsureAsync(_conn);
+        _store = ObserverStore.For(_conn);
         _spoolDir = Path.Combine(Path.GetTempPath(), "tobs-spool-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_spoolDir);
     }
@@ -42,7 +42,7 @@ public sealed class SpoolEvaluationTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
         try { Directory.Delete(_spoolDir, recursive: true); } catch { /* best effort */ }
     }
 
@@ -253,7 +253,7 @@ public sealed class SpoolEvaluationTests : IAsyncLifetime
         }
 
         // The stack-trace panel's read serves the event's exception.
-        var reads = new MartenObservabilityStore(_store, _postgres.GetConnectionString());
+        var reads = new MartenObservabilityStore(_store, _conn);
         var detail = await reads.GetLatestExceptionAsync(project, issue.Fingerprint);
         Assert.Equal((ExType, ExMessage, ExStack), (detail!.Type, detail.Message, detail.Stacktrace));
 

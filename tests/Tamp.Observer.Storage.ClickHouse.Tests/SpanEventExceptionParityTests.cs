@@ -2,7 +2,6 @@ using Marten;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Tamp.Observer.Tests.Shared;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.ClickHouse.Tests;
@@ -14,22 +13,23 @@ namespace Tamp.Observer.Storage.ClickHouse.Tests;
 /// </summary>
 [Trait("Category", "Integration")]
 [Collection(ClickHouseCollection.Name)]
-public sealed class SpanEventExceptionParityTests(ClickHouseFixture fx) : IAsyncLifetime
+public sealed class SpanEventExceptionParityTests(ClickHouseFixture fx, PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        await RollupSchema.EnsureAsync(_postgres.GetConnectionString());
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        // The Postgres floor gets a database of its own per test, as it had a server of its own before (TOBS-89).
+        _conn = await pg.CreateDatabaseAsync();
+        await RollupSchema.EnsureAsync(_conn);
+        _store = ObserverStore.For(_conn);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]
@@ -39,7 +39,7 @@ public sealed class SpanEventExceptionParityTests(ClickHouseFixture fx) : IAsync
         var both = new BothTiers(new MartenEventSink(_store), fx.Sink);
         var admitted = await SpanExceptionIngest.AdmitEventOnlyErrorAsync(_store, both, "tobs91-ch", at);
         Assert.Equal(1, both.Writes);
-        var postgres = new MartenObservabilityStore(_store, _postgres.GetConnectionString());
+        var postgres = new MartenObservabilityStore(_store, _conn);
 
         Assert.Equal(SpanExceptionIngest.Type, admitted.Issue.ErrorType);
 

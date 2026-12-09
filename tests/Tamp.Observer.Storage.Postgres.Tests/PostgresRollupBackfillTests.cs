@@ -5,7 +5,6 @@ using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 using static Tamp.Observer.Tests.Shared.SeededTelemetry;
 
@@ -19,12 +18,11 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// owns a fresh database because the backfill rebuilds database-wide tables.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class PostgresRollupBackfillTests : IAsyncLifetime
+public sealed class PostgresRollupBackfillTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
     private const long Day = 86_400_000_000_000L;
     private static readonly Guid[] Services = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
 
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private MartenEventSink _sink = null!;
     private MartenObservabilityStore _reads = null!;
@@ -32,8 +30,7 @@ public sealed class PostgresRollupBackfillTests : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _conn = _postgres.GetConnectionString();
+        _conn = await pg.CreateDatabaseAsync();
         await RollupSchema.EnsureAsync(_conn);
         _store = ObserverStore.For(_conn);
         _sink = new MartenEventSink(_store);
@@ -43,7 +40,7 @@ public sealed class PostgresRollupBackfillTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     private static RollupFold NewFold()

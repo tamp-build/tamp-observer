@@ -4,7 +4,6 @@ using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.DuckDb;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.DuckDb.Tests;
@@ -12,24 +11,24 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// <summary>Proves the issue environment breakdown (TOBS-26) on the DuckDB accelerator, over the same Postgres
 /// documents and with the same answer as the Postgres provider.</summary>
 [Trait("Category", "Integration")]
-public sealed class DuckDbIssueEnvironmentCountsTests : IAsyncLifetime
+public sealed class DuckDbIssueEnvironmentCountsTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private DuckDbObservabilityStore _reads = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
-        _reads = new DuckDbObservabilityStore(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync();
+        _store = ObserverStore.For(_conn);
+        _reads = new DuckDbObservabilityStore(_conn);
     }
 
     public async Task DisposeAsync()
     {
         _reads.Dispose();
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]

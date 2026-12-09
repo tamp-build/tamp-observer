@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -14,17 +13,17 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// top of whatever the projection wrote in between.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class IssueStatusConcurrencyTests : IAsyncLifetime
+public sealed class IssueStatusConcurrencyTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private MartenEventSink _sink = null!;
     private MartenIssueStore _issues = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync(); // a refused batch is checked by counting every stored span
+        _store = ObserverStore.For(_conn);
         _sink = new MartenEventSink(_store);
         _issues = new MartenIssueStore(_store);
     }
@@ -32,7 +31,7 @@ public sealed class IssueStatusConcurrencyTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]

@@ -1,6 +1,6 @@
 using System.Text;
 using Tamp.Observer.RawBucket.Abstractions;
-using Testcontainers.Redis;
+using Tamp.Observer.Tests.Shared;
 using Xunit;
 
 namespace Tamp.Observer.RawBucket.Valkey.Tests;
@@ -12,18 +12,9 @@ namespace Tamp.Observer.RawBucket.Valkey.Tests;
 /// via Testcontainers.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class ValkeyRawBucketTests : IAsyncLifetime
+public sealed class ValkeyRawBucketTests(ValkeyFixture valkey) : IClassFixture<ValkeyFixture>
 {
-    private readonly RedisContainer _valkey = new RedisBuilder("valkey/valkey:8-alpine").Build();
-    private string _conn = null!;
-
-    public async Task InitializeAsync()
-    {
-        await _valkey.StartAsync();
-        _conn = _valkey.GetConnectionString();
-    }
-
-    public Task DisposeAsync() => _valkey.DisposeAsync().AsTask();
+    private readonly string _conn = valkey.ConnectionString;
 
     [Fact]
     public async Task Round_trips_in_arrival_order_then_acks()

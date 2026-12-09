@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -14,25 +13,24 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// ProjectId for isolation.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class ReadInterfaceTests : IAsyncLifetime
+public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private MartenObservabilityStore _reads = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        var conn = _postgres.GetConnectionString();
+        // Every test scopes to its own ProjectId, so the class shares the server's database.
+        var conn = pg.ConnectionString;
         await RollupSchema.EnsureAsync(conn);
         _store = ObserverStore.For(conn);
         _reads = new MartenObservabilityStore(_store, conn);
     }
 
-    public async Task DisposeAsync()
+    public Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        return Task.CompletedTask;
     }
 
     [Fact]

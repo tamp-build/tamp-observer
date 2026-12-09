@@ -2,7 +2,6 @@ using Tamp.Observer.Tests.Shared;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
 using Tamp.Observer.Symbolication;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -12,25 +11,25 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// resolves a minified frame to the original source.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class SymbolArtifactStoreTests : IAsyncLifetime
+public sealed class SymbolArtifactStoreTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
     private const string Map = """{"version":3,"file":"app.min.js","sources":["app.js"],"names":["greet"],"mappings":"AAAAA"}""";
 
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private Marten.IDocumentStore _store = null!;
     private MartenSymbolArtifactStore _artifacts = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync();
+        _store = ObserverStore.For(_conn);
         _artifacts = new MartenSymbolArtifactStore(_store);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]
