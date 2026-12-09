@@ -41,6 +41,8 @@ public sealed class DuckDbTierTests : IAsyncLifetime
         var service = Guid.NewGuid();
         var oldVersion = Guid.NewGuid();
         var newVersion = Guid.NewGuid();
+        // The DuckDB read attaches both Marten tables, which Marten only creates on first write: seed a span.
+        await StoreSpans(project, service, oldVersion, "trace-r", ("op", 500, 1, 0));
         await using (var s = _store.LightweightSession())
         {
             foreach (var (version, at, message) in new[] { (oldVersion, 1000L, "old"), (newVersion, 2000L, "new") })
