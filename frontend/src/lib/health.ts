@@ -126,6 +126,20 @@ export function keep(days: Num): string {
   return n === 1 ? "1 day" : `${n} days`;
 }
 
+/** The display name of the store a retention row is held in (TOBS-173). A row from an API that predates the field
+ *  is Postgres's, the only store it described. */
+export function storeName(store: string | null | undefined): string {
+  if (store === "clickhouse") return "ClickHouse";
+  if (store == null || store === "" || store === "postgres") return "Postgres";
+  return store;
+}
+
+/** Whether the retention rows span more than one store, so each row has to say which store it is (TOBS-173): on the
+ *  ClickHouse tier spans and logs are held there and the rollup in both. On a single store the tag is noise. */
+export function mixedStores(rows: readonly { store?: string | null }[]): boolean {
+  return new Set(rows.map((r) => storeName(r.store))).size > 1;
+}
+
 /** A component's status label: an optional component that is not configured (status "off", e.g. Valkey on the
  *  floor tier) reads as such, never as down. */
 export function componentLabel(status: string): string {

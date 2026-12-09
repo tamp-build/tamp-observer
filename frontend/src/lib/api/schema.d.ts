@@ -1557,6 +1557,10 @@ export interface components {
             oldest: null | string;
             status: string;
             note: null | string;
+            /** @default postgres */
+            store: string;
+            /** Format: int64 */
+            capBytes?: null | number | string;
         };
         RetentionView: {
             status: string;

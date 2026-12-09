@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using StackExchange.Redis;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.ClickHouse;
 using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Api;
@@ -12,7 +13,8 @@ namespace Tamp.Observer.Api;
 // the API can reach without extra infrastructure. Postgres (pg_stat_*) and Valkey (INFO + stream introspection)
 // are gathered live; the quarantine count is real from Marten. Ingest rate, freshness and the throughput,
 // freshness and raw-bucket lag history come from the materialized rollup (TOBS-25, TOBS-33); the retention
-// section from the scheduler's own status report plus Postgres table sizes (TOBS-24, TOBS-33); per-pod
+// section from the scheduler's own status report plus Postgres table sizes and, on the ClickHouse tier, ClickHouse's
+// part sizes (TOBS-24, TOBS-33, TOBS-173); per-pod
 // CPU/memory/restarts from the k8s metrics API. Anything with no honest source (volume capacity, the replay
 // throughput) comes back null or with a note, which the page renders as "not collected" rather than fabricated
 // numbers. The decisions live in HealthLogic; this file is the I/O. The persisted health-event log is kept by
@@ -142,19 +144,24 @@ public sealed record RetentionView(
     string Status, string? Note, int? IntervalMinutes, DateTimeOffset? LastPurgeAt, DateTimeOffset? NextPurgeAt,
     long? LastPurgeRemoved, IReadOnlyList<RetentionRow> Types, string VolumeNote);
 
-/// <summary>One retained data type: keep window (days, null until reported), size, oldest record and status.</summary>
+/// <summary>One retained data type: keep window (days, null until reported), size, oldest record and status.
+/// <see cref="Store"/> is where it is held, postgres or clickhouse (TOBS-173): on the ClickHouse tier a type can have a
+/// row in each. <see cref="CapBytes"/> is the total size the type is also capped at, when it has one (the kept
+/// quarantine bytes); null otherwise.</summary>
 public sealed record RetentionRow(
-    string Type, string Label, int? KeepDays, long? SizeBytes, DateTimeOffset? Oldest, string Status, string? Note);
+    string Type, string Label, int? KeepDays, long? SizeBytes, DateTimeOffset? Oldest, string Status, string? Note,
+    string Store = HealthLogic.PostgresStore, long? CapBytes = null);
 
 public static class HealthReport
 {
     private const long PendingWarnThreshold = 5000; // raw-bucket backlog that counts as lagging
 
     public static async Task<HealthView> BuildAsync(
-        string pgConn, string? valkeyConn, string storeTier, bool clickHouse, IDocumentStore docs,
+        string pgConn, string? valkeyConn, string storeTier, string? clickHouseConn, IDocumentStore docs,
         IObservabilityStore store, string? window, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
+        var clickHouse = !string.IsNullOrWhiteSpace(clickHouseConn);
         var pg = await TryPostgresAsync(pgConn, ct);
         // Valkey is optional (the floor tier spools the raw bucket to files): unset reads as not configured, never
         // as down, so neither the page nor the health watcher treats a default install as failing.
@@ -180,8 +187,11 @@ public static class HealthReport
         var history = HealthLogic.History(
             await IngestSeriesAsync(store, HealthLogic.CompleteWindow(now, historyWindow.Span), historyWindow.Buckets, ct),
             historyWindow, thresholds);
+        // With ClickHouse configured, the evaluator writes spans and logs there instead of Postgres, and keeps a copy of
+        // the rollup there (TOBS-173): its rows are read from ClickHouse itself, alongside what Postgres still holds.
         var retention = HealthLogic.Retention(
-            await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now, await ReplayRetentionStatusAsync(docs, ct));
+            await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now, await ReplayRetentionStatusAsync(docs, ct),
+            clickHouseTier: clickHouse, clickHouse: clickHouse ? await ClickHouseInventoryAsync(clickHouseConn!, ct) : null);
 
         var kpis = new HealthKpis(
             IngestRatePerSec: ingestRate, FreshnessP95Sec: freshnessP95Sec,
@@ -220,6 +230,25 @@ public static class HealthReport
             return await RetentionInventory.ReadAsync(pgConn, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>How long the report waits for the ClickHouse tier's retention rows. The client's own HTTP timeout is two
+    /// minutes, and an address that drops packets would hold the page and every health watcher tick that long.</summary>
+    public static readonly TimeSpan ClickHouseInventoryTimeout = TimeSpan.FromSeconds(10);
+
+    // The ClickHouse tier's retained types, or null when it cannot be read in time: the page marks its rows unreadable.
+    private static async Task<ClickHouseInventory?> ClickHouseInventoryAsync(string clickHouseConn, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(ClickHouseInventoryTimeout);
+        try
+        {
+            return await ClickHouseRetentionInventory.ReadAsync(clickHouseConn, timeout.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             return null;
         }

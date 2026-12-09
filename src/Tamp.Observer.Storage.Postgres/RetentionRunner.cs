@@ -51,10 +51,14 @@ public static class RetentionRunner
         {
             TelemetryRetentionDays = (int)policy.Telemetry.TotalDays,
             RollupRetentionDays = (int)policy.Rollup.TotalDays,
+            RollupClockSkewPastMinutes = (int)Math.Ceiling((policy.ClockSkew ?? ClockSkewTolerance.Default).Past.TotalMinutes),
             IntervalMinutes = (int)policy.Interval.TotalMinutes,
             HealthEventRetentionDays = policy.HealthEvents is { } he ? (int)he.TotalDays : 0,
             AlertRetentionDays = policy.Alerts is { } al ? (int)al.TotalDays : 0,
             QuarantineRetentionDays = policy.QuarantineWindow is { } qr ? (int)qr.TotalDays : 0,
+            QuarantinePayloadRetentionDays = policy.QuarantinePayloads is { } qp ? (int)qp.TotalDays : 0,
+            QuarantinePayloadMaxBytes = policy.QuarantinePayloads is not null && policy.QuarantinePayloadMaxBytes < long.MaxValue
+                ? policy.QuarantinePayloadMaxBytes : 0,
         };
         var previous = await PreviousAsync(store, ct);
         var errors = new List<string>();

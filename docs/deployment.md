@@ -227,7 +227,9 @@ up now, not in the future. Traces, logs and the percentile read still show each 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
 uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
-two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
+two values as the evaluator; Helm sets both from `clockSkew`. The Storage & health page judges the rollup row against
+the same allowance (the evaluator reports it with each retention pass), so a rollup a day older than its keep window is
+on schedule, not overdue. A value that is not a whole number of minutes from 0 to
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
 events admitted afterwards, and to backfilled history the next time the rollup is backfilled; what the live rollup
 already counted stays where it was charted. After narrowing them, the backfill reconciles those live counts as it does
@@ -297,6 +299,13 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   schema ensure step. An API upgraded before the evaluator has created the ClickHouse twins reads the live
   ClickHouse rollup alone (charts keep drawing, minus any not-yet-backfilled history), and a tier with no rollup
   tables at all reads as empty, so the roll order of the two does not matter.
+  With `OBSERVER_CLICKHOUSE` set on the API, the Storage & health retention section reads spans, logs and the
+  rollup copy from ClickHouse itself: size and rows from its active parts (`system.parts`), the oldest row by the
+  column each TTL keys on. Their keep windows are the evaluator's, applied there as TTL, which ClickHouse enforces
+  in a background merge at most every `merge_with_ttl_timeout` (4 hours by default), so the page allows two of
+  those before calling a row overdue. Postgres's own spans and logs rows are listed beside them only while
+  Postgres still holds rows from before the tier was dialed up; the Postgres rollup, metrics and everything else
+  Postgres keeps are listed as Postgres's. Each row then names the store it is held in.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install
@@ -362,10 +371,11 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
 
 * **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
   from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
-  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`), so a valid project's
-  data is never quarantined because another sender's resource shared its item. A whole item is quarantined only
-  when it does not parse, holds no resource, or keeps failing (below). The Storage & health page counts each
-  quarantined resource or item once under **rejected**, with the spans, logs and metric points in them beside it.
+  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`; an empty or blank
+  `service.name` counts as missing), so a valid project's data is never quarantined because another sender's
+  resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
+  failing (below). The Storage & health page counts each quarantined resource or item once under **rejected**,
+  with the spans, logs and metric points in them beside it.
 * **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
   (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
   as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
@@ -400,8 +410,9 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   so the **rejected** count of the last 24 hours is never cut short; **quarantined** counts the records held,
   so it falls as old ones are removed. The delete runs in batches of at most 5,000 records per statement, off
   the index on the quarantine time, so a first pass over a large backlog holds no long lock. The Storage &
-  health retention inventory lists it as "Quarantine (records + kept bytes)": the records' keep window, the
-  size of both tables, and the oldest record. With the Helm chart, set it as
+  health retention inventory lists the records as "Quarantine records" (their keep window, size and oldest
+  record) and the bytes kept for them as a row of their own, "Quarantine kept bytes" (their keep window, the
+  size cap from `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB`, their size and oldest kept payload). With the Helm chart, set it as
   `evaluator.retention.quarantineDays`, and the bytes' window and cap as
   `evaluator.retention.quarantinePayloadDays` and `evaluator.retention.quarantinePayloadMaxMb`. The bytes' age
   delete is batched the same way, off the index on their quarantine time.

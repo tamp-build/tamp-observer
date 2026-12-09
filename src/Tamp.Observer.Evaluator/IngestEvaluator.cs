@@ -351,7 +351,9 @@ public sealed partial class IngestEvaluator(
                 continue;
             }
 
-            if (string.IsNullOrEmpty(serviceName))
+            // A blank service.name names no service, as a blank instance id or version names none (TOBS-137, TOBS-156).
+            // Whitespace service.name follow-up (ticket id pending).
+            if (string.IsNullOrWhiteSpace(serviceName))
             {
                 rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ServiceName}", project.Key, null, quarantinedAt));
                 continue;
@@ -470,7 +472,8 @@ public sealed partial class IngestEvaluator(
                     Value = mp.Value,
                     TimeUnixNano = mp.TimeUnixNano,
                     InstanceId = instanceId,
-                    Attributes = Stamped(mp.Attributes, mp.SanitizedChars + res.SanitizedChars, ref sanitized),
+                    // Gated like span and log attributes (TOBS-28): a metric point's attributes are stored too (TOBS-169).
+                    Attributes = AttributeRedaction.Redact(Stamped(mp.Attributes, mp.SanitizedChars + res.SanitizedChars, ref sanitized)),
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });

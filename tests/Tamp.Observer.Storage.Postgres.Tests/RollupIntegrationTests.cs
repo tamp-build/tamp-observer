@@ -402,16 +402,43 @@ INSERT INTO observer.observer_rollup_signal VALUES
 
         var status = await RetentionRunner.RunOnceAsync(_conn, _store, policy, now);
         Assert.Equal((30, 90, 60), (status.TelemetryRetentionDays, status.RollupRetentionDays, status.IntervalMinutes));
+        // The prune keeps the default day of past clock skew on top of the window (TOBS-156), and says so (TOBS-173).
+        Assert.Equal(24 * 60, status.RollupClockSkewPastMinutes);
+        // No quarantine bytes window in this policy: left unpruned, so not reported.
+        Assert.Equal((0, 0L), (status.QuarantinePayloadRetentionDays, status.QuarantinePayloadMaxBytes));
         Assert.Equal(1, status.LastRollupRemoved);
         Assert.Null(status.LastError);
 
         await using var q = _store.QuerySession();
         var stored = await q.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId);
         Assert.Equal(now.ToUnixTimeMilliseconds(), stored!.LastRunAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(24 * 60, stored.RollupClockSkewPastMinutes);
 
         var inventory = await RetentionInventory.ReadAsync(_conn);
-        Assert.Equal(new[] { "spans", "logs", "metrics", "rollup", "health-events", "alerts", "replay", "quarantine" }, inventory.Select(r => r.Type));
+        Assert.Equal(
+            new[] { "spans", "logs", "metrics", "rollup", "health-events", "alerts", "replay", "quarantine", "quarantine-payloads" },
+            inventory.Select(r => r.Type));
+        Assert.All(inventory, r => Assert.Equal(RetentionInventory.PostgresStore, r.Store));
         Assert.True(inventory.Single(r => r.Type == "rollup").SizeBytes > 0);
+    }
+
+    [Fact]
+    public async Task Retention_pass_reports_the_skew_allowance_and_the_kept_bytes_limits_it_applied()
+    {
+        // TOBS-173: the page judges the rollup against what the prune keeps, so the pass reports the configured bound.
+        var now = DateTimeOffset.UtcNow;
+        var bucket = RetentionRunner.CutoffNano(now, TimeSpan.FromDays(90) + TimeSpan.FromMinutes(90));
+        await WriteSignal(Guid.NewGuid(), Guid.NewGuid(), bucket - (bucket % Bucket), 1, 0, 0, 1_000);
+        var policy = new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromMinutes(60),
+            ClockSkew: new ClockSkewTolerance(TimeSpan.FromMinutes(120.5), TimeSpan.FromMinutes(15)),
+            QuarantinePayloads: TimeSpan.FromDays(7), QuarantinePayloadMaxBytes: 64L * 1024 * 1024);
+
+        var status = await RetentionRunner.RunOnceAsync(_conn, _store, policy, now);
+
+        Assert.Null(status.LastError);
+        Assert.Equal(121, status.RollupClockSkewPastMinutes); // rounded up, never under what the prune keeps
+        Assert.Equal(0, status.LastRollupRemoved); // 90 days + 90 minutes old is inside 90 days + 120.5 minutes
+        Assert.Equal((7, 64L * 1024 * 1024), (status.QuarantinePayloadRetentionDays, status.QuarantinePayloadMaxBytes));
     }
 
     [Fact]

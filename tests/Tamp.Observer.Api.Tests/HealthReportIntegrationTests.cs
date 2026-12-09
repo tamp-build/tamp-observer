@@ -71,7 +71,7 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         }
 
         var view = await HealthReport.BuildAsync(
-            _conn, valkeyConn, "postgres", clickHouse: false, _docs, new MartenObservabilityStore(_docs, _conn), "1h", CancellationToken.None);
+            _conn, valkeyConn, "postgres", clickHouseConn: null, _docs, new MartenObservabilityStore(_docs, _conn), "1h", CancellationToken.None);
 
         Assert.Equal("healthy", view.OverallStatus);
         Assert.Equal(0.15, view.Kpis.IngestRatePerSec); // 135 events over 900 s
@@ -102,9 +102,13 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
     [Fact]
     public async Task Report_without_a_rollup_or_valkey_says_not_collected_instead_of_failing()
     {
-        // No rollup schema and no retention pass: a fresh install before the evaluator first booted.
+        // No rollup schema and no retention pass: a fresh install before the evaluator first booted. ClickHouse is
+        // configured but nothing answers at its address, and the report does not wait out the client's own two-minute
+        // timeout for it.
+        var started = System.Diagnostics.Stopwatch.StartNew();
         var view = await HealthReport.BuildAsync(
-            _conn, valkeyConn: null, "duckdb", clickHouse: true, _docs, new FakeObservabilityStore(), "24h", CancellationToken.None);
+            _conn, valkeyConn: null, "duckdb", UnreachableClickHouse, _docs, new FakeObservabilityStore(), "24h", CancellationToken.None);
+        Assert.True(started.Elapsed < HealthReport.ClickHouseInventoryTimeout + TimeSpan.FromSeconds(20), $"took {started.Elapsed}");
 
         // Valkey is optional: not configured reads as off (never critical), so a default install is healthy.
         Assert.Equal("healthy", view.OverallStatus);
@@ -120,7 +124,15 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         Assert.Equal(new StorageTiers(Valkey: false, ReadStore: "duckdb", DuckDb: true, ClickHouse: true), view.Tiers);
         Assert.Equal("ok", view.Pipeline.Single(p => p.Name == "ClickHouse").Status);
         Assert.Equal((0L, 0L, 0L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
+        // TOBS-173: the tier's rows say it could not be read, rather than "no records" or Postgres's empty tables.
+        var tierRows = view.Retention.Types.Where(t => t.Store == HealthLogic.ClickHouseStore).ToList();
+        Assert.Equal(new[] { "spans", "logs", "rollup" }, tierRows.Select(t => t.Type));
+        Assert.All(tierRows, t => Assert.Equal(("off", HealthLogic.ClickHouseUnreadableNote), (t.Status, t.Note)));
+        Assert.DoesNotContain(view.Retention.Types, t => t.Store == HealthLogic.PostgresStore && t.Type is "spans" or "logs");
     }
+
+    // A ClickHouse address nothing listens on.
+    private const string UnreachableClickHouse = "Host=127.0.0.1;Port=9;Username=default;Password=";
 
     /// <summary>TOBS-133: the rejected count is one per quarantined resource or whole item, with the records in them
     /// counted alongside, so a batched item that lost one resource reads as one rejected resource of its own size, not
@@ -142,7 +154,7 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         ]));
 
         var view = await HealthReport.BuildAsync(
-            _conn, valkeyConn: null, "postgres", clickHouse: false, _docs, new FakeObservabilityStore(), "1h", CancellationToken.None);
+            _conn, valkeyConn: null, "postgres", clickHouseConn: null, _docs, new FakeObservabilityStore(), "1h", CancellationToken.None);
 
         Assert.Equal((2L, 4L, 3L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
     }
@@ -177,12 +189,19 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         Assert.Equal(2, status.LastQuarantineRemoved);
 
         var view = await HealthReport.BuildAsync(
-            _conn, valkeyConn: null, "postgres", clickHouse: false, _docs, new FakeObservabilityStore(), "1h", CancellationToken.None);
+            _conn, valkeyConn: null, "postgres", clickHouseConn: null, _docs, new FakeObservabilityStore(), "1h", CancellationToken.None);
 
         Assert.Equal((2L, 5L, 3L), (view.Kpis.Rejected24h, view.Kpis.RejectedRecords24h, view.Kpis.DeadLetters));
         var row = view.Retention.Types.Single(t => t.Type == RetentionInventory.Quarantine);
-        Assert.Equal(("Quarantine (records + kept bytes)", 7, "ok"), (row.Label, row.KeepDays!.Value, row.Status));
+        Assert.Equal(("Quarantine records", 7, "ok"), (row.Label, row.KeepDays!.Value, row.Status));
         Assert.True(row.SizeBytes > 0);
         Assert.InRange(row.Oldest!.Value, now.AddDays(-3).AddSeconds(-1), now.AddDays(-3).AddSeconds(1));
+
+        // TOBS-173: the kept bytes are a row of their own, on their own 2-day window, which left only the two newest.
+        var kept = view.Retention.Types.Single(t => t.Type == RetentionInventory.QuarantinePayloads);
+        Assert.Equal(("Quarantine kept bytes", 2, "ok"), (kept.Label, kept.KeepDays!.Value, kept.Status));
+        Assert.True(kept.SizeBytes > 0);
+        Assert.InRange(kept.Oldest!.Value, now.AddHours(-23).AddSeconds(-1), now.AddHours(-23).AddSeconds(1));
+        Assert.Null(kept.CapBytes); // the policy here sets no cap
     }
 }
