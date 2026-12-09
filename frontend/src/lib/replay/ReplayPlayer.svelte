@@ -7,10 +7,9 @@
   // row logic are pure (events.ts, timeline.ts) and unit tested; this file wires them to the Replayer.
   import { onMount, onDestroy } from "svelte";
   import { Replayer } from "rrweb";
-  import { errors } from "../stores/errors.svelte";
   import { router, link } from "../router.svelte";
   import EventList from "./EventList.svelte";
-  import { buildRows, fmtOffset, serverErrorIssuePath, sessionStart, upcomingServerError, upcomingText, type RrEvent, type ServerError } from "./events";
+  import { buildRows, fmtOffset, recordingProblem, serverErrorIssuePath, sessionStart, upcomingServerError, upcomingText, type RrEvent, type ServerError } from "./events";
   import { activityHistogram, idleStretches, markersFromRows, nextErrorOffset, IDLE_THRESHOLD_MS } from "./timeline";
 
   interface Props {
@@ -40,6 +39,10 @@
 
   const evs = $derived((events ?? []) as RrEvent[]);
   const start = $derived(sessionStart(evs));
+  // A recording the player cannot rebuild says why instead of throwing (TOBS-147): checked up front, and set from any
+  // failure the player still raises while it builds or seeks.
+  let failure = $state<string | null>(null);
+  const problem = $derived(recordingProblem(evs) ?? failure);
   // The Replayer's own total once it is up; the event span until then.
   let replayerTotal = $state(0);
   const total = $derived.by(() => {
@@ -71,7 +74,7 @@
         playing = false;
       }
     } catch (e) {
-      errors.capture({ kind: "render", context: "replay seek", message: e instanceof Error ? e.message : String(e) });
+      fail(e);
     }
   }
   function toggle() {
@@ -137,8 +140,19 @@
     else if (e.key === "ArrowRight") goto(current + 5000, playing);
   }
 
+  function fail(e: unknown) {
+    const message = e instanceof Error ? e.message : String(e);
+    failure = `the player could not rebuild it (${message}).`;
+    try {
+      replayer?.pause();
+    } catch {
+      /* already broken */
+    }
+    playing = false;
+  }
+
   onMount(() => {
-    if (!stage || evs.length < 2) return;
+    if (!stage || evs.length < 2 || problem) return;
     try {
       replayer = new Replayer(evs as unknown as ConstructorParameters<typeof Replayer>[0], {
         root: stage,
@@ -157,7 +171,7 @@
       if (typeof seekToMs === "number" && seekToMs > 0) goto(seekToMs, false);
       else replayer.pause(0);
     } catch (e) {
-      errors.capture({ kind: "render", context: "replay init", message: e instanceof Error ? e.message : String(e) });
+      fail(e);
     }
   });
   onDestroy(() => {
@@ -174,6 +188,16 @@
 
 {#if evs.length < 2}
   <p class="muted">Not enough events to replay this session yet.</p>
+{:else if problem}
+  <div class="layout">
+    <section class="player" aria-label="Player">
+      <div class="panel unplayable" role="status">
+        <strong>This recording cannot be replayed</strong>
+        <p class="muted">The recording is malformed: {problem} Its events are still listed.</p>
+      </div>
+    </section>
+    <EventList {projectId} {rows} currentMs={0} onseek={() => {}} />
+  </div>
 {:else}
   <div class="layout">
     <section class="player" aria-label="Player">
@@ -256,6 +280,8 @@
 {/if}
 
 <style>
+  .unplayable { display: flex; flex-direction: column; gap: var(--gap-1); padding: var(--gap-4); border-style: dashed; }
+  .unplayable p { margin: 0; }
   .layout { display: flex; flex-wrap: wrap; gap: var(--gap-3); align-items: stretch; }
   .player { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: var(--gap-2); }
   .layout > :global(.events) { flex: 1 1 300px; max-height: 860px; }

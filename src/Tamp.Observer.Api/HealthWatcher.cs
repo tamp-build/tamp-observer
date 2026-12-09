@@ -72,6 +72,10 @@ public interface IHealthEventReader
 
     /// <summary>See <see cref="HealthEventLog.GetAsync"/>: one event by id, for the manual send (TOBS-102).</summary>
     Task<HealthEventRow?> GetAsync(long id, CancellationToken ct);
+
+    /// <summary>See <see cref="HealthEventLog.OpenEventsAsync"/>: every open event, which the overall status folds in
+    /// (TOBS-147).</summary>
+    Task<IReadOnlyList<HealthEventRow>> OpenAsync(CancellationToken ct);
 }
 
 /// <summary>The Postgres health-event log and alert history (<see cref="HealthEventLog"/>, <see cref="AlertHistory"/>).</summary>
@@ -84,6 +88,8 @@ public sealed class PostgresHealthEventReader(string connectionString) : IHealth
         AlertHistory.ForHealthEventsAsync(connectionString, eventIds, ct);
 
     public Task<HealthEventRow?> GetAsync(long id, CancellationToken ct) => HealthEventLog.GetAsync(connectionString, id, ct);
+
+    public Task<IReadOnlyList<HealthEventRow>> OpenAsync(CancellationToken ct) => HealthEventLog.OpenEventsAsync(connectionString, ct);
 }
 
 /// <summary>The Postgres advisory lock (<see cref="HealthWatcherLock"/>).</summary>

@@ -1063,13 +1063,11 @@ export interface components {
             replay: null | components["schemas"]["ReplayLink"];
             /** Format: int64 */
             issueShortId?: null | number | string;
+            /** @default true */
+            hasError: boolean;
         };
         CreateAreaRequest: {
             name: string;
-        };
-        DuckTier: {
-            enabled: boolean;
-            store: string;
         };
         EnforcementView: {
             mode: string;
@@ -1149,8 +1147,6 @@ export interface components {
             bufferedPending: number | string;
             dominantStream: null | string;
             /** Format: int64 */
-            dropped24h: number | string;
-            /** Format: int64 */
             rejected24h: number | string;
             /** Format: int64 */
             deadLetters: number | string;
@@ -1162,8 +1158,7 @@ export interface components {
             pipeline: components["schemas"]["PipelineStage"][];
             valkey: null | components["schemas"]["ValkeyHealth"];
             postgres: null | components["schemas"]["PgTier"];
-            duck: components["schemas"]["DuckTier"];
-            clickHouseConfigured: boolean;
+            tiers: components["schemas"]["StorageTiers"];
             components: components["schemas"]["ComponentHealth"][];
             history: null | components["schemas"]["HealthHistory"];
             retention: components["schemas"]["RetentionView"];
@@ -1275,6 +1270,36 @@ export interface components {
             issueId: string;
             latest: null | components["schemas"]["AlertEventView"];
         };
+        IssueListItem: {
+            firstSeenVersion?: null | string;
+            lastSeenVersion?: null | string;
+            resolvedInVersion?: null | string;
+            /** Format: uuid */
+            id?: string;
+            /** Format: uuid */
+            projectId?: string;
+            /** Format: uuid */
+            serviceId?: string;
+            /** Format: int64 */
+            shortId?: null | number | string;
+            fingerprint: string;
+            title: string;
+            errorType?: null | string;
+            status?: components["schemas"]["IssueStatus"];
+            /** Format: int64 */
+            count?: number | string;
+            /** Format: date-time */
+            firstSeenAtUtc?: string;
+            /** Format: date-time */
+            lastSeenAtUtc?: string;
+            /** Format: int64 */
+            firstSeenVersionSequence?: number | string;
+            /** Format: int64 */
+            lastSeenVersionSequence?: number | string;
+            /** Format: int64 */
+            resolvedInVersionSequence?: null | number | string;
+            affectedVersionSequences?: (number | string)[];
+        };
         IssueSeries: {
             fingerprint: string;
             buckets: (number | string)[];
@@ -1345,6 +1370,11 @@ export interface components {
             /** Format: int32 */
             stacksScanned: number | string;
             scripts: components["schemas"]["MissingScriptView"][];
+            /**
+             * Format: int32
+             * @default 0
+             */
+            browserScripts: number | string;
         };
         MissingScriptView: {
             file: string;
@@ -1619,6 +1649,12 @@ export interface components {
             writeStore: string;
             readStore: string;
             clickHouseConfigured: boolean;
+        };
+        StorageTiers: {
+            valkey: boolean;
+            readStore: string;
+            duckDb: boolean;
+            clickHouse: boolean;
         };
         StreamStat: {
             name: string;
@@ -2761,7 +2797,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Issue"][];
+                    "application/json": components["schemas"]["IssueListItem"][];
                 };
             };
             /** @description Bad Request */

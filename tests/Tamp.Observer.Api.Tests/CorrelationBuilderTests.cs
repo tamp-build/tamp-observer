@@ -216,6 +216,28 @@ public sealed class CorrelationBuilderTests
         Assert.True(view.Replay!.Available);
     }
 
+    [Fact]
+    public async Task An_anchor_with_no_error_says_so_and_an_occurrence_or_issue_has_one()
+    {
+        // TOBS-147: the walk drew an "Error / No issue linked" step for a session that had no error.
+        var replays = new SessionStore(new ReplaySession { SessionId = "sess-1", ProjectId = Project, EventCount = 5 });
+
+        var anchored = await CorrelationBuilder.BuildAsync(
+            Project, CorrelationBuilder.Anchor(sessionId: "sess-1"), null, null, null, new TraceStore(), replays, CancellationToken.None,
+            hasError: false);
+        var occurrence = await CorrelationBuilder.BuildAsync(
+            Project, new IssueOccurrence("log", 7, null, null, "sess-1", Guid.Empty, null), null, null, null, new TraceStore(), replays,
+            CancellationToken.None);
+        var issueOnly = await CorrelationBuilder.BuildAsync(
+            Project, null, Issue, "Boom", null, new TraceStore(), replays, CancellationToken.None);
+
+        Assert.Equal((false, (long?)null, "sess-1"), (anchored.HasError, anchored.AtUnixNano, anchored.SessionId));
+        Assert.True(anchored.Replay!.Available);
+        Assert.Equal((true, (long?)7), (occurrence.HasError, occurrence.AtUnixNano));
+        Assert.True(issueOnly.HasError);
+        Assert.Equal(("trace", "t-1"), (CorrelationBuilder.Anchor(traceId: "t-1").Source, CorrelationBuilder.Anchor(traceId: "t-1").TraceId));
+    }
+
     // ---- in-memory stores ----
 
     /// <summary>Serves one canned trace and records each lookup; anything else the walk must not call.</summary>

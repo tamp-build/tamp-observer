@@ -23,6 +23,7 @@
   import IssueKey from "../components/issue/IssueKey.svelte";
   import { requestFailed, topIssueCell } from "../overview";
   import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
+  import { versionText } from "../issueDetail";
   import ErrorState from "../components/ui/ErrorState.svelte";
 
   interface Props {
@@ -32,7 +33,7 @@
 
   type Latency = components["schemas"]["LatencyPercentiles"];
   type Op = components["schemas"]["OperationStat"];
-  type Issue = components["schemas"]["Issue"];
+  type Issue = components["schemas"]["IssueListItem"];
   type Counts = components["schemas"]["IssueCounts"];
   type Alerts = components["schemas"]["AlertsView"];
   type Session = components["schemas"]["SessionListItem"];
@@ -185,7 +186,7 @@
             <a class="att row" href={router.projectHref(projectId, issuePath(issue))} use:link data-keep-filters="true">
               <span class="att-issue">
                 <span class="att-line"><StatusPill status={lbl} /><strong>{issue.errorType ?? "Error"}</strong><span class="muted msg">{issue.title}</span></span>
-                <span class="mono muted att-meta">{services.name(projectId, issue.serviceId)} · since v{int64(issue.firstSeenVersionSequence)}</span>
+                <span class="mono muted att-meta">{services.name(projectId, issue.serviceId)} · since {versionText(issue.firstSeenVersion, issue.firstSeenVersionSequence)}</span>
               </span>
               <span class="spark"><Sparkline values={issueSeriesMap[issue.fingerprint]?.buckets?.map((n) => int64(n)) ?? []} color={lbl === "Regressed" ? "var(--regr-fg)" : lbl === "Resolved" ? "var(--res-fg)" : "var(--unres-fg)"} width={90} height={24} /></span>
               <span class="num mono">{int64(issue.count).toLocaleString()}</span>

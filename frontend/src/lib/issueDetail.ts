@@ -66,6 +66,26 @@ export function versionLabel(versions: readonly VersionLike[], serviceId: string
   return hit ? hit.versionString : `v${seq}`;
 }
 
+/** A version for display (TOBS-147): its version string when known, else `v<sequence>`, never a bare number. */
+export function versionText(text: string | null | undefined, sequence: Int64 | null | undefined): string {
+  return text?.trim() ? text : `v${int64(sequence)}`;
+}
+
+/** The version fields the issue list carries for each issue (TOBS-147). */
+export interface ListVersionsLike {
+  firstSeenVersion?: string | null;
+  lastSeenVersion?: string | null;
+  firstSeenVersionSequence?: Int64;
+  lastSeenVersionSequence?: Int64;
+}
+
+/** An issue's version span, first to last seen: "1.2.0 → 1.3.0", or one version when it was only seen in one. */
+export function versionRange(issue: ListVersionsLike): string {
+  const first = versionText(issue.firstSeenVersion, issue.firstSeenVersionSequence);
+  const last = versionText(issue.lastSeenVersion, issue.lastSeenVersionSequence);
+  return int64(issue.firstSeenVersionSequence) === int64(issue.lastSeenVersionSequence) ? last : `${first} → ${last}`;
+}
+
 export interface EnvCountLike {
   environmentId: string | null;
   count: Int64;
