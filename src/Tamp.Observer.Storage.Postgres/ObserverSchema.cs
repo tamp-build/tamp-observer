@@ -9,8 +9,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// Every Postgres schema object the observer processes use, applied once when a process starts (TOBS-152): the Marten
 /// document tables and functions, the rollup (<see cref="RollupSchema"/>), the health-event log
 /// (<see cref="HealthEventSchema"/>), the alert history (<see cref="AlertHistorySchema"/>), the alert outbox
-/// (<see cref="AlertOutboxSchema"/>), the Issue short numbers (<see cref="IssueShortIds"/>) and the kept bytes of
-/// quarantined items (<see cref="QuarantinePayloadSchema"/>, TOBS-133).
+/// (<see cref="AlertOutboxSchema"/>), the Issue short numbers (<see cref="IssueShortIds"/>), the version sequence
+/// counter (<see cref="VersionSequences"/>, TOBS-136) and the kept bytes of quarantined items
+/// (<see cref="QuarantinePayloadSchema"/>, TOBS-133).
 /// <para>Creating these lazily on first use let a first request, the health watcher and the other process all run
 /// the same DDL at once on a fresh database: the loser of two concurrent CREATEs fails on a catalog unique index
 /// (pg_type, pg_class, pg_namespace), and a first request waited behind the DDL. Applying everything before a process
@@ -22,8 +23,13 @@ public static class ObserverSchema
     /// <summary>The advisory lock that serializes the whole apply across processes and replicas ("tobs_sa1").</summary>
     public const long ApplyLockKey = 0x746F62735F736131;
 
-    /// <summary>Apply every schema object (idempotent). Waits for another process's apply to finish first.</summary>
-    public static async Task ApplyAsync(IDocumentStore store, string connectionString, CancellationToken ct = default)
+    /// <summary>
+    /// Apply every schema object (idempotent). Waits for another process's apply to finish first. Before Marten builds
+    /// its indexes, repairs version sequences that concurrent evaluators duplicated before TOBS-136, which would
+    /// otherwise stop the unique (ServiceId, Sequence) index being built and so stop every process starting; returns
+    /// what that repair changed (<see cref="SequenceRepair.None"/> on any database a single evaluator wrote).
+    /// </summary>
+    public static async Task<SequenceRepair> ApplyAsync(IDocumentStore store, string connectionString, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
@@ -32,14 +38,18 @@ public static class ObserverSchema
         await SessionAdvisoryLock.AcquireAsync(conn, ApplyLockKey, ct);
         try
         {
-            // Marten first: it owns the observer schema the plain tables live in.
+            // The repair works on whatever tables already exist and creates none, so it can run before Marten.
+            var repair = await VersionSequences.RenumberDuplicatesAsync(store, ct);
+            // Marten next: it owns the observer schema the plain tables live in.
             await store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
             await RollupSchema.EnsureAsync(connectionString, ct);
             await HealthEventSchema.EnsureAsync(connectionString, ct);
             await AlertHistorySchema.EnsureAsync(connectionString, ct);
             await AlertOutboxSchema.EnsureAsync(connectionString, ct);
             await IssueShortIds.EnsureAsync(connectionString, ct);
+            await VersionSequences.EnsureAsync(connectionString, ct);
             await QuarantinePayloadSchema.EnsureAsync(connectionString, ct);
+            return repair;
         }
         finally
         {
@@ -124,8 +134,19 @@ public sealed class ObserverSchemaStartup(IDocumentStore store, string connectio
     public async Task StartingAsync(CancellationToken cancellationToken)
     {
         var started = System.Diagnostics.Stopwatch.StartNew();
-        await ObserverSchema.ApplyAsync(store, connectionString, cancellationToken);
+        var repair = await ObserverSchema.ApplyAsync(store, connectionString, cancellationToken);
         log.LogInformation("Database schema applied in {ElapsedMs} ms", started.ElapsedMilliseconds);
+        LogRepair(log, repair);
+    }
+
+    /// <summary>Log what the version sequence repair changed, if anything (TOBS-136).</summary>
+    public static void LogRepair(ILogger log, SequenceRepair repair)
+    {
+        ArgumentNullException.ThrowIfNull(log);
+        if (repair.Versions > 0)
+            log.LogWarning(
+                "version sequences: renumbered {Versions} version(s) of {Services} service(s) that shared a sequence, and rewrote {Issues} issue(s) and {Alerts} recorded alert(s) to match",
+                repair.Versions, repair.Services, repair.Issues, repair.Alerts);
     }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
