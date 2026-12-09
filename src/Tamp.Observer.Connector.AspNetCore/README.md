@@ -211,7 +211,7 @@ builds Issues from, using the OpenTelemetry exception semantic conventions:
 
 | Attribute | Value |
 |---|---|
-| `exception.type` | The exception's full type name, e.g. `System.InvalidOperationException` |
+| `exception.type` | The exception's full type name, e.g. `System.InvalidOperationException`; a generic exception uses its open definition, e.g. `App.Failure`1`, so the name carries no type-argument assembly versions |
 | `exception.message` | `Exception.Message` |
 | `exception.stacktrace` | `Exception.ToString()` (type, message, stack trace and inner exceptions) |
 

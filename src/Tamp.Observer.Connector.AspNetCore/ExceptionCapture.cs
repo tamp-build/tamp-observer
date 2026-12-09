@@ -19,8 +19,18 @@ internal static class ExceptionAttributes
     public const string StackTrace = "exception.stacktrace";
     public const string ErrorType = "error.type";
 
-    /// <summary>The full type name: the same value on spans and logs, so both group to the same Issue.</summary>
-    public static string TypeOf(Exception ex) => ex.GetType().FullName ?? ex.GetType().Name;
+    /// <summary>
+    /// The full type name: the same value on spans and logs, so both group to the same Issue. A generic exception is
+    /// named by its open definition (<c>App.Failure`1</c>, TOBS-106): a closed generic's full name embeds each type
+    /// argument's assembly-qualified name, versions included, so the Issue would split on every framework upgrade.
+    /// </summary>
+    public static string TypeOf(Exception ex)
+    {
+        var type = ex.GetType();
+        if (type.IsGenericType)
+            type = type.GetGenericTypeDefinition();
+        return type.FullName ?? type.Name;
+    }
 
     /// <summary>The standard .NET string form (type, message, stack, inner exceptions), as OTel specifies.</summary>
     public static string StackTraceOf(Exception ex) => ex.ToString();
