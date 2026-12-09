@@ -551,6 +551,13 @@ Authentication is **always external** (ADR 0013): tamp-observer never stores pas
 tokens issued by an identity provider. The SPA, `/health`, and `/openapi` are anonymous; every `/api` route
 requires a valid token, checked through the single RBAC chokepoint.
 
+`/openapi` (the document at `/openapi/v1.json`) is public on purpose, in every deployment: it is the API contract
+the SPA's typed client is generated from (ADR 0014), and it describes routes and shapes, never data or
+configuration. Anyone who can reach the API can read the list of its routes. For the same reason a request to an
+API path with a method that path does not take answers `405 Method Not Allowed` with an `Allow` header before any
+token is checked, and a path no route owns answers `404`: neither says anything the OpenAPI document does not.
+Restrict who can reach the API at the network layer if the route list itself must not be visible.
+
 ### The bundled development / demo identity provider (what the floor ships)
 
 > **This is a development and demo convenience, and is labelled as such in the UI. Do not use it in

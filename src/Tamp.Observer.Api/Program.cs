@@ -1458,11 +1458,13 @@ api.MapIssueTriage();
 // client calling a route that does not exist (or an id that fails a route constraint) must see that it does not. These
 // outrank the SPA fallback below by their literal prefix. GET and HEAD only, like the SPA fallback, so a real endpoint
 // refusing the method or content type still answers 405 or 415; other unmatched methods are answered by
-// UnmatchedPaths' middleware above. Anonymous on purpose and identical for every path: an unauthenticated caller
-// learns nothing but 404.
+// UnmatchedPaths' middleware above. Because they accept GET and HEAD, the router picks them over its own 405 for a
+// path real endpoints own only for other methods, so they answer that 405 with Allow themselves (TOBS-162).
+// Anonymous on purpose, like the router's 405: an unauthenticated caller learns a 404, or which methods a path takes,
+// which the anonymous OpenAPI document already lists.
 foreach (var prefix in UnmatchedPaths.Prefixes)
 {
-    app.MapFallback(prefix + "/{**path}", UnmatchedPaths.NotFound)
+    app.MapFallback(prefix + "/{**path}", UnmatchedPaths.Fallback)
         .WithMetadata(new HttpMethodMetadata([HttpMethods.Get, HttpMethods.Head]))
         .AllowAnonymous()
         .ExcludeFromDescription();
