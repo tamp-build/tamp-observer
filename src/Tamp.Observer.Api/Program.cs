@@ -28,12 +28,11 @@ builder.Services.AddTampObserverStore(connectionString);
 // Storage-tier read dial (ADR 0005/0006, TOBS-19): the floor reads from Postgres. DuckDB is an in-process
 // accelerator that reads the same Postgres (no extra service); ClickHouse reads its own columnar tier (and
 // requires the evaluator to be writing there via OBSERVER_SINK=clickhouse). Absent OBSERVER_STORE = postgres
-// floor; only the Postgres read path is on by default, the analytical tiers are opt-in.
-var storeTier = Environment.GetEnvironmentVariable("OBSERVER_STORE") ?? "postgres";
+// floor; only the Postgres read path is on by default, the analytical tiers are opt-in. The value matches
+// case-insensitively and an unknown one refuses to boot, read the same way as the evaluator's dials (TOBS-137).
+var storeTier = TierDials.Store(Environment.GetEnvironmentVariable(TierDials.StoreVariable));
 switch (storeTier)
 {
-    case "postgres":
-        break;
     case "duckdb":
         builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString));
         break;
@@ -45,8 +44,6 @@ switch (storeTier)
         builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
             clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
         break;
-    default:
-        throw new InvalidOperationException($"OBSERVER_STORE '{storeTier}' is not one of: postgres, duckdb, clickhouse.");
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
 // using rather than whatever the environment says at request time (TOBS-67).
@@ -621,12 +618,17 @@ api.MapPost("/users/allow", async (AllowUserRequest body, HttpContext http, IAll
             return denied;
         if (string.IsNullOrWhiteSpace(body.Email))
             return Results.BadRequest("email required");
-        var role = Enum.TryParse<Role>(body.Role, ignoreCase: true, out var r) ? r : Role.Viewer;
+        // No role admits a viewer. A given role must name one (TOBS-130): a number such as "7" would store a role
+        // that grants nothing and lists as a bare number, and a mistyped name would silently admit a viewer.
+        var role = Role.Viewer;
+        if (!string.IsNullOrWhiteSpace(body.Role) && !EnumNames.TryParse(body.Role, out role))
+            return ReadQuery.Check().Error("role", "role must be one of: " + string.Join(", ", EnumNames.Lower<Role>())).Problem!;
         await allow.AddAsync(body.Email, role, ct);
         return Results.Ok(new UserView(AllowedIdentity.Normalize(body.Email), role.ToString(), DateTimeOffset.UtcNow));
     })
     .WithName("AllowUser")
     .Produces<UserView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Storage/health (what tiers this instance runs). AdministerInstance only. The API knows its read store and
@@ -1307,17 +1309,19 @@ api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.EditCapturePolicy, ct);
         if (denied is not null)
             return denied;
-        if (!Enum.TryParse<IssueStatus>(body.Status, ignoreCase: true, out var st))
-            return Results.BadRequest("status must be one of: unresolved, resolved, ignored");
+        // A status by name only, parsed as the list's ?status= filter parses it (TOBS-130): a number such as "7" is
+        // refused rather than stored as a status no view lists.
+        if (!ReadQuery.TryParseIssueStatus(body.Status, out var st))
+            return ReadQuery.Check().Error("status", "status must be one of: unresolved, resolved, ignored").Problem!;
         // Regressed is derived: only the evaluator sets it, when a resolved Issue recurs in a later version.
         if (st == IssueStatus.Regressed)
-            return Results.BadRequest("status 'regressed' is set by the evaluator and cannot be set directly");
+            return ReadQuery.Check().Error("status", "status 'regressed' is set by the evaluator and cannot be set directly").Problem!;
         var ok = await issues.SetStatusAsync(projectId, issueId, st, body.ResolvedInVersionSequence, ct);
         return ok ? Results.NoContent() : Results.NotFound();
     })
     .WithName("SetIssueStatus")
     .Produces(StatusCodes.Status204NoContent)
-    .Produces(StatusCodes.Status400BadRequest)
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 

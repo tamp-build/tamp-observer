@@ -6,7 +6,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// DDL for the ClickHouse telemetry tier (ADR 0005 opt-in top tier). ClickHouse holds the high-volume
 /// span/log events for fast columnar aggregation; the entity catalog and raw bucket stay in the Postgres
 /// system of record (ADR 0005 section 7, Postgres-canonical). Tables are flat, matching the superset
-/// write model (ADR 0006). Retention (TOBS-24) is native MergeTree TTL on <c>received_at</c>, applied on both
+/// write model (ADR 0006). Retention (TOBS-24) is native MergeTree TTL on <c>received_at</c>, when the collector received
+/// the row, never the agent's own clock (TOBS-137, ADR 0008: agent clocks are untrusted). It is applied on both
 /// create and (for already-created tables) an ALTER MODIFY TTL so a changed window takes effect.
 /// The Issue fingerprint (ADR 0015, TOBS-35) is a first-class column with a bloom-filter skip index, so the
 /// Issue correlation walk and per-Issue series are query-ready on this tier as they are on Postgres; tables

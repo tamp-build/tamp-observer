@@ -21,6 +21,13 @@ public class IngestedMetric
     public required string Name { get; set; }
 
     /// <summary>
+    /// The OTLP metric type the point came from: <see cref="MetricKinds.Gauge"/> or <see cref="MetricKinds.Sum"/>
+    /// (TOBS-155). It decides how the reads combine several attribute sets reported at one instant (a sum adds them, a
+    /// gauge averages them). Points stored before the kind was recorded carry no value and read as a gauge.
+    /// </summary>
+    public string Kind { get; set; } = MetricKinds.Gauge;
+
+    /// <summary>
     /// The numeric value at <see cref="TimeUnixNano"/> (int points are widened to double), kept exactly as the sender
     /// reported it, including NaN and +/-Infinity (TOBS-149: the .NET SDK exports NaN from an observable gauge with no
     /// defined value). JSON has no number for those, so the stored document carries them as the strings
@@ -39,4 +46,14 @@ public class IngestedMetric
     // Provenance from the raw envelope (ADR 0003).
     public required string ReceiptId { get; set; }
     public DateTimeOffset ReceivedAt { get; set; }
+}
+
+/// <summary>The OTLP number metric types a stored point can come from (TOBS-155).</summary>
+public static class MetricKinds
+{
+    /// <summary>An OTLP Gauge: a sampled value per attribute set.</summary>
+    public const string Gauge = "gauge";
+
+    /// <summary>An OTLP Sum (a counter or up/down counter, either temporality): additive across attribute sets.</summary>
+    public const string Sum = "sum";
 }

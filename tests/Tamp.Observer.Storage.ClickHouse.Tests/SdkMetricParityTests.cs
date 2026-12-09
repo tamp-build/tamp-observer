@@ -50,4 +50,28 @@ public sealed class SdkMetricParityTests(ClickHouseFixture fx, PostgresFixture p
             await postgres.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Ratio, admitted.Window, 8),
             await clickhouse.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Ratio, admitted.Window, 8));
     }
+
+    /// <summary>
+    /// TOBS-155: tied attribute sets, a NaN beside a finite point and a FLAG_NO_RECORDED_VALUE point, admitted through
+    /// the tiered sink. ClickHouse reads metrics through the Postgres store, so it must return exactly the combined
+    /// readings the floor does.
+    /// </summary>
+    [Fact]
+    public async Task Tied_and_flagged_metric_points_read_the_same_on_Postgres_and_ClickHouse()
+    {
+        var tiered = new CompositeTieredEventSink(new MartenEventSink(_store), fx.Sink);
+        var admitted = await SdkMetricIngest.AdmitTiesAsync(_store, tiered, "tobs155-ch");
+        var postgres = new MartenObservabilityStore(_store, _conn);
+        var clickhouse = new ClickHouseObservabilityStore(fx.ConnectionString, postgres);
+
+        await SdkMetricIngest.AssertTieReadsAsync(postgres, admitted);
+        await SdkMetricIngest.AssertTieReadsAsync(clickhouse, admitted);
+
+        Assert.Equal(
+            await postgres.GetLatestMetricsAsync(admitted.ProjectId, admitted.Window),
+            await clickhouse.GetLatestMetricsAsync(admitted.ProjectId, admitted.Window));
+        Assert.Equal(
+            await postgres.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Jobs, admitted.Window, 8),
+            await clickhouse.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Jobs, admitted.Window, 8));
+    }
 }
