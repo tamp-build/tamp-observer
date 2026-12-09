@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using Tamp.Observer.Tests.Shared;
 using Marten;
+using Marten.Services;
+using Npgsql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
@@ -153,6 +156,142 @@ public sealed class IssueQueryIntegrationTests(PostgresFixture pg) : IClassFixtu
     }
 
     [Fact]
+    public async Task Free_text_is_literal_for_like_wildcards_backslash_and_quotes()
+    {
+        // TOBS-124: a '%', '_' or '\' in a term matches only itself, and a quote is a plain character. Each case's
+        // decoy is what a wildcard or escape reading of the same term would also return.
+        var project = Guid.NewGuid();
+        var svc = Guid.NewGuid();
+        await Seed(
+            NewIssue(project, svc, "pct1", "progress 100% done", null, IssueStatus.Unresolved, 1, 9, 0, 1),
+            NewIssue(project, svc, "pct2", "progress 1000 done", null, IssueStatus.Unresolved, 1, 8, 0, 1),
+            NewIssue(project, svc, "und1", "user_id missing", "Key_Error", IssueStatus.Unresolved, 1, 7, 0, 1),
+            NewIssue(project, svc, "und2", "userXid missing", "KeyXError", IssueStatus.Unresolved, 1, 6, 0, 1),
+            NewIssue(project, svc, "bsl1", @"path C:\temp\new", null, IssueStatus.Unresolved, 1, 5, 0, 1),
+            NewIssue(project, svc, "bsl2", "path C:temp", null, IssueStatus.Unresolved, 1, 4, 0, 1),
+            NewIssue(project, svc, "quo1", "it's \"quoted\"", null, IssueStatus.Unresolved, 1, 3, 0, 1),
+            NewIssue(project, svc, "a_b%", "wildcards in the fingerprint", null, IssueStatus.Unresolved, 1, 2, 0, 1),
+            NewIssue(project, svc, "axbyz", "a plain fingerprint", null, IssueStatus.Unresolved, 1, 1, 0, 1));
+
+        async Task<string[]> Fps(string term) =>
+            (await _issues.QueryAsync(new IssueFilter(project, Text: [term]))).Select(i => i.Fingerprint).ToArray();
+
+        Assert.Equal(["pct1"], await Fps("100%"));
+        Assert.Equal(["und1"], await Fps("user_id"));
+        Assert.Equal(["und1"], await Fps("KEY_ERROR"));
+        Assert.Equal(["bsl1"], await Fps(@"C:\t"));
+        Assert.Equal(["bsl1"], await Fps(@"\"));
+        Assert.Equal(["quo1"], await Fps("it's"));
+        Assert.Equal(["quo1"], await Fps("\"quoted\""));
+        Assert.Empty(await Fps("''"));
+        // The fingerprint prefix is literal too.
+        Assert.Equal(["a_b%"], await Fps("a_b%"));
+    }
+
+    [Fact]
+    public async Task Area_match_runs_in_the_database_with_unchanged_results_over_many_triage_records()
+    {
+        // TOBS-124: the area: term used to load every triage document of the project. Now it is part of the Issue
+        // query: no command reads triage documents as rows, and over a project with hundreds of triage records of
+        // every shape the result equals what the previous in-memory rule computed.
+        var recorder = new SqlRecorder();
+        using var store = DocumentStore.For(o =>
+        {
+            ObserverStoreConfiguration.Configure(o, pg.ConnectionString);
+            o.Logger(recorder);
+        });
+        var issues = new MartenIssueStore(store);
+
+        var project = Guid.NewGuid();
+        var services = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid()).ToArray();
+        var areas = Enumerable.Range(0, 6)
+            .Select(n => new Area { Id = Guid.NewGuid(), ProjectId = project, Name = $"area-{n}" }).ToArray();
+        var gone = new[] { Guid.NewGuid(), Guid.NewGuid() }; // tags whose Area left the vocabulary
+        var rng = new Random(124);
+        var seeded = new List<Issue>();
+        var triage = new List<IssueTriage>();
+        for (var n = 0; n < 400; n++)
+        {
+            var issue = NewIssue(project, services[n % services.Length], $"fp-{n:D4}", $"issue {n}", null,
+                IssueStatus.Unresolved, 1, n, 0, 1);
+            seeded.Add(issue);
+            List<Guid> Live(int count) => areas.OrderBy(_ => rng.Next()).Take(count).Select(a => a.Id).ToList();
+            switch (n % 6)
+            {
+                case 0: break; // never triaged
+                case 1: triage.Add(new IssueTriage { Id = issue.Id, ProjectId = project, AssigneeEmail = "dev@example.com" }); break;
+                case 2: triage.Add(new IssueTriage { Id = issue.Id, ProjectId = project, AreaIds = Live(1) }); break;
+                case 3: triage.Add(new IssueTriage { Id = issue.Id, ProjectId = project, AreaIds = Live(3) }); break;
+                case 4: triage.Add(new IssueTriage { Id = issue.Id, ProjectId = project, AreaIds = [gone[n % 2]] }); break;
+                default: triage.Add(new IssueTriage { Id = issue.Id, ProjectId = project, AreaIds = [gone[0], .. Live(1)] }); break;
+            }
+        }
+        await using (var s = store.LightweightSession())
+        {
+            s.Store(seeded.ToArray());
+            s.Store(areas);
+            s.Store(triage.ToArray());
+            // Another project's triage tagged with this project's Area ids never reaches this project's issues.
+            var foreign = NewIssue(Guid.NewGuid(), services[0], "foreign", "elsewhere", null, IssueStatus.Unresolved, 1, 1, 0, 1);
+            s.Store(foreign);
+            s.Store(new IssueTriage { Id = foreign.Id, ProjectId = foreign.ProjectId, AreaIds = [.. areas.Select(a => a.Id)] });
+            await s.SaveChangesAsync();
+        }
+
+        IssueAreaFilter[] filters =
+        [
+            new([areas[0].Id], []),
+            new([areas[1].Id, areas[2].Id], []),
+            new([areas[3].Id], [services[0]]),
+            new([areas[4].Id, areas[5].Id], [services[1], services[2]]),
+            new([], [services[3]]),
+            new([gone[0]], []),
+            new([gone[1]], [services[0], services[1]]),
+            new([Guid.NewGuid()], []),
+            new([.. areas.Select(a => a.Id)], [.. services]),
+        ];
+
+        var known = areas.Select(a => a.Id).ToHashSet();
+        var byIssue = triage.ToDictionary(t => t.Id);
+        foreach (var filter in filters)
+        {
+            // The rule as it ran in memory before TOBS-124.
+            var expected = seeded.Where(i =>
+                {
+                    var live = byIssue.TryGetValue(i.Id, out var t) ? t.AreaIds.Where(known.Contains).ToList() : [];
+                    return live.Exists(filter.AreaIds.Contains)
+                        || (live.Count == 0 && filter.NamespaceServiceIds.Contains(i.ServiceId));
+                })
+                .Select(i => i.Fingerprint).Order(StringComparer.Ordinal).ToArray();
+
+            recorder.Clear();
+            var actual = (await issues.QueryAsync(new IssueFilter(project, Areas: filter, Limit: 1000)))
+                .Select(i => i.Fingerprint).Order(StringComparer.Ordinal).ToArray();
+
+            Assert.Equal(expected, actual);
+            var sql = recorder.Commands.ToArray();
+            Assert.DoesNotContain(sql, c => c.Contains("mt_doc_issuetriage as d", StringComparison.OrdinalIgnoreCase));
+            Assert.Single(sql, c => c.Contains("mt_doc_issuetriage", StringComparison.OrdinalIgnoreCase)
+                && c.Contains("mt_doc_issue as d", StringComparison.OrdinalIgnoreCase));
+        }
+        // Guard against a vacuous pass: the first filter matches something and leaves something out.
+        var first = await issues.QueryAsync(new IssueFilter(project, Areas: filters[0], Limit: 1000));
+        Assert.InRange(first.Count, 1, seeded.Count - 1);
+
+        // The tag containment is indexed.
+        await using var conn = new NpgsqlConnection(pg.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'observer' AND tablename = 'mt_doc_issuetriage'", conn);
+        var indexes = new List<string>();
+        await using (var reader = await cmd.ExecuteReaderAsync())
+            while (await reader.ReadAsync())
+                indexes.Add(reader.GetString(0));
+        Assert.Contains(indexes, d => d.Contains("gin", StringComparison.OrdinalIgnoreCase)
+            && d.Contains("'AreaIds'", StringComparison.Ordinal) && d.Contains("jsonb_path_ops", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Sort_and_limit_apply_before_paging()
     {
         var project = Guid.NewGuid();
@@ -212,5 +351,37 @@ public sealed class IssueQueryIntegrationTests(PostgresFixture pg) : IClassFixtu
             ReceivedAt = DateTimeOffset.UtcNow,
         });
         await s.SaveChangesAsync();
+    }
+
+    /// <summary>Records the SQL of every command the store's sessions run.</summary>
+    private sealed class SqlRecorder : IMartenLogger, IMartenSessionLogger
+    {
+        public ConcurrentQueue<string> Commands { get; } = new();
+
+        public void Clear() => Commands.Clear();
+
+        public IMartenSessionLogger StartSession(IQuerySession session) => this;
+
+        public void SchemaChange(string sql) { }
+
+        public void OnBeforeExecute(NpgsqlCommand command) => Commands.Enqueue(command.CommandText);
+
+        public void OnBeforeExecute(NpgsqlBatch batch)
+        {
+            foreach (var c in batch.BatchCommands)
+                Commands.Enqueue(c.CommandText);
+        }
+
+        public void LogSuccess(NpgsqlCommand command) { }
+
+        public void LogFailure(NpgsqlCommand command, Exception ex) { }
+
+        public void LogSuccess(NpgsqlBatch batch) { }
+
+        public void LogFailure(NpgsqlBatch batch, Exception ex) { }
+
+        public void LogFailure(Exception ex, string message) { }
+
+        public void RecordSavedChanges(IDocumentSession session, IChangeSet commit) { }
     }
 }
