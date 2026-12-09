@@ -65,11 +65,14 @@ function clip(s: string): string {
   return s.length > MAX_TEXT ? s.slice(0, MAX_TEXT - 1) + "…" : s;
 }
 
-/** The path of a URL (absolute or relative), without origin or query. */
+/** The path of a URL (absolute or relative), without origin or query. A non-http URL is shown as recorded: the
+ *  capture already reduced it to its scheme and media type or origin (`data:image/png`, `blob:https://app.example`),
+ *  and its "path" would read as something else (TOBS-111). */
 export function pathOf(url: string | undefined | null): string {
   if (!url) return "";
   try {
-    return new URL(url, "http://localhost").pathname;
+    const u = new URL(url, "http://localhost");
+    return u.protocol === "http:" || u.protocol === "https:" ? u.pathname : url;
   } catch {
     return url;
   }
