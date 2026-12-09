@@ -37,6 +37,7 @@
     <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
     <Compile Include="..\Shared\LogSearchCases.cs" Link="Shared\LogSearchCases.cs" />
     <Compile Include="..\Shared\SeededTelemetry.cs" Link="Shared\SeededTelemetry.cs" />
+    <Compile Include="..\Shared\LogCursorCases.cs" Link="Shared\LogCursorCases.cs" />
     <Compile Include="..\Shared\TelemetryShape.cs" Link="Shared\TelemetryShape.cs" />
   </ItemGroup>
 

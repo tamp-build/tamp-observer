@@ -103,13 +103,30 @@ public sealed class DuckDbLogQueryTests(DuckDbPostgresFixture db) : IClassFixtur
     }
 
     [Fact]
-    public async Task Before_pages_older_rows_and_after_tails_newer_rows_oldest_first()
+    public async Task Before_pages_older_rows_and_the_tail_follows_received_order()
     {
         var s = await SeedLogs();
 
-        Assert.Equal(["L2", "L1"], await Bodies(new LogQuery(s.Project, Window, BeforeUnixNano: 300)));
-        Assert.Equal(["L2", "L3", "L4"], await Bodies(new LogQuery(s.Project, Window, AfterUnixNano: 100, Ascending: true)));
-        Assert.Equal(["L3"], await Bodies(new LogQuery(s.Project, Window, AfterUnixNano: 200, BeforeUnixNano: 400)));
+        // An old time-only cursor (the empty id) excludes its whole nanosecond.
+        Assert.Equal(["L2", "L1"], await Bodies(new LogQuery(s.Project, Window, Before: new LogKey(300, Guid.Empty))));
+
+        // The tail ignores event time: a row received later is served later, whatever time it carries.
+        var project = Guid.NewGuid();
+        var at = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+        IngestedLog Received(IngestedLog log, DateTimeOffset when)
+        {
+            log.ReceivedAt = when;
+            return log;
+        }
+        await db.Save(
+            Received(Log(project, s.SvcA, 300, "T1"), at),
+            Received(Log(project, s.SvcA, 100, "T2"), at.AddSeconds(1)),
+            Received(Log(project, s.SvcB, 200, "T3"), at.AddSeconds(2)));
+        var tail = await db.Reads.TailLogsAsync(new LogTailQuery(project, LogReceipt.StartingAt(at.AddSeconds(1))));
+        Assert.Equal(["T2", "T3"], tail.Logs.Select(l => l.Body));
+        Assert.Equal(["T3"], (await db.Reads.TailLogsAsync(
+            new LogTailQuery(project, LogReceipt.StartingAt(at), ServiceId: s.SvcB))).Logs.Select(l => l.Body));
+        Assert.Empty((await db.Reads.TailLogsAsync(new LogTailQuery(project, tail.Last!.Value))).Logs);
     }
 
     [Fact]
