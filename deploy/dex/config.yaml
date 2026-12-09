@@ -24,6 +24,17 @@ web:
 oauth2:
   skipApprovalScreen: true
   passwordConnector: local
+  # Dex's default grant list, plus client_credentials for the dev CI client below (ADR 0019). Dex only offers
+  # client_credentials when it is listed here (or behind a feature flag); listing it changes nothing for the
+  # SPA's own login.
+  grantTypes:
+    - authorization_code
+    - implicit
+    - password
+    - refresh_token
+    - urn:ietf:params:oauth:grant-type:device_code
+    - urn:ietf:params:oauth:grant-type:token-exchange
+    - client_credentials
 
 enablePasswordDB: true
 staticPasswords:
@@ -54,6 +65,11 @@ staticClients:
   - id: tamp-observer
     name: tamp-observer
     public: true
+    # Lets the dev CI client below request a token whose audience is this API (scope
+    # audience:server:client_id:tamp-observer). It grants that client nothing by itself: the API admits it only
+    # through OBSERVER_SYMBOL_UPLOAD_CLIENTS, for source-map upload, for the projects listed there (ADR 0019).
+    trustedPeers:
+      - tamp-observer-ci-dev
     redirectURIs:
       - http://localhost:8080/
       - http://localhost:8080/callback
@@ -61,3 +77,14 @@ staticClients:
       - http://localhost:8088/callback
       - http://localhost:5173/
       - http://localhost:5173/callback
+
+  # DEV ONLY: a confidential machine client for CI source-map uploads (ADR 0019, TOBS-71). A release pipeline
+  # trades its id and secret for a token with the OAuth2 client_credentials grant; no human login is involved.
+  # Like the dev user above, this secret is published here on purpose and is worthless outside a developer's own
+  # machine: it only authenticates against this in-memory Dex on plain HTTP. For real use, delete this client and
+  # register a confidential client in your own IdP (see docs/deployment.md, "CI source-map uploads").
+  # The API maps this client id to the projects it may upload to via OBSERVER_SYMBOL_UPLOAD_CLIENTS
+  # (docker-compose.yml); without that mapping its tokens get 403 everywhere.
+  - id: tamp-observer-ci-dev
+    name: tamp-observer-ci-dev
+    secret: dev-ci-secret-not-for-production

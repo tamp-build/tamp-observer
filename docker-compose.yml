@@ -82,6 +82,10 @@ services:
       OBSERVER_OIDC_AUTHORITY: "${OBSERVER_OIDC_AUTHORITY:-http://id.localhost:5556/dex}"
       OBSERVER_OIDC_AUDIENCE: "${OBSERVER_OIDC_AUDIENCE:-tamp-observer}"
       OBSERVER_OIDC_ALLOW_HTTP: "${OBSERVER_OIDC_ALLOW_HTTP:-1}"
+      # CI source-map uploads by IdP machine identity (ADR 0019): clientId=projectKey[,projectKey...], entries
+      # separated by ';'. DEV ONLY default: lets the bundled Dex's dev CI client (deploy/dex/config.yaml) upload
+      # maps to the "demo" project and nothing else. Set your own (or "") when you point at a real IdP.
+      OBSERVER_SYMBOL_UPLOAD_CLIENTS: "${OBSERVER_SYMBOL_UPLOAD_CLIENTS-tamp-observer-ci-dev=demo}"
     extra_hosts:
       - "id.localhost:host-gateway"
     depends_on:

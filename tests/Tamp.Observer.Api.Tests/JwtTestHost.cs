@@ -1,0 +1,148 @@
+using System.Collections.Concurrent;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Api.Tests;
+
+/// <summary>
+/// Issues real signed JWTs that the API's own JwtBearer scheme validates (ADR 0013, ADR 0019). Unlike the
+/// header-driven <see cref="TestAuthHandler"/>, nothing in the authentication path is swapped out: only the
+/// IdP's discovery is replaced by a fixed issuer, audience and signing key, so a token with the wrong audience,
+/// issuer or key is refused exactly as in production.
+/// </summary>
+public static class TestTokens
+{
+    public const string Issuer = "https://idp.test.invalid";
+    public const string Audience = "tamp-observer";
+
+    private static readonly RsaSecurityKey Key = new(RSA.Create(2048)) { KeyId = "test-signing-key" };
+    private static readonly RsaSecurityKey OtherKey = new(RSA.Create(2048)) { KeyId = "test-signing-key" };
+
+    public static SecurityKey SigningKey => Key;
+
+    /// <summary>A client-credentials token as Dex mints it with a cross-client audience: no email, the API in
+    /// <c>aud</c>, the CI client in <c>azp</c>.</summary>
+    public static string Machine(string clientId, string clientIdClaim = "azp", string audience = Audience,
+        string issuer = Issuer, bool wrongKey = false) =>
+        Create(new Dictionary<string, object>
+        {
+            ["sub"] = $"opaque-{clientId}",
+            ["aud"] = new[] { audience, clientId },
+            [clientIdClaim] = clientId,
+        }, issuer, wrongKey);
+
+    /// <summary>A machine-shaped token with no client id claim at all.</summary>
+    public static string MachineWithoutClientId() =>
+        Create(new Dictionary<string, object> { ["sub"] = "opaque-anon", ["aud"] = Audience }, Issuer, false);
+
+    /// <summary>A human login token. <paramref name="azp"/> lets a test give a human the same authorized party
+    /// as a mapped machine client, to prove that an email always selects the human path.</summary>
+    public static string Human(string email, string? azp = null)
+    {
+        var claims = new Dictionary<string, object> { ["sub"] = $"human-{email}", ["aud"] = Audience, ["email"] = email };
+        if (azp is not null)
+        {
+            claims["aud"] = new[] { Audience, azp };
+            claims["azp"] = azp;
+        }
+        return Create(claims, Issuer, false);
+    }
+
+    private static string Create(Dictionary<string, object> claims, string issuer, bool wrongKey) =>
+        new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        {
+            Issuer = issuer,
+            Claims = claims,
+            IssuedAt = DateTime.UtcNow,
+            NotBefore = DateTime.UtcNow.AddMinutes(-1),
+            Expires = DateTime.UtcNow.AddMinutes(10),
+            SigningCredentials = new SigningCredentials(wrongKey ? OtherKey : Key, SecurityAlgorithms.RsaSha256),
+        });
+
+    public static void Bearer(this HttpClient client, string token) =>
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+}
+
+/// <summary>Projects and releases the upload endpoint can see, without a database.</summary>
+public sealed class FakeSymbolUploadTargets : ISymbolUploadTargets
+{
+    public Dictionary<Guid, string> Projects { get; } = [];
+    public Dictionary<Guid, ServiceVersion> Versions { get; } = [];
+
+    public ServiceVersion AddVersion(Guid projectId)
+    {
+        var v = new ServiceVersion { Id = Guid.NewGuid(), ProjectId = projectId, ServiceId = Guid.NewGuid(), VersionString = "1.0.0" };
+        Versions[v.Id] = v;
+        return v;
+    }
+
+    public Task<string?> FindProjectKeyAsync(Guid projectId, CancellationToken ct = default) =>
+        Task.FromResult(Projects.TryGetValue(projectId, out var key) ? key : null);
+
+    public Task<ServiceVersion?> FindVersionAsync(Guid versionId, CancellationToken ct = default) =>
+        Task.FromResult(Versions.TryGetValue(versionId, out var v) ? v : null);
+}
+
+/// <summary>Records what was saved, so a refused upload can be shown to have written nothing.</summary>
+public sealed class RecordingSymbolArtifactStore : ISymbolArtifactStore
+{
+    public ConcurrentBag<SymbolArtifact> Saved { get; } = [];
+
+    public Task<SymbolArtifact?> FindAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default) =>
+        Task.FromResult<SymbolArtifact?>(null);
+
+    public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default)
+    {
+        Saved.Add(artifact);
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Boots the real API pipeline with its real JwtBearer scheme (validating <see cref="TestTokens"/>) and the given
+/// machine-identity mapping. The admission list admits any email with <paramref name="humanRole"/>, or nobody.
+/// </summary>
+public sealed class JwtApiFactory(
+    SymbolUploadClients uploadClients,
+    FakeSymbolUploadTargets targets,
+    RecordingSymbolArtifactStore artifacts,
+    bool humansAllowlisted = true,
+    Role humanRole = Role.Editor) : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+    {
+        builder.ConfigureTestServices(services =>
+        {
+            services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, o =>
+            {
+                o.Authority = null;
+                o.Audience = TestTokens.Audience;
+                o.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidIssuer = TestTokens.Issuer,
+                    ValidAudience = TestTokens.Audience,
+                    IssuerSigningKey = TestTokens.SigningKey,
+                    ValidateIssuer = true,
+                    ValidateAudience = true,
+                    ValidateLifetime = true,
+                    ValidateIssuerSigningKey = true,
+                };
+            });
+
+            services.AddSingleton(uploadClients);
+            services.AddSingleton<ISymbolUploadTargets>(targets);
+            services.AddSingleton<ISymbolArtifactStore>(artifacts);
+            services.AddSingleton<IObservabilityStore>(new FakeObservabilityStore());
+            services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(humansAllowlisted, humanRole));
+            services.AddSingleton<IIssueStore>(new FakeIssueStore());
+        });
+    }
+}
