@@ -1,5 +1,6 @@
 import { api } from "./api/client";
 import type { components } from "./api/schema";
+import { validationErrors } from "./net";
 
 // Issue triage from the list and the mobile sheet (TOBS-72): assign and Area-tag calls over the per-issue endpoints
 // (TOBS-26), the bulk loop over a selection, the summary line it reports, and the role gate every triage control
@@ -27,9 +28,11 @@ export function triageGate(canEdit: boolean, opts: { selected?: number; busy?: b
   return { disabled: false, reason: null };
 }
 
-/** A short, human reason for a failed per-issue call: the server's problem title when it sent one, else the
- *  status in words. */
+/** A short, human reason for a failed per-issue call: the server's field messages when it refused a field (a 400
+ *  validation problem, TOBS-160), else its problem title when it sent one, else the status in words. */
 export function failureReason(status: number, error?: unknown): string {
+  const fields = validationErrors(error);
+  if (fields) return Object.values(fields).join("; ");
   const title = typeof error === "object" && error !== null ? (error as { title?: unknown }).title : undefined;
   if (typeof title === "string" && title.trim()) return title.trim();
   switch (status) {
@@ -39,6 +42,31 @@ export function failureReason(status: number, error?: unknown): string {
     case 404: return "not found";
     default: return `HTTP ${status}`;
   }
+}
+
+/** The request field the API names a refused assignee by (PUT .../assignee), and a refused Area name by
+ *  (POST .../areas). A refusal is a 400 validation problem keyed by it (TOBS-160). */
+export const ASSIGNEE_FIELD = "email";
+export const AREA_NAME_FIELD = "name";
+
+/** The message a validation problem gives for one request field, or null when it names no such field. */
+export function fieldError(error: unknown, field: string): string | null {
+  return validationErrors(error)?.[field] ?? null;
+}
+
+/** What the Assign picker says when an assignment fails: the API's reason for refusing the assignee when it gave one,
+ *  else the status. */
+export function assignFailure(status: number, error?: unknown): string {
+  const refused = fieldError(error, ASSIGNEE_FIELD);
+  return refused ? `Could not assign: ${refused}.` : `Could not assign (${failureReason(status, error)}).`;
+}
+
+/** What the Area menu says when adding a name fails: the API's reason for refusing the name when it gave one, else
+ *  the naming rule for any other 400, else the status. */
+export function areaCreateFailure(status: number, error?: unknown): string {
+  const refused = fieldError(error, AREA_NAME_FIELD);
+  if (refused) return refused;
+  return status === 400 ? "Use letters, digits, . _ - or / (no spaces)." : `Could not add the area (${failureReason(status, error)}).`;
 }
 
 /** The outcome of one per-issue call. */
