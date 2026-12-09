@@ -41,7 +41,7 @@ public sealed class ObserverSchemaIntegrationTests(PostgresFixture pg) : IClassF
                  {
                      RollupSchema.SignalTable, RollupSchema.Backfill(RollupSchema.SignalTable), HealthEventSchema.Table,
                      AlertHistorySchema.Table, AlertOutboxSchema.Table, IssueShortIds.LedgerTable,
-                     QuarantinePayloadSchema.Table,
+                     QuarantinePayloadSchema.Table, AdmissionLedgerSchema.Table,
                  })
             Assert.True(await TableExistsAsync(table), table);
         Assert.Equal(0L, await AdvisoryLocksHeldAsync()); // every apply released its locks
@@ -54,7 +54,8 @@ public sealed class ObserverSchemaIntegrationTests(PostgresFixture pg) : IClassF
             await ObserverSchema.ApplyAsync(first, _conn);
         var applied = await ObserverObjectsAsync();
 
-        // A new process: every document type read, and an admit that writes Issues, alerts and the rollup.
+        // A new process: every document type read, and an admit that writes Issues, alerts, the rollup and its receipt
+        // in the admission ledger (TOBS-134).
         using var store = ObserverStore.For(_conn);
         await using (var session = store.QuerySession())
         {
@@ -70,7 +71,7 @@ public sealed class ObserverSchemaIntegrationTests(PostgresFixture pg) : IClassF
             Id = Guid.NewGuid(), ProjectId = projectId, ServiceId = serviceId, Fingerprint = "fp",
             Title = "boom", FirstSeenAtUtc = DateTimeOffset.UtcNow, LastSeenAtUtc = DateTimeOffset.UtcNow,
         };
-        await new MartenEventSink(store).WriteAsync(new AdmittedBatch([], [], [], [], [], [issue]));
+        await new MartenEventSink(store).WriteAsync(new AdmittedBatch([], [], [], [], [], [issue], BatchId: "receipt-1"));
 
         Assert.Equal(applied, await ObserverObjectsAsync());
     }
@@ -122,6 +123,7 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         Assert.Contains(RollupSchema.SignalTable, tables);
         Assert.Contains("mt_doc_issue", tables);
         Assert.Contains(QuarantinePayloadSchema.Table, tables);
+        Assert.Contains(AdmissionLedgerSchema.Table, tables);
         foreach (var table in tables)
         {
             await using var lockCmd = new NpgsqlCommand(

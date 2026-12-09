@@ -13,6 +13,7 @@
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="coverlet.collector" />
     <PackageReference Include="Testcontainers.PostgreSql" />
+    <PackageReference Include="Testcontainers.Redis" />
   </ItemGroup>
 
   <!-- The official OTLP types and the real OpenTelemetry .NET SDK exporter, shared with the tier suites. -->
@@ -23,6 +24,7 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.RawBucket.Abstractions\Tamp.Observer.RawBucket.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.RawBucket.FileSpool\Tamp.Observer.RawBucket.FileSpool.csproj" />
+    <ProjectReference Include="..\..\src\Tamp.Observer.RawBucket.Valkey\Tamp.Observer.RawBucket.Valkey.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Postgres\Tamp.Observer.Storage.Postgres.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Evaluator\Tamp.Observer.Evaluator.csproj" />
   </ItemGroup>
@@ -30,6 +32,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
     <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
+    <Compile Include="..\Shared\ValkeyFixture.cs" Link="Shared\ValkeyFixture.cs" />
     <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
     <Compile Include="..\Shared\SdkMetricIngest.cs" Link="Shared\SdkMetricIngest.cs" />
   </ItemGroup>

@@ -9,10 +9,11 @@ namespace Tamp.Observer.Evaluator;
 
 /// <summary>Outcome counts from draining the spool once. <paramref name="Admitted"/> counts raw items with at least one
 /// resource admitted; <paramref name="Quarantined"/> counts quarantine records written: a whole item, or one rejected
-/// resource of an item (TOBS-133). An item whose resources split counts once in each.</summary>
-public readonly record struct DrainStats(int Admitted, int Quarantined)
+/// resource of an item (TOBS-133). An item whose resources split counts once in each. <paramref name="AlreadyAdmitted"/>
+/// counts items delivered again after they were admitted, which were acknowledged and nothing else (TOBS-134).</summary>
+public readonly record struct DrainStats(int Admitted, int Quarantined, int AlreadyAdmitted = 0)
 {
-    public int Total => Admitted + Quarantined;
+    public int Total => Admitted + Quarantined + AlreadyAdmitted;
 }
 
 /// <summary>
@@ -28,15 +29,26 @@ public readonly record struct DrainStats(int Admitted, int Quarantined)
 /// write. A whole item is quarantined only when it cannot be split: it does not parse, holds no resource, or the
 /// raw bucket gave up on it after repeated failures. Strings no store can hold are sanitized while parsing.
 /// </para>
+/// <para>
+/// Admission is idempotent by receipt (TOBS-134). The raw bucket delivers at least once: an item is removed only when
+/// acknowledged, after its admission commits, so a crash or a failed acknowledgement in between delivers it again. The
+/// sink records each receipt in the admission ledger in the admission's own transaction, and the evaluator looks each
+/// batch of receipts up before projecting: an item already admitted is acknowledged and nothing else, and one whose
+/// telemetry tier write never landed has only that write redone, never the projection. Issue counts, the rollup and
+/// the stored telemetry are therefore counted once however often an item is delivered, for as long as the ledger
+/// remembers the receipt.
+/// </para>
 /// <para><paramref name="clockSkew"/> decides when an agent's clock is too far off to chart its events at their own
-/// time (TOBS-156); null takes <see cref="ClockSkewTolerance.Default"/>.</para>
+/// time (TOBS-156); null takes <see cref="ClockSkewTolerance.Default"/>. <paramref name="ledger"/> is the admission
+/// ledger; null takes the Postgres one in <paramref name="store"/>, which is what the sink writes to.</para>
 /// </summary>
 public sealed partial class IngestEvaluator(
     IDocumentStore store,
     IRawBucketReader bucket,
     IEventSink sink,
     ILogger<IngestEvaluator> logger,
-    ClockSkewTolerance? clockSkew = null)
+    ClockSkewTolerance? clockSkew = null,
+    IAdmissionLedger? ledger = null)
 {
     private const int BatchSize = 500;
 
@@ -49,6 +61,7 @@ public sealed partial class IngestEvaluator(
     private readonly IEventSink _sink = sink;
     private readonly ILogger<IngestEvaluator> _log = logger;
     private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
+    private readonly IAdmissionLedger _ledger = ledger ?? new PostgresAdmissionLedger(store);
 
     // New versions take their sequence from the per-Service counter (TOBS-136).
     private readonly VersionSequenceAllocator _sequences = new(store);
@@ -60,11 +73,23 @@ public sealed partial class IngestEvaluator(
     // The quarantine payload table (TOBS-133) is plain SQL, ensured the first time a whole item is quarantined here.
     private volatile bool _quarantineReady;
 
-    // What one raw item came to: whether any of it was admitted, and how many quarantine records it produced.
-    private readonly record struct ItemOutcome(bool Admitted, int Quarantined);
+    // What one raw item came to: whether any of it was admitted, and how many quarantine records it produced; or that it
+    // had been admitted before and was only acknowledged (TOBS-134).
+    private readonly record struct ItemOutcome(bool Admitted, int Quarantined, bool AlreadyAdmitted = false)
+    {
+        public static ItemOutcome Redelivered => new(Admitted: false, Quarantined: 0, AlreadyAdmitted: true);
+    }
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "admitted receipt {ReceiptId} ({Signal})")]
     private partial void LogAdmitted(string receiptId, string signal);
+
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "receipt {ReceiptId} was delivered again after it was admitted; acknowledged without admitting it again")]
+    private partial void LogAlreadyAdmitted(string receiptId);
+
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "receipt {ReceiptId} was admitted but its telemetry tier write was not confirmed; writing only the telemetry")]
+    private partial void LogTelemetryPending(string receiptId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "quarantined receipt {ReceiptId}: {Reason}")]
     private partial void LogQuarantined(string receiptId, string reason);
@@ -86,7 +111,7 @@ public sealed partial class IngestEvaluator(
     /// <summary>Process every ready event currently in the raw bucket, in arrival order.</summary>
     public async Task<DrainStats> DrainAsync(CancellationToken ct = default)
     {
-        int admitted = 0, quarantined = 0;
+        int admitted = 0, quarantined = 0, alreadyAdmitted = 0;
 
         while (true)
         {
@@ -94,18 +119,27 @@ public sealed partial class IngestEvaluator(
             if (items.Count == 0)
                 break;
 
+            // What the admission ledger already holds of this batch (TOBS-134), in one lookup: an item delivered again
+            // after its admission committed is not projected again. Kept up to date as the batch is admitted, so the
+            // same receipt twice in one batch is caught too.
+            var ledger = new Dictionary<string, AdmissionState>(
+                await _ledger.FindAsync(items.Select(i => i.Envelope.ReceiptId).Where(r => r.Length > 0).Distinct().ToList(), ct),
+                StringComparer.Ordinal);
+
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
-                var outcome = await ProcessAsync(item, ct);
+                var outcome = await ProcessAsync(item, ledger, ct);
                 if (outcome.Admitted)
                     admitted++;
+                if (outcome.AlreadyAdmitted)
+                    alreadyAdmitted++;
                 quarantined += outcome.Quarantined;
 
                 // Acknowledge as soon as the item is committed (TOBS-128). The admit write is the last thing
                 // ProcessAsync does (its alerts are in the outbox, committed with the Issues), so nothing slow sits
-                // between commit and acknowledgement. Admission is still not idempotent by receipt: a crash, or a
-                // failed acknowledgement, in that short gap admits the item again on the next drain.
+                // between commit and acknowledgement. A crash, or a failed acknowledgement, in that short gap delivers
+                // the item again, and the admission ledger turns that delivery into an acknowledgement alone (TOBS-134).
                 await _bucket.AcknowledgeAsync(item, ct);
             }
 
@@ -114,7 +148,7 @@ public sealed partial class IngestEvaluator(
         }
 
         await ReportBucketFaultAsync(ct);
-        return new DrainStats(admitted, quarantined);
+        return new DrainStats(admitted, quarantined, alreadyAdmitted);
     }
 
     /// <summary>
@@ -160,20 +194,59 @@ public sealed partial class IngestEvaluator(
         }
     }
 
-    private async Task<ItemOutcome> ProcessAsync(RawBucketItem item, CancellationToken ct)
+    private async Task<ItemOutcome> ProcessAsync(
+        RawBucketItem item, Dictionary<string, AdmissionState> ledger, CancellationToken ct)
     {
+        var receipt = item.Envelope.ReceiptId;
+        var state = ledger.GetValueOrDefault(receipt);
+
+        // Admitted before (TOBS-134): the acknowledgement that follows is all that was left to do.
+        if (state == AdmissionState.Admitted)
+        {
+            LogAlreadyAdmitted(receipt);
+            return ItemOutcome.Redelivered;
+        }
+
         // The bucket gave up on this item (TOBS-132, TOBS-133): it failed the evaluator, other than transiently, on
         // every attempt, or it is malformed. Quarantine it whole, with its bytes and the bucket's reason, so it stops
-        // blocking everything behind it.
+        // blocking everything behind it. One whose system-of-record part committed and whose telemetry tier write kept
+        // failing says so, since its Issues and counts are already in the store.
         if (item.QuarantineReason is { } givenUp)
         {
-            await QuarantineItemAsync(item, givenUp, CountRecords(item), ct);
+            var reason = state == AdmissionState.TelemetryPending
+                ? $"admitted to the system of record, but its telemetry never reached the telemetry tier: {givenUp}"
+                : givenUp;
+            await QuarantineItemAsync(item, reason, CountRecords(item), ct);
             return new ItemOutcome(Admitted: false, Quarantined: 1);
         }
 
         try
         {
-            return await EvaluateAsync(item, ct);
+            ItemOutcome outcome;
+            try
+            {
+                outcome = state == AdmissionState.TelemetryPending
+                    ? await CompleteTelemetryAsync(item, ct)
+                    : await EvaluateAsync(item, ct);
+            }
+            catch (BatchAlreadyAdmittedException)
+            {
+                // The ledger refused the write: the receipt was admitted after the lookup above. Nothing was written;
+                // look it up again and finish it the way a redelivery is finished.
+                var now = await _ledger.FindAsync([receipt], ct);
+                if (now.GetValueOrDefault(receipt) != AdmissionState.TelemetryPending)
+                {
+                    LogAlreadyAdmitted(receipt);
+                    outcome = ItemOutcome.Redelivered;
+                }
+                else
+                {
+                    outcome = await CompleteTelemetryAsync(item, ct);
+                }
+            }
+            if (receipt.Length > 0)
+                ledger[receipt] = AdmissionState.Admitted;
+            return outcome;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && _bucket is IRawBucketFailureRecorder recorder)
         {
@@ -213,7 +286,7 @@ public sealed partial class IngestEvaluator(
         // so re-projecting does not spend a second number on the same new version (TOBS-136).
         var reservedSequences = new Dictionary<(Guid Service, string Version), long>();
         return await WriteConflictRetry.RunAsync(
-            token => AdmitAsync(item, resources, reservedSequences, token),
+            token => AdmitAsync(item, resources, reservedSequences, telemetryOnly: false, token),
             ex => ex is IssueWriteConflictException,
             MaxIssueWriteAttempts,
             ct,
@@ -224,13 +297,29 @@ public sealed partial class IngestEvaluator(
             });
     }
 
+    /// <summary>
+    /// Finish an item whose system-of-record part committed and whose telemetry tier write was not confirmed
+    /// (TOBS-134): rebuild its telemetry from the payload, on the entities that commit created, and write only that.
+    /// No Issue is projected and nothing is written to the system of record, so nothing it counts is counted twice;
+    /// the telemetry tier drops whatever part of the first write did land by its deduplication tokens, which derive
+    /// from the receipt. Counted as admitted: this is where its admission completes.
+    /// </summary>
+    private async Task<ItemOutcome> CompleteTelemetryAsync(RawBucketItem item, CancellationToken ct)
+    {
+        LogTelemetryPending(item.Envelope.ReceiptId);
+        var resources = OtlpParser.Parse(item.Envelope.Signal, item.Payload);
+        return await AdmitAsync(item, resources, new Dictionary<(Guid Service, string Version), long>(),
+            telemetryOnly: true, ct);
+    }
+
     /// <summary>Validate, resolve, project and write one parsed event, resource by resource (TOBS-133): the resources
     /// with a known project and a service are admitted, and each other one is quarantined with its own reason, in the
     /// same sink write. Throws <see cref="IssueWriteConflictException"/> when an Issue changed under the
-    /// projection.</summary>
+    /// projection. With <paramref name="telemetryOnly"/> (TOBS-134) the same telemetry is built and written as a
+    /// <see cref="AdmittedBatch.TelemetryOnly"/> batch, with no Issue projected and nothing else in it.</summary>
     private async Task<ItemOutcome> AdmitAsync(
         RawBucketItem item, IReadOnlyList<ParsedResource> resources,
-        IDictionary<(Guid Service, string Version), long> reservedSequences, CancellationToken ct)
+        IDictionary<(Guid Service, string Version), long> reservedSequences, bool telemetryOnly, CancellationToken ct)
     {
         // A lightweight session rather than a query-only one, used for reads only: it records the stored version of
         // each document it loads, which the Issue projection hands to the sink (TOBS-73). It is never saved.
@@ -388,7 +477,10 @@ public sealed partial class IngestEvaluator(
                 rollup.AddMetric(project.Id, service.Id, mp.TimeUnixNano, receivedAtNano, admittedAtNano);
             }
 
-            // Project error signals into Issues (ADR 0015): ERROR-status spans and error-severity logs.
+            // Project error signals into Issues (ADR 0015): ERROR-status spans and error-severity logs. Not on a
+            // telemetry-only redelivery (TOBS-134): its Issues already counted these.
+            if (telemetryOnly)
+                continue;
             foreach (var s in resSpans)
             {
                 if (s.StatusCode != 2)
@@ -414,13 +506,19 @@ public sealed partial class IngestEvaluator(
         // transaction (TOBS-128); the delivery worker sends them. Nothing slow sits between this write and the
         // acknowledgement that follows it: no channel, no settings read. The rejected resources ride in the same write
         // (TOBS-133), so the item's whole outcome commits together.
-        var batch = new AdmittedBatch(
-            resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
-            issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions,
-            BatchId: item.Envelope.ReceiptId,
-            Alerts: issueProjector.AlertIntents(item.Envelope.ReceiptId),
-            Quarantined: rejected.Count == 0 ? null : rejected);
+        // The receipt is the batch id: the sink records it in the admission ledger in the same transaction (TOBS-134),
+        // and the telemetry tier derives its deduplication tokens from it (TOBS-85).
+        var batch = telemetryOnly
+            ? new AdmittedBatch([], [], [], spans, logs, [], rollup.Build(), BatchId: item.Envelope.ReceiptId, TelemetryOnly: true)
+            : new AdmittedBatch(
+                resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
+                issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions,
+                BatchId: item.Envelope.ReceiptId,
+                Alerts: issueProjector.AlertIntents(item.Envelope.ReceiptId),
+                Quarantined: rejected.Count == 0 ? null : rejected);
         await _sink.WriteAsync(batch, ct);
+        if (telemetryOnly)
+            return new ItemOutcome(Admitted: pending.Count > 0, Quarantined: 0);
 
         if (sanitized > 0)
             LogSanitized(item.Envelope.ReceiptId, sanitized);

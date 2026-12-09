@@ -8,11 +8,12 @@ namespace Tamp.Observer.Storage.Postgres;
 /// (TOBS-99); null leaves that table unpruned. <paramref name="ClockSkew"/> is the tolerance the rollup was bucketed
 /// with (TOBS-156); null means <see cref="ClockSkewTolerance.Default"/>. <paramref name="QuarantinePayloads"/> is the
 /// keep window of the bytes kept with quarantined items and resources, and <paramref name="QuarantinePayloadMaxBytes"/>
-/// the most they may hold (TOBS-133); null window leaves them unpruned.</summary>
+/// the most they may hold (TOBS-133); null window leaves them unpruned. <paramref name="AdmissionLedger"/> is how long
+/// an admitted receipt is remembered (TOBS-134), by admission time; null leaves the ledger unpruned.</summary>
 public sealed record RetentionPolicy(
     TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null,
     ClockSkewTolerance? ClockSkew = null, TimeSpan? QuarantinePayloads = null,
-    long QuarantinePayloadMaxBytes = long.MaxValue)
+    long QuarantinePayloadMaxBytes = long.MaxValue, TimeSpan? AdmissionLedger = null)
 {
     /// <summary>The rollup cutoff ending at <paramref name="now"/>, in Unix nanos. Rollup rows are bucketed by chart
     /// time, which is never more than <see cref="ClockSkewTolerance.Past"/> before the events were received, so
@@ -108,6 +109,19 @@ public static class RetentionRunner
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 errors.Add($"quarantine payload prune failed: {ex.Message}");
+            }
+        }
+        if (policy.AdmissionLedger is { } keepReceipts)
+        {
+            try
+            {
+                // Admitted receipts (TOBS-134), once the raw bucket can no longer deliver them again. Bookkeeping, so
+                // not counted as removed rows.
+                await AdmissionLedgerSchema.PruneAsync(connectionString, now - keepReceipts, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"admission ledger prune failed: {ex.Message}");
             }
         }
         try

@@ -358,6 +358,33 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   spool keeps its counts in memory: a restart starts them again, and an item that kills the evaluator outright
   is not counted there (Valkey counts that too).
 
+### Redelivery and the admission ledger
+
+Both raw-bucket tiers deliver at least once: an item leaves the spool or the stream only when the evaluator
+acknowledges it, after its admission committed. If the evaluator dies, loses its connection or fails to acknowledge in
+between, the item comes back: on the next drain, or, for a spool file the evaluator could not delete (it is held in
+memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134 that delivery admits nothing twice
+(ADR 0004 section 8):
+
+* Each admitted raw item's receipt id is written to `observer.observer_admitted_receipt` in the same Postgres
+  transaction as the item's entities, Issues, rollup rows and alerts. The evaluator looks each batch up before
+  projecting it; an item already there is acknowledged and nothing else. Its spans and logs are not stored again, and
+  no Issue count, rollup count or alert grows. The evaluator logs `receipt ... was delivered again after it was
+  admitted` at Information when that happens, and the drain line counts them as `already admitted`.
+* With the ClickHouse telemetry tier (`OBSERVER_SINK=clickhouse`), the Postgres commit records the receipt as owing
+  its ClickHouse write, and the mark is cleared once ClickHouse has taken it. If ClickHouse refuses the write (an
+  outage or an overload, retried for as long as it lasts) or the evaluator dies in between, the next delivery writes
+  only the ClickHouse part again (`its telemetry tier write was not confirmed; writing only the telemetry`), and
+  ClickHouse drops any part of the first write that did land. An item whose ClickHouse write keeps failing with an
+  error that is not transient is still quarantined after the attempt limit; its quarantine reason then starts with
+  `admitted to the system of record, but its telemetry never reached the telemetry tier`, because its Issues and
+  Postgres rollup are already counted and replaying its bytes would count them again.
+* The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted.
+  An item delivered again after that is admitted again. The only path that can take that long is a spool file the
+  evaluator cannot delete, which the Storage & health page reports as a raw-bucket fault; fix the permissions within
+  the window, or raise it. The table holds one small row per raw item admitted in the window (a raw item is one
+  collector batch, not one span).
+
 ## One evaluator at a time
 
 One evaluator writes to an installation's database at a time (TOBS-136, ADR 0004 section 6). At boot each evaluator
@@ -435,6 +462,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". |
 | `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay. |
 | `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
+| `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` | evaluator | days (> 0) | `7`      | How long an admitted receipt is remembered, so a redelivery of it is not admitted twice. See "Redelivery and the admission ledger". |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
