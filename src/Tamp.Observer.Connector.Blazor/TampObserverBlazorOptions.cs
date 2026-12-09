@@ -18,8 +18,9 @@ public sealed class TampObserverBlazorOptions
 
     /// <summary>
     /// Base URL of the tamp-observer API that serves the session front door (<c>/ingest/replay</c> and
-    /// <c>/ingest/client</c>): an absolute http(s) URL, e.g. <c>https://observer.example.com</c>, or a path on the
-    /// app's own origin, e.g. <c>/observer</c>, that a reverse proxy forwards to it. Falls back to
+    /// <c>/ingest/client</c>). It must be on the app's own origin: a path such as <c>/observer</c> that a reverse
+    /// proxy forwards to the API, or an absolute http(s) URL with the app's scheme, host and port. The API does not
+    /// answer CORS, so a cross-origin endpoint is blocked by the browser. Falls back to
     /// <c>TAMP_OBSERVER_INGEST_ENDPOINT</c>. Without one the connector is off.
     /// </summary>
     public string? IngestEndpoint { get; set; }
