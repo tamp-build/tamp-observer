@@ -44,8 +44,8 @@ public sealed class ValidationLeftoversTests
     [InlineData("/latency?start=abc&end=xyz&service=nope",
         "start=start must be an integer|end=end must be an integer|service=service must be a GUID")]
     [InlineData("/logs", "start=start is required|end=end is required")]
-    [InlineData("/logs?limit=ten&minSeverity=high&before=x",
-        "start=start is required|end=end is required|limit=limit must be an integer|minSeverity=minSeverity must be an integer|before=before must be an integer")]
+    [InlineData("/logs?limit=ten&minSeverity=high&environment=x",
+        "start=start is required|end=end is required|limit=limit must be an integer|minSeverity=minSeverity must be an integer|environment=environment must be a GUID")]
     [InlineData("/operations?end=1&limit=ten", "start=start is required|limit=limit must be an integer")]
     [InlineData("/metrics/series?start=a", "start=start must be an integer|end=end is required|name=name is required")]
     public async Task Every_query_parameter_that_cannot_be_bound_is_named(string path, string expected)
