@@ -26,6 +26,8 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
         // A database of its own per test: DuckDB attaches the database as it stands when first queried.
         _conn = await pg.CreateDatabaseAsync();
         _store = ObserverStore.For(_conn);
+        // The rollup tables the operation reads use (TOBS-172), before DuckDB first attaches.
+        await RollupSchema.EnsureAsync(_conn);
         // Nanosecond timestamps: key the rollup-shaped reads by an exact grid (TOBS-143).
         _reads = new DuckDbObservabilityStore(_conn) { RollupBucketNanos = 1 };
     }
@@ -302,10 +304,12 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
     private async Task StoreSpans(Guid project, Guid service, Guid version, string trace,
         params (string name, long start, long duration, int status)[] spans)
     {
+        // Admitted with their rollup, which the operation reads use (TOBS-172).
+        var docs = new List<IngestedSpan>();
         await using var s = _store.LightweightSession();
         foreach (var (name, start, duration, status) in spans)
         {
-            s.Store(new IngestedSpan
+            docs.Add(new IngestedSpan
             {
                 ProjectId = project,
                 ServiceId = service,
@@ -323,7 +327,9 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
                 ReceivedAt = DuckDbPostgresFixture.ReceivedWith(start), // an honest clock (TOBS-156)
             });
         }
+        s.Store(docs.ToArray());
         await s.SaveChangesAsync();
+        await DuckDbPostgresFixture.WriteRollup(_store, docs);
     }
 
     private async Task StoreLog(Guid project, Guid service, Guid version, string trace, string body)

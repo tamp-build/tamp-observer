@@ -7,8 +7,8 @@ using static Tamp.Observer.Tests.Shared.SeededTelemetry;
 namespace Tamp.Observer.Storage.DuckDb.Tests;
 
 /// <summary>
-/// TOBS-156: DuckDB answers the rollup-shaped reads from raw events, so it has to chart them at the same time the
-/// rollup buckets them. Agents a year slow and two days fast are charted when their data arrived on DuckDB exactly
+/// TOBS-156: DuckDB answers the span and issue series from raw events, so it has to chart them at the same time the
+/// rollup buckets them (the operation reads are the floor's rollup itself, TOBS-172). Agents a year slow and two days fast are charted when their data arrived on DuckDB exactly
 /// as on the Postgres floor's rollup, while document reads keep each event's own time.
 /// </summary>
 [Trait("Category", "Integration")]
@@ -51,7 +51,7 @@ public sealed class ClockSkewParityTests(DuckDbPostgresFixture db) : IClassFixtu
             Assert.Equal(
                 Flatten(await floor.GetOperationSeriesAsync(q, buckets, limit: 5)),
                 Flatten(await duck.GetOperationSeriesAsync(q, buckets, limit: 5)));
-            Assert.Equal(Canonical(await floor.GetTopOperationsAsync(q)), Canonical(await duck.GetTopOperationsAsync(q)));
+            Assert.Equal(await floor.GetTopOperationsAsync(q), await duck.GetTopOperationsAsync(q));
         }
         foreach (var (window, resolutions) in windows)
         {
@@ -82,9 +82,6 @@ public sealed class ClockSkewParityTests(DuckDbPostgresFixture db) : IClassFixtu
 
     private static List<string> Counts(IEnumerable<SeriesBucket> series) =>
         series.Select(b => $"{b.StartUnixNano}:{b.Count}:{b.ErrorCount}").ToList();
-
-    private static List<OperationStat> Canonical(IEnumerable<OperationStat> ops) =>
-        ops.OrderByDescending(o => o.Count).ThenBy(o => o.Operation, StringComparer.Ordinal).ToList();
 
     private static List<string> Flatten(IEnumerable<OperationSeries> series) =>
         series.OrderBy(o => o.Operation, StringComparer.Ordinal)
