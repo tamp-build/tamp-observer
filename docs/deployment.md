@@ -222,6 +222,29 @@ two values as the evaluator; Helm sets both from `clockSkew`. A value that is no
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
 events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
 
+### Metric readings and the staleness window
+
+A gauge or sum metric is made of time series: one per service, environment, instance (`service.instance.id`) and
+data point attribute set. A metric reading (the latest value, and each bucket of a metric chart) combines the latest
+point of every series that is still reporting at the moment the reading is taken: a sum adds them, a gauge averages
+them. The moment is the service's newest point in the window for the latest value, and the newest point in the bucket
+for a chart.
+
+A series counts as still reporting for **5 minutes** after its latest point, the lookback Prometheus applies to an
+instant query and five export intervals of the OpenTelemetry SDKs' 60 second default. An instance that stops reporting
+drops out of readings taken more than 5 minutes after its last point, rather than adding its last value forever. A
+sender that exports less often than every 5 minutes only counts in readings taken within 5 minutes of its last point,
+so set its export interval below that. A chart looks back the same 5 minutes before its window, so its first buckets
+count every series that was reporting when the window opened. The window is fixed; it is not a setting.
+
+Senders that do not set `service.instance.id` are all filed under one synthetic `unknown-instance`, so within one
+service, environment and attribute set they are a single series: the reading takes whichever of them reported last
+(their average when they report at the same instant), not their sum. Set `service.instance.id` (the OpenTelemetry
+SDKs' resource detectors usually can) on every process that reports the same metric with the same attributes.
+
+Every tier reads metrics the same way: the database selects only the latest point of each series (per bucket, for a
+chart), so the cost of a reading grows with the number of series and buckets, not with how many points were reported.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier

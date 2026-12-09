@@ -346,8 +346,9 @@ public interface IObservabilityStore
     /// <summary>Dense per-bucket reading of a named metric over the window (TOBS-43), optionally for one service, combined
     /// as <see cref="MetricReadings.Series"/> combines it (TOBS-155); a bucket with no finite point is null. Providers
     /// pass the reducer the <see cref="MetricReadings.Staleness"/> before the window too, so the first buckets count
-    /// every instance still live there (TOBS-158). Optionally only over the points stamped with one Environment and/or
-    /// Version (TOBS-141).</summary>
+    /// every instance still live there (TOBS-158). Both metric reads select only each series' newest points in the
+    /// database (per bucket here), so they cost series times buckets, not points (TOBS-163). Optionally only over the
+    /// points stamped with one Environment and/or Version (TOBS-141).</summary>
     Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
         Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
         Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);

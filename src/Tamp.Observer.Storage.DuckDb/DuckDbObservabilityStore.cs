@@ -582,27 +582,43 @@ SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WH
         }
     }
 
-    // Metric reads fetch rows and reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155),
-    // so instances and attribute sets combine identically on both tiers (TOBS-158: each row carries the series it belongs
-    // to, built by MetricReadings.SeriesKey from the environment, instance and attributes). The gauge count is low-volume,
-    // and it avoids DuckDB window/arg_max and DOUBLE-cast quirks over the Postgres json scanner. Value is read as text
-    // and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point is
-    // stored as (TOBS-149) back to the same doubles the Marten reads return.
+    // Metric reads reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155), so instances
+    // and attribute sets combine identically on both tiers (TOBS-158: each row carries the series it belongs to, built
+    // by MetricReadings.SeriesKey from the environment, instance and attributes). DuckDB hands over only the rows the
+    // reduction uses (TOBS-163): each series' newest points, per bucket for the series read, every point tied at that
+    // instant kept (rank, not arg_max, so a redelivery still averages and the kinds of a tie still decide). Value is read
+    // as text and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point
+    // is stored as (TOBS-149) back to the same doubles the Marten reads return. The filter bar's Environment and Version
+    // (TOBS-141) narrow the rows before they are ranked, as on the floor.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, environmentId, versionId, ct));
+
+    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        MetricReadings.Series(
+            await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct), window, buckets);
+
+    /// <summary>The rows <see cref="GetLatestMetricsAsync"/> reduces: per metric name and series, the points at its newest
+    /// instant in the window, so at most one row per series unless an export was stored twice.</summary>
+    internal async Task<List<StoredMetricPoint>> LatestMetricPointsAsync(
         Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         var (scope, scopeBind) = MetricScope(environmentId, versionId);
         var sql = $@"
-SELECT json_extract_string(data,'$.Name') AS name,
-       json_extract_string(data,'$.ServiceId') AS svc,
-       json_extract_string(data,'$.Value') AS val,
-       CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
-       json_extract_string(data,'$.Kind') AS kind,
-       {SeriesColumns}
-FROM {_metrics}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
-  AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end{scope}";
+SELECT * FROM (
+    SELECT json_extract_string(data,'$.Name') AS name,
+           json_extract_string(data,'$.ServiceId') AS svc,
+           json_extract_string(data,'$.Value') AS val,
+           CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
+           json_extract_string(data,'$.Kind') AS kind,
+           {SeriesColumns}
+    FROM {_metrics}
+    WHERE json_extract_string(data,'$.ProjectId') = $projectId
+      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
+      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end{scope}
+) QUALIFY rank() OVER (PARTITION BY name, svc, env, inst, attrs ORDER BY t DESC) = 1";
         // A metric table Marten has not created yet reads as no rows (ReadAsync); an unreachable Postgres throws.
         var points = new List<StoredMetricPoint>();
         await using (var lease = await OpenAsync(ct))
@@ -613,22 +629,29 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
                         (string)r["name"], Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]),
                         r["kind"] as string, SeriesKey(r))), ct);
         }
-        return MetricReadings.Latest(points);
+        return points;
     }
 
-    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+    /// <summary>The rows <see cref="GetMetricSeriesAsync"/> reduces: per series, the finite points at its newest finite
+    /// instant in each bucket and in the staleness interval before the window (bucket -1), so at most series times
+    /// (buckets + 1) rows unless an export was stored twice. A non-finite value is stored as a JSON string (TOBS-149),
+    /// every finite one as a number, and a series skips non-finite points, so they are left out before ranking.</summary>
+    internal async Task<List<StoredMetricPoint>> MetricSeriesPointsAsync(
         Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
         Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
+        var (count, width) = MetricReadings.Bucketing(window, buckets);
         // From the staleness interval before the window, so a series live at its start counts in the first buckets.
         var where = "json_extract_string(data,'$.ProjectId') = $projectId"
             + " AND json_extract_string(data,'$.Name') = $name"
-            + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start"
-            + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end";
+            + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $from"
+            + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end"
+            + " AND json_type(data,'$.Value') <> 'VARCHAR'";
         var bind = new List<(string, object)>
         {
             ("projectId", projectId.ToString()), ("name", name),
-            ("start", window.StartUnixNano - MetricReadings.StalenessNano), ("end", window.EndUnixNano),
+            ("from", window.StartUnixNano - MetricReadings.StalenessNano), ("start", window.StartUnixNano),
+            ("end", window.EndUnixNano), ("width", width), ("last", (long)count - 1),
         };
         if (serviceId is Guid svc)
         {
@@ -639,10 +662,14 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         where += scope;
         bind.AddRange(scopeBind);
         var sql = $@"
-SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val,
-       json_extract_string(data,'$.Kind') AS kind, json_extract_string(data,'$.ServiceId') AS svc,
-       {SeriesColumns}
-FROM {_metrics} WHERE {where}";
+SELECT * FROM (
+    SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val,
+           json_extract_string(data,'$.Kind') AS kind, json_extract_string(data,'$.ServiceId') AS svc,
+           {SeriesColumns}
+    FROM {_metrics} WHERE {where}
+) QUALIFY rank() OVER (
+    PARTITION BY svc, env, inst, attrs, CASE WHEN t < $start THEN -1 ELSE least((t - $start) // $width, $last) END
+    ORDER BY t DESC) = 1";
         var points = new List<StoredMetricPoint>();
         await using (var lease = await OpenAsync(ct))
         {
@@ -651,7 +678,7 @@ FROM {_metrics} WHERE {where}";
                     name, Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]), r["kind"] as string,
                     SeriesKey(r))), ct);
         }
-        return MetricReadings.Series(points, window, buckets);
+        return points;
     }
 
     // The columns a metric row's series is built from (TOBS-158), read back by SeriesKey.
