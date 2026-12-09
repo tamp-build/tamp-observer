@@ -57,7 +57,16 @@ public sealed class PostgresApiFixture : IAsyncLifetime
         using var env = new EnvScope(
             [("OBSERVER_DB", _postgres.GetConnectionString()), ("OBSERVER_REPLAY_BLOB", _blobDir), .. extra]);
         var factory = new Factory();
-        _ = factory.Services;
+        try
+        {
+            _ = factory.Services;
+        }
+        catch
+        {
+            // A host that refuses to start (TOBS-129) is still disposed.
+            factory.Dispose();
+            throw;
+        }
         return factory;
     }
 

@@ -90,6 +90,23 @@ capture cannot be enabled in production. These loosening paths are absent at the
 * VisibilityScope bootstrap posture (what a brand-new install can see before the first role grant) is an
   implementation concern to pin when RBAC is built; noted so it is not forgotten.
 
+## Spike notes
+
+Status stays Proposed until the spike is complete. Findings so far:
+
+* **Admission by email must check `email_verified` (TOBS-129).** The spike admitted a token whose email matched
+  an allow-listed Admin but whose `email_verified` was false, with 200. Since an IdP may let a user set their own
+  email, the email is an identity only when the IdP vouches for it. The admission gate now refuses an email whose
+  `email_verified` is anything but true, and, by default, one with no `email_verified` at all;
+  `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` admits the absent case for an IdP that never sends the claim. An
+  explicit false is refused whatever the setting. The refusal is the ordinary 403 and is logged without the
+  email. Dex's local users and its GitHub connector issue `email_verified: true`, so the bundled dev IdP needs no
+  opt-out. Machine identities (ADR 0019) have no email and are unaffected.
+* **Plain-HTTP IdP metadata is a development-only loosening (TOBS-129).** `OBSERVER_OIDC_ALLOW_HTTP=1` was honoured
+  on an enforcing or locked instance. The API now reads the stored posture at startup when the setting is on and
+  refuses to start under enforcing or locked (ADR 0002), and also when the posture cannot be read. This is a
+  startup check: an instance switched to enforcing or locked is caught on the API's next restart.
+
 ## Links
 
 * Enforcement surface (auth floor, identity-in-prod) governed under locked: ADR 0002 (TOBS-2).
