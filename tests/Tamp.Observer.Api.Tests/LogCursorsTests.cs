@@ -103,6 +103,35 @@ public sealed class LogCursorsTests
     }
 
     [Fact]
+    public void A_poll_without_a_cursor_starts_at_the_settle_horizon()
+    {
+        Assert.Equal(LogTail.Start(Now), LogTail.Resume(null, Now));
+    }
+
+    [Fact]
+    public void A_cursor_within_the_bound_resumes_where_it_is()
+    {
+        var recent = At(Now - LogTail.MaxBehind + TimeSpan.FromSeconds(1), Guid.NewGuid());
+        Assert.Equal(recent, LogTail.Resume(recent, Now));
+        // One ahead of now (a server whose clock ran ahead) is left alone too.
+        var ahead = At(Now.AddMinutes(1), Guid.NewGuid());
+        Assert.Equal(ahead, LogTail.Resume(ahead, Now));
+    }
+
+    [Fact]
+    public void A_cursor_older_than_the_bound_resumes_at_the_bound()
+    {
+        // TOBS-174: a tab that slept for hours, or a cursor made by hand, reads from MaxBehind ago, not from the cursor.
+        var bound = LogReceipt.StartingAt(Now - LogTail.MaxBehind);
+        Assert.Equal(bound, LogTail.Resume(At(Now.AddHours(-8), Guid.NewGuid()), Now));
+        Assert.Equal(bound, LogTail.Resume(new LogReceipt(0, Guid.Empty), Now));
+        Assert.Equal(bound, LogTail.Resume(new LogReceipt(long.MinValue, Guid.Empty), Now));
+        // Everything received from the bound on is still served; nothing received a microsecond before it is.
+        Assert.True(At(Now - LogTail.MaxBehind, Guid.Empty).CompareTo(bound) > 0);
+        Assert.True(At(Now - LogTail.MaxBehind - TimeSpan.FromTicks(10), Guid.NewGuid()).CompareTo(bound) < 0);
+    }
+
+    [Fact]
     public void The_cursor_never_moves_backwards()
     {
         // A cursor already past the horizon (handed out by a server whose clock ran ahead) stays where it is.

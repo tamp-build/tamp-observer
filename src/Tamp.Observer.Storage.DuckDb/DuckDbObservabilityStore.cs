@@ -282,21 +282,21 @@ ORDER BY time_nano {order}, id {order} LIMIT {LogLimit(query.Limit)}";
     {
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
-        var bind = new List<(string, object)> { ("after", query.After.ReceivedUnixMicros), ("afterId", query.After.Id.ToString()) };
-        var narrow = NarrowLogs(query.Filters, bind);
-        // The received-time bound runs inside Postgres (postgres_query), where the floor's index on ReceivedAt serves it,
-        // so a poll reads the rows that arrived since the cursor rather than scanning the table. The received time
-        // comes back as Postgres holds it, so the keys match the floor's exactly. The rest is filtered here.
+        // The whole poll runs inside Postgres (postgres_query): the cursor, the narrowing filters, the received order and
+        // the limit (TOBS-174). Postgres walks the floor's ReceivedAt index from the cursor and stops at the limit, so a
+        // poll copies at most a page of rows into DuckDB however old the cursor is; filtering, ordering and limiting here
+        // instead copied every row of the project received since the cursor, on every poll. The received time comes back
+        // as Postgres holds it, so the keys match the floor's exactly. Only the page is re-sorted here, since the rows of
+        // a table function carry no order.
         var sql = $@"
 SELECT {LogColumns}, epoch_us(received) AS received_us
 FROM postgres_query('pg', '{TailRemoteSql(query).Replace("'", "''")}')
-WHERE (epoch_us(received) > $after OR json_extract_string(data,'$.Id') > $afterId){narrow}
-ORDER BY received_us, id LIMIT {LogLimit(query.Limit)}";
+ORDER BY received_us, id";
         var logs = new List<IngestedLog>();
         LogReceipt? last = null;
         try
         {
-            await using var cmd = Command(conn, sql, bind.ToArray());
+            await using var cmd = Command(conn, sql, []);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
@@ -313,16 +313,52 @@ ORDER BY received_us, id LIMIT {LogLimit(query.Limit)}";
         return new LogTailPage(logs, last);
     }
 
-    /// <summary>The Postgres side of a tail poll: the project's logs received at or after the cursor's microsecond,
-    /// bounded through the same expression Marten builds its ReceivedAt index over. Every value in it is formatted
-    /// here from a typed one (a Guid, a timestamp), never caller text. Exposed for the index test.</summary>
+    /// <summary>
+    /// A tail poll as Postgres runs it (TOBS-150, TOBS-174): the project's logs received strictly after the cursor, narrowed
+    /// by the explorer's filters, in received order and then id order, at most a page of them. The same predicates, order
+    /// and limit as the floor's tail (MartenObservabilityStore.TailQuery), so both tiers serve the same rows. The received
+    /// bound and order go through the expression Marten builds its ReceivedAt index over, so the poll is a walk along that
+    /// index which stops at the limit.
+    /// <para>postgres_query takes no parameters, so every value is written into the text: a Guid, a timestamp and a
+    /// number are formatted here from typed values, and caller text (a trace id, category, session id or search) is
+    /// sent hex-encoded and decoded by Postgres (<see cref="PgText"/>), so no character of it can end the literal.</para>
+    /// Exposed for the index and bound tests.
+    /// </summary>
     internal string TailRemoteSql(LogTailQuery query)
     {
         var received = $"{schema}.mt_immutable_timestamptz(data ->> 'ReceivedAt')";
         var from = query.After.ReceivedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture);
+        var after = $"'{from}+00'::timestamptz";
+        var f = query.Filters;
+        var where = $"{received} >= {after} AND ({received} > {after} OR id > '{query.After.Id:D}'::uuid)"
+                  + $" AND data ->> 'ProjectId' = '{query.ProjectId:D}'";
+        if (f.ServiceId is Guid serviceId)
+            where += $" AND data ->> 'ServiceId' = '{serviceId:D}'";
+        if (f.EnvironmentId is Guid envId)
+            where += $" AND data ->> 'EnvironmentId' = '{envId:D}'";
+        if (f.VersionId is Guid verId)
+            where += $" AND data ->> 'VersionId' = '{verId:D}'";
+        if (f.MinSeverityNumber is int min)
+            where += $" AND CAST(data ->> 'SeverityNumber' as integer) >= {min.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        if (f.TraceId is { Length: > 0 } traceId)
+            where += $" AND data ->> 'TraceId' = {PgText(traceId)}";
+        if (f.Category is { Length: > 0 } category)
+            where += $" AND data -> 'Attributes' ->> 'log.category' = {PgText(category)}";
+        if (f.SessionId is { Length: > 0 } sessionId)
+            where += $" AND data -> 'Attributes' ->> 'tamp.session.id' = {PgText(sessionId)}";
+        if (f.Search is { Length: > 0 } search)
+            // Literal and case-insensitive, lowered the way the floor lowers it (ToLowerInvariant, then a substring of
+            // Postgres's lower() of the body): strpos has no wildcards, so '%', '_' and '\' match only themselves.
+            where += $" AND strpos(lower(data ->> 'Body'), {PgText(search.ToLowerInvariant())}) > 0";
         return $"SELECT data::text AS data, {received} AS received FROM {schema}.mt_doc_ingestedlog"
-             + $" WHERE {received} >= '{from}+00'::timestamptz AND data ->> 'ProjectId' = '{query.ProjectId:D}'";
+             + $" WHERE {where} ORDER BY {received}, id LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
     }
+
+    /// <summary>A text value as a Postgres expression that cannot be read any other way: its UTF-8 bytes in hex, decoded
+    /// by Postgres. Only hex digits sit inside the quotes, whatever the text holds and whatever the server's string
+    /// settings are.</summary>
+    private static string PgText(string value) =>
+        $"convert_from(decode('{Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(value))}', 'hex'), 'UTF8')";
 
     private static int LogLimit(int limit) => limit <= 0 ? 200 : limit;
 
