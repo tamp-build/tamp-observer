@@ -1,5 +1,6 @@
 using ClickHouse.Client.ADO;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Evaluator;
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
 using static Tamp.Observer.Storage.ClickHouse.Tests.Rows;
@@ -25,8 +26,7 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
         var version = Guid.NewGuid();
-        // Times an honest agent would send, just before receipt: top operations window on chart time (TOBS-156),
-        // which for a near-epoch timestamp received now is the receipt.
+        // Times an honest agent would send, just before receipt, so the rollup charts them at their own time (TOBS-156).
         // A millisecond into a minute, so the window below starts inside it.
         var t = RollupGrid.Floor(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L) - 2 * RollupGrid.BucketNanos + 1_000_000;
 
@@ -41,7 +41,10 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         };
         var logs = new[] { Log(project, service, version, "trace-1", "boom") };
 
-        await _sink.WriteAsync(new AdmittedBatch([], [], [], spans, logs, []));
+        // Admitted as the evaluator admits them, with their rollup: top operations are read from it (TOBS-172).
+        var rollup = new RollupAccumulator();
+        foreach (var span in spans) rollup.AddStoredSpan(span);
+        await _sink.WriteAsync(new AdmittedBatch([], [], [], spans, logs, [], rollup.Build()));
 
         var query = new SpanQuery(project, new TimeWindow(t + 1000, t + 2000), ServiceId: service);
 
@@ -52,8 +55,8 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         Assert.True(p.P50 <= p.P95 && p.P95 <= p.P99);
         Assert.InRange(p.P99, 40, 50);
 
-        // Top operations via GROUP BY pushdown, windowed by rollup bucket as the floor's rollup is (TOBS-159): the window
-        // has to hold the start of the minute these spans sit in.
+        // Top operations from the operation rollup (TOBS-172), which resolves time only to the minute: the window has to
+        // hold the start of the minute these spans sit in.
         Assert.Empty(await _reads.GetTopOperationsAsync(query));
         var minute = RollupGrid.Floor(t);
         var top = await _reads.GetTopOperationsAsync(query with { Window = new TimeWindow(minute, minute + RollupGrid.BucketNanos) });

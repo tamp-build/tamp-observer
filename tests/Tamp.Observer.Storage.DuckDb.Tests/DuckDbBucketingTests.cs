@@ -25,7 +25,7 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
         var project = Guid.NewGuid();
         var svc = Guid.NewGuid();
         // Width 250: each row sits at 80% or more of the way through its bucket.
-        await db.Save(
+        await db.SaveRolledUp(
             Span(project, svc, "op", 200, 1, fingerprint: "fp"),
             Span(project, svc, "op", 490, 1, fingerprint: "fp"),
             Span(project, svc, "op", 740, 1, fingerprint: "fp"),
@@ -48,7 +48,7 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
         var project = Guid.NewGuid();
         var svc = Guid.NewGuid();
         // 1000 / 3 buckets = width 333, so [999, 1000) lies past the third even boundary.
-        await db.Save(
+        await db.SaveRolledUp(
             Span(project, svc, "op", 0, 10),
             Span(project, svc, "op", 700, 100),
             Span(project, svc, "op", 999, 300, status: 2));

@@ -69,24 +69,25 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): sum calls/errors per
-        // operation over the window. The rollup has no environment or version dimension (TOBS-141).
+        // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): calls/errors per operation over
+        // the window, summed here and ranked by the order every tier shares (TOBS-172), not in the database's collation.
+        // The rollup has no environment or version dimension (TOBS-141).
         query.RequireUnscoped(nameof(GetTopOperationsAsync));
-        var result = new List<OperationStat>();
+        var rows = new List<(string, long, long)>();
         await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
+            rows.Clear();
             var sql = "SELECT operation, SUM(count), SUM(error_count) FROM "
                 + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, count, error_count", RollupScope(query.ServiceId is not null), withBackfill)
-                + " u GROUP BY operation ORDER BY SUM(count) DESC, operation LIMIT @lim";
+                + " u GROUP BY operation";
             await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
             AddScope(cmd, query);
-            cmd.Parameters.AddWithValue("lim", limit <= 0 ? 10 : limit);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
-                result.Add(new OperationStat(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
+                rows.Add((reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
         });
-        return result;
+        return OperationStat.Top(rows, limit);
     }
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
@@ -94,7 +95,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         query.RequireUnscoped(nameof(GetOperationSeriesAsync));
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
-        limit = limit <= 0 ? 10 : limit;
+        limit = OperationStat.Limit(limit);
 
         // Per (operation, rollup bucket) rows, folded into the requested output buckets; top operations by total calls.
         var byOp = new Dictionary<string, (long[] Counts, long[] Errors, long[][] Lat, long[] Max, long Total)>(StringComparer.Ordinal);
@@ -128,9 +129,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             }
         }));
 
-        return byOp
-            .OrderByDescending(kv => kv.Value.Total)
-            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+        return OperationStat.Rank(byOp, kv => kv.Key, kv => kv.Value.Total)
             .Take(limit)
             .Select(kv =>
             {
