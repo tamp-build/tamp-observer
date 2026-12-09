@@ -34,8 +34,10 @@ public sealed class IssueEndpointTests
         var response = await client.GetAsync($"/api/projects/{Project}/issues?status={status}");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(expected, app.Issues.LastList!.Value.Status);
-        Assert.Equal(100, app.Issues.LastList!.Value.Limit);
+        // The list endpoint answers through the issue query (TOBS-32); the tab's status becomes the filter's status.
+        var filter = app.Issues.LastFilter!;
+        Assert.Equal(expected, filter.Statuses is { } statuses ? Assert.Single(statuses) : null);
+        Assert.Equal(100, filter.Limit);
     }
 
     [Fact]
@@ -49,7 +51,7 @@ public sealed class IssueEndpointTests
         var list = await client.GetFromJsonAsync<List<Issue>>($"/api/projects/{Project}/issues?status=ignored&limit=5");
 
         Assert.Equal("b", Assert.Single(list!).Fingerprint);
-        Assert.Equal(5, app.Issues.LastList!.Value.Limit);
+        Assert.Equal(5, app.Issues.LastFilter!.Limit);
     }
 
     [Fact]
@@ -248,16 +250,14 @@ public sealed class IssueEndpointTests
     [Fact]
     public async Task Stacktrace_parses_the_latest_exception_into_frames()
     {
-        using var app = new ApiFactory();
-        var issue = NewIssue("fp-st");
-        app.Issues.Issues.Add(issue);
+        // The endpoint resolves the issue's release from Marten before building the view (TOBS-27), which this
+        // database-free host cannot serve, so the view is built directly; the endpoint itself is covered by the
+        // integration lane.
         const string raw = "System.InvalidOperationException: nope\n" +
                            "   at Shop.Checkout.Pay() in /src/Shop/Checkout.cs:line 42\n" +
                            "   at System.Threading.Tasks.Task.Run()";
-        app.Store.Exceptions["fp-st"] = new ExceptionDetail("System.InvalidOperationException", "nope", raw);
-        using var client = app.CreateAuthedClient();
-
-        var view = await client.GetFromJsonAsync<StackTraceView>($"/api/projects/{Project}/issues/{issue.Id}/stacktrace");
+        var view = await StackTraceSymbolication.BuildAsync(
+            "System.InvalidOperationException", "nope", raw, release: null, NoMaps());
 
         Assert.Equal("System.InvalidOperationException", view!.ErrorType);
         Assert.Equal("nope", view.Message);
@@ -275,16 +275,10 @@ public sealed class IssueEndpointTests
     public async Task Stacktrace_parses_a_browser_error_stack()
     {
         // A client error carries a JS Error.stack: named and anonymous frames, with URLs shortened to the file.
-        using var app = new ApiFactory();
-        var issue = NewIssue("fp-js", errorType: "TypeError");
-        app.Issues.Issues.Add(issue);
         const string raw = "TypeError: x is undefined\n" +
                            "    at handleClick (https://app.example.test/assets/app.js:12:34)\n" +
                            "    at https://app.example.test/node_modules/lib/index.js:1:2";
-        app.Store.Exceptions["fp-js"] = new ExceptionDetail("TypeError", "x is undefined", raw);
-        using var client = app.CreateAuthedClient();
-
-        var view = await client.GetFromJsonAsync<StackTraceView>($"/api/projects/{Project}/issues/{issue.Id}/stacktrace");
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x is undefined", raw, release: null, NoMaps());
 
         Assert.Equal("TypeError", view!.ErrorType);
         Assert.Equal(
@@ -292,6 +286,8 @@ public sealed class IssueEndpointTests
             view.Frames.Select(f => (f.Function, f.File, f.Line)));
         Assert.True(view.Frames[0].InApp);
     }
+
+    private static Tamp.Observer.Symbolication.SourceMapSymbolicator NoMaps() => new(new InMemorySymbolArtifactStore());
 
     [Fact]
     public async Task Stacktrace_without_a_captured_exception_falls_back_to_the_issue()

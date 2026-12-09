@@ -30,9 +30,9 @@ public sealed class StackTraceParserTests
         var frames = StackTraceParser.Parse(raw);
 
         Assert.Equal(2, frames.Count); // the message line is not a frame
-        Assert.Equal(new StackFrameView("Shop.Orders.OrderService.Place(Order o)", "OrderService.cs", 42, true), frames[0]);
+        Assert.Equal(("Shop.Orders.OrderService.Place(Order o)", "OrderService.cs", 42, true), (frames[0].Function, frames[0].File, frames[0].Line, frames[0].InApp));
         // Windows paths are shortened on the backslash too, and the trailing \r is not carried into the frame.
-        Assert.Equal(new StackFrameView("Shop.Api.Program.<Main>b__0_1()", "Program.cs", 7, true), frames[1]);
+        Assert.Equal(("Shop.Api.Program.<Main>b__0_1()", "Program.cs", 7, true), (frames[1].Function, frames[1].File, frames[1].Line, frames[1].InApp));
     }
 
     [Fact]
@@ -66,8 +66,8 @@ public sealed class StackTraceParserTests
         var frames = StackTraceParser.Parse(raw);
 
         Assert.Equal(2, frames.Count);
-        Assert.Equal(new StackFrameView("renderCart", "app.3f2a.js", 120, true), frames[0]);
-        Assert.Equal(new StackFrameView("(anonymous)", "vendor.js", 9, true), frames[1]);
+        Assert.Equal(("renderCart", "app.3f2a.js", 120, true), (frames[0].Function, frames[0].File, frames[0].Line, frames[0].InApp));
+        Assert.Equal(("(anonymous)", "vendor.js", 9, true), (frames[1].Function, frames[1].File, frames[1].Line, frames[1].InApp));
     }
 
     [Fact]

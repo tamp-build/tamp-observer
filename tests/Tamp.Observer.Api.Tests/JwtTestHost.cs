@@ -104,6 +104,15 @@ public sealed class RecordingSymbolArtifactStore : ISymbolArtifactStore
         Saved.Add(artifact);
         return Task.CompletedTask;
     }
+
+    public Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid projectId, Guid? versionId = null, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>(Saved
+            .Where(a => a.ProjectId == projectId && (versionId is null || a.VersionId == versionId))
+            .Select(a => new SymbolArtifactInfo(a.Id, a.ServiceId, a.VersionId, a.GeneratedFile, a.Bytes, a.UploadedAtUtc, a.UploadedBy))
+            .ToList());
+
+    public Task<bool> DeleteAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default) =>
+        Task.FromResult(false);
 }
 
 /// <summary>

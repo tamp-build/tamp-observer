@@ -156,7 +156,7 @@ public static class HealthLogic
         PositiveOr(lagThresholdSec, HealthThresholds.Default.LagThresholdSec));
 
     private static double PositiveOr(string? raw, double fallback) =>
-        double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && v > 0 ? v : fallback;
+        double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && double.IsFinite(v) && v > 0 ? v : fallback;
 
     /// <summary>The chart window from the query string: 1h (default), 6h or 24h, each drawn with 60 buckets.</summary>
     public static HistoryWindow Window(string? label) => label?.Trim().ToLowerInvariant() switch

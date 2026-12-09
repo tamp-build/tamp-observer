@@ -658,22 +658,22 @@ SELECT env, count(*) AS c FROM (
       AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end
 ) GROUP BY env";
         await using var lease = await OpenAsync(ct);
-        await using var cmd = Command(lease.Conn, sql,
+        var result = new List<EnvironmentCount>();
+        long unassigned = 0;
+        // Through ReadAsync (TOBS-59/60): a table created after attach is picked up, and one not written yet reads
+        // as no rows instead of failing the endpoint.
+        await ReadAsync(lease.Conn, sql,
         [
             ("projectId", projectId.ToString()), ("fingerprint", fingerprint),
             ("start", window.StartUnixNano), ("end", window.EndUnixNano),
-        ]);
-        var result = new List<EnvironmentCount>();
-        long unassigned = 0;
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        while (await r.ReadAsync(ct))
+        ], r =>
         {
             var n = Convert.ToInt64(r["c"]);
             if (r["env"] is string s && Guid.TryParse(s, out var env))
                 result.Add(new EnvironmentCount(env, n));
             else
                 unassigned += n;
-        }
+        }, ct);
         if (unassigned > 0)
             result.Add(new EnvironmentCount(null, unassigned));
         return result.OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId).ToList();
@@ -699,11 +699,9 @@ WHERE estack IS NOT NULL AND trim(estack) <> ''
 GROUP BY estack
 ORDER BY max(at_nano) DESC
 LIMIT {limit}";
-        await using var cmd = Command(lease.Conn, sql, [("projectId", projectId.ToString()), ("versionId", versionId.ToString())]);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
         var stacks = new List<string>();
-        while (await r.ReadAsync(ct))
-            stacks.Add((string)r["estack"]);
+        await ReadAsync(lease.Conn, sql, [("projectId", projectId.ToString()), ("versionId", versionId.ToString())],
+            r => stacks.Add((string)r["estack"]), ct);
         return stacks;
     }
 

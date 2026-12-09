@@ -258,6 +258,9 @@ public sealed partial class MachineIdentityUploadTests
             var path = RouteParameter().Replace(endpoint.RoutePattern.RawText!, m =>
                 m.Groups["name"].Value == "projectId" ? _allowed.ToString()
                 : m.Groups["constraint"].Value.Contains("guid", StringComparison.Ordinal) ? Guid.NewGuid().ToString()
+                // Numeric constraints need a number, or routing answers 404 before the endpoint is ever reached.
+                : m.Groups["constraint"].Value.Contains("long", StringComparison.Ordinal)
+                  || m.Groups["constraint"].Value.Contains("int", StringComparison.Ordinal) ? "1"
                 : "x");
             foreach (var method in endpoint.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.HttpMethodMetadata>()?.HttpMethods ?? ["GET"])
             {

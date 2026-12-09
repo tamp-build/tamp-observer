@@ -1073,8 +1073,8 @@ static async Task<(Guid? IssueId, string? ErrorType)> ResolveIssue(
     return issue is null ? (null, null) : (issue.Id, issue.ErrorType ?? issue.Title);
 }
 
-// Issue triage (resolve / reopen / ignore). Editor+ (EditCapturePolicy is the Editor-tier verb today),
-// or a mapped CI machine identity for its listed projects (ADR 0019).
+// Issue triage (resolve / reopen / ignore). Editor+ (EditCapturePolicy is the Editor-tier verb today). Machine
+// identities are refused here like on every route except the source-map upload (ADR 0019).
 api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
         Guid projectId, Guid issueId, IssueStatusRequest body,
         HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, CancellationToken ct) =>

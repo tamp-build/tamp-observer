@@ -208,6 +208,8 @@ public sealed class SessionViewsTests
 
         public int LookupsFor(string fingerprint) => _lookups.GetValueOrDefault(fingerprint);
 
+        public Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default) => throw new NotSupportedException();
+
         public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
         {
             _lookups[fingerprint] = LookupsFor(fingerprint) + 1;

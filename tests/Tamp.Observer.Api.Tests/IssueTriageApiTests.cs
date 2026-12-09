@@ -222,6 +222,8 @@ public sealed class IssueTriageApiTests
         private static readonly Issue Known = new() { Id = KnownIssue, ProjectId = Project, Fingerprint = "fp", Title = "boom" };
         public Task<IReadOnlyList<Issue>> ListAsync(Guid projectId, IssueStatus? status = null, Guid? serviceId = null, int limit = 100, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<Issue>>([Known]);
+        public Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<Issue>>(filter.ProjectId == Project ? [Known] : []);
         public Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default) =>
             Task.FromResult(projectId == Project && issueId == KnownIssue ? Known : null);
         public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>

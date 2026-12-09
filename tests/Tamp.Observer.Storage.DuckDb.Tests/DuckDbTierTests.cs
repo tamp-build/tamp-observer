@@ -294,6 +294,7 @@ public sealed class DuckDbTierTests : IAsyncLifetime
         var top = await _reads.GetOperationIssuesAsync(new SpanQuery(project, new TimeWindow(1000, 2000), service));
 
         Assert.Equal([new OperationIssue("op1", "fpB", 2), new OperationIssue("op2", "fpC", 1)], top);
+    }
 
     private async Task StoreSpans(Guid project, Guid service, Guid version, string trace,
         params (string name, long start, long duration, int status)[] spans)
