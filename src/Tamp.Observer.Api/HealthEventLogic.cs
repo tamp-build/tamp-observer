@@ -337,12 +337,21 @@ public sealed class HealthFlapControl(TimeSpan openAfter, TimeSpan closeAfter)
     }
 }
 
+/// <summary>One alert a health event raised (TOBS-101): the one sent when it opened (<see cref="Resolved"/> false)
+/// or when it resolved, with the severity it carried and what each enabled channel did with it. An empty
+/// <see cref="Deliveries"/> means no channel was enabled when it fired.</summary>
+public sealed record HealthEventAlertView(
+    long Id, DateTimeOffset AtUtc, bool Resolved, string? Severity, IReadOnlyList<AlertDeliveryView> Deliveries);
+
 /// <summary>One health event on the Storage and health page (TOBS-33). <see cref="Severity"/> is info, warn or
 /// crit. <see cref="DurationSec"/> is end minus start for a closed warning, start to now for an ongoing one, and
-/// null for an informational event (an instant).</summary>
+/// null for an informational event (an instant). <see cref="Alerts"/> are the alerts it raised, oldest first, with
+/// their delivery outcomes (TOBS-101); empty for an informational event, and for one whose alerts were recorded
+/// before the event id was kept or have aged out of the alert history.</summary>
 public sealed record HealthEventView(
     long Id, string Component, string Rule, string RuleLabel, string Severity, string Message,
-    DateTimeOffset StartedAt, DateTimeOffset? EndedAt, bool Ongoing, double? DurationSec);
+    DateTimeOffset StartedAt, DateTimeOffset? EndedAt, bool Ongoing, double? DurationSec,
+    IReadOnlyList<HealthEventAlertView> Alerts);
 
 /// <summary>The health-event log panel: the watcher's configuration and the events of the window, newest first.
 /// <see cref="Hours"/> is the window actually served.</summary>
@@ -360,20 +369,58 @@ public static class HealthEventViews
     /// <summary>The window in hours: the default when missing, clamped to 1..<see cref="MaxHours"/>.</summary>
     public static int Hours(int? hours) => hours is { } h ? Math.Clamp(h, 1, MaxHours) : DefaultHours;
 
-    public static HealthEventView Event(HealthEventRow r, DateTimeOffset now)
+    public static HealthEventView Event(HealthEventRow r, DateTimeOffset now, IReadOnlyList<HealthEventAlertView>? alerts = null)
     {
         var info = r.Severity == "info";
         var ongoing = !info && r.EndedAt is null;
         double? duration = info ? null : Math.Max(0, Math.Round(((r.EndedAt ?? now) - r.StartedAt).TotalSeconds));
         return new HealthEventView(
             r.Id, r.Component, r.Rule, HealthRuleKeys.Label(r.Rule), r.Severity, r.Message, r.StartedAt, r.EndedAt,
-            ongoing, duration);
+            ongoing, duration, alerts ?? []);
     }
 
-    /// <summary>The panel view: events newest first (by start, then id).</summary>
+    /// <summary>The panel view: events newest first (by start, then id), each with the alerts it raised.</summary>
     public static HealthEventsView Build(
-        IReadOnlyList<HealthEventRow> rows, HealthWatchSettings settings, int hours, DateTimeOffset now) => new(
-        settings.Enabled, (int)settings.Interval.TotalSeconds, (int)settings.OpenAfter.TotalSeconds,
-        (int)settings.CloseAfter.TotalSeconds, hours,
-        rows.OrderByDescending(r => r.StartedAt).ThenByDescending(r => r.Id).Select(r => Event(r, now)).ToList());
+        IReadOnlyList<HealthEventRow> rows, HealthWatchSettings settings, int hours, DateTimeOffset now,
+        IReadOnlyList<AlertHistoryRow>? alerts = null)
+    {
+        var raised = AlertsByEvent(rows, alerts ?? []);
+        return new(
+            settings.Enabled, (int)settings.Interval.TotalSeconds, (int)settings.OpenAfter.TotalSeconds,
+            (int)settings.CloseAfter.TotalSeconds, hours,
+            rows.OrderByDescending(r => r.StartedAt).ThenByDescending(r => r.Id)
+                .Select(r => Event(r, now, raised.GetValueOrDefault(r.Id)))
+                .ToList());
+    }
+
+    /// <summary>
+    /// The alerts each event raised (TOBS-101), oldest first. The watcher records the id of the event an alert was
+    /// raised for, so an alert belongs to the event with that id; it must also name the same component and rule and
+    /// have fired no earlier than the event started. The two tables are pruned on their own schedules and their ids
+    /// are independent sequences, so the extra checks keep a stale alert from attaching to an unrelated event that
+    /// happens to reuse its id (a recreated log). Alerts with no event id, or for no listed event, are left out.
+    /// </summary>
+    public static IReadOnlyDictionary<long, IReadOnlyList<HealthEventAlertView>> AlertsByEvent(
+        IReadOnlyList<HealthEventRow> events, IReadOnlyList<AlertHistoryRow> alerts)
+    {
+        var byId = new Dictionary<long, HealthEventRow>();
+        foreach (var e in events)
+            byId.TryAdd(e.Id, e);
+        return alerts
+            .Where(a => a.HealthEventId is { } id && byId.TryGetValue(id, out var e) && Matches(e, a))
+            .GroupBy(a => a.HealthEventId!.Value)
+            .ToDictionary(
+                g => g.Key,
+                g => (IReadOnlyList<HealthEventAlertView>)g.OrderBy(a => a.FiredAt).ThenBy(a => a.Id).Select(AlertView).ToList());
+    }
+
+    private static bool Matches(HealthEventRow e, AlertHistoryRow a) =>
+        a.Kind == nameof(Alerting.AlertKind.Health)
+        && string.Equals(a.HealthComponent, e.Component, StringComparison.Ordinal)
+        && string.Equals(a.HealthRule, e.Rule, StringComparison.Ordinal)
+        && a.FiredAt >= e.StartedAt;
+
+    private static HealthEventAlertView AlertView(AlertHistoryRow a) => new(
+        a.Id, a.FiredAt, a.HealthResolved ?? false, a.HealthSeverity,
+        [.. a.Deliveries.Select(d => new AlertDeliveryView(d.Channel, d.Outcome, d.Reason))]);
 }

@@ -10,7 +10,7 @@ namespace Tamp.Observer.Api.Tests;
 /// <summary>
 /// The alert history endpoints against a real Postgres (TOBS-99): the project's alerts come back newest first with
 /// each channel's outcome and the service and version resolved, page by cursor to the end, stay inside their project,
-/// and an Issue's detail reads its latest alert.
+/// and an Issue's detail reads its latest alert. The health-event log shows the alerts each event raised (TOBS-101).
 /// </summary>
 [Trait("Category", "Integration")]
 [Collection(PostgresApiCollection.Name)]
@@ -113,5 +113,41 @@ public sealed class AlertHistoryEndpointTests(PostgresApiFixture fx)
             (last!.Latest!.Kind, last.Latest.AtUtc, Assert.Single(last.Latest.Deliveries).Outcome));
         Assert.Null(none!.Latest);
         Assert.Null(elsewhere!.Latest);
+    }
+
+    [Fact]
+    public async Task Health_events_carry_the_alerts_they_raised_with_each_outcome()
+    {
+        // The log is instance-wide and the host's own watcher may write to it, so this event has a component of its own.
+        var component = "it-" + Guid.NewGuid().ToString("N")[..8];
+        var started = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await HealthEventSchema.EnsureAsync(fx.ConnectionString);
+        var (opened, _) = await HealthEventLog.OpenAsync(fx.ConnectionString, component, "status", "crit", "down", started);
+        var closed = await HealthEventLog.CloseAsync(fx.ConnectionString, opened.Id, started.AddMinutes(5));
+        var (quiet, _) = await HealthEventLog.OpenAsync(fx.ConnectionString, component, "freshness", "warn", "slow", started);
+        await HealthEventLog.CloseAsync(fx.ConnectionString, quiet.Id, started.AddMinutes(1));
+        var recorder = new PostgresAlertRecorder(fx.ConnectionString);
+        await recorder.RecordAsync([
+            new DispatchedAlert(AlertEvent.ForHealth(HealthWatcher.Alert(opened)), started.AddMinutes(1),
+            [
+                new ChannelDelivery("smtp", DeliveryOutcome.Sent),
+                new ChannelDelivery("slack", DeliveryOutcome.Failed, "Connection refused"),
+            ]),
+            new DispatchedAlert(AlertEvent.ForHealth(HealthWatcher.Alert(closed!)), started.AddMinutes(6),
+                [new ChannelDelivery("smtp", DeliveryOutcome.NotRouted, AlertDispatcher.NotRoutedReason)]),
+        ]);
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var view = await admin.GetFromJsonAsync<HealthEventsView>("/api/health/events");
+
+        var ev = Assert.Single(view!.Events, e => e.Id == opened.Id);
+        Assert.Equal([false, true], ev.Alerts.Select(a => a.Resolved));
+        Assert.Equal(
+            [new AlertDeliveryView("smtp", "sent", null), new AlertDeliveryView("slack", "failed", "Connection refused")],
+            ev.Alerts[0].Deliveries);
+        Assert.Equal("not-routed", Assert.Single(ev.Alerts[1].Deliveries).Outcome);
+        Assert.Empty(Assert.Single(view.Events, e => e.Id == quiet.Id).Alerts); // raised nothing that was recorded
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/health/events")).StatusCode);
     }
 }

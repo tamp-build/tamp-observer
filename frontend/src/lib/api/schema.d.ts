@@ -1066,6 +1066,15 @@ export interface components {
             id: string;
             name: string;
         };
+        HealthEventAlertView: {
+            /** Format: int64 */
+            id: number | string;
+            /** Format: date-time */
+            atUtc: string;
+            resolved: boolean;
+            severity: null | string;
+            deliveries: components["schemas"]["AlertDeliveryView"][];
+        };
         HealthEventsView: {
             watcherEnabled: boolean;
             /** Format: int32 */
@@ -1093,6 +1102,7 @@ export interface components {
             ongoing: boolean;
             /** Format: double */
             durationSec: null | number | string;
+            alerts: components["schemas"]["HealthEventAlertView"][];
         };
         HealthHistory: {
             window: string;

@@ -45,7 +45,7 @@ public sealed class AlertHistoryIntegrationTests(PostgresFixture pg) : IClassFix
         await conn.OpenAsync();
         await using var cmd = new NpgsqlCommand(
             "SELECT count(*) FROM pg_indexes WHERE schemaname = 'observer' AND tablename = 'observer_alert'", conn);
-        Assert.Equal(4L, await cmd.ExecuteScalarAsync()); // pkey, project, issue (partial), fired
+        Assert.Equal(5L, await cmd.ExecuteScalarAsync()); // pkey, project, issue (partial), fired, health event (partial)
     }
 
     [Fact]
@@ -56,6 +56,7 @@ public sealed class AlertHistoryIntegrationTests(PostgresFixture pg) : IClassFix
         Assert.Null(page.NextCursor);
         Assert.Null(await AlertHistory.LatestForIssueAsync(_conn, Project, Guid.NewGuid()));
         Assert.Empty(await AlertHistory.HealthAsync(_conn, 10));
+        Assert.Empty(await AlertHistory.ForHealthEventsAsync(_conn, [1L, 2L]));
         Assert.Equal(0, await AlertHistorySchema.PruneAsync(_conn, T0));
     }
 
@@ -94,6 +95,71 @@ public sealed class AlertHistoryIntegrationTests(PostgresFixture pg) : IClassFix
         Assert.Equal(("Health", (Guid?)null, (Guid?)null, "Valkey", "status", "crit", (bool?)true),
             (row.Kind, row.ProjectId, row.IssueId, row.HealthComponent, row.HealthRule, row.HealthSeverity, row.HealthResolved));
         Assert.Empty(row.Deliveries); // no channel was enabled
+    }
+
+    private static DispatchedAlert HealthFired(long? eventId, DateTimeOffset at, bool resolved = false, string component = "Valkey",
+        params ChannelDelivery[] deliveries) =>
+        Fired(AlertEvent.ForHealth(new HealthAlert(component, "status", "crit", "Valkey is down.", T0,
+            resolved ? at : null, eventId)), at, deliveries);
+
+    [Fact]
+    public async Task Health_alerts_read_back_by_the_event_that_raised_them()
+    {
+        var recorder = new PostgresAlertRecorder(_conn);
+        await recorder.RecordAsync([
+            HealthFired(1, T0.AddMinutes(1), deliveries:
+            [
+                new ChannelDelivery("smtp", DeliveryOutcome.Sent),
+                new ChannelDelivery("slack", DeliveryOutcome.Failed, "Connection refused"),
+            ]),
+            HealthFired(1, T0.AddMinutes(5), resolved: true),
+            HealthFired(2, T0.AddMinutes(2), component: "Postgres"),
+            HealthFired(3, T0.AddMinutes(3)),          // an event not asked about
+            HealthFired(null, T0.AddMinutes(4)),       // an alert sent from no logged event
+            Fired(Issue(Guid.NewGuid()), T0.AddMinutes(1)),
+        ]);
+
+        var rows = await AlertHistory.ForHealthEventsAsync(_conn, [1L, 2L, 2L, 99L]);
+
+        Assert.Equal([(1L, false), (2L, false), (1L, true)], rows.Select(r => (r.HealthEventId!.Value, r.HealthResolved!.Value)));
+        Assert.Equal(["Valkey", "Postgres", "Valkey"], rows.Select(r => r.HealthComponent!));
+        Assert.Equal(
+            [new AlertDeliveryRow("smtp", "sent", null), new AlertDeliveryRow("slack", "failed", "Connection refused")],
+            rows[0].Deliveries);
+        Assert.Empty(await AlertHistory.ForHealthEventsAsync(_conn, []));
+        Assert.Null(Assert.Single(await AlertHistory.HealthAsync(_conn, 1)).HealthEventId); // other reads leave it unset
+    }
+
+    [Fact]
+    public async Task Each_event_reads_back_at_most_its_newest_few_alerts()
+    {
+        var count = AlertHistory.MaxAlertsPerHealthEvent + 2;
+        await new PostgresAlertRecorder(_conn).RecordAsync(
+            [.. Enumerable.Range(0, count).Select(i => HealthFired(7, T0.AddMinutes(i)))]);
+
+        var rows = await AlertHistory.ForHealthEventsAsync(_conn, [7L]);
+
+        Assert.Equal(
+            [.. Enumerable.Range(2, AlertHistory.MaxAlertsPerHealthEvent).Select(i => T0.AddMinutes(i))],
+            rows.Select(r => r.FiredAt));
+    }
+
+    [Fact]
+    public async Task A_table_made_before_the_event_id_reads_nothing_until_a_writer_adds_it()
+    {
+        await AlertHistorySchema.EnsureAsync(_conn);
+        await using (var conn = new NpgsqlConnection(_conn))
+        {
+            await conn.OpenAsync();
+            await using var drop = new NpgsqlCommand(
+                "DROP INDEX observer.observer_alert_health_event; ALTER TABLE observer.observer_alert DROP COLUMN health_event_id", conn);
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        Assert.Empty(await AlertHistory.ForHealthEventsAsync(_conn, [1L]));
+
+        await new PostgresAlertRecorder(_conn).RecordAsync([HealthFired(1, T0.AddMinutes(1))]); // ensures, adding the column
+        Assert.Equal(1L, Assert.Single(await AlertHistory.ForHealthEventsAsync(_conn, [1L])).HealthEventId);
     }
 
     [Fact]

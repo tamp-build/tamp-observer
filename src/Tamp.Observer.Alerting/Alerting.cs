@@ -39,9 +39,12 @@ public sealed record AlertEvent(
 /// <summary>
 /// A health warning on one (component, rule) of the Storage and health watcher (TOBS-33). Sent when the event
 /// opens (<see cref="EndedAt"/> null) and again when it resolves. <see cref="Severity"/> is warn or crit.
+/// <see cref="EventId"/> is the id of the logged health event that raised it, so the alert history can show each
+/// event's delivery outcomes beside it (TOBS-101); null for an alert not raised from the log.
 /// </summary>
 public sealed record HealthAlert(
-    string Component, string Rule, string Severity, string Message, DateTimeOffset StartedAt, DateTimeOffset? EndedAt)
+    string Component, string Rule, string Severity, string Message, DateTimeOffset StartedAt, DateTimeOffset? EndedAt,
+    long? EventId = null)
 {
     public bool Resolved => EndedAt is not null;
 }

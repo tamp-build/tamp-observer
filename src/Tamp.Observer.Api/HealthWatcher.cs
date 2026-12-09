@@ -51,6 +51,28 @@ public sealed class PostgresHealthEventStore(string connectionString) : IHealthE
         HealthEventLog.CloseAsync(connectionString, close.EventId, close.EndedAt, ct);
 }
 
+/// <summary>The health-event log as the Storage and health page reads it: the events of a window and the alerts they
+/// raised with each channel's outcome (TOBS-101). Postgres in production (<see cref="PostgresHealthEventReader"/>); a
+/// canned double in the fast-lane tests, which have no database.</summary>
+public interface IHealthEventReader
+{
+    /// <summary>See <see cref="HealthEventLog.RecentAsync"/>.</summary>
+    Task<IReadOnlyList<HealthEventRow>> RecentAsync(DateTimeOffset since, int limit, CancellationToken ct);
+
+    /// <summary>See <see cref="AlertHistory.ForHealthEventsAsync"/>.</summary>
+    Task<IReadOnlyList<AlertHistoryRow>> AlertsAsync(IReadOnlyCollection<long> eventIds, CancellationToken ct);
+}
+
+/// <summary>The Postgres health-event log and alert history (<see cref="HealthEventLog"/>, <see cref="AlertHistory"/>).</summary>
+public sealed class PostgresHealthEventReader(string connectionString) : IHealthEventReader
+{
+    public Task<IReadOnlyList<HealthEventRow>> RecentAsync(DateTimeOffset since, int limit, CancellationToken ct) =>
+        HealthEventLog.RecentAsync(connectionString, since, limit, ct);
+
+    public Task<IReadOnlyList<AlertHistoryRow>> AlertsAsync(IReadOnlyCollection<long> eventIds, CancellationToken ct) =>
+        AlertHistory.ForHealthEventsAsync(connectionString, eventIds, ct);
+}
+
 /// <summary>The Postgres advisory lock (<see cref="HealthWatcherLock"/>).</summary>
 public sealed class PostgresSingleWriterLock(string connectionString) : ISingleWriterLock
 {
@@ -228,7 +250,8 @@ public sealed class HealthWatcher(
         return true;
     }
 
-    /// <summary>The alert payload for a logged event.</summary>
+    /// <summary>The alert payload for a logged event. It carries the event's id, so the alert history records which
+    /// event raised it and the event log can show its delivery outcomes (TOBS-101).</summary>
     public static HealthAlert Alert(HealthEventRow row) =>
-        new(row.Component, row.Rule, row.Severity, row.Message, row.StartedAt, row.EndedAt);
+        new(row.Component, row.Rule, row.Severity, row.Message, row.StartedAt, row.EndedAt, row.Id);
 }

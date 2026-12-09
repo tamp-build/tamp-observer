@@ -187,6 +187,8 @@ public sealed class HealthWatcherTests
         Assert.Equal(2, rig.Alerts.Sent.Count);
         Assert.True(rig.Alerts.Sent[1].Health!.Resolved);
         Assert.Empty(rig.Watcher.OpenKeys);
+        // Both alerts name the logged event that raised them, so the event log can show their outcomes (TOBS-101).
+        Assert.Equal([open.Id, open.Id], rig.Alerts.Sent.Select(a => a.Health!.EventId!.Value));
     }
 
     [Fact]
@@ -337,6 +339,6 @@ public sealed class HealthWatcherTests
     public void Alert_payload_carries_the_logged_event()
     {
         var row = new HealthEventRow(3, "Ingest", "freshness", "warn", "slow", T0, T0.AddMinutes(4));
-        Assert.Equal(new HealthAlert("Ingest", "freshness", "warn", "slow", T0, T0.AddMinutes(4)), HealthWatcher.Alert(row));
+        Assert.Equal(new HealthAlert("Ingest", "freshness", "warn", "slow", T0, T0.AddMinutes(4), 3), HealthWatcher.Alert(row));
     }
 }

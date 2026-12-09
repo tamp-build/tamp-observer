@@ -12,8 +12,9 @@
   import Panel from "../components/ui/Panel.svelte";
   import { int64, timeAgo } from "../format";
   import { issueKey, issuePath } from "../issueKey";
-  import { alertKindLabel, deliveryTitle, outcomeLabel, outcomeTone } from "../alerts";
+  import { alertKindLabel } from "../alerts";
   import IssueKey from "../components/issue/IssueKey.svelte";
+  import DeliveryList from "../components/alerts/DeliveryList.svelte";
   import { guard, timeout } from "../net";
 
   interface Props {
@@ -111,15 +112,7 @@
           <span class="main">
             <span class="title">{#if issueKey(ev.issueShortId)}<IssueKey id={ev.issueId} shortId={ev.issueShortId} />{" · "}{/if}{ev.title}</span>
             <span class="meta muted small"><span class="mono">{ev.serviceName ?? "unknown service"}</span> · <span class="mono">{version(ev)}</span></span>
-            <span class="deliveries">
-              {#if ev.deliveries.length === 0}
-                <span class="delivery muted" title="No notification channel was enabled when this alert fired.">No channel enabled</span>
-              {:else}
-                {#each ev.deliveries as d (d.channel)}
-                  <span class="delivery {outcomeTone(d.outcome)}" title={deliveryTitle(d)} data-outcome={d.outcome}>{d.channel}: {outcomeLabel(d.outcome)}</span>
-                {/each}
-              {/if}
-            </span>
+            <DeliveryList deliveries={ev.deliveries} />
           </span>
           <span class="muted when" title={new Date(ev.atUtc).toLocaleString()}>{timeAgo(ev.atUtc)}</span>
         </a>
@@ -170,24 +163,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .deliveries {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--gap-2);
-    font-size: var(--fs-label);
-  }
-  .delivery.ok {
-    color: var(--res-fg);
-  }
-  .delivery.err {
-    color: var(--err);
-  }
-  .delivery.warn {
-    color: var(--warn);
-  }
-  .delivery.muted {
-    color: var(--muted);
   }
   .when {
     text-align: right;
