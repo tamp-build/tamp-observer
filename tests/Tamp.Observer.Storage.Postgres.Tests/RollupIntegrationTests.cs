@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -15,7 +16,7 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 public sealed class RollupIntegrationTests : IAsyncLifetime
 {
     private const long Bucket = 60_000_000_000L; // 60s
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private MartenEventSink _sink = null!;
     private MartenObservabilityStore _reads = null!;

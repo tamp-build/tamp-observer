@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
 using Tamp.Observer.Symbolication;
@@ -15,7 +16,7 @@ public sealed class SymbolArtifactStoreTests : IAsyncLifetime
 {
     private const string Map = """{"version":3,"file":"app.min.js","sources":["app.js"],"names":["greet"],"mappings":"AAAAA"}""";
 
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private Marten.IDocumentStore _store = null!;
     private MartenSymbolArtifactStore _artifacts = null!;
 

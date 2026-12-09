@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -17,7 +18,7 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 [Trait("Category", "Integration")]
 public sealed class DuckDbTierTests : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private DuckDbObservabilityStore _reads = null!;
 
