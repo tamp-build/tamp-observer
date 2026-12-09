@@ -33,21 +33,24 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
         "severity_text", "body", "trace_id", "span_id", "instance_id", "attributes", "fingerprint", "rolled_up", "receipt_id", "received_at",
     ];
 
+    // Each rollup row with its Environment and Version (TOBS-161).
     private static readonly string[] SignalRollupColumns =
     [
         "project_id", "service_id", "signal", "bucket_start", "event_count", "error_count", "bytes", "lat_hist", "fresh_hist",
-        "lat_max",
+        "lat_max", "environment_id", "version_id",
     ];
 
     private static readonly string[] OperationRollupColumns =
     [
         "project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist", "lat_max",
+        "environment_id", "version_id",
     ];
 
-    private static readonly string[] IssueRollupColumns = ["project_id", "service_id", "fingerprint", "bucket_start", "count"];
+    private static readonly string[] IssueRollupColumns =
+        ["project_id", "service_id", "fingerprint", "bucket_start", "count", "environment_id", "version_id"];
 
     private static readonly string[] SessionRollupColumns =
-        ["project_id", "service_id", "fingerprint", "session_id", "last_seen_nano"];
+        ["project_id", "service_id", "fingerprint", "session_id", "last_seen_nano", "environment_id", "version_id"];
 
     // Server error codes that pass on their own (TOBS-133): an overloaded, timed-out or restarting server. A write that
     // fails with one is retried without counting against the item; any other server error is the same every time and
@@ -106,22 +109,23 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.SignalInput, SignalRollupColumns, rollups.Signals.Select(r => new object?[]
             {
                 r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
-                r.LatMaxNano,
+                r.LatMaxNano, r.EnvironmentId, r.VersionId,
             }), ct);
         if (rollups.Operations.Count > 0)
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.OperationInput, OperationRollupColumns, rollups.Operations.Select(o => new object?[]
             {
                 o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano,
+                o.EnvironmentId, o.VersionId,
             }), ct);
         if (rollups.Issues.Count > 0)
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.IssueTable, IssueRollupColumns, rollups.Issues.Select(i => new object?[]
             {
-                i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count,
+                i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count, i.EnvironmentId, i.VersionId,
             }), ct);
         if (rollups.Sessions.Count > 0)
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.SessionTable, SessionRollupColumns, rollups.Sessions.Select(se => new object?[]
             {
-                se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano,
+                se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano, se.EnvironmentId, se.VersionId,
             }), ct);
     }
 

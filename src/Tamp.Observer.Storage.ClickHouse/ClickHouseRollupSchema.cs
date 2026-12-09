@@ -30,6 +30,12 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// folded from telemetry stored before the live rollup existed. The twins are plain MergeTree tables with plain
 /// arrays, rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), and every
 /// rollup read adds the twin's rows to the live table's.</para>
+/// <para>Every rollup table is keyed by the event's Environment and Version too (TOBS-161, <c>environment_id</c> and
+/// <c>version_id</c>, the all-zero UUID for unknown), at the end of its sorting key, so the merge engines never fold rows
+/// of different Environments or Versions together and the rollup reads honour the filter bar's scope. An install from
+/// before them gains both columns and the widened sorting key in one metadata-only ALTER per table (a sorting key may
+/// only grow by columns added in the same statement), and its existing rows read as unknown. The views are then
+/// rewritten to carry them, as for <c>lat_max</c>: in place, or by the sole writer only.</para>
 /// </summary>
 public static class ClickHouseRollupSchema
 {
@@ -60,19 +66,47 @@ public static class ClickHouseRollupSchema
     private const string SignalView = SignalTable + "_mv";
     private const string OperationView = OperationTable + "_mv";
 
-    // What the views select from their input tables into the aggregating tables. lat_max (TOBS-143) merges by max.
+    // What the views select from their input tables into the aggregating tables. lat_max (TOBS-143) merges by max; the
+    // Environment and Version (TOBS-161) are keyed.
     private const string SignalViewQuery = $@"
-SELECT project_id, service_id, signal, bucket_start,
+SELECT project_id, service_id, signal, bucket_start, environment_id, version_id,
        sum(event_count) AS event_count, sum(error_count) AS error_count, sum(bytes) AS bytes,
        sumForEachState(lat_hist) AS lat_hist, sumForEachState(fresh_hist) AS fresh_hist, max(lat_max) AS lat_max
 FROM {SignalInput}
-GROUP BY project_id, service_id, signal, bucket_start";
+GROUP BY project_id, service_id, signal, bucket_start, environment_id, version_id";
 
     private const string OperationViewQuery = $@"
-SELECT project_id, service_id, operation, bucket_start,
+SELECT project_id, service_id, operation, bucket_start, environment_id, version_id,
        sum(count) AS count, sum(error_count) AS error_count, sumForEachState(lat_hist) AS lat_hist, max(lat_max) AS lat_max
 FROM {OperationInput}
-GROUP BY project_id, service_id, operation, bucket_start";
+GROUP BY project_id, service_id, operation, bucket_start, environment_id, version_id";
+
+    // The Environment and Version columns (TOBS-161). A UUID column defaults to the all-zero UUID: unknown.
+    private const string DimensionColumns = @"
+    environment_id UUID,
+    version_id UUID,";
+
+    /// <summary>Each rollup table's sorting key: the key it had before TOBS-161, then the Environment and Version.</summary>
+    internal static string SortingKey(string table)
+    {
+        var name = table.EndsWith("_backfill", StringComparison.Ordinal) ? table[..^"_backfill".Length] : table;
+        var coarse = name switch
+        {
+            SignalTable => "project_id, signal, service_id, bucket_start",
+            OperationTable => "project_id, service_id, operation, bucket_start",
+            IssueTable => "project_id, fingerprint, service_id, bucket_start",
+            SessionTable => "project_id, fingerprint, service_id, session_id",
+            _ => throw new ArgumentException($"{table} is not a rollup table", nameof(table)),
+        };
+        return $"({coarse}, environment_id, version_id)";
+    }
+
+    // TOBS-161: the dimensions added in place to a table from before them, with its sorting key widened in the same
+    // metadata-only ALTER (the only way a sorting key may grow). Null-engine inputs have no sorting key.
+    private static SchemaStep AddDimensions(string table, bool sorted = true) =>
+        SchemaStep.AddColumn(table, "environment_id",
+            $"ALTER TABLE {table} ADD COLUMN environment_id UUID, ADD COLUMN version_id UUID"
+            + (sorted ? $", MODIFY ORDER BY {SortingKey(table)}" : ""));
 
     // TOBS-143: the latency maximum, added in place to an aggregating table and its input on an install that predates
     // it. The view is rewritten after the steps run (ApplyAsync), once both columns exist.
@@ -91,7 +125,7 @@ GROUP BY project_id, service_id, operation, bucket_start";
         yield return SchemaStep.Create(SignalTable, $@"
 CREATE TABLE IF NOT EXISTS {SignalTable} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     signal LowCardinality(String),
     bucket_start Int64,
     event_count SimpleAggregateFunction(sum, Int64),
@@ -100,13 +134,13 @@ CREATE TABLE IF NOT EXISTS {SignalTable} (
     lat_hist AggregateFunction(sumForEach, Array(Int64)),
     fresh_hist AggregateFunction(sumForEach, Array(Int64)),
     lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0
-) ENGINE = AggregatingMergeTree ORDER BY (project_id, signal, service_id, bucket_start)
+) ENGINE = AggregatingMergeTree ORDER BY {SortingKey(SignalTable)}
   TTL {Ttl("bucket_start", days)}
   SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
         yield return SchemaStep.Create(SignalInput, $@"
 CREATE TABLE IF NOT EXISTS {SignalInput} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     signal String,
     bucket_start Int64,
     event_count Int64,
@@ -118,26 +152,28 @@ CREATE TABLE IF NOT EXISTS {SignalInput} (
 ) ENGINE = Null");
         foreach (var ddl in AddLatMax(SignalTable, SignalInput))
             yield return ddl;
+        yield return AddDimensions(SignalTable);
+        yield return AddDimensions(SignalInput, sorted: false);
         yield return SchemaStep.Create(SignalView, $"CREATE MATERIALIZED VIEW IF NOT EXISTS {SignalView} TO {SignalTable} AS {SignalViewQuery}");
 
         // Operation rollup: (project, service, operation, bucket) -> calls, errors, latency histogram.
         yield return SchemaStep.Create(OperationTable, $@"
 CREATE TABLE IF NOT EXISTS {OperationTable} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     operation String,
     bucket_start Int64,
     count SimpleAggregateFunction(sum, Int64),
     error_count SimpleAggregateFunction(sum, Int64),
     lat_hist AggregateFunction(sumForEach, Array(Int64)),
     lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0
-) ENGINE = AggregatingMergeTree ORDER BY (project_id, service_id, operation, bucket_start)
+) ENGINE = AggregatingMergeTree ORDER BY {SortingKey(OperationTable)}
   TTL {Ttl("bucket_start", days)}
   SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
         yield return SchemaStep.Create(OperationInput, $@"
 CREATE TABLE IF NOT EXISTS {OperationInput} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     operation String,
     bucket_start Int64,
     count Int64,
@@ -147,37 +183,41 @@ CREATE TABLE IF NOT EXISTS {OperationInput} (
 ) ENGINE = Null");
         foreach (var ddl in AddLatMax(OperationTable, OperationInput))
             yield return ddl;
+        yield return AddDimensions(OperationTable);
+        yield return AddDimensions(OperationInput, sorted: false);
         yield return SchemaStep.Create(OperationView, $"CREATE MATERIALIZED VIEW IF NOT EXISTS {OperationView} TO {OperationTable} AS {OperationViewQuery}");
 
         // Issue occurrence rollup: (project, fingerprint, service, bucket) -> count.
         yield return SchemaStep.Create(IssueTable, $@"
 CREATE TABLE IF NOT EXISTS {IssueTable} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     fingerprint String,
     bucket_start Int64,
     count Int64
-) ENGINE = SummingMergeTree(count) ORDER BY (project_id, fingerprint, service_id, bucket_start)
+) ENGINE = SummingMergeTree(count) ORDER BY {SortingKey(IssueTable)}
   TTL {Ttl("bucket_start", days)}
   SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
+        yield return AddDimensions(IssueTable);
 
         // Issue-session dedup set: (project, fingerprint, service, session) -> latest time seen.
         yield return SchemaStep.Create(SessionTable, $@"
 CREATE TABLE IF NOT EXISTS {SessionTable} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     fingerprint String,
     session_id String,
     last_seen_nano Int64
-) ENGINE = ReplacingMergeTree(last_seen_nano) ORDER BY (project_id, fingerprint, service_id, session_id)
+) ENGINE = ReplacingMergeTree(last_seen_nano) ORDER BY {SortingKey(SessionTable)}
   TTL {Ttl("last_seen_nano", days)}
   SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
+        yield return AddDimensions(SessionTable);
 
         // Backfill twins (TOBS-66): same keys, plain values, written once per backfill run.
         yield return SchemaStep.Create(Backfill(SignalTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(SignalTable)} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     signal LowCardinality(String),
     bucket_start Int64,
     event_count Int64,
@@ -186,40 +226,44 @@ CREATE TABLE IF NOT EXISTS {Backfill(SignalTable)} (
     lat_hist Array(Int64),
     fresh_hist Array(Int64),
     lat_max Int64 DEFAULT 0
-) ENGINE = MergeTree ORDER BY (project_id, signal, service_id, bucket_start)
+) ENGINE = MergeTree ORDER BY {SortingKey(Backfill(SignalTable))}
   TTL {Ttl("bucket_start", days)}");
         yield return SchemaStep.AddColumn(Backfill(SignalTable), "lat_max", $"ALTER TABLE {Backfill(SignalTable)} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0");
+        yield return AddDimensions(Backfill(SignalTable));
         yield return SchemaStep.Create(Backfill(OperationTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(OperationTable)} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     operation String,
     bucket_start Int64,
     count Int64,
     error_count Int64,
     lat_hist Array(Int64),
     lat_max Int64 DEFAULT 0
-) ENGINE = MergeTree ORDER BY (project_id, service_id, operation, bucket_start)
+) ENGINE = MergeTree ORDER BY {SortingKey(Backfill(OperationTable))}
   TTL {Ttl("bucket_start", days)}");
         yield return SchemaStep.AddColumn(Backfill(OperationTable), "lat_max", $"ALTER TABLE {Backfill(OperationTable)} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0");
+        yield return AddDimensions(Backfill(OperationTable));
         yield return SchemaStep.Create(Backfill(IssueTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(IssueTable)} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     fingerprint String,
     bucket_start Int64,
     count Int64
-) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, bucket_start)
+) ENGINE = MergeTree ORDER BY {SortingKey(Backfill(IssueTable))}
   TTL {Ttl("bucket_start", days)}");
+        yield return AddDimensions(Backfill(IssueTable));
         yield return SchemaStep.Create(Backfill(SessionTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
     project_id UUID,
-    service_id UUID,
+    service_id UUID,{DimensionColumns}
     fingerprint String,
     session_id String,
     last_seen_nano Int64
-) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, session_id)
+) ENGINE = MergeTree ORDER BY {SortingKey(Backfill(SessionTable))}
   TTL {Ttl("last_seen_nano", days)}");
+        yield return AddDimensions(Backfill(SessionTable));
 
         // TOBS-85: deduplication window on every table the sink inserts into (directly or through a view), so a
         // retried batch's insert tokens are honored.

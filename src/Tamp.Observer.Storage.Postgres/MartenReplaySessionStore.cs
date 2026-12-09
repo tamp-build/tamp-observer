@@ -95,7 +95,16 @@ public sealed class MartenReplaySessionStore(IDocumentStore store) : IReplaySess
         if (filter?.Environment is { } env)
             q = q.Where(x => x.Attributes[ReplaySessionFilter.EnvironmentAttribute] == env);
         if (filter?.Version is { } ver)
+        {
             q = q.Where(x => x.Attributes[ReplaySessionFilter.VersionAttribute] == ver);
+            // The Version's own Service (TOBS-161): a session that stated another Service ran another version, and one
+            // that stated none matches only when the string is not ambiguous.
+            if (filter.Service is { } svc)
+                q = filter.UnstampedServiceMatches
+                    ? q.Where(x => x.Attributes[ReplaySessionFilter.ServiceAttribute] == svc
+                                   || x.Attributes[ReplaySessionFilter.ServiceAttribute] == null)
+                    : q.Where(x => x.Attributes[ReplaySessionFilter.ServiceAttribute] == svc);
+        }
         var rows = await q
             .OrderByDescending(x => x.LastEventAtUtc)
             .Take(limit <= 0 ? 50 : Math.Min(limit, IReplaySessionStore.MaxListLimit))

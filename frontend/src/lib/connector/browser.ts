@@ -13,8 +13,8 @@ export interface BrowserConfig {
   /** Base URL of the tamp-observer API serving /ingest/replay and /ingest/client: absolute, or a same-origin path
    *  such as "/observer" behind a reverse proxy. Required (an empty string means this origin's root). */
   endpoint: string;
-  /** The service the browser's errors are filed under (service.name), if the project already has it. Optional: the
-   *  relay has a default. */
+  /** The service the browser's errors are filed under (service.name), if the project already has it, and that its
+   *  replay sessions state. Optional: the relay has a default. */
   serviceName?: string | null;
   environment?: string | null;
   version?: string | null;
@@ -124,7 +124,7 @@ export function start(config: unknown): string | null {
   if (cfg.replay) {
     s.recording = startRecording(
       cfg.projectKey,
-      { environment: cfg.environment, version: cfg.version },
+      { serviceName: cfg.serviceName, environment: cfg.environment, version: cfg.version },
       { sessionId, ingestUrl: replayUrl, unrecorded: [clientUrl], maskingLevel: cfg.maskingLevel },
     );
     const recording = s.recording;

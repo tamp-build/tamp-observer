@@ -118,10 +118,10 @@ function Io(e) {
 function Ao(e, t) {
   return oe("Element", e, "querySelector")(t);
 }
-function ko(e, t) {
+function No(e, t) {
   return oe("Element", e, "querySelectorAll")(t);
 }
-function No() {
+function ko() {
   return [
     Vr("MutationObserver").constructor,
     nn.MutationObserver ?? (() => {
@@ -165,9 +165,9 @@ const Z = {
   styleSheets: Mo,
   shadowRoot: Io,
   querySelector: Ao,
-  querySelectorAll: ko,
+  querySelectorAll: No,
   nowTimestamp: an,
-  mutationObserverCtor: No,
+  mutationObserverCtor: ko,
   patch: Lo
 };
 function ln(e) {
@@ -895,7 +895,7 @@ function _e(e, t) {
     d,
     M === void 0
   ));
-  const N = na(e, {
+  const k = na(e, {
     doc: r,
     mirror: i,
     blockClass: s,
@@ -912,12 +912,12 @@ function _e(e, t) {
     newlyAddedElement: C,
     cssCaptured: O
   });
-  if (!N)
+  if (!k)
     return console.warn(e, "not serialized"), null;
-  let k;
-  i.hasNode(e) ? k = i.getId(e) : ua(N, o) || !E && N.type === X.Text && !N.textContent.replace(/^\s+|\s+$/gm, "").length ? k = ht : k = dn();
-  const R = Object.assign(N, { id: k });
-  if (i.add(e, R), k === ht)
+  let N;
+  i.hasNode(e) ? N = i.getId(e) : ua(k, o) || !E && k.type === X.Text && !k.textContent.replace(/^\s+|\s+$/gm, "").length ? N = ht : N = dn();
+  const R = Object.assign(k, { id: N });
+  if (i.add(e, R), N === ht)
     return null;
   v && v(e);
   let Y = !u;
@@ -1147,9 +1147,9 @@ const pa = {}, ma = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineP
   __proto__: null,
   default: pa
 }, Symbol.toStringTag, { value: "Module" })), he = /* @__PURE__ */ ha(ma);
-var kt, xs;
+var Nt, xs;
 function Yr() {
-  if (xs) return kt;
+  if (xs) return Nt;
   xs = 1;
   let e = /* @__PURE__ */ da(), t = he;
   class r extends Error {
@@ -1188,15 +1188,15 @@ function Yr() {
 `), this.name + ": " + this.message + s;
     }
   }
-  return kt = r, r.default = r, kt;
+  return Nt = r, r.default = r, Nt;
 }
 var et = {}, Rs;
 function Kr() {
   return Rs || (Rs = 1, et.isClean = Symbol("isClean"), et.my = Symbol("my")), et;
 }
-var Nt, Os;
+var kt, Os;
 function wn() {
-  if (Os) return Nt;
+  if (Os) return kt;
   Os = 1;
   const e = {
     after: `
@@ -1385,7 +1385,7 @@ function wn() {
       this[s.type](s, a);
     }
   }
-  return Nt = r, r.default = r, Nt;
+  return kt = r, r.default = r, kt;
 }
 var Lt, Es;
 function gt() {
@@ -1640,10 +1640,10 @@ function ga() {
     return f;
   } }, _t;
 }
-var Dt, ks;
+var Dt, Ns;
 function bn() {
-  if (ks) return Dt;
-  ks = 1;
+  if (Ns) return Dt;
+  Ns = 1;
   let { SourceMapConsumer: e, SourceMapGenerator: t } = he, { existsSync: r, readFileSync: i } = he, { dirname: s, join: a } = he;
   function f(u) {
     return Buffer ? Buffer.from(u, "base64").toString() : window.atob(u);
@@ -1727,10 +1727,10 @@ function bn() {
   }
   return Dt = d, d.default = d, Dt;
 }
-var Ut, Ns;
+var Ut, ks;
 function bt() {
-  if (Ns) return Ut;
-  Ns = 1;
+  if (ks) return Ut;
+  ks = 1;
   let { SourceMapConsumer: e, SourceMapGenerator: t } = he, { fileURLToPath: r, pathToFileURL: i } = he, { isAbsolute: s, resolve: a } = he, { nanoid: f } = /* @__PURE__ */ ga(), d = he, u = Yr(), p = bn(), n = Symbol("fromOffsetCache"), h = !!(e && t), l = !!(a && s);
   class o {
     constructor(c, g = {}) {
@@ -2328,7 +2328,7 @@ function ya() {
   Fs = 1;
   const e = 39, t = 34, r = 92, i = 47, s = 10, a = 32, f = 12, d = 9, u = 13, p = 91, n = 93, h = 40, l = 41, o = 123, m = 125, c = 59, g = 42, v = 58, b = 64, S = /[\t\n\f\r "#'()/;[\\\]{}]/g, x = /[\t\n\f\r !"#'():;@[\\\]{}]|\/(?=\*)/g, w = /.[\r\n"'(/\\]/, y = /[\da-f]/i;
   return Ht = function(O, M = {}) {
-    let E = O.css.valueOf(), N = M.ignoreErrors, k, R, Y, ee, $, U, V, Q, J, F, we = E.length, I = 0, pe = [], le = [];
+    let E = O.css.valueOf(), k = M.ignoreErrors, N, R, Y, ee, $, U, V, Q, J, F, we = E.length, I = 0, pe = [], le = [];
     function Fe() {
       return I;
     }
@@ -2342,7 +2342,7 @@ function ya() {
       if (le.length) return le.pop();
       if (I >= we) return;
       let K = L ? L.ignoreUnclosed : !1;
-      switch (k = E.charCodeAt(I), k) {
+      switch (N = E.charCodeAt(I), N) {
         case s:
         case a:
         case d:
@@ -2350,8 +2350,8 @@ function ya() {
         case f: {
           R = I;
           do
-            R += 1, k = E.charCodeAt(R);
-          while (k === a || k === s || k === d || k === u || k === f);
+            R += 1, N = E.charCodeAt(R);
+          while (N === a || N === s || N === d || N === u || N === f);
           F = ["space", E.slice(I, R)], I = R - 1;
           break;
         }
@@ -2362,7 +2362,7 @@ function ya() {
         case v:
         case c:
         case l: {
-          let B = String.fromCharCode(k);
+          let B = String.fromCharCode(N);
           F = [B, B, I];
           break;
         }
@@ -2371,7 +2371,7 @@ function ya() {
             R = I;
             do {
               if (U = !1, R = E.indexOf(")", R + 1), R === -1)
-                if (N || K) {
+                if (k || K) {
                   R = I;
                   break;
                 } else
@@ -2386,10 +2386,10 @@ function ya() {
         }
         case e:
         case t: {
-          Y = k === e ? "'" : '"', R = I;
+          Y = N === e ? "'" : '"', R = I;
           do {
             if (U = !1, R = E.indexOf(Y, R + 1), R === -1)
-              if (N || K) {
+              if (k || K) {
                 R = I + 1;
                 break;
               } else
@@ -2407,7 +2407,7 @@ function ya() {
         case r: {
           for (R = I, $ = !0; E.charCodeAt(R + 1) === r; )
             R += 1, $ = !$;
-          if (k = E.charCodeAt(R + 1), $ && k !== i && k !== a && k !== s && k !== d && k !== u && k !== f && (R += 1, y.test(E.charAt(R)))) {
+          if (N = E.charCodeAt(R + 1), $ && N !== i && N !== a && N !== s && N !== d && N !== u && N !== f && (R += 1, y.test(E.charAt(R)))) {
             for (; y.test(E.charAt(R + 1)); )
               R += 1;
             E.charCodeAt(R + 1) === a && (R += 1);
@@ -2416,7 +2416,7 @@ function ya() {
           break;
         }
         default: {
-          k === i && E.charCodeAt(I + 1) === g ? (R = E.indexOf("*/", I + 2) + 1, R === 0 && (N || K ? R = E.length : te("comment")), F = ["comment", E.slice(I, R + 1), I, R], I = R) : (x.lastIndex = I + 1, x.test(E), x.lastIndex === 0 ? R = E.length - 1 : R = x.lastIndex - 2, F = ["word", E.slice(I, R + 1), I, R], pe.push(F), I = R);
+          N === i && E.charCodeAt(I + 1) === g ? (R = E.indexOf("*/", I + 2) + 1, R === 0 && (k || K ? R = E.length : te("comment")), F = ["comment", E.slice(I, R + 1), I, R], I = R) : (x.lastIndex = I + 1, x.test(E), x.lastIndex === 0 ? R = E.length - 1 : R = x.lastIndex - 2, F = ["word", E.slice(I, R + 1), I, R], pe.push(F), I = R);
           break;
         }
       }
@@ -2958,8 +2958,8 @@ function Rn() {
         if (y && y.addToError(w), this.error = w, w.name === "CssSyntaxError" && !w.plugin)
           w.plugin = C.postcssPlugin, w.setMessage();
         else if (C.postcssVersion && process.env.NODE_ENV !== "production") {
-          let O = C.postcssPlugin, M = C.postcssVersion, E = this.result.processor.version, N = M.split("."), k = E.split(".");
-          (N[0] !== k[0] || parseInt(N[1]) > parseInt(k[1])) && console.error(
+          let O = C.postcssPlugin, M = C.postcssVersion, E = this.result.processor.version, k = M.split("."), N = E.split(".");
+          (k[0] !== N[0] || parseInt(k[1]) > parseInt(N[1])) && console.error(
             "Unknown error from PostCSS plugin. Your current PostCSS version is " + E + ", but " + O + " uses " + M + ". Perhaps this is the source of the error below."
           );
         }
@@ -3116,19 +3116,19 @@ function Rn() {
         return;
       }
       if (O.length > 0 && y.visitorIndex < O.length) {
-        let [E, N] = O[y.visitorIndex];
+        let [E, k] = O[y.visitorIndex];
         y.visitorIndex += 1, y.visitorIndex === O.length && (y.visitors = [], y.visitorIndex = 0), this.result.lastPlugin = E;
         try {
-          return N(C.toProxy(), this.helpers);
-        } catch (k) {
-          throw this.handleError(k, C);
+          return k(C.toProxy(), this.helpers);
+        } catch (N) {
+          throw this.handleError(N, C);
         }
       }
       if (y.iterator !== 0) {
-        let E = y.iterator, N;
-        for (; N = C.nodes[C.indexes[E]]; )
-          if (C.indexes[E] += 1, !N[e]) {
-            N[e] = !0, w.push(g(N));
+        let E = y.iterator, k;
+        for (; k = C.nodes[C.indexes[E]]; )
+          if (C.indexes[E] += 1, !k[e]) {
+            k[e] = !0, w.push(g(k));
             return;
           }
         y.iterator = 0, delete C.indexes[E];
@@ -3375,8 +3375,8 @@ https://www.w3ctech.com/topic/2226`
       get() {
         return O || (O = C()), O;
       }
-    }), C.process = function(M, E, N) {
-      return b([C(N)]).process(M, E);
+    }), C.process = function(M, E, k) {
+      return b([C(k)]).process(M, E);
     }, C;
   }, b.stringify = a, b.parse = o, b.fromJSON = f, b.list = m, b.comment = (S) => new p(S), b.atRule = (S) => new n(S), b.decl = (S) => new t(S), b.rule = (S) => new c(S), b.root = (S) => new g(S), b.document = (S) => new d(S), b.CssSyntaxError = e, b.Declaration = t, b.Container = i, b.Processor = s, b.Document = d, b.Comment = p, b.Warning = u, b.AtRule = n, b.Result = h, b.Input = l, b.Rule = c, b.Root = g, b.Node = v, r.registerPostcss(b), rr = b, b.default = b, rr;
 }
@@ -3439,10 +3439,10 @@ function Ia() {
   };
   return tt.exports = t(), tt.exports.createColors = t, tt.exports;
 }
-const Aa = {}, ka = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+const Aa = {}, Na = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
   __proto__: null,
   default: Aa
-}, Symbol.toStringTag, { value: "Module" })), de = /* @__PURE__ */ Ma(ka);
+}, Symbol.toStringTag, { value: "Module" })), de = /* @__PURE__ */ Ma(Na);
 var sr, Qs;
 function rs() {
   if (Qs) return sr;
@@ -3920,7 +3920,7 @@ function xt() {
   return ar = t, t.default = t, ar;
 }
 var lr, ii;
-function Na() {
+function ka() {
   if (ii) return lr;
   ii = 1;
   let e = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -4027,7 +4027,7 @@ var cr, oi;
 function Rt() {
   if (oi) return cr;
   oi = 1;
-  let { SourceMapConsumer: e, SourceMapGenerator: t } = de, { fileURLToPath: r, pathToFileURL: i } = de, { isAbsolute: s, resolve: a } = de, { nanoid: f } = /* @__PURE__ */ Na(), d = de, u = rs(), p = En(), n = Symbol("fromOffsetCache"), h = !!(e && t), l = !!(a && s);
+  let { SourceMapConsumer: e, SourceMapGenerator: t } = de, { fileURLToPath: r, pathToFileURL: i } = de, { isAbsolute: s, resolve: a } = de, { nanoid: f } = /* @__PURE__ */ ka(), d = de, u = rs(), p = En(), n = Symbol("fromOffsetCache"), h = !!(e && t), l = !!(a && s);
   class o {
     constructor(c, g = {}) {
       if (c === null || typeof c > "u" || typeof c == "object" && !c.toString)
@@ -4624,7 +4624,7 @@ function La() {
   pi = 1;
   const e = 39, t = 34, r = 92, i = 47, s = 10, a = 32, f = 12, d = 9, u = 13, p = 91, n = 93, h = 40, l = 41, o = 123, m = 125, c = 59, g = 42, v = 58, b = 64, S = /[\t\n\f\r "#'()/;[\\\]{}]/g, x = /[\t\n\f\r !"#'():;@[\\\]{}]|\/(?=\*)/g, w = /.[\r\n"'(/\\]/, y = /[\da-f]/i;
   return wr = function(O, M = {}) {
-    let E = O.css.valueOf(), N = M.ignoreErrors, k, R, Y, ee, $, U, V, Q, J, F, we = E.length, I = 0, pe = [], le = [];
+    let E = O.css.valueOf(), k = M.ignoreErrors, N, R, Y, ee, $, U, V, Q, J, F, we = E.length, I = 0, pe = [], le = [];
     function Fe() {
       return I;
     }
@@ -4638,7 +4638,7 @@ function La() {
       if (le.length) return le.pop();
       if (I >= we) return;
       let K = L ? L.ignoreUnclosed : !1;
-      switch (k = E.charCodeAt(I), k) {
+      switch (N = E.charCodeAt(I), N) {
         case s:
         case a:
         case d:
@@ -4646,8 +4646,8 @@ function La() {
         case f: {
           R = I;
           do
-            R += 1, k = E.charCodeAt(R);
-          while (k === a || k === s || k === d || k === u || k === f);
+            R += 1, N = E.charCodeAt(R);
+          while (N === a || N === s || N === d || N === u || N === f);
           F = ["space", E.slice(I, R)], I = R - 1;
           break;
         }
@@ -4658,7 +4658,7 @@ function La() {
         case v:
         case c:
         case l: {
-          let B = String.fromCharCode(k);
+          let B = String.fromCharCode(N);
           F = [B, B, I];
           break;
         }
@@ -4667,7 +4667,7 @@ function La() {
             R = I;
             do {
               if (U = !1, R = E.indexOf(")", R + 1), R === -1)
-                if (N || K) {
+                if (k || K) {
                   R = I;
                   break;
                 } else
@@ -4682,10 +4682,10 @@ function La() {
         }
         case e:
         case t: {
-          Y = k === e ? "'" : '"', R = I;
+          Y = N === e ? "'" : '"', R = I;
           do {
             if (U = !1, R = E.indexOf(Y, R + 1), R === -1)
-              if (N || K) {
+              if (k || K) {
                 R = I + 1;
                 break;
               } else
@@ -4703,7 +4703,7 @@ function La() {
         case r: {
           for (R = I, $ = !0; E.charCodeAt(R + 1) === r; )
             R += 1, $ = !$;
-          if (k = E.charCodeAt(R + 1), $ && k !== i && k !== a && k !== s && k !== d && k !== u && k !== f && (R += 1, y.test(E.charAt(R)))) {
+          if (N = E.charCodeAt(R + 1), $ && N !== i && N !== a && N !== s && N !== d && N !== u && N !== f && (R += 1, y.test(E.charAt(R)))) {
             for (; y.test(E.charAt(R + 1)); )
               R += 1;
             E.charCodeAt(R + 1) === a && (R += 1);
@@ -4712,7 +4712,7 @@ function La() {
           break;
         }
         default: {
-          k === i && E.charCodeAt(I + 1) === g ? (R = E.indexOf("*/", I + 2) + 1, R === 0 && (N || K ? R = E.length : te("comment")), F = ["comment", E.slice(I, R + 1), I, R], I = R) : (x.lastIndex = I + 1, x.test(E), x.lastIndex === 0 ? R = E.length - 1 : R = x.lastIndex - 2, F = ["word", E.slice(I, R + 1), I, R], pe.push(F), I = R);
+          N === i && E.charCodeAt(I + 1) === g ? (R = E.indexOf("*/", I + 2) + 1, R === 0 && (k || K ? R = E.length : te("comment")), F = ["comment", E.slice(I, R + 1), I, R], I = R) : (x.lastIndex = I + 1, x.test(E), x.lastIndex === 0 ? R = E.length - 1 : R = x.lastIndex - 2, F = ["word", E.slice(I, R + 1), I, R], pe.push(F), I = R);
           break;
         }
       }
@@ -4782,7 +4782,7 @@ function Ve() {
   }, Sr = i, i.default = i, e.registerRoot(i), Sr;
 }
 var vr, yi;
-function kn() {
+function Nn() {
   if (yi) return vr;
   yi = 1;
   let e = {
@@ -4807,7 +4807,7 @@ var Cr, wi;
 function as() {
   if (wi) return Cr;
   wi = 1;
-  let e = Ee(), t = kn();
+  let e = Ee(), t = Nn();
   class r extends e {
     constructor(s) {
       super(s), this.type = "rule", this.nodes || (this.nodes = []);
@@ -5155,7 +5155,7 @@ You tried to parse Less with the standard CSS parser; try again with the postcss
   return Rr = i, i.default = i, e.registerParse(i), Rr;
 }
 var Or, vi;
-function Nn() {
+function kn() {
   if (vi) return Or;
   vi = 1;
   let { isClean: e, my: t } = ss(), r = Mn(), i = vt(), s = Ee(), a = is(), f = In(), d = ns(), u = ls(), p = Ve();
@@ -5254,8 +5254,8 @@ function Nn() {
         if (y && y.addToError(w), this.error = w, w.name === "CssSyntaxError" && !w.plugin)
           w.plugin = C.postcssPlugin, w.setMessage();
         else if (C.postcssVersion && process.env.NODE_ENV !== "production") {
-          let O = C.postcssPlugin, M = C.postcssVersion, E = this.result.processor.version, N = M.split("."), k = E.split(".");
-          (N[0] !== k[0] || parseInt(N[1]) > parseInt(k[1])) && console.error(
+          let O = C.postcssPlugin, M = C.postcssVersion, E = this.result.processor.version, k = M.split("."), N = E.split(".");
+          (k[0] !== N[0] || parseInt(k[1]) > parseInt(N[1])) && console.error(
             "Unknown error from PostCSS plugin. Your current PostCSS version is " + E + ", but " + O + " uses " + M + ". Perhaps this is the source of the error below."
           );
         }
@@ -5412,19 +5412,19 @@ function Nn() {
         return;
       }
       if (O.length > 0 && y.visitorIndex < O.length) {
-        let [E, N] = O[y.visitorIndex];
+        let [E, k] = O[y.visitorIndex];
         y.visitorIndex += 1, y.visitorIndex === O.length && (y.visitors = [], y.visitorIndex = 0), this.result.lastPlugin = E;
         try {
-          return N(C.toProxy(), this.helpers);
-        } catch (k) {
-          throw this.handleError(k, C);
+          return k(C.toProxy(), this.helpers);
+        } catch (N) {
+          throw this.handleError(N, C);
         }
       }
       if (y.iterator !== 0) {
-        let E = y.iterator, N;
-        for (; N = C.nodes[C.indexes[E]]; )
-          if (C.indexes[E] += 1, !N[e]) {
-            N[e] = !0, w.push(g(N));
+        let E = y.iterator, k;
+        for (; k = C.nodes[C.indexes[E]]; )
+          if (C.indexes[E] += 1, !k[e]) {
+            k[e] = !0, w.push(g(k));
             return;
           }
         y.iterator = 0, delete C.indexes[E];
@@ -5577,7 +5577,7 @@ var Mr, xi;
 function _a() {
   if (xi) return Mr;
   xi = 1;
-  let e = Ta(), t = Nn(), r = is(), i = Ve();
+  let e = Ta(), t = kn(), r = is(), i = Ve();
   class s {
     constructor(f = []) {
       this.version = "8.4.38", this.plugins = this.normalize(f);
@@ -5649,7 +5649,7 @@ var Ar, Oi;
 function Ua() {
   if (Oi) return Ar;
   Oi = 1;
-  let e = rs(), t = xt(), r = Nn(), i = Ee(), s = _a(), a = vt(), f = Da(), d = is(), u = An(), p = Ot(), n = os(), h = ns(), l = Rt(), o = ls(), m = kn(), c = as(), g = Ve(), v = Ct();
+  let e = rs(), t = xt(), r = kn(), i = Ee(), s = _a(), a = vt(), f = Da(), d = is(), u = An(), p = Ot(), n = os(), h = ns(), l = Rt(), o = ls(), m = Nn(), c = as(), g = Ve(), v = Ct();
   function b(...S) {
     return S.length === 1 && Array.isArray(S[0]) && (S = S[0]), new s(S);
   }
@@ -5671,8 +5671,8 @@ https://www.w3ctech.com/topic/2226`
       get() {
         return O || (O = C()), O;
       }
-    }), C.process = function(M, E, N) {
-      return b([C(N)]).process(M, E);
+    }), C.process = function(M, E, k) {
+      return b([C(k)]).process(M, E);
     }, C;
   }, b.stringify = a, b.parse = o, b.fromJSON = f, b.list = m, b.comment = (S) => new p(S), b.atRule = (S) => new n(S), b.decl = (S) => new t(S), b.rule = (S) => new c(S), b.root = (S) => new g(S), b.document = (S) => new d(S), b.CssSyntaxError = e, b.Declaration = t, b.Container = i, b.Processor = s, b.Document = d, b.Comment = p, b.Warning = u, b.AtRule = n, b.Result = h, b.Input = l, b.Rule = c, b.Root = g, b.Node = v, r.registerPostcss(b), Ar = b, b.default = b, Ar;
 }
@@ -5800,26 +5800,26 @@ function cs(e) {
     return r;
   }
 }
-const kr = {};
+const Nr = {};
 function ae(e, t, r) {
   var i, s;
-  const a = (i = kr[e]) == null ? void 0 : i[r];
+  const a = (i = Nr[e]) == null ? void 0 : i[r];
   if (a) return a.call(t);
   const f = cs(e), d = (s = Object.getOwnPropertyDescriptor(
     f,
     r
   )) == null ? void 0 : s.get;
-  return d ? ((kr[e] || (kr[e] = {}))[r] = d, d.call(t)) : t[r];
+  return d ? ((Nr[e] || (Nr[e] = {}))[r] = d, d.call(t)) : t[r];
 }
-const Nr = {};
+const kr = {};
 function Pn(e, t, r) {
   const i = `${e}.${String(r)}`;
-  if (Nr[i])
-    return Nr[i].bind(
+  if (kr[i])
+    return kr[i].bind(
       t
     );
   const a = cs(e)[r];
-  return typeof a != "function" ? t[r] : (Nr[i] = a, a.bind(t));
+  return typeof a != "function" ? t[r] : (kr[i] = a, a.bind(t));
 }
 function Ba(e) {
   return ae("Node", e, "ownerDocument");
@@ -5922,30 +5922,30 @@ function re(e, t, r = document) {
   const i = { capture: !0, passive: !0 };
   return r.addEventListener(e, t, i), () => r.removeEventListener(e, t, i);
 }
-const Ne = `Please stop import mirror directly. Instead of that,\r
+const ke = `Please stop import mirror directly. Instead of that,\r
 now you can use replayer.getMirror() to access the mirror instance of a replayer,\r
 or you can use record.mirror to access the mirror instance during recording.`;
 let Ii = {
   map: {},
   getId() {
-    return console.error(Ne), -1;
+    return console.error(ke), -1;
   },
   getNode() {
-    return console.error(Ne), null;
+    return console.error(ke), null;
   },
   removeNodeFromMap() {
-    console.error(Ne);
+    console.error(ke);
   },
   has() {
-    return console.error(Ne), !1;
+    return console.error(ke), !1;
   },
   reset() {
-    console.error(Ne);
+    console.error(ke);
   }
 };
 typeof window < "u" && window.Proxy && window.Reflect && (Ii = new Proxy(Ii, {
   get(e, t, r) {
-    return t === "map" && console.error(Ne), Reflect.get(e, t, r);
+    return t === "map" && console.error(ke), Reflect.get(e, t, r);
   }
 }));
 function He(e, t, r = {}) {
@@ -6116,7 +6116,7 @@ class al {
           if (u.has(s))
             s = null;
           else if (s) {
-            if (jn(s) ? (d = ki(this.droppedSet, s) || this.removesSubTreeCache.has(s), d && ki(this.movedSet, i) && (d = !1)) : d = !0, this.addedSet.has(P.lastChild(s)))
+            if (jn(s) ? (d = Ni(this.droppedSet, s) || this.removesSubTreeCache.has(s), d && Ni(this.movedSet, i) && (d = !1)) : d = !0, this.addedSet.has(P.lastChild(s)))
               i = P.lastChild(s), f = null;
             else
               for (; ; ) {
@@ -6396,7 +6396,7 @@ function ll(e, t) {
     t.has(i) || (t.add(i), P.childNodes(i).forEach((s) => r.push(s)));
   }
 }
-function ki(e, t) {
+function Ni(e, t) {
   return e.size === 0 ? !1 : Hn(e, t);
 }
 function Hn(e, t) {
@@ -6615,7 +6615,7 @@ function dl({ viewportResizeCb: e }, { win: t }) {
   );
   return re("resize", s, t);
 }
-const pl = ["INPUT", "TEXTAREA", "SELECT"], Ni = /* @__PURE__ */ new WeakMap();
+const pl = ["INPUT", "TEXTAREA", "SELECT"], ki = /* @__PURE__ */ new WeakMap();
 function ml({
   inputCb: e,
   doc: t,
@@ -6650,18 +6650,18 @@ function ml({
     const M = S.name;
     O === "radio" && M && C && t.querySelectorAll(`input[type="radio"][name="${M}"]`).forEach((E) => {
       if (E !== S) {
-        const N = E.value;
+        const k = E.value;
         l(
           E,
-          n ? { text: N, isChecked: !C, userTriggered: !1 } : { text: N, isChecked: !C }
+          n ? { text: k, isChecked: !C, userTriggered: !1 } : { text: k, isChecked: !C }
         );
       }
     });
   }
   function l(b, S) {
-    const x = Ni.get(b);
+    const x = ki.get(b);
     if (!x || x.text !== S.text || x.isChecked !== S.isChecked) {
-      Ni.set(b, S);
+      ki.set(b, S);
       const w = r.getId(b);
       _(e)({
         ...S,
@@ -7603,7 +7603,7 @@ function Al(e, t, r, i) {
     s.forEach((f) => f());
   };
 }
-function kl(e) {
+function Nl(e) {
   return e === "experimental-webgl" ? "webgl" : e;
 }
 function Ti(e, t, r, i) {
@@ -7615,7 +7615,7 @@ function Ti(e, t, r, i) {
       function(f) {
         return function(d, ...u) {
           if (!se(this, t, r, !0)) {
-            const p = kl(d);
+            const p = Nl(d);
             if ("__context" in this || (this.__context = p), i && ["webgl", "webgl2"].includes(p))
               if (u[0] && typeof u[0] == "object") {
                 const n = u[0];
@@ -7686,7 +7686,7 @@ function _i(e, t, r, i, s, a) {
       }
   return f;
 }
-function Nl(e, t, r, i) {
+function kl(e, t, r, i) {
   const s = [];
   return typeof t.WebGLRenderingContext < "u" && s.push(
     ..._i(
@@ -7929,7 +7929,7 @@ class Pl {
       t,
       r,
       i
-    ), f = Nl(
+    ), f = kl(
       this.processMutation.bind(this),
       t,
       r,
@@ -8067,8 +8067,8 @@ function me(e = {}) {
     recordAfter: O = e.recordAfter === "DOMContentLoaded" ? e.recordAfter : "load",
     userTriggeredOnInput: M = !1,
     collectFonts: E = !1,
-    inlineImages: N = !1,
-    plugins: k,
+    inlineImages: k = !1,
+    plugins: N,
     keepIframeSrcFn: R = () => !1,
     ignoreCSSAttributes: Y = /* @__PURE__ */ new Set([]),
     errorHandler: ee
@@ -8109,7 +8109,7 @@ function me(e = {}) {
   sl();
   let J, F = 0;
   const we = (L) => {
-    for (const K of k || [])
+    for (const K of N || [])
       K.eventProcessor && (L = K.eventProcessor(L));
     return v && // Disable packing events which will be emitted to parent frames.
     !U && (L = v(L)), L;
@@ -8174,7 +8174,7 @@ function me(e = {}) {
     recordCrossOriginIframes: C,
     wrappedEmit: G
   });
-  for (const L of k || [])
+  for (const L of N || [])
     L.getMirror && L.getMirror({
       nodeMirror: fe,
       crossOriginIframeMirror: ce.crossOriginIframeMirror,
@@ -8205,7 +8205,7 @@ function me(e = {}) {
       maskTextFn: c,
       maskInputFn: m,
       recordCanvas: y,
-      inlineImages: N,
+      inlineImages: k,
       sampling: b,
       slimDOMOptions: Q,
       iframeManager: ce,
@@ -8243,7 +8243,7 @@ function me(e = {}) {
       slimDOM: Q,
       dataURLOptions: S,
       recordCanvas: y,
-      inlineImages: N,
+      inlineImages: k,
       onSerialize: (B) => {
         Bn(B, fe) && ce.addIframe(B), zn(B, fe) && te.trackLinkElement(B), Br(B) && be.addShadowRoot(P.shadowRoot(B), document);
       },
@@ -8363,7 +8363,7 @@ function me(e = {}) {
           sampling: b,
           recordDOM: w,
           recordCanvas: y,
-          inlineImages: N,
+          inlineImages: k,
           userTriggeredOnInput: M,
           collectFonts: E,
           doc: H,
@@ -8380,7 +8380,7 @@ function me(e = {}) {
           processedNodeManager: xe,
           canvasManager: Pr,
           ignoreCSSAttributes: Y,
-          plugins: ((ne = k?.filter((z) => z.observer)) == null ? void 0 : ne.map((z) => ({
+          plugins: ((ne = N?.filter((z) => z.observer)) == null ? void 0 : ne.map((z) => ({
             observer: z.observer,
             options: z.options,
             callback: (Mt) => G({
@@ -8465,10 +8465,10 @@ function Ul(e) {
   const t = {
     "tamp.masking.level": e.maskingLevel,
     "tamp.identity.mode": Dl
-  }, r = e.environment?.trim(), i = e.version?.trim();
-  r && (t["deployment.environment"] = r), i && (t["service.version"] = i);
-  const s = Math.round(e.viewportWidth ?? 0), a = Math.round(e.viewportHeight ?? 0);
-  return s > 0 && a > 0 && (t["browser.viewport"] = `${s}x${a}`), t;
+  }, r = e.serviceName?.trim(), i = e.environment?.trim(), s = e.version?.trim();
+  r && (t["service.name"] = r), i && (t["deployment.environment"] = i), s && (t["service.version"] = s);
+  const a = Math.round(e.viewportWidth ?? 0), f = Math.round(e.viewportHeight ?? 0);
+  return a > 0 && f > 0 && (t["browser.viewport"] = `${a}x${f}`), t;
 }
 const $l = "tamp.console", Fl = "tamp.network";
 function Bl(e) {
@@ -8791,12 +8791,12 @@ function Au(e) {
   }
   return e;
 }
-const Ke = (e) => typeof e == "number" || typeof e == "boolean" ? e : void 0, Gi = (e) => typeof e == "string" ? e : Ke(e), ge = (e) => (t) => typeof t == "string" ? e.test(t) ? t : Ie(t) : Ke(t), ku = (e) => typeof e == "string" ? "" : Ke(e), Vi = (e) => typeof e == "string" ? je(e) : !e || typeof e != "object" || Array.isArray(e) ? Ke(e) : Object.fromEntries(
+const Ke = (e) => typeof e == "number" || typeof e == "boolean" ? e : void 0, Gi = (e) => typeof e == "string" ? e : Ke(e), ge = (e) => (t) => typeof t == "string" ? e.test(t) ? t : Ie(t) : Ke(t), Nu = (e) => typeof e == "string" ? "" : Ke(e), Vi = (e) => typeof e == "string" ? je(e) : !e || typeof e != "object" || Array.isArray(e) ? Ke(e) : Object.fromEntries(
   Object.entries(e).map(([t, r]) => [
     t,
     typeof r == "string" ? je(r) : Array.isArray(r) ? [je(String(r[0] ?? "")), r[1]] : r
   ])
-), Ji = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|%|\*)?$/i, Tr = /^[a-z][\w+./ -]{0,127}$/i, Nu = /^(?:true|false|mixed|undefined|page|step|location|date|time|grammar|spelling)$/i, Lu = [
+), Ji = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|%|\*)?$/i, Tr = /^[a-z][\w+./ -]{0,127}$/i, ku = /^(?:true|false|mixed|undefined|page|step|location|date|time|grammar|spelling)$/i, Lu = [
   // The page's selectors match on these, so its stylesheets lay the replay out as they laid out the page.
   ["class", Gi],
   ["id", Gi],
@@ -8813,10 +8813,10 @@ const Ke = (e) => typeof e == "number" || typeof e == "boolean" ? e : void 0, Gi
   ["dir", ge(/^(?:ltr|rtl|auto)$/i)],
   ["lang", ge(/^[a-z]{1,8}(?:-[a-z\d]{1,8})*$/i)],
   // Boolean state: what is shown, open, checked or disabled.
-  ...["hidden", "disabled", "checked", "selected", "open", "multiple", "readonly"].map((e) => [e, ku]),
+  ...["hidden", "disabled", "checked", "selected", "open", "multiple", "readonly"].map((e) => [e, Nu]),
   // ARIA state from a closed vocabulary: menus and tabs are commonly shown and hidden by selectors on these.
   ...["expanded", "hidden", "selected", "checked", "pressed", "current", "disabled", "invalid", "busy", "modal", "readonly", "required"].map(
-    (e) => [`aria-${e}`, ge(Nu)]
+    (e) => [`aria-${e}`, ge(ku)]
   ),
   // rrweb's replay internals: a blocked element's placeholder size, scroll positions, a dialog's modality.
   ...["rr_width", "rr_height", "rr_scrollLeft", "rr_scrollTop"].map((e) => [e, ge(Ji)]),
@@ -8875,7 +8875,7 @@ function Hr(e, t) {
   return Array.isArray(e.childNodes) && (r.childNodes = e.childNodes.map((i) => Hr(i, t))), r;
 }
 const Pe = (e) => typeof e == "string" ? je(e) : e, Ki = (e) => e && typeof e == "object" ? { ...e, rule: Pe(e.rule) } : e;
-function ke(e, t, r) {
+function Ne(e, t, r) {
   Array.isArray(e[t]) && (e[t] = e[t].map(r));
 }
 function _u(e, t) {
@@ -8885,14 +8885,14 @@ function _u(e, t) {
   const r = { ...e.data };
   switch (r.source) {
     case ps:
-      ke(r, "adds", (i) => ({ ...i, node: Hr(i.node, t) })), ke(
+      Ne(r, "adds", (i) => ({ ...i, node: Hr(i.node, t) })), Ne(
         r,
         "attributes",
         (i) => i.attributes ? { ...i, attributes: oo(i.attributes, t.links.has(i.id)) } : i
-      ), ke(r, "texts", (i) => ({ ...i, value: Pe(i.value) }));
+      ), Ne(r, "texts", (i) => ({ ...i, value: Pe(i.value) }));
       break;
     case Ru:
-      ke(r, "adds", Ki), "replace" in r && (r.replace = Pe(r.replace)), "replaceSync" in r && (r.replaceSync = Pe(r.replaceSync));
+      Ne(r, "adds", Ki), "replace" in r && (r.replace = Pe(r.replace)), "replaceSync" in r && (r.replaceSync = Pe(r.replaceSync));
       break;
     case Eu:
       if (r.set && typeof r.set == "object") {
@@ -8901,9 +8901,9 @@ function _u(e, t) {
       }
       break;
     case Mu:
-      ke(r, "styles", (i) => {
+      Ne(r, "styles", (i) => {
         const s = { ...i };
-        return ke(s, "rules", Ki), s;
+        return Ne(s, "rules", Ki), s;
       });
       break;
     case Ou:
@@ -9077,7 +9077,7 @@ function Ju(e, t = {}, r = {}) {
         f.push(M(Vu(Y, o)));
       },
       ...Cu(O)
-    }), N = [
+    }), k = [
       Jl(globalThis, (Y) => me.addCustomEvent(Fl, Y), {
         origin: location.origin,
         base: location.href,
@@ -9088,10 +9088,10 @@ function Ju(e, t = {}, r = {}) {
         console,
         (Y, ee) => me.addCustomEvent($l, { level: Y, message: Uu(ee, O) })
       )
-    ], k = window.setInterval(() => void S(), Bu), R = () => x();
+    ], N = window.setInterval(() => void S(), Bu), R = () => x();
     window.addEventListener("beforeunload", R), c = () => {
-      window.clearInterval(k), b(), window.removeEventListener("beforeunload", R);
-      for (const Y of N) Y();
+      window.clearInterval(N), b(), window.removeEventListener("beforeunload", R);
+      for (const Y of k) Y();
       E?.();
     };
   }
@@ -9284,7 +9284,7 @@ function ao(e) {
   })), r.replay) {
     t.recording = Ju(
       r.projectKey,
-      { environment: r.environment, version: r.version },
+      { serviceName: r.serviceName, environment: r.environment, version: r.version },
       { sessionId: i, ingestUrl: f, unrecorded: [d], maskingLevel: r.maskingLevel }
     );
     const u = t.recording;

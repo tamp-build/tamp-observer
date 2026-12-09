@@ -213,6 +213,47 @@ Releases before this one added the backfill straight into the live rollup. Histo
 is (including any doubling from running the old one-shot more than once), and the current one-shot adds nothing on
 top of it, since the live rollup already covers those events.
 
+### Environment and version on the rollup
+
+The rollup is keyed by each event's Environment and Version as well as its service and minute, so the filter bar's
+environment and version narrow every chart: the span and operation series, the top operations, the issue trends, the
+Overview's "sessions hit an error" and the Releases rail (the environment narrows a release's before and after error
+rates, the version picks the release). Releases before this one had neither column, so the API refused a scoped read
+of those panels and the UI marked them "all environments".
+
+Upgrading adds the two columns in place; no history is rewritten:
+
+* on Postgres every process adds `environment_id` and `version_id` (the all-zero id by default, a catalog-only change)
+  to the rollup tables and their backfill twins on start. The evaluator, while it holds the writer lock and before it
+  writes, then widens each live table's primary key to include them: the new key is built as a unique index
+  concurrently, so admission and reads carry on meanwhile, and swapped in with one short `ALTER TABLE`. The
+  `rollup-backfill` one-shot does the same for the backfill tables it owns. Running an older evaluator against an
+  upgraded database is not supported: its upserts name the old key;
+* on ClickHouse the evaluator (the sole writer) adds the two columns to each rollup table and its input, extends each
+  table's sorting key with them (`ALTER TABLE ... MODIFY ORDER BY`, a metadata change on new trailing columns) and
+  rewrites the materialized views to group by them, as it rewrites any changed view (see
+  [One evaluator at a time](#one-evaluator-at-a-time));
+* DuckDB groups its raw minute grid by them, and reads the Postgres floor's operation rollup by them.
+
+History rolled up before the upgrade has no Environment or Version, so it stays unscoped: it reads as the unknown
+environment and version (the all-zero id). An unscoped chart counts it as before; a chart scoped to an environment or a
+version never matches it, so a scoped trend starts at the upgrade. The rollup is not backfilled by dimension. Running
+the `rollup-backfill` one-shot again does key what it rebuilds (events stored before the rollup existed, still inside
+raw retention) by their Environment and Version; it reconciles against live history at the service and minute, so a
+pre-upgrade live count is never written a second time. Where one minute holds both events the live rollup counted
+before the upgrade and events it never counted, from the same service, the remainder the backfill writes is given to
+the environments and versions of that minute's raw events in a fixed order, so the unscoped total is exact but the
+split between them can differ from the raw events. One count differs between the tiers after such a run: the Postgres
+floor's backfill restates every stored session sighting with its Environment and Version (the session set is a dedup,
+so this changes nothing unscoped), so a scoped "sessions hit an error" and per-issue session count there also find
+pre-upgrade sessions whose raw events are still stored; the ClickHouse backfill folds only the events its live rollup
+never counted, so it does not.
+
+The session list's version filter matches a session by the Version's own service as well as the version string,
+since two services can ship the same string: the browser capture stamps `service.name` beside `service.version`. A
+session from an older capture that stamped no service matches the version string alone only when no other service
+of the project has a version with that string.
+
 ### Agent clocks and the charts
 
 Every chart (span, operation and issue series, top operations, the Overview's request and error-rate tiles) is drawn

@@ -336,6 +336,8 @@ INSERT INTO observer.observer_rollup_signal VALUES
         Assert.Null(await RollupReads.IngestHealthSeriesAsync(_conn, window, 1)); // old shape: no wait columns yet
 
         await RollupSchema.EnsureAsync(_conn);
+        // The evaluator widens the key the upserts conflict on before it writes (TOBS-161).
+        await RollupSchema.EnsureDimensionKeysAsync(_conn);
         var before = await RollupReads.IngestHealthSeriesAsync(_conn, window, 1);
         Assert.Equal(7, before![0].CountBySignal["log"]);
         Assert.Equal(0, before[0].AdmitHist.Sum()); // NULL wait reads as no samples
@@ -450,5 +452,95 @@ INSERT INTO observer.observer_rollup_signal VALUES
             new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), DateTimeOffset.UtcNow);
         Assert.Contains("telemetry prune failed", status.LastError);
         Assert.Contains("rollup prune failed", status.LastError);
+    }
+
+    [Fact]
+    public async Task An_install_from_before_the_dimensions_is_keyed_by_them_in_place_and_reads_its_history_unscoped()
+    {
+        // TOBS-161: every rollup table back in its shape from before the Environment and Version (no columns, the old
+        // key), one row of history in each, then the ensure every process runs and the key swap only the writer runs.
+        var (project, service) = (Guid.NewGuid(), Guid.NewGuid());
+        var b0 = Bucket * 100;
+        await WriteRollup(new RollupDelta(
+            [new SignalRollupRow(project, service, "span", b0, 5, 1, 0, Hist(1_000_000, 5), LatencyHistogram.Empty())],
+            [new OperationRollupRow(project, service, "GET /a", b0, 5, 1, Hist(1_000_000, 5))],
+            [new IssueRollupRow(project, service, "fp", b0, 1)],
+            [new IssueSessionRow(project, service, "fp", "s-old", b0 + 1)]));
+        await using (var conn = new Npgsql.NpgsqlConnection(_conn))
+        {
+            await conn.OpenAsync();
+            foreach (var table in RollupSchema.RollupTables.SelectMany(t => new[] { t, RollupSchema.Backfill(t) }))
+            {
+                var old = string.Join(", ", RollupSchema.KeyColumns(table).Take(4));
+                await using var cmd = new Npgsql.NpgsqlCommand($@"
+ALTER TABLE observer.{table} DROP CONSTRAINT {table}_pkey;
+DROP INDEX IF EXISTS observer.{RollupSchema.DimensionKeyIndexName(table)};
+ALTER TABLE observer.{table} DROP COLUMN environment_id, DROP COLUMN version_id;
+ALTER TABLE observer.{table} ADD CONSTRAINT {table}_pkey PRIMARY KEY ({old});", conn);
+                await cmd.ExecuteNonQueryAsync();
+            }
+        }
+        var window = new TimeWindow(b0, b0 + Bucket);
+        var staging = Guid.NewGuid();
+
+        // The columns come back in place (every process runs this): the history reads unscoped, and as unknown.
+        await RollupSchema.EnsureAsync(_conn);
+        Assert.Equal(5, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.Equal(0, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, window, null, staging), 1))[0].Count);
+        Assert.Equal(1, await _reads.GetIssueSessionCountAsync(project, window));
+        Assert.Equal(0, await _reads.GetIssueSessionCountAsync(project, window, staging));
+        Assert.Equal(4, (await KeyAsync(RollupSchema.SignalTable)).Length); // still the old key: only the writer swaps it
+
+        // The writer widens the key; the same rows now take a new Environment's events beside them.
+        await RollupSchema.EnsureDimensionKeysAsync(_conn);
+        foreach (var table in RollupSchema.RollupTables.SelectMany(t => new[] { t, RollupSchema.Backfill(t) }))
+            Assert.Equal(RollupSchema.KeyColumns(table), await KeyAsync(table));
+        var version = Guid.NewGuid();
+        await WriteRollup(new RollupDelta(
+            [new SignalRollupRow(project, service, "span", b0, 2, 0, 0, Hist(1_000_000, 2), LatencyHistogram.Empty(), EnvironmentId: staging, VersionId: version)],
+            [new OperationRollupRow(project, service, "GET /a", b0, 2, 0, Hist(1_000_000, 2), EnvironmentId: staging, VersionId: version)],
+            [new IssueRollupRow(project, service, "fp", b0, 3, staging, version)],
+            [new IssueSessionRow(project, service, "fp", "s-old", b0 + 2, staging, version)]));
+        Assert.Equal(7, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.Equal(2, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, window, null, staging), 1))[0].Count);
+        Assert.Equal(2, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, window, null, null, version), 1))[0].Count);
+        Assert.Equal(2, Assert.Single(await _reads.GetTopOperationsAsync(new SpanQuery(project, window, null, staging, version))).Count);
+        Assert.Equal(4, Assert.Single(await _reads.GetIssueSeriesAsync(project, window, 1)).Buckets[0]);
+        Assert.Equal(3, Assert.Single(await _reads.GetIssueSeriesAsync(project, window, 1, staging)).Buckets[0]);
+        Assert.Equal(1, await _reads.GetIssueSessionCountAsync(project, window)); // the same session, seen in both
+        Assert.Equal(1, await _reads.GetIssueSessionCountAsync(project, window, staging));
+
+        // Up to date now: neither runs any DDL again, and the key index was swapped in, not left beside it.
+        var key = await KeyAsync(RollupSchema.SignalTable);
+        await RollupSchema.EnsureAsync(_conn);
+        await RollupSchema.EnsureDimensionKeysAsync(_conn);
+        Assert.Equal(key, await KeyAsync(RollupSchema.SignalTable));
+        Assert.Equal(1, await IndexCountAsync(RollupSchema.SignalTable, "%environment_id%"));
+    }
+
+    // The primary key's columns, in order.
+    private async Task<string[]> KeyAsync(string table)
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(@"
+SELECT array_agg(a.attname::text ORDER BY k.ord)
+FROM pg_constraint c
+CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+WHERE c.conrelid = ('observer.' || @t)::regclass AND c.contype = 'p'", conn);
+        cmd.Parameters.AddWithValue("t", table);
+        return (string[])(await cmd.ExecuteScalarAsync())!;
+    }
+
+    private async Task<long> IndexCountAsync(string table, string like)
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = 'observer' AND tablename = @t AND indexdef LIKE @like", conn);
+        cmd.Parameters.AddWithValue("t", table);
+        cmd.Parameters.AddWithValue("like", like);
+        return (long)(await cmd.ExecuteScalarAsync())!;
     }
 }

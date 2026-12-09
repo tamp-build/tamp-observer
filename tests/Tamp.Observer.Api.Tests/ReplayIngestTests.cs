@@ -142,6 +142,8 @@ public sealed class ReplayIngestTests
     [InlineData(ReplaySessionAttributes.Version, "this-version-label-is-far-too-long-to-be-a-version-label-of-anything")]
     [InlineData(ReplaySessionAttributes.Viewport, "1920 x 1080")]
     [InlineData(ReplaySessionAttributes.Viewport, "0x0")]
+    [InlineData(ReplaySessionAttributes.Service, "shop web")]
+    [InlineData(ReplaySessionAttributes.Service, "<svc>")]
     [InlineData("enduser.id", "someone@example.com")]
     [InlineData("authorization", "Bearer abc")]
     public void Sanitize_drops_unknown_keys_and_malformed_values(string key, string value)
@@ -158,7 +160,9 @@ public sealed class ReplayIngestTests
             [ReplaySessionAttributes.Masking] = " STRICT ",
             [ReplaySessionAttributes.Identity] = "Pseudonymous-Hash",
             [ReplaySessionAttributes.Environment] = " staging ",
+            [ReplaySessionAttributes.Service] = " shop-web ",
         });
+        Assert.Equal("shop-web", kept[ReplaySessionAttributes.Service]); // TOBS-161
         Assert.Equal("strict", kept[ReplaySessionAttributes.Masking]);
         Assert.Equal("pseudonymous-hash", kept[ReplaySessionAttributes.Identity]);
         Assert.Equal("staging", kept[ReplaySessionAttributes.Environment]);

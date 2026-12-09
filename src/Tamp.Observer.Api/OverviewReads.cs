@@ -76,15 +76,21 @@ public static class OverviewReads
     /// Issues one of them counts (first seen in, resolved in or regressed in one of those versions, on its Service),
     /// rather than every version, Service and Issue of the project. The rail is then built by
     /// <see cref="ReleasesAsync"/> from those, so it is the one the whole catalog would give.
+    /// <para>The filter bar narrows it (TOBS-161): a Version to that one release, and an Environment to the error rates
+    /// in it either side of each deploy. The rates are not narrowed to the Version: the rate before a deploy is the
+    /// previous versions' by design.</para>
     /// </summary>
     public static async Task<IReadOnlyList<ReleaseView>> LoadReleasesAsync(
         Guid projectId, IQuerySession session, IObservabilityStore store, DateTimeOffset now, TimeSpan window, int limit,
-        CancellationToken ct = default)
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(session);
         // A version written before IsSynthetic existed has no such field and reads back as false: it is real.
-        var versions = await session.Query<ServiceVersion>()
-            .Where(v => v.ProjectId == projectId && v.MatchesSql("coalesce((d.data ->> 'IsSynthetic')::boolean, false) = false"))
+        var query = session.Query<ServiceVersion>()
+            .Where(v => v.ProjectId == projectId && v.MatchesSql("coalesce((d.data ->> 'IsSynthetic')::boolean, false) = false"));
+        if (versionId is Guid only)
+            query = query.Where(v => v.Id == only);
+        var versions = await query
             .OrderByDescending(v => v.FirstSeenAtUtc)
             .ThenByDescending(v => v.Sequence)
             .Take(Math.Clamp(limit, 1, MaxReleases))
@@ -100,7 +106,7 @@ public static class OverviewReads
             .Where(i => i.ProjectId == projectId)
             .Where(PredicateComposition.AnyOf(versions.Select(CountedIn)))
             .ToListAsync(ct);
-        return await ReleasesAsync(projectId, versions, services, issues, store, now, window, limit, ct);
+        return await ReleasesAsync(projectId, versions, services, issues, store, now, window, limit, environmentId, ct);
     }
 
     // The Issues a release can count (ReleasesAsync): on its Service, and first seen in it, resolved in it, or regressed
@@ -119,7 +125,8 @@ public static class OverviewReads
 
     /// <summary>
     /// The newest <paramref name="limit"/> real (non-synthetic) versions across the project's services, newest
-    /// deploy first, each with its issue deltas and before/after error rate over <paramref name="window"/>.
+    /// deploy first, each with its issue deltas and before/after error rate over <paramref name="window"/>, in
+    /// <paramref name="environmentId"/> only when given (TOBS-161).
     /// </summary>
     public static async Task<IReadOnlyList<ReleaseView>> ReleasesAsync(
         Guid projectId,
@@ -130,6 +137,7 @@ public static class OverviewReads
         DateTimeOffset now,
         TimeSpan window,
         int limit = 5,
+        Guid? environmentId = null,
         CancellationToken ct = default)
     {
         var names = services.ToDictionary(s => s.Id, s => s.ServiceName);
@@ -143,7 +151,8 @@ public static class OverviewReads
         var result = new List<ReleaseView>(recent.Count);
         foreach (var v in recent)
         {
-            var (before, after) = await RatesAroundAsync(store, projectId, v.ServiceId, ToNanos(v.FirstSeenAtUtc), ToNanos(now), window, ct);
+            var (before, after) = await RatesAroundAsync(
+                store, projectId, v.ServiceId, ToNanos(v.FirstSeenAtUtc), ToNanos(now), window, environmentId, ct);
 
             var onService = issues.Where(i => i.ServiceId == v.ServiceId).ToList();
             result.Add(new ReleaseView(
@@ -184,23 +193,24 @@ public static class OverviewReads
     /// </summary>
     internal static async Task<(ReleaseWindow? Before, ReleaseWindow? After)> RatesAroundAsync(
         IObservabilityStore store, Guid projectId, Guid serviceId, long deployNanos, long nowNanos, TimeSpan window,
-        CancellationToken ct = default)
+        Guid? environmentId = null, CancellationToken ct = default)
     {
         var deploy = RollupGrid.Floor(deployNanos);
         var span = RollupGrid.Ceiling(window.Ticks * NanosPerTick);
-        var before = await RateAsync(store, projectId, serviceId, deploy - span, deploy, ct);
+        var before = await RateAsync(store, projectId, serviceId, environmentId, deploy - span, deploy, ct);
         var after = deployNanos < nowNanos
-            ? await RateAsync(store, projectId, serviceId, deploy, Math.Min(deploy + span, RollupGrid.Ceiling(nowNanos)), ct)
+            ? await RateAsync(store, projectId, serviceId, environmentId, deploy, Math.Min(deploy + span, RollupGrid.Ceiling(nowNanos)), ct)
             : null;
         return (before, after);
     }
 
     private static async Task<ReleaseWindow?> RateAsync(
-        IObservabilityStore store, Guid projectId, Guid serviceId, long start, long end, CancellationToken ct)
+        IObservabilityStore store, Guid projectId, Guid serviceId, Guid? environmentId, long start, long end, CancellationToken ct)
     {
         if (end <= start)
             return null;
-        var buckets = await store.GetSpanSeriesAsync(new SpanQuery(projectId, new TimeWindow(start, end), serviceId), 1, ct);
+        var buckets = await store.GetSpanSeriesAsync(
+            new SpanQuery(projectId, new TimeWindow(start, end), serviceId, environmentId), 1, ct);
         var requests = buckets.Sum(b => b.Count);
         var errors = buckets.Sum(b => b.ErrorCount);
         return new ReleaseWindow(start, end, requests, errors, requests > 0 ? (double)errors / requests : null);

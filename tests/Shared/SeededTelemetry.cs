@@ -17,9 +17,12 @@ internal static class SeededTelemetry
 
     /// <summary>The batches for <paramref name="project"/>. With <paramref name="attributeBytes"/> each batch's
     /// rollup also carries payload bytes, as live admit does; a backfill has no payload to measure, so tests that
-    /// compare against one turn it off.</summary>
+    /// compare against one turn it off. Given <paramref name="dimensions"/> (TOBS-161), each event takes one of its
+    /// Environments and Versions in turn, without drawing on the seed, so the rest of the input is unchanged; without
+    /// them every event has no Environment and a Version of its own.</summary>
     public static List<AdmittedBatch> Batches(
-        Guid project, Guid[] services, long t0, int minutes, int batches, bool attributeBytes = true, int seed = 20251208)
+        Guid project, Guid[] services, long t0, int minutes, int batches, bool attributeBytes = true, int seed = 20251208,
+        Dimensions? dimensions = null)
     {
         var rng = new Random(seed);
         var ops = new[] { "GET /a", "GET /b", "POST /c", "db.query", "cache.get", "render" };
@@ -44,7 +47,8 @@ internal static class SeededTelemetry
                 if (rng.NextDouble() < 0.7) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
                 var s = new IngestedSpan
                 {
-                    ProjectId = project, ServiceId = svc, VersionId = Guid.NewGuid(), TraceId = $"tr-{batch}-{i}",
+                    ProjectId = project, ServiceId = svc, EnvironmentId = dimensions?.Environment(i),
+                    VersionId = dimensions?.Version(batch + i) ?? Guid.NewGuid(), TraceId = $"tr-{batch}-{i}",
                     SpanId = $"sp-{batch}-{i}", Name = op, Kind = 2, StartUnixNano = start, EndUnixNano = start + duration,
                     DurationNano = duration, StatusCode = isError ? 2 : 0, Attributes = attrs,
                     Fingerprint = isError ? $"fp-{op}" : null, ReceiptId = $"r-{batch}", ReceivedAt = received,
@@ -61,7 +65,8 @@ internal static class SeededTelemetry
                 if (rng.NextDouble() < 0.5) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
                 var l = new IngestedLog
                 {
-                    ProjectId = project, ServiceId = svc, VersionId = Guid.NewGuid(), TimeUnixNano = t0 + rng.NextInt64(span),
+                    ProjectId = project, ServiceId = svc, EnvironmentId = dimensions?.Environment(i + 1),
+                    VersionId = dimensions?.Version(batch + i + 1) ?? Guid.NewGuid(), TimeUnixNano = t0 + rng.NextInt64(span),
                     SeverityNumber = isError ? 17 : 9, Body = isError ? "failed" : "ok", Attributes = attrs,
                     Fingerprint = fp, ReceiptId = $"r-{batch}", ReceivedAt = received,
                 };
@@ -89,7 +94,8 @@ internal static class SeededTelemetry
     /// after it. Each batch carries the rollup delta the evaluator's accumulator folds from it.
     /// </summary>
     public static List<AdmittedBatch> SkewedBatches(
-        Guid project, Guid[] services, long t0, int minutes, bool attributeBytes = true, int seed = 20261209)
+        Guid project, Guid[] services, long t0, int minutes, bool attributeBytes = true, int seed = 20261209,
+        Dimensions? dimensions = null)
     {
         if (services.Length != AgentClockOffsets.Length)
             throw new ArgumentException("one service per agent clock", nameof(services));
@@ -117,7 +123,8 @@ internal static class SeededTelemetry
                 if (rng.NextDouble() < 0.7) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
                 var s = new IngestedSpan
                 {
-                    ProjectId = project, ServiceId = services[agent], VersionId = Guid.NewGuid(), TraceId = $"sk-{minute}-{i}",
+                    ProjectId = project, ServiceId = services[agent], EnvironmentId = dimensions?.Environment(i / 3),
+                    VersionId = dimensions?.Version(minute + i) ?? Guid.NewGuid(), TraceId = $"sk-{minute}-{i}",
                     SpanId = $"sks-{minute}-{i}", Name = op, Kind = 2, StartUnixNano = start, EndUnixNano = start + duration,
                     DurationNano = duration, StatusCode = isError ? 2 : 0, Attributes = attrs,
                     Fingerprint = isError ? $"fp-{op}" : null, ReceiptId = $"rk-{minute}", ReceivedAt = received,
@@ -133,7 +140,8 @@ internal static class SeededTelemetry
                 if (rng.NextDouble() < 0.5) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
                 var l = new IngestedLog
                 {
-                    ProjectId = project, ServiceId = services[agent], VersionId = Guid.NewGuid(),
+                    ProjectId = project, ServiceId = services[agent], EnvironmentId = dimensions?.Environment(i / 3 + 1),
+                    VersionId = dimensions?.Version(minute + i + 1) ?? Guid.NewGuid(),
                     TimeUnixNano = receivedNano - rng.NextInt64(20_000_000_000) + AgentClockOffsets[agent],
                     SeverityNumber = isError ? 17 : 9, Body = isError ? "failed" : "ok", Attributes = attrs,
                     Fingerprint = isError ? "fp-log" : null, ReceiptId = $"rk-{minute}", ReceivedAt = received,
@@ -146,6 +154,54 @@ internal static class SeededTelemetry
         }
         return result;
     }
+
+    /// <summary>The Environments (null for none) and Versions the seeded events take in turn (TOBS-161).</summary>
+    public sealed record Dimensions(Guid?[] Environments, Guid[] Versions)
+    {
+        /// <summary>Two Environments, events with none, and three Versions.</summary>
+        public static Dimensions Some() =>
+            new([Guid.NewGuid(), Guid.NewGuid(), null], [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()]);
+
+        public Guid? Environment(int i) => Environments[i % Environments.Length];
+
+        public Guid Version(int i) => Versions[i % Versions.Length];
+
+        /// <summary>Every scope worth reading: none, each Environment, each Version, an Environment with a Version, and
+        /// ids nothing was stamped with.</summary>
+        public IEnumerable<(Guid? Environment, Guid? Version)> Scopes() =>
+        [
+            (null, null),
+            .. Environments.Where(e => e is not null).Select(e => (e, (Guid?)null)),
+            .. Versions.Select(v => ((Guid?)null, (Guid?)v)),
+            (Environments[0], Versions[1]),
+            (Guid.NewGuid(), null),
+            (null, Guid.NewGuid()),
+        ];
+    }
+
+    /// <summary>The batch as an evaluator from before TOBS-161 admitted it: its rollup rows hold every event under the
+    /// unknown Environment and Version, summed per key as that evaluator's accumulator keyed them.</summary>
+    public static AdmittedBatch PreDimensions(AdmittedBatch batch)
+    {
+        var fold = new RollupAccumulator();
+        foreach (var s in batch.Spans) fold.AddStoredSpan(Undimensioned(s));
+        foreach (var l in batch.Logs) fold.AddStoredLog(Undimensioned(l));
+        return batch with { Rollups = fold.Build() };
+    }
+
+    // An event as an evaluator from before TOBS-161 rolled it up: with no Environment or Version.
+    private static IngestedSpan Undimensioned(IngestedSpan s) => new()
+    {
+        ProjectId = s.ProjectId, ServiceId = s.ServiceId, TraceId = s.TraceId, SpanId = s.SpanId, Name = s.Name, Kind = s.Kind,
+        StartUnixNano = s.StartUnixNano, EndUnixNano = s.EndUnixNano, DurationNano = s.DurationNano, StatusCode = s.StatusCode,
+        Attributes = s.Attributes, Fingerprint = s.Fingerprint, ReceiptId = s.ReceiptId, ReceivedAt = s.ReceivedAt,
+    };
+
+    private static IngestedLog Undimensioned(IngestedLog l) => new()
+    {
+        ProjectId = l.ProjectId, ServiceId = l.ServiceId, TimeUnixNano = l.TimeUnixNano, SeverityNumber = l.SeverityNumber,
+        Body = l.Body, Attributes = l.Attributes, Fingerprint = l.Fingerprint, ReceiptId = l.ReceiptId, ReceivedAt = l.ReceivedAt,
+    };
 
     /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
     public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };

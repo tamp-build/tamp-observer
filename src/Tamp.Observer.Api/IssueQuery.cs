@@ -246,27 +246,65 @@ public static class IssueQueryResolver
     /// Narrow a resolved filter to the Environments of the query's <c>env:</c> terms and to the filter bar's scope
     /// (TOBS-141). Within the <c>env:</c> terms the names OR together; the filter bar's Environment ANDs with them. An
     /// Issue has no environment of its own, so an Environment becomes the set of fingerprints with an occurrence in it
-    /// (<see cref="IObservabilityStore.GetEnvironmentFingerprintsAsync"/>). The filter bar's Version becomes
+    /// (<see cref="IObservabilityStore.GetEnvironmentFingerprintCountsAsync"/>). The filter bar's Version becomes
     /// <see cref="IssueFilter.AffectedBy"/>: the Issue's Service must be that version's and list it as affected, the
     /// same test a <c>version:</c> term applies.
     /// </summary>
     public static async Task<IssueFilter> ScopeAsync(
+        IssueFilter filter, IReadOnlyList<Guid>? termEnvironments, ReadScope scope, IObservabilityStore store, CancellationToken ct) =>
+        (await ScopeWithCountsAsync(filter, termEnvironments, scope, store, ct)).Filter;
+
+    /// <summary>
+    /// <see cref="ScopeAsync"/>, with each Issue's Events in the Environment scope (TOBS-161): its occurrences in the
+    /// filter bar's Environment, or, without one, in the <c>env:</c> terms' Environments together. Null when no
+    /// Environment narrows the list, so each Issue's own all-environment total stands.
+    /// </summary>
+    public static async Task<IssueScope> ScopeWithCountsAsync(
         IssueFilter filter, IReadOnlyList<Guid>? termEnvironments, ReadScope scope, IObservabilityStore store, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(store);
         IReadOnlyList<string>? fingerprints = filter.Fingerprints;
+        IReadOnlyDictionary<string, long>? counts = null;
         if (termEnvironments is not null)
-            fingerprints = Narrow(fingerprints, termEnvironments.Count == 0
-                ? [] : await store.GetEnvironmentFingerprintsAsync(filter.ProjectId, termEnvironments, ct));
+        {
+            counts = termEnvironments.Count == 0
+                ? new EnvironmentFingerprintCounts()
+                : await store.GetEnvironmentFingerprintCountsAsync(filter.ProjectId, termEnvironments, ct);
+            fingerprints = Narrow(fingerprints, [.. counts.Keys]);
+        }
         if (scope.EnvironmentId is { } env && fingerprints is not { Count: 0 })
-            fingerprints = Narrow(fingerprints, await store.GetEnvironmentFingerprintsAsync(filter.ProjectId, [env], ct));
-        return filter with
+        {
+            counts = await store.GetEnvironmentFingerprintCountsAsync(filter.ProjectId, [env], ct);
+            fingerprints = Narrow(fingerprints, [.. counts.Keys]);
+        }
+        return new IssueScope(filter with
         {
             Fingerprints = fingerprints,
             AffectedBy = scope.Version is { } v ? new IssueVersionRef(v.ServiceId, v.Sequence) : filter.AffectedBy,
-        };
+        }, counts);
+    }
+
+    /// <summary>
+    /// The issue list in an Environment scope (TOBS-161): a list sorted by Events is ranked by each Issue's occurrences
+    /// there (<see cref="IssueScope.Counts"/>, which <see cref="IssueListItems.WithVersionsAsync"/> then shows). The store ranks by the
+    /// all-environment total, so for that sort the whole scoped set is read (it is already bounded by the Issues with
+    /// an occurrence in the scope) and ranked and limited here, ties broken as the store breaks them.
+    /// </summary>
+    public static async Task<IReadOnlyList<Issue>> QueryAsync(IssueScope scoped, IIssueStore issues, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(scoped);
+        ArgumentNullException.ThrowIfNull(issues);
+        var (filter, counts) = scoped;
+        if (counts is null)
+            return await issues.QueryAsync(filter, ct);
+        var limit = filter.Limit <= 0 ? 100 : filter.Limit;
+        var rankHere = filter.Sort == IssueSort.Events && filter.Fingerprints is { Count: > 0 } fps && fps.Count > limit;
+        var found = await issues.QueryAsync(rankHere ? filter with { Limit = filter.Fingerprints!.Count } : filter, ct);
+        return filter.Sort == IssueSort.Events
+            ? [.. found.OrderByDescending(i => counts.GetValueOrDefault(i.Fingerprint)).ThenByDescending(i => i.LastSeenAtUtc).Take(limit)]
+            : found;
     }
 
     private static IReadOnlyList<string> Narrow(IReadOnlyList<string>? current, IReadOnlyList<string> next) =>
@@ -364,3 +402,7 @@ public sealed record IssueQueryCatalog(
 {
     public static readonly IssueQueryCatalog Empty = new([], [], [], []);
 }
+
+/// <summary>A resolved, scoped issue-list filter (<see cref="IssueQueryResolver.ScopeWithCountsAsync"/>) and, when an
+/// Environment narrows it, each Issue's Events there by fingerprint (TOBS-161).</summary>
+public sealed record IssueScope(IssueFilter Filter, IReadOnlyDictionary<string, long>? Counts);

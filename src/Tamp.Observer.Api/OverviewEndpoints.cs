@@ -36,23 +36,27 @@ public static class OverviewEndpoints
 
         // Recent releases with deploy time (version first seen), issue deltas and the error rate in `hours` either
         // side of the deploy, from the span rollup. Reads only the versions, Services and Issues the rail shows
-        // (TOBS-176). ViewErrors.
+        // (TOBS-176). The filter bar's version narrows the rail to that release and its environment narrows the error
+        // rates (TOBS-161). ViewErrors.
         api.MapGet("/projects/{projectId:guid}/releases", async (
-                Guid projectId, int? limit, int? hours,
-                HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, CancellationToken ct) =>
+                Guid projectId, int? limit, int? hours, Guid? environment, Guid? version,
+                HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store,
+                IScopeCatalog catalog, CancellationToken ct) =>
             {
                 var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
                 if (denied is not null)
                     return denied;
-                if (ReadQuery.Check().Positive("limit", limit).Positive("hours", hours).Problem is { } invalid)
+                var check = ReadQuery.Check().Positive("limit", limit).Positive("hours", hours);
+                var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+                if (check.Problem is { } invalid)
                     return invalid;
                 await using var s = docs.QuerySession();
                 var rail = await OverviewReads.LoadReleasesAsync(
-                    projectId, s, store, DateTimeOffset.UtcNow, TimeSpan.FromHours(Math.Clamp(hours ?? 6, 1, 168)), limit ?? 5, ct);
+                    projectId, s, store, DateTimeOffset.UtcNow, TimeSpan.FromHours(Math.Clamp(hours ?? 6, 1, 168)), limit ?? 5,
+                    scope.EnvironmentId, scope.VersionId, ct);
                 return Results.Ok(rail);
             })
             .WithName("ListReleases")
-            .RefusesReadScope()
             .Produces<IReadOnlyList<ReleaseView>>()
             .ProducesValidationProblem()
             .Produces(StatusCodes.Status403Forbidden);

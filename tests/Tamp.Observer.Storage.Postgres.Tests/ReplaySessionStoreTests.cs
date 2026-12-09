@@ -134,4 +134,37 @@ public sealed class ReplaySessionStoreTests(PostgresFixture pg) : IClassFixture<
         Assert.Equal("", await Ids(new ReplaySessionFilter("Staging")));  // labels match exactly, as stamped
         Assert.Equal("", await Ids(new ReplaySessionFilter("qa")));
     }
+
+    [Fact]
+    public async Task A_version_matches_the_sessions_of_its_own_service_not_every_service_sharing_its_string()
+    {
+        // TOBS-161: two Services can both ship "5.0.1"; the filter's Version is one of them.
+        var project = Guid.NewGuid();
+        var t = DateTimeOffset.UtcNow;
+        async Task Save(string id, Dictionary<string, string> attrs, int minutes) => await _sessions.UpsertAsync(new ReplaySession
+        {
+            Id = Guid.NewGuid(), SessionId = id, ProjectId = project, StartedAtUtc = t, LastEventAtUtc = t.AddMinutes(minutes),
+            Attributes = attrs,
+        });
+        await Save("web-5", new() { ["service.version"] = "5.0.1", ["service.name"] = "web" }, 3);
+        await Save("admin-5", new() { ["service.version"] = "5.0.1", ["service.name"] = "admin" }, 2);
+        await Save("unstated-5", new() { ["service.version"] = "5.0.1" }, 1);
+        await Save("web-4", new() { ["service.version"] = "4.0.0", ["service.name"] = "web" }, 0);
+
+        async Task<string> Ids(ReplaySessionFilter f) => string.Join(",", (await _sessions.ListAsync(project, 50, f)).Select(r => r.SessionId));
+        // Only web has a "5.0.1": a session that did not state its Service can only be web's.
+        Assert.Equal("web-5,unstated-5", await Ids(new ReplaySessionFilter(Version: "5.0.1", Service: "web")));
+        // Another Service shares the string: a session that did not say which is not counted as web's.
+        Assert.Equal("web-5", await Ids(new ReplaySessionFilter(Version: "5.0.1", Service: "web", UnstampedServiceMatches: false)));
+        Assert.Equal("admin-5", await Ids(new ReplaySessionFilter(Version: "5.0.1", Service: "admin", UnstampedServiceMatches: false)));
+        Assert.Equal("", await Ids(new ReplaySessionFilter(Version: "4.0.0", Service: "admin")));
+
+        // The store and the rule every store applies agree.
+        foreach (var f in new[] { new ReplaySessionFilter(Version: "5.0.1", Service: "web"),
+                     new ReplaySessionFilter(Version: "5.0.1", Service: "web", UnstampedServiceMatches: false) })
+        {
+            var all = await _sessions.ListAsync(project, 50);
+            Assert.Equal(string.Join(",", all.Where(r => f.Matches(r.Attributes)).Select(r => r.SessionId)), await Ids(f));
+        }
+    }
 }

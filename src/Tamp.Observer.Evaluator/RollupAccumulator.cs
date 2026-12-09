@@ -18,6 +18,8 @@ namespace Tamp.Observer.Evaluator;
 /// charted there too, and it is left out of freshness, which has no source time to measure from (measured from 0 it
 /// read as a delay of about 56 years). The backfill folds stored rows, whose unknown time was already replaced by the
 /// received time, so it records such an event's delay as 0; a row stored at 0 before that is left out, as on admit.</para>
+/// <para>Every rollup is also keyed by the event's Environment and Version (TOBS-161), so the rollup reads can be narrowed
+/// to the filter bar's scope. An event with no Environment is keyed under <see cref="RollupDimensions.Unknown"/>.</para>
 /// </summary>
 public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.DefaultBucketNanos, ClockSkewTolerance? clockSkew = null)
 {
@@ -40,10 +42,16 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         public long LatMax;
     }
 
-    private readonly Dictionary<(Guid P, Guid S, string Signal, long Bucket), SignalAgg> _signals = [];
-    private readonly Dictionary<(Guid P, Guid S, string Op, long Bucket), OpAgg> _ops = [];
-    private readonly Dictionary<(Guid P, Guid S, string Fp, long Bucket), long> _issues = [];
-    private readonly Dictionary<(Guid P, Guid S, string Fp, string Sid), long> _sessions = [];
+    // The Environment and Version of an event (TOBS-161), part of every key.
+    private readonly record struct Dims(Guid Env, Guid Ver)
+    {
+        public static Dims Of(Guid? environmentId, Guid versionId) => new(RollupDimensions.Environment(environmentId), versionId);
+    }
+
+    private readonly Dictionary<(Guid P, Guid S, Dims D, string Signal, long Bucket), SignalAgg> _signals = [];
+    private readonly Dictionary<(Guid P, Guid S, Dims D, string Op, long Bucket), OpAgg> _ops = [];
+    private readonly Dictionary<(Guid P, Guid S, Dims D, string Fp, long Bucket), long> _issues = [];
+    private readonly Dictionary<(Guid P, Guid S, Dims D, string Fp, string Sid), long> _sessions = [];
     private readonly long _bucket = bucketNanos > 0 ? bucketNanos : DefaultBucketNanos;
     private readonly ClockSkewTolerance _skew = clockSkew ?? ClockSkewTolerance.Default;
 
@@ -61,11 +69,13 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
     }
 
     public void AddSpan(Guid projectId, Guid serviceId, string name, long startUnixNano, long durationNano,
-        bool isError, string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
+        bool isError, string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0,
+        Guid? environmentId = null, Guid versionId = default)
     {
+        var dims = Dims.Of(environmentId, versionId);
         var at = ChartTime(startUnixNano, receivedAtNano);
         var start = BucketOf(at);
-        var sig = Signal(projectId, serviceId, "span", start);
+        var sig = Signal(projectId, serviceId, dims, "span", start);
         sig.Event++;
         if (isError) sig.Error++;
         var duration = Math.Max(0, durationNano);
@@ -75,50 +85,56 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         ObserveFresh(sig, startUnixNano, receivedAtNano);
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
-        var opKey = (projectId, serviceId, name, start);
+        var opKey = (projectId, serviceId, dims, name, start);
         if (!_ops.TryGetValue(opKey, out var op)) _ops[opKey] = op = new OpAgg();
         op.Count++;
         if (isError) op.Error++;
         LatencyHistogram.Observe(op.Lat, duration);
         op.LatMax = Math.Max(op.LatMax, duration);
 
-        Occurrence(projectId, serviceId, fingerprint, start, sessionId, at);
+        Occurrence(projectId, serviceId, dims, fingerprint, start, sessionId, at);
     }
 
     public void AddLog(Guid projectId, Guid serviceId, long timeUnixNano, bool isError,
-        string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
+        string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0,
+        Guid? environmentId = null, Guid versionId = default)
     {
+        var dims = Dims.Of(environmentId, versionId);
         var at = ChartTime(timeUnixNano, receivedAtNano);
         var start = BucketOf(at);
-        var sig = Signal(projectId, serviceId, "log", start);
+        var sig = Signal(projectId, serviceId, dims, "log", start);
         sig.Event++;
         if (isError) sig.Error++;
         ObserveFresh(sig, timeUnixNano, receivedAtNano);
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
-        Occurrence(projectId, serviceId, fingerprint, start, sessionId, at);
+        Occurrence(projectId, serviceId, dims, fingerprint, start, sessionId, at);
     }
 
     /// <summary>Fold an already-stored span (a backfill over persisted telemetry, not the admit path). Uses the
     /// same mapping as admit: status 2 is an error, the session is the <see cref="ResourceKeys.SessionId"/>
     /// attribute, and freshness is measured from the stored receive time (millisecond precision). Shared by the
-    /// Postgres and ClickHouse backfills so the two cannot drift.</summary>
+    /// Postgres and ClickHouse backfills so the two cannot drift. Keyed by the stored Environment and Version.</summary>
     public void AddStoredSpan(IngestedSpan s) =>
         AddSpan(s.ProjectId, s.ServiceId, s.Name, s.StartUnixNano, s.DurationNano, s.StatusCode == 2,
-            s.Fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(s.ReceivedAt));
+            s.Fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(s.ReceivedAt),
+            environmentId: s.EnvironmentId, versionId: s.VersionId);
 
     /// <summary>Fold an already-stored log (backfill). Severity 17 (OTLP ERROR) and above is an error.</summary>
     public void AddStoredLog(IngestedLog l) =>
         AddLog(l.ProjectId, l.ServiceId, l.TimeUnixNano, l.SeverityNumber >= 17,
-            l.Fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(l.ReceivedAt));
+            l.Fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(l.ReceivedAt),
+            environmentId: l.EnvironmentId, versionId: l.VersionId);
 
     private static long ReceivedNano(DateTimeOffset receivedAt) => ClockSkewTolerance.ReceivedNano(receivedAt);
 
     /// <summary>Count one gauge/sum metric point into the "metric" signal (TOBS-33 throughput by signal). Metric
     /// points carry no latency and never open Issues, so only the count, source delay and raw-bucket wait move.</summary>
-    public void AddMetric(Guid projectId, Guid serviceId, long timeUnixNano, long receivedAtNano, long admittedAtNano = 0)
+    public void AddMetric(Guid projectId, Guid serviceId, long timeUnixNano, long receivedAtNano, long admittedAtNano = 0,
+        Guid? environmentId = null, Guid versionId = default)
     {
-        var sig = Signal(projectId, serviceId, "metric", BucketOf(ChartTime(timeUnixNano, receivedAtNano)));
+        var sig = Signal(projectId, serviceId, Dims.Of(environmentId, versionId), "metric",
+            BucketOf(ChartTime(timeUnixNano, receivedAtNano)));
         sig.Event++;
         ObserveFresh(sig, timeUnixNano, receivedAtNano);
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
@@ -135,21 +151,21 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         if (wait > sig.AdmitMax) sig.AdmitMax = wait;
     }
 
-    private SignalAgg Signal(Guid p, Guid s, string signal, long bucket)
+    private SignalAgg Signal(Guid p, Guid s, Dims d, string signal, long bucket)
     {
-        var key = (p, s, signal, bucket);
+        var key = (p, s, d, signal, bucket);
         if (!_signals.TryGetValue(key, out var agg)) _signals[key] = agg = new SignalAgg();
         return agg;
     }
 
-    private void Occurrence(Guid p, Guid s, string? fingerprint, long bucket, string? sessionId, long eventNano)
+    private void Occurrence(Guid p, Guid s, Dims d, string? fingerprint, long bucket, string? sessionId, long eventNano)
     {
         if (string.IsNullOrEmpty(fingerprint)) return;
-        var key = (p, s, fingerprint, bucket);
+        var key = (p, s, d, fingerprint, bucket);
         _issues[key] = _issues.GetValueOrDefault(key) + 1;
         if (!string.IsNullOrEmpty(sessionId))
         {
-            var sk = (p, s, fingerprint, sessionId);
+            var sk = (p, s, d, fingerprint, sessionId);
             var prev = _sessions.GetValueOrDefault(sk);
             if (eventNano > prev) _sessions[sk] = eventNano;
         }
@@ -173,19 +189,20 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
 
         var signals = new List<SignalRollupRow>(_signals.Count);
         foreach (var (k, a) in _signals)
-            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax, a.LatMax));
+            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax, a.LatMax,
+                k.D.Env, k.D.Ver));
 
         var ops = new List<OperationRollupRow>(_ops.Count);
         foreach (var (k, a) in _ops)
-            ops.Add(new OperationRollupRow(k.P, k.S, k.Op, k.Bucket, a.Count, a.Error, a.Lat, a.LatMax));
+            ops.Add(new OperationRollupRow(k.P, k.S, k.Op, k.Bucket, a.Count, a.Error, a.Lat, a.LatMax, k.D.Env, k.D.Ver));
 
         var issues = new List<IssueRollupRow>(_issues.Count);
         foreach (var (k, c) in _issues)
-            issues.Add(new IssueRollupRow(k.P, k.S, k.Fp, k.Bucket, c));
+            issues.Add(new IssueRollupRow(k.P, k.S, k.Fp, k.Bucket, c, k.D.Env, k.D.Ver));
 
         var sessions = new List<IssueSessionRow>(_sessions.Count);
         foreach (var (k, lastSeen) in _sessions)
-            sessions.Add(new IssueSessionRow(k.P, k.S, k.Fp, k.Sid, lastSeen));
+            sessions.Add(new IssueSessionRow(k.P, k.S, k.Fp, k.Sid, lastSeen, k.D.Env, k.D.Ver));
 
         return new RollupDelta(signals, ops, issues, sessions);
     }

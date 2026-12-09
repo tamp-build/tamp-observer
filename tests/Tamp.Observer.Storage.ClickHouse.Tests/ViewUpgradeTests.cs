@@ -90,6 +90,60 @@ public sealed class ViewUpgradeTests(ClickHouseFixture fx)
         Assert.Equal(2_500_000L, await ScalarAsync(db, $"SELECT max(lat_max) FROM observer_rollup_operation WHERE project_id = '{project}'"));
     }
 
+    [Fact]
+    public async Task An_upgrade_from_before_the_dimensions_keys_the_rollup_by_them_and_reads_its_history_unscoped()
+    {
+        // TOBS-161: the history an older evaluator rolled up reads as the unknown Environment and Version, and what is
+        // admitted after the upgrade is kept apart by them, through the upgraded views and in every rollup table.
+        var db = await LegacyDatabaseAsync();
+        var project = Guid.NewGuid();
+        var bucket = ClickHouseRollupTests.RecentBucket() - 30 * RollupGrid.BucketNanos;
+        await using (var conn = new ClickHouseConnection(db))
+        {
+            await conn.OpenAsync();
+            await InsertOneAsync(conn, project, bucket);
+        }
+
+        await ClickHouseSchema.ApplyAsync(db, soleWriter: true);
+
+        foreach (var table in ClickHouseRollupSchema.RollupTables.SelectMany(t => new[] { t, ClickHouseRollupSchema.Backfill(t) }))
+            Assert.EndsWith("environment_id, version_id", await ScalarTextAsync(db,
+                $"SELECT sorting_key FROM system.tables WHERE database = currentDatabase() AND name = '{table}'"));
+        var (svc, staging, v) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var spans = Enumerable.Range(0, 3).Select(i =>
+        {
+            var span = Span(project, svc, v, "tr-dims", "GET /x", bucket + i * 1_000_000_000L, 2_000_000, i == 0 ? 2 : 0, i == 0 ? "fp" : null,
+                Session("s-1"));
+            span.EnvironmentId = staging;
+            return span;
+        }).ToList();
+        var acc = new Evaluator.RollupAccumulator();
+        foreach (var s in spans) acc.AddStoredSpan(s);
+        await new ClickHouseEventSink(db).WriteAsync(new AdmittedBatch([], [], [], spans, [], [], acc.Build()));
+
+        var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
+        var window = new TimeWindow(bucket, bucket + RollupGrid.BucketNanos);
+        Assert.Equal(4, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.Equal(3, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window, null, staging), 1))[0].Count);
+        Assert.Equal(3, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window, null, staging, v), 1))[0].Count);
+        Assert.Equal(0, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window, null, Guid.NewGuid()), 1))[0].Count);
+        Assert.Equal(3, (await reads.GetTopOperationsAsync(new SpanQuery(project, window, null, staging))).Sum(o => o.Count));
+        Assert.Equal(1, Assert.Single(await reads.GetIssueSeriesAsync(project, window, 1, staging)).Buckets[0]);
+        Assert.Equal(1, await reads.GetIssueSessionCountAsync(project, window, staging, v));
+
+        // Up to date now: a second ensure sends nothing.
+        Assert.Empty(await ClickHouseSchema.ApplyAsync(db, soleWriter: true));
+    }
+
+    private static async Task<string> ScalarTextAsync(string connectionString, string sql)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return Convert.ToString(await cmd.ExecuteScalarAsync()) ?? "";
+    }
+
     // One rollup row per input, in the columns every evaluator version writes (lat_max came later and defaults to 0).
     private static async Task InsertOneAsync(ClickHouseConnection conn, Guid project, long bucket)
     {

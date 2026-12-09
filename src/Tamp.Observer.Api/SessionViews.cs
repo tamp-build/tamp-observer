@@ -35,14 +35,21 @@ public static class SessionViews
     }
 
     /// <summary>The session filter for the filter bar's scope (TOBS-141), or null for no scope. A session holds the
-    /// labels its capture stamped, not entity ids, so the Environment matches by name and the Version by its version
-    /// string (a session does not say which Service it ran, so any Service's version with that string matches).</summary>
-    public static ReplaySessionFilter? FilterFor(ReadScope scope)
+    /// labels its capture stamped, not entity ids, so the Environment matches by name, and the Version by its version
+    /// string and its Service (TOBS-161): a session that stated its Service must have stated the Version's, and one
+    /// that did not matches only when no other Service of the project has a version with that string.</summary>
+    public static async Task<ReplaySessionFilter?> FilterForAsync(
+        ReadScope scope, Guid projectId, IScopeCatalog catalog, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        return scope.Environment is null && scope.Version is null
-            ? null
-            : new ReplaySessionFilter(scope.Environment?.Name, scope.Version?.VersionString);
+        ArgumentNullException.ThrowIfNull(catalog);
+        if (scope.Environment is null && scope.Version is null)
+            return null;
+        if (scope.Version is not { } version)
+            return new ReplaySessionFilter(scope.Environment?.Name);
+        var service = await catalog.FindServiceNameAsync(projectId, version.ServiceId, ct);
+        var services = await catalog.CountServicesWithVersionAsync(projectId, version.VersionString, ct);
+        return new ReplaySessionFilter(scope.Environment?.Name, version.VersionString, service, UnstampedServiceMatches: services <= 1);
     }
 
     /// <summary>One session's metadata plus its correlated server errors, or null when no metadata exists.</summary>

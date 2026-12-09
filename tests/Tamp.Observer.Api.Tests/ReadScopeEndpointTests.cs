@@ -10,8 +10,8 @@ namespace Tamp.Observer.Api.Tests;
 /// <summary>
 /// TOBS-141: the filter bar's environment and version reach every read that can be narrowed by them, as the
 /// <c>environment</c> and <c>version</c> ids the project's catalog lists. An id that is not the project's is a 400
-/// naming the parameter, before anything is read, and a read served from the rollup (which has no environment or
-/// version dimension) refuses the parameters rather than answer for every environment.
+/// naming the parameter, before anything is read. The reads served from the rollup take them too, since the rollup is
+/// keyed by the Environment and Version (TOBS-161).
 /// </summary>
 public sealed class ReadScopeEndpointTests
 {
@@ -44,6 +44,12 @@ public sealed class ReadScopeEndpointTests
         "issues",
         "issues/counts",
         "sessions",
+        "series?start=0&end=10",
+        "operations?start=0&end=10",
+        "operations/series?start=0&end=10",
+        "issues/series?start=0&end=10",
+        "issues/sessions?start=0&end=10",
+        "releases",
     };
 
     [Theory]
@@ -61,6 +67,7 @@ public sealed class ReadScopeEndpointTests
         Assert.True(errors.TryGetProperty("environment", out _));
         Assert.False(errors.TryGetProperty("version", out _));
         Assert.Null(app.Store.LastSpanQuery);
+        Assert.Null(app.Store.LastWindow);
         Assert.Null(app.Store.LastLogQuery);
         Assert.Null(app.Store.LastMetricScope);
         Assert.Null(app.Store.LastOperationIssuesQuery);
@@ -84,31 +91,45 @@ public sealed class ReadScopeEndpointTests
     }
 
     [Theory]
-    [InlineData("series?start=0&end=10")]
-    [InlineData("operations?start=0&end=10")]
-    [InlineData("operations/series?start=0&end=10")]
-    [InlineData("issues/series?start=0&end=10")]
-    [InlineData("issues/sessions?start=0&end=10")]
-    [InlineData("releases")]
-    public async Task A_rollup_read_refuses_the_scope_rather_than_answer_for_every_environment(string read)
+    [InlineData("series?start=10&end=20&buckets=4")]
+    [InlineData("operations?start=10&end=20")]
+    [InlineData("operations/series?start=10&end=20&buckets=4")]
+    public async Task The_span_rollup_reads_are_narrowed_by_the_scope(string read)
     {
+        // TOBS-161: they used to refuse it (TOBS-141), the rollup having no environment or version dimension.
         using var app = new ApiFactory();
         var env = app.Catalog.AddEnvironment(Project, "staging");
         var ver = app.Catalog.AddVersion(Project, Service, "1.0.0", 1);
         using var client = app.CreateAuthedClient();
 
-        var errors = await ValidationErrorsAsync(await client.GetAsync(
-            $"/api/projects/{Project}/{read}{(read.Contains('?') ? '&' : '?')}environment={env.Id}&version={ver.Id}"));
+        var response = await client.GetAsync($"/api/projects/{Project}/{read}&service={Service}&environment={env.Id}&version={ver.Id}");
 
-        Assert.True(errors.TryGetProperty("environment", out _));
-        Assert.True(errors.TryGetProperty("version", out _));
-        Assert.Null(app.Store.LastSpanQuery);
-        Assert.Null(app.Store.LastWindow);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(new SpanQuery(Project, new TimeWindow(10, 20), Service, env.Id, ver.Id), app.Store.LastSpanQuery);
 
-        // Unscoped, the same read is served as before (the releases rail reads the catalog from Marten, which the
-        // fast lane has no database for).
-        if (read != "releases")
-            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/projects/{Project}/{read}")).StatusCode);
+        await client.GetAsync($"/api/projects/{Project}/{read}");
+        Assert.Equal(new SpanQuery(Project, new TimeWindow(10, 20)), app.Store.LastSpanQuery);
+    }
+
+    [Theory]
+    [InlineData("issues/series?start=10&end=20")]
+    [InlineData("issues/sessions?start=10&end=20")]
+    public async Task The_issue_rollup_reads_are_narrowed_by_the_scope(string read)
+    {
+        using var app = new ApiFactory();
+        var env = app.Catalog.AddEnvironment(Project, "prod");
+        var ver = app.Catalog.AddVersion(Project, Service, "2.0.0", 4);
+        using var client = app.CreateAuthedClient();
+
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/projects/{Project}/{read}&environment={env.Id}")).StatusCode);
+        Assert.Equal((env.Id, (Guid?)null), app.Store.LastIssueScope);
+        Assert.Equal(new TimeWindow(10, 20), app.Store.LastWindow);
+
+        await client.GetAsync($"/api/projects/{Project}/{read}&version={ver.Id}");
+        Assert.Equal(((Guid?)null, ver.Id), app.Store.LastIssueScope);
+
+        await client.GetAsync($"/api/projects/{Project}/{read}");
+        Assert.Equal(((Guid?)null, (Guid?)null), app.Store.LastIssueScope);
     }
 
     [Fact]
@@ -198,6 +219,40 @@ public sealed class ReadScopeEndpointTests
     }
 
     [Fact]
+    public async Task A_scoped_issue_list_shows_and_ranks_each_issues_events_in_the_environment()
+    {
+        // TOBS-161: an issue's Events total is its occurrences in the filter bar's environment, and the events sort
+        // ranks by those, not by the all-environment total.
+        using var app = new ApiFactory();
+        var staging = app.Catalog.AddEnvironment(Project, "staging");
+        app.Store.EnvironmentFingerprints[staging.Id] = ["fp-busy-elsewhere", "fp-staging", "fp-staging", "fp-staging"];
+        var busy = NewIssue("fp-busy-elsewhere");
+        busy.Count = 1000;
+        var local = NewIssue("fp-staging");
+        local.Count = 5;
+        var prodOnly = NewIssue("fp-prod");
+        prodOnly.Count = 2000;
+        app.Issues.Issues.AddRange([busy, local, prodOnly]);
+        using var client = app.CreateAuthedClient();
+
+        var ranked = await client.GetFromJsonAsync<List<IssueListItem>>(
+            $"/api/projects/{Project}/issues?environment={staging.Id}&sort=events");
+        Assert.Equal(["fp-staging", "fp-busy-elsewhere"], ranked!.Select(i => i.Fingerprint));
+        Assert.Equal([3L, 1L], ranked!.Select(i => i.Count));
+
+        // Limited after ranking: the store's own order would have kept the issue busy elsewhere.
+        var top = await client.GetFromJsonAsync<List<IssueListItem>>(
+            $"/api/projects/{Project}/issues?environment={staging.Id}&sort=events&limit=1");
+        Assert.Equal("fp-staging", Assert.Single(top!).Fingerprint);
+
+        // Unscoped, the totals stand.
+        var all = await client.GetFromJsonAsync<List<IssueListItem>>($"/api/projects/{Project}/issues?sort=events");
+        Assert.Equal([2000L, 1000L, 5L], all!.Select(i => i.Count));
+        // The stored issues themselves are not changed by a scoped read.
+        Assert.Equal(1000, busy.Count);
+    }
+
+    [Fact]
     public async Task Issue_counts_count_only_the_scoped_issues()
     {
         using var app = new ApiFactory();
@@ -244,5 +299,40 @@ public sealed class ReadScopeEndpointTests
         Assert.Equal("s-staging", Assert.Single(byBoth!).SessionId);
         Assert.Equal(4, all!.Count);
         Assert.Null(app.Replays.LastListFilter);
+    }
+
+    [Fact]
+    public async Task A_sessions_version_is_matched_by_its_service_not_its_string_alone()
+    {
+        // TOBS-161: two Services share the version string 5.0.1. A session that stated its service matches only its
+        // own Service's version, and one that stated none matches no version whose string is ambiguous.
+        using var app = new ApiFactory();
+        var other = Guid.NewGuid();
+        app.Catalog.ServiceNames[Service] = "shop-web";
+        app.Catalog.ServiceNames[other] = "admin-web";
+        var shop = app.Catalog.AddVersion(Project, Service, "5.0.1", 1);
+        var admin = app.Catalog.AddVersion(Project, other, "5.0.1", 1);
+        var solo = app.Catalog.AddVersion(Project, Service, "6.0.0", 2);
+        var t = DateTimeOffset.UtcNow;
+        ReplaySession Session(string id, Dictionary<string, string> attrs) => new()
+        {
+            SessionId = id, ProjectId = Project, StartedAtUtc = t, LastEventAtUtc = t, Attributes = attrs,
+        };
+        await app.Replays.UpsertAsync(Session("s-shop", new() { ["service.name"] = "shop-web", ["service.version"] = "5.0.1" }));
+        await app.Replays.UpsertAsync(Session("s-admin", new() { ["service.name"] = "admin-web", ["service.version"] = "5.0.1" }));
+        await app.Replays.UpsertAsync(Session("s-unstated", new() { ["service.version"] = "5.0.1" }));
+        await app.Replays.UpsertAsync(Session("s-unstated-6", new() { ["service.version"] = "6.0.0" }));
+        await app.Replays.UpsertAsync(Session("s-shop-6", new() { ["service.name"] = "shop-web", ["service.version"] = "6.0.0" }));
+        using var client = app.CreateAuthedClient();
+
+        async Task<IEnumerable<string>> Ids(ServiceVersion v) =>
+            (await client.GetFromJsonAsync<List<SessionListItem>>($"/api/projects/{Project}/sessions?version={v.Id}"))!
+                .Select(s => s.SessionId).Order(StringComparer.Ordinal);
+
+        Assert.Equal(["s-shop"], await Ids(shop));
+        Assert.Equal(new ReplaySessionFilter(null, "5.0.1", "shop-web", UnstampedServiceMatches: false), app.Replays.LastListFilter);
+        Assert.Equal(["s-admin"], await Ids(admin));
+        // Only one Service has 6.0.0, so a session that did not state its Service is that Service's.
+        Assert.Equal(["s-shop-6", "s-unstated-6"], await Ids(solo));
     }
 }

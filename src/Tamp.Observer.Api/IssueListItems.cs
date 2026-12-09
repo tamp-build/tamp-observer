@@ -28,9 +28,10 @@ public sealed class IssueListItem : Issue
     }
 
     /// <summary>A copy of <paramref name="issue"/> with the version strings <paramref name="version"/> gives for its
-    /// service's sequences.</summary>
+    /// service's sequences, and with <paramref name="count"/> as its Events when given (its count in the list's
+    /// Environment scope, TOBS-161).</summary>
     [SetsRequiredMembers]
-    public IssueListItem(Issue issue, Func<Guid, long, string?> version)
+    public IssueListItem(Issue issue, Func<Guid, long, string?> version, long? count = null)
     {
         ArgumentNullException.ThrowIfNull(issue);
         ArgumentNullException.ThrowIfNull(version);
@@ -42,7 +43,7 @@ public sealed class IssueListItem : Issue
         Title = issue.Title;
         ErrorType = issue.ErrorType;
         Status = issue.Status;
-        Count = issue.Count;
+        Count = count ?? issue.Count;
         FirstSeenAtUtc = issue.FirstSeenAtUtc;
         LastSeenAtUtc = issue.LastSeenAtUtc;
         FirstSeenVersionSequence = issue.FirstSeenVersionSequence;
@@ -59,15 +60,18 @@ public sealed class IssueListItem : Issue
 public static class IssueListItems
 {
     /// <summary>The issues with the version strings found in <paramref name="versions"/> (matched by service and
-    /// sequence; versions of other services never match).</summary>
-    public static IReadOnlyList<IssueListItem> From(IReadOnlyList<Issue> issues, IReadOnlyList<ServiceVersion> versions)
+    /// sequence; versions of other services never match), and, given <paramref name="counts"/>, with each Issue's
+    /// Events in the list's Environment scope by fingerprint in place of its all-environment total (TOBS-161).</summary>
+    public static IReadOnlyList<IssueListItem> From(
+        IReadOnlyList<Issue> issues, IReadOnlyList<ServiceVersion> versions, IReadOnlyDictionary<string, long>? counts = null)
     {
         ArgumentNullException.ThrowIfNull(issues);
         ArgumentNullException.ThrowIfNull(versions);
         var byKey = new Dictionary<(Guid, long), string>();
         foreach (var v in versions)
             byKey.TryAdd((v.ServiceId, v.Sequence), v.VersionString);
-        return [.. issues.Select(i => new IssueListItem(i, (service, seq) => byKey.GetValueOrDefault((service, seq))))];
+        return [.. issues.Select(i => new IssueListItem(i, (service, seq) => byKey.GetValueOrDefault((service, seq)),
+            counts is null ? null : counts.GetValueOrDefault(i.Fingerprint)))];
     }
 
     /// <summary>
@@ -76,7 +80,8 @@ public static class IssueListItems
     /// page shows the sequences instead.
     /// </summary>
     public static async Task<IReadOnlyList<IssueListItem>> WithVersionsAsync(
-        Guid projectId, IReadOnlyList<Issue> issues, IDocumentStore docs, CancellationToken ct)
+        Guid projectId, IReadOnlyList<Issue> issues, IDocumentStore docs, CancellationToken ct,
+        IReadOnlyDictionary<string, long>? counts = null)
     {
         ArgumentNullException.ThrowIfNull(issues);
         ArgumentNullException.ThrowIfNull(docs);
@@ -101,6 +106,6 @@ public static class IssueListItems
         {
             versions = [];
         }
-        return From(issues, versions);
+        return From(issues, versions, counts);
     }
 }

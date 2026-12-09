@@ -22,8 +22,18 @@ describe("captureAttributes", () => {
     });
   });
 
+  it("states the service when the host configured one, so a version names that service's version (TOBS-161)", () => {
+    expect(captureAttributes({ maskingLevel: "default", serviceName: " shop-web ", version: "1.2.0" })).toEqual({
+      "tamp.masking.level": "default",
+      "tamp.identity.mode": "off",
+      "service.name": "shop-web",
+      "service.version": "1.2.0",
+    });
+  });
+
   it("never defaults what it does not know", () => {
-    const a = captureAttributes({ maskingLevel: "default", environment: null, version: "  ", viewportWidth: 0, viewportHeight: 800 });
+    const a = captureAttributes({ maskingLevel: "default", serviceName: " ", environment: null, version: "  ", viewportWidth: 0, viewportHeight: 800 });
+    expect(a).not.toHaveProperty("service.name");
     expect(a).not.toHaveProperty("deployment.environment");
     expect(a).not.toHaveProperty("service.version");
     expect(a).not.toHaveProperty("browser.viewport");

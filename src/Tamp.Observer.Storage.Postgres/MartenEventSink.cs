@@ -101,16 +101,17 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
                 session.QueueSqlCommand(RollupSchema.UpsertSignalSql,
                     r.ProjectId, r.ServiceId, r.Signal, r.BucketStart,
                     r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
-                    r.AdmitHist ?? LatencyHistogram.Empty(), r.AdmitMaxNano, r.LatMaxNano);
+                    r.AdmitHist ?? LatencyHistogram.Empty(), r.AdmitMaxNano, r.LatMaxNano, r.EnvironmentId, r.VersionId);
             foreach (var o in rollups.Operations)
                 session.QueueSqlCommand(RollupSchema.UpsertOperationSql,
-                    o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano);
+                    o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano,
+                    o.EnvironmentId, o.VersionId);
             foreach (var i in rollups.Issues)
                 session.QueueSqlCommand(RollupSchema.UpsertIssueSql,
-                    i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count);
+                    i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count, i.EnvironmentId, i.VersionId);
             foreach (var se in rollups.Sessions)
                 session.QueueSqlCommand(RollupSchema.UpsertSessionSql,
-                    se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano);
+                    se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano, se.EnvironmentId, se.VersionId);
         }
 
         try

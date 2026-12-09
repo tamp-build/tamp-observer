@@ -215,7 +215,9 @@ if (sinkTier == "clickhouse")
 // One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
 // lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
 // database logs that it is standing by and takes over when the first stops. Boot work that writes data runs once the
-// lock is held, before the first drain: the ClickHouse schema ensure on that tier (TOBS-171), and the Issue short
+// lock is held, before the first drain: the rollup's widened primary keys on Postgres (TOBS-161: the Environment and
+// Version join the key the rollup upserts conflict on, which only the one writer may swap), the ClickHouse schema ensure
+// on that tier (TOBS-171), and the Issue short
 // numbers (TOBS-65), which the evaluator assigns as it creates Issues, so it owns the counter and ledger. The backfill
 // numbers any Issue written before numbering existed: existing Issues take the low numbers in first-seen order, and new
 // ones continue after them.
@@ -223,6 +225,7 @@ builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
     connectionString,
     async ct =>
     {
+        await RollupSchema.EnsureDimensionKeysAsync(connectionString, ct: ct);
         if (ensureClickHouse is not null)
             await ensureClickHouse(ct);
         var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);

@@ -330,4 +330,106 @@ public sealed class PostgresRollupBackfillUnitTests
         Assert.Equal("project_id = @p AND bucket_start >= @s AND bucket_start < @e", MartenObservabilityStore.RollupScope(false));
         Assert.EndsWith(" AND service_id = @svc", MartenObservabilityStore.RollupScope(true));
     }
+
+    // TOBS-161: the rollup's Environment and Version dimensions.
+
+    [Fact]
+    public void The_rollup_scope_narrows_by_environment_and_version_only_when_given()
+    {
+        Assert.Equal("", MartenObservabilityStore.DimensionScope(null, null));
+        Assert.Equal(" AND environment_id = @env", MartenObservabilityStore.DimensionScope(Guid.NewGuid(), null));
+        Assert.Equal(" AND environment_id = @env AND version_id = @ver", MartenObservabilityStore.DimensionScope(Guid.NewGuid(), Guid.NewGuid()));
+    }
+
+    [Fact]
+    public void Every_rollup_key_ends_with_the_environment_and_version()
+    {
+        foreach (var table in RollupSchema.RollupTables.SelectMany(t => new[] { t, RollupSchema.Backfill(t) }))
+        {
+            var key = RollupSchema.KeyColumns(table);
+            Assert.Equal(["environment_id", "version_id"], key.TakeLast(2));
+            Assert.Equal(6, key.Count);
+        }
+        Assert.Contains("ON CONFLICT (project_id, service_id, signal, bucket_start, environment_id, version_id)", RollupSchema.UpsertSignalSql);
+        Assert.Contains("ON CONFLICT (project_id, service_id, fingerprint, session_id, environment_id, version_id)", RollupSchema.UpsertSessionSql);
+    }
+
+    private static readonly Guid E1 = Guid.NewGuid();
+    private static readonly Guid E2 = Guid.NewGuid();
+    private static readonly Guid V = Guid.NewGuid();
+
+    private static SignalRollupRow Sig(long count, Guid env, long bucket = 60) =>
+        new(P, S, "span", bucket, count, 0, 0, H(count), H(count), EnvironmentId: env, VersionId: env == Guid.Empty ? Guid.Empty : V);
+
+    private static IssueRollupRow Iss(long count, Guid env) => new(P, S, "fp", 60, count, env, env == Guid.Empty ? Guid.Empty : V);
+
+    [Fact]
+    public void Coarse_sums_the_rows_of_every_environment_and_version_of_a_key()
+    {
+        var coarse = RollupKeySplit.Coarse(Delta([Sig(2, E1), Sig(3, E2), Sig(4, E1, bucket: 120)], issues: [Iss(1, E1), Iss(5, E2)]));
+
+        Assert.Equal([(60L, 5L), (120L, 4L)], coarse.Signals.OrderBy(r => r.BucketStart).Select(r => (r.BucketStart, r.EventCount)));
+        Assert.All(coarse.Signals, r => Assert.Equal((Guid.Empty, Guid.Empty), (r.EnvironmentId, r.VersionId)));
+        Assert.Equal(H(5), coarse.Signals.Single(r => r.BucketStart == 60).LatHist);
+        Assert.Equal(6, Assert.Single(coarse.Issues).Count);
+    }
+
+    [Fact]
+    public void A_residual_goes_back_to_the_keys_their_own_live_rows_do_not_hold()
+    {
+        // Live rows written with the dimensions: E1 fully counted, E2 not at all. The residual is exactly E2's.
+        var fold = Delta([Sig(2, E1), Sig(3, E2)], issues: [Iss(2, E1), Iss(3, E2)]);
+        var live = Delta([Sig(2, E1)], issues: [Iss(2, E1)]);
+        var residual = RollupResidual.Subtract(RollupKeySplit.Coarse(fold), RollupKeySplit.Coarse(live));
+
+        var split = RollupKeySplit.Split(residual, fold, live);
+
+        var sig = Assert.Single(split.Signals);
+        Assert.Equal((E2, V, 3L, 0L), (sig.EnvironmentId, sig.VersionId, sig.EventCount, sig.Bytes));
+        Assert.Equal(H(3), sig.LatHist);
+        Assert.Equal((E2, 3L), (Assert.Single(split.Issues).EnvironmentId, split.Issues[0].Count));
+    }
+
+    [Fact]
+    public void Live_rows_from_before_the_dimensions_count_their_events_once_whatever_environment_they_had()
+    {
+        // An evaluator from before TOBS-161 counted 4 of the bucket's events under the unknown Environment. The fold
+        // holds those 4 and 3 more no live row saw: only 3 are restated, under the fold's own keys, never beyond them.
+        var fold = Delta([Sig(4, E1), Sig(3, E2)], issues: [Iss(4, E1), Iss(3, E2)]);
+        var live = Delta([Sig(4, Guid.Empty)], issues: [Iss(4, Guid.Empty)]);
+        var residual = RollupResidual.Subtract(RollupKeySplit.Coarse(fold), RollupKeySplit.Coarse(live));
+
+        var split = RollupKeySplit.Split(residual, fold, live);
+
+        Assert.Equal(3, split.Signals.Sum(r => r.EventCount));
+        Assert.Equal(3, split.Issues.Sum(r => r.Count));
+        Assert.All(split.Signals, r => Assert.InRange(r.EventCount, 0, r.EnvironmentId == E1 ? 4 : 3));
+        Assert.Equal(H(3), Sum(split.Signals.Select(r => r.LatHist)));
+
+        // A bucket the old rows fully counted restates nothing.
+        var counted = Delta([Sig(7, Guid.Empty)]);
+        Assert.Empty(RollupKeySplit.Split(
+            RollupResidual.Subtract(RollupKeySplit.Coarse(fold), RollupKeySplit.Coarse(counted)), fold, counted).Signals);
+    }
+
+    [Fact]
+    public void A_split_keeps_the_folds_sessions_and_each_keys_maximum()
+    {
+        var session = new IssueSessionRow(P, S, "fp", "s-1", 99, E2, V);
+        var fold = Delta([Sig(1, E1) with { LatMaxNano = 7 }, Sig(1, E2) with { LatMaxNano = 9 }], sessions: [session]);
+
+        var split = RollupKeySplit.Split(RollupKeySplit.Coarse(fold), fold, Delta());
+
+        Assert.Equal([(E1, 7L), (E2, 9L)], split.Signals.OrderBy(r => r.LatMaxNano).Select(r => (r.EnvironmentId, r.LatMaxNano)));
+        Assert.Equal([session], split.Sessions);
+    }
+
+    private static long[] Sum(IEnumerable<long[]> hists)
+    {
+        var total = new long[32];
+        foreach (var h in hists)
+            for (var i = 0; i < h.Length; i++)
+                total[i] += h[i];
+        return total;
+    }
 }

@@ -35,6 +35,10 @@ namespace Tamp.Observer.Storage.Postgres;
 /// chart time is the event's own time or its received time, so each day reads the rows whose event time or received
 /// time falls in it, both through their indexes, and keeps exactly those whose chart time does. The tolerance must be
 /// the one the fold was built with.</para>
+/// <para>The rollup is keyed by Environment and Version as well (TOBS-161), and live rows written before it was hold
+/// their events under the unknown ones. So a day is reconciled with the dimensions summed out, and what is left is
+/// handed back to the fold's own keys (<see cref="RollupKeySplit"/>): history the live rollup counted before the upgrade
+/// is never written again, and the twin restates the rest under each event's own Environment and Version.</para>
 /// </summary>
 public static class PostgresRollupBackfill
 {
@@ -69,6 +73,8 @@ public static class PostgresRollupBackfill
         // Schema first, outside the snapshot: the rollup tables and twins, and Marten's telemetry tables (absent on
         // an install that has never admitted a span or a log).
         await RollupSchema.EnsureAsync(connectionString, ct);
+        // The twins' keys take the Environment and Version (TOBS-161): this run is the only writer of the twins.
+        await RollupSchema.EnsureDimensionKeysAsync(connectionString, liveTables: false, ct);
         await store.Storage.Database.EnsureStorageExistsAsync(typeof(IngestedSpan), ct);
         await store.Storage.Database.EnsureStorageExistsAsync(typeof(IngestedLog), ct);
         var serializer = store.Options.Serializer();
@@ -120,10 +126,14 @@ public static class PostgresRollupBackfill
                 Fold(log.TimeUnixNano, chart).AddLog(log);
                 return true;
             }, ct);
+            // Reconciled with the Environment and Version summed out (TOBS-161, RollupKeySplit), then handed back to the
+            // fold's own keys.
             var plainDelta = plain.Build();
             if (skewed.Count == 0)
             {
-                rows += await WriteAsync(conn, tx, RollupResidual.Subtract(plainDelta, await LiveAsync(conn, tx, plainDelta, ct)), ct);
+                var plainLive = await LiveAsync(conn, tx, plainDelta, ct);
+                var plainResidual = RollupResidual.Subtract(RollupKeySplit.Coarse(plainDelta), RollupKeySplit.Coarse(plainLive));
+                rows += await WriteAsync(conn, tx, RollupKeySplit.Split(plainResidual, plainDelta, plainLive), ct);
                 continue;
             }
             var moves = skewed.Select(kv => new OwnTimeLiveRows.Move(kv.Key, kv.Value.Build())).ToList();
@@ -133,7 +143,9 @@ public static class PostgresRollupBackfill
                 ownTime.Learn(unknown, await LiveAsync(conn, tx, OwnTimeLiveRows.KeysAsDelta(unknown), ct),
                     await ChartedAtAsync(conn, tx, serializer, skew, newFold, unknown.Select(k => k.Bucket), ct));
             var (live, covered) = ownTime.Apply(await LiveAsync(conn, tx, folded, ct), moves);
-            var residual = OwnTimeLiveRows.Uncounted(RollupResidual.Subtract(folded, live), plainDelta, moves, covered);
+            var residual = RollupKeySplit.Split(
+                RollupResidual.Subtract(RollupKeySplit.Coarse(folded), RollupKeySplit.Coarse(live)), folded, live);
+            residual = OwnTimeLiveRows.Uncounted(residual, plainDelta, moves, covered);
             rows += await WriteAsync(conn, tx, residual, ct);
         }
 
@@ -280,55 +292,64 @@ SELECT d FROM (
     private static DateTimeOffset Timestamp(long unixNano) =>
         DateTimeOffset.UnixEpoch.AddTicks(unixNano / 100);
 
-    // The live rollup rows for exactly the keys the fold produced (by primary key, so each is an index lookup).
+    // The live rollup rows at the keys the fold produced, under every Environment and Version (TOBS-161): matched on the
+    // key without them, a leading prefix of the primary key, so each is an index range lookup.
     private static async Task<RollupDelta> LiveAsync(NpgsqlConnection conn, NpgsqlTransaction tx, RollupDelta fold, CancellationToken ct)
     {
         var signals = new List<SignalRollupRow>();
         if (fold.Signals.Count > 0)
         {
             await using var cmd = new NpgsqlCommand($@"
-SELECT l.project_id, l.service_id, l.signal, l.bucket_start, l.event_count, l.error_count, l.bytes, l.lat_hist, l.fresh_hist
+SELECT l.project_id, l.service_id, l.signal, l.bucket_start, l.event_count, l.error_count, l.bytes, l.lat_hist, l.fresh_hist,
+       l.environment_id, l.version_id
 FROM {Schema}.{RollupSchema.SignalTable} l
 JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
   ON l.project_id = k.p AND l.service_id = k.s AND l.signal = k.x AND l.bucket_start = k.b", conn, tx);
-            BindKeys(cmd, fold.Signals.Select(r => (r.ProjectId, r.ServiceId, r.Signal, r.BucketStart)).ToList());
+            BindKeys(cmd, Distinct(fold.Signals.Select(r => (r.ProjectId, r.ServiceId, r.Signal, r.BucketStart))));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
                 signals.Add(new SignalRollupRow(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4),
-                    r.GetInt64(5), r.GetInt64(6), r.GetFieldValue<long[]>(7), r.GetFieldValue<long[]>(8)));
+                    r.GetInt64(5), r.GetInt64(6), r.GetFieldValue<long[]>(7), r.GetFieldValue<long[]>(8),
+                    EnvironmentId: r.GetGuid(9), VersionId: r.GetGuid(10)));
         }
 
         var ops = new List<OperationRollupRow>();
         if (fold.Operations.Count > 0)
         {
             await using var cmd = new NpgsqlCommand($@"
-SELECT l.project_id, l.service_id, l.operation, l.bucket_start, l.count, l.error_count, l.lat_hist
+SELECT l.project_id, l.service_id, l.operation, l.bucket_start, l.count, l.error_count, l.lat_hist, l.environment_id, l.version_id
 FROM {Schema}.{RollupSchema.OperationTable} l
 JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
   ON l.project_id = k.p AND l.service_id = k.s AND l.operation = k.x AND l.bucket_start = k.b", conn, tx);
-            BindKeys(cmd, fold.Operations.Select(r => (r.ProjectId, r.ServiceId, r.Operation, r.BucketStart)).ToList());
+            BindKeys(cmd, Distinct(fold.Operations.Select(r => (r.ProjectId, r.ServiceId, r.Operation, r.BucketStart))));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
                 ops.Add(new OperationRollupRow(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4),
-                    r.GetInt64(5), r.GetFieldValue<long[]>(6)));
+                    r.GetInt64(5), r.GetFieldValue<long[]>(6), EnvironmentId: r.GetGuid(7), VersionId: r.GetGuid(8)));
         }
 
         var issues = new List<IssueRollupRow>();
         if (fold.Issues.Count > 0)
         {
             await using var cmd = new NpgsqlCommand($@"
-SELECT l.project_id, l.service_id, l.fingerprint, l.bucket_start, l.count
+SELECT l.project_id, l.service_id, l.fingerprint, l.bucket_start, l.count, l.environment_id, l.version_id
 FROM {Schema}.{RollupSchema.IssueTable} l
 JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
   ON l.project_id = k.p AND l.service_id = k.s AND l.fingerprint = k.x AND l.bucket_start = k.b", conn, tx);
-            BindKeys(cmd, fold.Issues.Select(r => (r.ProjectId, r.ServiceId, r.Fingerprint, r.BucketStart)).ToList());
+            BindKeys(cmd, Distinct(fold.Issues.Select(r => (r.ProjectId, r.ServiceId, r.Fingerprint, r.BucketStart))));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
-                issues.Add(new IssueRollupRow(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4)));
+                issues.Add(new IssueRollupRow(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4),
+                    r.GetGuid(5), r.GetGuid(6)));
         }
 
         return new RollupDelta(signals, ops, issues, []);
     }
+
+    // Each key once: a fold names a key without its dimensions once per Environment and Version under it, and the join
+    // would return the live rows once per mention.
+    private static List<(Guid P, Guid S, string X, long B)> Distinct(IEnumerable<(Guid P, Guid S, string X, long B)> keys) =>
+        keys.Distinct().ToList();
 
     private static void BindKeys(NpgsqlCommand cmd, List<(Guid P, Guid S, string X, long B)> keys)
     {
@@ -343,7 +364,7 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
         const NpgsqlDbType Hist = NpgsqlDbType.Array | NpgsqlDbType.Bigint;
 
         await CopyAsync(conn, RollupSchema.SignalTable,
-            "project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, lat_max",
+            "project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, lat_max, environment_id, version_id",
             delta.Signals, async (w, r) =>
             {
                 await w.WriteAsync(r.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -356,9 +377,11 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(r.LatHist, Hist, ct);
                 await w.WriteAsync(r.FreshHist, Hist, ct);
                 await w.WriteAsync(r.LatMaxNano, NpgsqlDbType.Bigint, ct);
+                await w.WriteAsync(r.EnvironmentId, NpgsqlDbType.Uuid, ct);
+                await w.WriteAsync(r.VersionId, NpgsqlDbType.Uuid, ct);
             }, ct);
         await CopyAsync(conn, RollupSchema.OperationTable,
-            "project_id, service_id, operation, bucket_start, count, error_count, lat_hist, lat_max",
+            "project_id, service_id, operation, bucket_start, count, error_count, lat_hist, lat_max, environment_id, version_id",
             delta.Operations, async (w, o) =>
             {
                 await w.WriteAsync(o.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -369,9 +392,11 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(o.ErrorCount, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(o.LatHist, Hist, ct);
                 await w.WriteAsync(o.LatMaxNano, NpgsqlDbType.Bigint, ct);
+                await w.WriteAsync(o.EnvironmentId, NpgsqlDbType.Uuid, ct);
+                await w.WriteAsync(o.VersionId, NpgsqlDbType.Uuid, ct);
             }, ct);
         await CopyAsync(conn, RollupSchema.IssueTable,
-            "project_id, service_id, fingerprint, bucket_start, count",
+            "project_id, service_id, fingerprint, bucket_start, count, environment_id, version_id",
             delta.Issues, async (w, i) =>
             {
                 await w.WriteAsync(i.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -379,6 +404,8 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(i.Fingerprint, NpgsqlDbType.Text, ct);
                 await w.WriteAsync(i.BucketStart, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(i.Count, NpgsqlDbType.Bigint, ct);
+                await w.WriteAsync(i.EnvironmentId, NpgsqlDbType.Uuid, ct);
+                await w.WriteAsync(i.VersionId, NpgsqlDbType.Uuid, ct);
             }, ct);
 
         // A (fingerprint, session) pair seen on several days arrives once per day: keep the latest, as the live
@@ -387,15 +414,17 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
         {
             var table = $"{Schema}.{RollupSchema.Backfill(RollupSchema.SessionTable)}";
             await using var cmd = new NpgsqlCommand($@"
-INSERT INTO {table} AS t (project_id, service_id, fingerprint, session_id, last_seen_nano)
-SELECT * FROM unnest(@p, @s, @f, @sid, @seen)
-ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
+INSERT INTO {table} AS t (project_id, service_id, fingerprint, session_id, last_seen_nano, environment_id, version_id)
+SELECT * FROM unnest(@p, @s, @f, @sid, @seen, @env, @ver)
+ON CONFLICT (project_id, service_id, fingerprint, session_id, environment_id, version_id) DO UPDATE SET
     last_seen_nano = GREATEST(t.last_seen_nano, excluded.last_seen_nano)", conn, tx);
             cmd.Parameters.Add(new NpgsqlParameter("p", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = delta.Sessions.Select(x => x.ProjectId).ToArray() });
             cmd.Parameters.Add(new NpgsqlParameter("s", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = delta.Sessions.Select(x => x.ServiceId).ToArray() });
             cmd.Parameters.Add(new NpgsqlParameter("f", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = delta.Sessions.Select(x => x.Fingerprint).ToArray() });
             cmd.Parameters.Add(new NpgsqlParameter("sid", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = delta.Sessions.Select(x => x.SessionId).ToArray() });
             cmd.Parameters.Add(new NpgsqlParameter("seen", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = delta.Sessions.Select(x => x.LastSeenNano).ToArray() });
+            cmd.Parameters.Add(new NpgsqlParameter("env", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = delta.Sessions.Select(x => x.EnvironmentId).ToArray() });
+            cmd.Parameters.Add(new NpgsqlParameter("ver", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = delta.Sessions.Select(x => x.VersionId).ToArray() });
             await cmd.ExecuteNonQueryAsync(ct);
         }
 

@@ -33,8 +33,10 @@ internal sealed class OwnTimeLiveRows
 {
     internal enum Kind { Signal, Operation, Issue }
 
-    /// <summary>A rollup key: the table, project, service, the signal, operation or fingerprint, and the bucket.</summary>
-    internal readonly record struct Key(Kind Table, Guid ProjectId, Guid ServiceId, string Name, long Bucket)
+    /// <summary>A rollup key: the table, project, service, the signal, operation or fingerprint, the bucket, and the
+    /// Environment and Version (TOBS-161).</summary>
+    internal readonly record struct Key(Kind Table, Guid ProjectId, Guid ServiceId, string Name, long Bucket,
+        Guid EnvironmentId = default, Guid VersionId = default)
     {
         public Key At(long bucket) => this with { Bucket = bucket };
     }
@@ -43,21 +45,26 @@ internal sealed class OwnTimeLiveRows
     /// <see cref="OwnBucket"/>, at the buckets they chart at today.</summary>
     internal sealed record Move(long OwnBucket, RollupDelta Charted);
 
-    // What is left to move out of each own-time key, as the vector Values gives it. Present once learned.
+    // What is left to move out of each own-time key, as the vector Values gives it. Present once learned. Keyed without
+    // the Environment and Version (TOBS-161): every evaluator that counted an event at its own time predates them, so
+    // its rows hold the unknown ones, and an excess is the same whatever the moved event's Environment.
     private readonly Dictionary<Key, long[]> _remaining = [];
 
-    /// <summary>The own-time keys of <paramref name="moves"/> whose excess is not known yet.</summary>
+    private static Key OwnTime(Key charted, long ownBucket) => RollupKeySplit.Coarse(charted.At(ownBucket));
+
+    /// <summary>The own-time keys of <paramref name="moves"/> whose excess is not known yet, without their Environment
+    /// and Version.</summary>
     public IReadOnlyList<Key> Unknown(IEnumerable<Move> moves) =>
-        moves.SelectMany(m => Rows(m.Charted).Select(r => r.Key.At(m.OwnBucket)))
+        moves.SelectMany(m => Rows(m.Charted).Select(r => OwnTime(r.Key, m.OwnBucket)))
             .Distinct().Where(k => !_remaining.ContainsKey(k)).ToList();
 
     /// <summary>Record the excess at each of <paramref name="keys"/>: what <paramref name="live"/> holds there beyond
-    /// <paramref name="charted"/>, the fold of the events charted at those buckets today, per field, floored at zero.
-    /// A key with no live row has none.</summary>
+    /// <paramref name="charted"/>, the fold of the events charted at those buckets today, per field, floored at zero,
+    /// each summed over its Environments and Versions. A key with no live row has none.</summary>
     public void Learn(IEnumerable<Key> keys, RollupDelta live, RollupDelta charted)
     {
-        var l = Rows(live).ToDictionary(r => r.Key, r => r.Values);
-        var c = Rows(charted).ToDictionary(r => r.Key, r => r.Values);
+        var l = Rows(RollupKeySplit.Coarse(live)).ToDictionary(r => r.Key, r => r.Values);
+        var c = Rows(RollupKeySplit.Coarse(charted)).ToDictionary(r => r.Key, r => r.Values);
         foreach (var key in keys)
         {
             var have = l.GetValueOrDefault(key);
@@ -76,16 +83,18 @@ internal sealed class OwnTimeLiveRows
 
     /// <summary>The live rows <paramref name="live"/> with each skewed event's contribution moved in from its own-time
     /// key, as far as that key's remaining excess allows, and the (own bucket, chart-time key) rows of
-    /// <paramref name="moves"/> that moved whole. Every key of the moves must have been learned.</summary>
+    /// <paramref name="moves"/> that moved whole. Every key of the moves must have been learned. A contribution moves
+    /// to its own Environment and Version's key (TOBS-161), so the reconcile there knows it is counted.</summary>
     public (RollupDelta Live, HashSet<(long Own, Key Charted)> Covered) Apply(RollupDelta live, IEnumerable<Move> moves)
     {
         var moved = new Dictionary<Key, long[]>();
         var covered = new HashSet<(long, Key)>();
         foreach (var move in moves.OrderBy(m => m.OwnBucket))
         foreach (var (key, values) in Rows(move.Charted).OrderBy(r => r.Key.Bucket).ThenBy(r => r.Key.Table)
-                     .ThenBy(r => r.Key.ProjectId).ThenBy(r => r.Key.ServiceId).ThenBy(r => r.Key.Name, StringComparer.Ordinal))
+                     .ThenBy(r => r.Key.ProjectId).ThenBy(r => r.Key.ServiceId).ThenBy(r => r.Key.Name, StringComparer.Ordinal)
+                     .ThenBy(r => r.Key.EnvironmentId).ThenBy(r => r.Key.VersionId))
         {
-            var remaining = _remaining[key.At(move.OwnBucket)];
+            var remaining = _remaining[OwnTime(key, move.OwnBucket)];
             if (remaining.Length == 0)
                 continue;
             var take = new long[values.Length];
@@ -122,10 +131,10 @@ internal sealed class OwnTimeLiveRows
         foreach (var r in plain.Signals) Max(SignalKey(r), r.LatMaxNano);
         foreach (var r in plain.Operations) Max(OperationKey(r), r.LatMaxNano);
 
-        var sessions = new Dictionary<(Guid, Guid, string, string), IssueSessionRow>();
+        var sessions = new Dictionary<(Guid, Guid, string, string, Guid, Guid), IssueSessionRow>();
         void Session(IssueSessionRow s)
         {
-            var k = (s.ProjectId, s.ServiceId, s.Fingerprint, s.SessionId);
+            var k = SessionKey(s);
             if (!sessions.TryGetValue(k, out var had) || s.LastSeenNano > had.LastSeenNano)
                 sessions[k] = s;
         }
@@ -138,11 +147,13 @@ internal sealed class OwnTimeLiveRows
             foreach (var r in move.Charted.Operations.Where(r => !covered.Contains((move.OwnBucket, OperationKey(r)))))
                 Max(OperationKey(r), r.LatMaxNano);
             // A session is kept unless every occurrence of its fingerprint among these events moved whole.
+            // Per Environment and Version (TOBS-161), as the session set is kept.
             var held = move.Charted.Issues
-                .GroupBy(i => (i.ProjectId, i.ServiceId, i.Fingerprint))
+                .GroupBy(i => (i.ProjectId, i.ServiceId, i.Fingerprint, i.EnvironmentId, i.VersionId))
                 .Where(g => g.All(i => covered.Contains((move.OwnBucket, IssueKey(i)))))
                 .Select(g => g.Key).ToHashSet();
-            foreach (var s in move.Charted.Sessions.Where(s => !held.Contains((s.ProjectId, s.ServiceId, s.Fingerprint))))
+            foreach (var s in move.Charted.Sessions.Where(s =>
+                         !held.Contains((s.ProjectId, s.ServiceId, s.Fingerprint, s.EnvironmentId, s.VersionId))))
                 Session(s);
         }
 
@@ -162,7 +173,7 @@ internal sealed class OwnTimeLiveRows
         var signals = new Dictionary<Key, SignalRollupRow>();
         var ops = new Dictionary<Key, OperationRollupRow>();
         var issues = new Dictionary<Key, IssueRollupRow>();
-        var sessions = new Dictionary<(Guid, Guid, string, string), IssueSessionRow>();
+        var sessions = new Dictionary<(Guid, Guid, string, string, Guid, Guid), IssueSessionRow>();
         foreach (var d in deltas)
         {
             foreach (var r in d.Signals)
@@ -186,7 +197,7 @@ internal sealed class OwnTimeLiveRows
                 issues[IssueKey(r)] = issues.TryGetValue(IssueKey(r), out var i) ? i with { Count = i.Count + r.Count } : r;
             foreach (var r in d.Sessions)
             {
-                var k = (r.ProjectId, r.ServiceId, r.Fingerprint, r.SessionId);
+                var k = SessionKey(r);
                 if (!sessions.TryGetValue(k, out var had) || r.LastSeenNano > had.LastSeenNano)
                     sessions[k] = r;
             }
@@ -205,13 +216,15 @@ internal sealed class OwnTimeLiveRows
             switch (k.Table)
             {
                 case Kind.Signal:
-                    signals.Add(Signal(new SignalRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, 0, new long[N], new long[N]), v));
+                    signals.Add(Signal(new SignalRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, 0, new long[N], new long[N],
+                        EnvironmentId: k.EnvironmentId, VersionId: k.VersionId), v));
                     break;
                 case Kind.Operation:
-                    ops.Add(Operation(new OperationRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, new long[N]), v));
+                    ops.Add(Operation(new OperationRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, new long[N],
+                        EnvironmentId: k.EnvironmentId, VersionId: k.VersionId), v));
                     break;
                 default:
-                    issues.Add(new IssueRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, v[0]));
+                    issues.Add(new IssueRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, v[0], k.EnvironmentId, k.VersionId));
                     break;
             }
         }
@@ -251,11 +264,17 @@ internal sealed class OwnTimeLiveRows
         return result;
     }
 
-    private static Key SignalKey(SignalRollupRow r) => new(Kind.Signal, r.ProjectId, r.ServiceId, r.Signal, r.BucketStart);
+    internal static Key SignalKey(SignalRollupRow r) =>
+        new(Kind.Signal, r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EnvironmentId, r.VersionId);
 
-    private static Key OperationKey(OperationRollupRow r) => new(Kind.Operation, r.ProjectId, r.ServiceId, r.Operation, r.BucketStart);
+    internal static Key OperationKey(OperationRollupRow r) =>
+        new(Kind.Operation, r.ProjectId, r.ServiceId, r.Operation, r.BucketStart, r.EnvironmentId, r.VersionId);
 
-    private static Key IssueKey(IssueRollupRow r) => new(Kind.Issue, r.ProjectId, r.ServiceId, r.Fingerprint, r.BucketStart);
+    internal static Key IssueKey(IssueRollupRow r) =>
+        new(Kind.Issue, r.ProjectId, r.ServiceId, r.Fingerprint, r.BucketStart, r.EnvironmentId, r.VersionId);
+
+    private static (Guid, Guid, string, string, Guid, Guid) SessionKey(IssueSessionRow s) =>
+        (s.ProjectId, s.ServiceId, s.Fingerprint, s.SessionId, s.EnvironmentId, s.VersionId);
 
     /// <summary>Every counted row of <paramref name="delta"/> as its key and the vector of what a reconcile subtracts:
     /// counts and histogram cells. Payload bytes and the latency maximum are not moved: the fold has no bytes to
@@ -275,9 +294,12 @@ internal sealed class OwnTimeLiveRows
     {
         var list = keys.ToList();
         return new RollupDelta(
-            list.Where(k => k.Table == Kind.Signal).Select(k => new SignalRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, 0, [], [])).ToList(),
-            list.Where(k => k.Table == Kind.Operation).Select(k => new OperationRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, [])).ToList(),
-            list.Where(k => k.Table == Kind.Issue).Select(k => new IssueRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0)).ToList(),
+            list.Where(k => k.Table == Kind.Signal).Select(k => new SignalRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, 0, [], [],
+                EnvironmentId: k.EnvironmentId, VersionId: k.VersionId)).ToList(),
+            list.Where(k => k.Table == Kind.Operation).Select(k => new OperationRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0, 0, [],
+                EnvironmentId: k.EnvironmentId, VersionId: k.VersionId)).ToList(),
+            list.Where(k => k.Table == Kind.Issue).Select(k => new IssueRollupRow(k.ProjectId, k.ServiceId, k.Name, k.Bucket, 0,
+                k.EnvironmentId, k.VersionId)).ToList(),
             []);
     }
 }
