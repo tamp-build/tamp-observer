@@ -110,7 +110,7 @@ public static class HealthLogic
                 ? new("Evaluator", "warn",
                     [".NET workers", $"{quarantineTotal} quarantined",
                         fault.AdmissionPaused
-                            ? $"{fault.HeldItems:N0} consumed not removable · admission paused"
+                            ? $"{fault.HeldItems:N0} consumed not removable Â· admission paused"
                             : $"{fault.HeldItems:N0} consumed not removable from the raw bucket"],
                     null)
                 : new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
