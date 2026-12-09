@@ -294,24 +294,48 @@ public static class HealthEventLog
 }
 
 /// <summary>
-/// The single-writer guard for the health watcher (TOBS-33): a session-level Postgres advisory lock held on a
-/// dedicated connection. Each tick the watcher asks <see cref="TryHoldAsync"/>; the replica that holds the lock
-/// keeps it for as long as its connection lives, every other replica gets false and skips the tick. When the
-/// holder dies its connection closes, Postgres releases the lock, and the next replica to try takes over.
+/// The single-writer guard for the health watcher (TOBS-33): a <see cref="HeldAdvisoryLock"/> on the key every API
+/// replica shares. Each tick the watcher asks <see cref="TryHoldAsync"/>; the replica that holds the lock keeps it for
+/// as long as its connection lives, every other replica gets false and skips the tick. When the holder dies its
+/// connection closes, Postgres releases the lock, and the next replica to try takes over.
 /// </summary>
 public sealed class HealthWatcherLock(string connectionString, long key = HealthWatcherLock.DefaultKey) : IAsyncDisposable
 {
     /// <summary>The advisory lock key shared by every API replica ("tobs_hw1").</summary>
     public const long DefaultKey = 0x746F62735F687731;
 
+    private readonly HeldAdvisoryLock _lock = new(connectionString, key);
+
+    /// <summary>True while this instance holds the lock (as of the last <see cref="TryHoldAsync"/>).</summary>
+    public bool Held => _lock.Held;
+
+    /// <summary>See <see cref="HeldAdvisoryLock.TryHoldAsync"/>.</summary>
+    public Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct = default) => _lock.TryHoldAsync(ct);
+
+    public ValueTask DisposeAsync() => _lock.DisposeAsync();
+}
+
+/// <summary>
+/// A session-level Postgres advisory lock held on a dedicated connection: the health watcher's single-writer guard
+/// (TOBS-33) and the evaluator's (TOBS-136). The lock lives exactly as long as the connection, so a holder that dies
+/// releases it with its session, and the next process to try takes over. Advisory locks are per database, so two
+/// installations sharing one Postgres server do not contend. It tries and holds, where <see cref="SessionAdvisoryLock"/>
+/// waits for a lock around one piece of DDL.
+/// </summary>
+public sealed class HeldAdvisoryLock(string connectionString, long key) : IAsyncDisposable
+{
     private NpgsqlConnection? _conn;
     private bool _held;
+
+    /// <summary>The advisory lock key.</summary>
+    public long Key => key;
 
     /// <summary>True while this instance holds the lock (as of the last <see cref="TryHoldAsync"/>).</summary>
     public bool Held => _held;
 
     /// <summary>Hold the lock, or confirm it is still held. Returns (held, acquiredNow): acquiredNow is true on the
-    /// tick the lock was (re)taken, when the caller must resync its state from the database.</summary>
+    /// call the lock was (re)taken, when the caller must resync its state from the database. A held lock is confirmed
+    /// by a round trip on its connection, so a session that died since the last call reports (false, false).</summary>
     public async Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct = default)
     {
         try
@@ -337,7 +361,7 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // A broken session has lost the lock with it; try again next tick.
+            // A broken session has lost the lock with it; try again next time.
             await ResetAsync();
             return (false, false);
         }
@@ -360,5 +384,6 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
         }
     }
 
+    /// <summary>Release the lock by closing its connection.</summary>
     public async ValueTask DisposeAsync() => await ResetAsync();
 }
