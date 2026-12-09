@@ -1,0 +1,194 @@
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.ClickHouse;
+using Tamp.Observer.Storage.DuckDb;
+using Xunit;
+
+namespace Tamp.Observer.Api.Tests;
+
+/// <summary>
+/// The API's floor configuration is environment variables only (Program.cs), read when the host boots. These
+/// boot the real host under specific variables and assert what the wiring did with them: the storage-tier dial
+/// and its refusal of a misconfiguration, the OIDC settings handed to the bearer scheme and the SPA, and the
+/// self-telemetry project the SPA reports under. Environment variables are process-wide, so this collection
+/// never runs alongside another.
+/// </summary>
+[Collection(EnvironmentCollection.Name)]
+public sealed class StartupConfigTests
+{
+    [Fact]
+    public void An_unknown_store_tier_refuses_to_boot()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", "flatfile"));
+        using var app = new BareFactory();
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        Assert.Contains("postgres, duckdb, clickhouse", Flatten(ex));
+    }
+
+    [Fact]
+    public void The_clickhouse_tier_without_a_connection_string_refuses_to_boot()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", "clickhouse"), ("OBSERVER_CLICKHOUSE", null));
+        using var app = new BareFactory();
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        Assert.Contains("OBSERVER_CLICKHOUSE", Flatten(ex));
+    }
+
+    [Fact]
+    public async Task The_clickhouse_tier_reads_from_clickhouse_and_says_so()
+    {
+        using var env = new EnvScope(
+            ("OBSERVER_STORE", "clickhouse"), ("OBSERVER_CLICKHOUSE", "Host=127.0.0.1;Port=1"));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+
+        var store = app.Services.GetRequiredService<IObservabilityStore>();
+        var health = await client.GetFromJsonAsync<StorageHealth>("/api/health/storage");
+
+        Assert.IsType<ClickHouseObservabilityStore>(store);
+        Assert.Equal(new StorageHealth("postgres", "clickhouse", true), health);
+    }
+
+    [Fact]
+    public void The_duckdb_tier_reads_through_duckdb()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", "duckdb"));
+        using var app = new BareFactory();
+
+        Assert.IsType<DuckDbObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+    }
+
+    [Fact]
+    public void The_default_tier_reads_from_postgres()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", null));
+        using var app = new BareFactory();
+
+        Assert.IsType<Storage.Postgres.MartenObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+    }
+
+    [Fact]
+    public async Task Oidc_settings_reach_the_bearer_scheme_and_the_spa()
+    {
+        using var env = new EnvScope(
+            ("OBSERVER_OIDC_AUTHORITY", "http://idp.test/realm"),
+            ("OBSERVER_OIDC_AUDIENCE", "observer-api"),
+            ("OBSERVER_OIDC_CLIENT_ID", "observer-spa"),
+            ("OBSERVER_OIDC_ALLOW_HTTP", "1"));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+
+        var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+        var config = await client.GetFromJsonAsync<SpaConfig>("/config.json");
+
+        Assert.Equal("http://idp.test/realm", bearer.Authority);
+        Assert.Equal("observer-api", bearer.Audience);
+        Assert.True(bearer.TokenValidationParameters.ValidateAudience);
+        Assert.False(bearer.RequireHttpsMetadata);
+        Assert.Equal("http://idp.test/realm", config!.OidcAuthority);
+        Assert.Equal("observer-api", config.OidcAudience);
+        Assert.Equal("observer-spa", config.OidcClientId);
+    }
+
+    [Fact]
+    public async Task Without_oidc_settings_the_bearer_scheme_still_demands_https()
+    {
+        using var env = new EnvScope(
+            ("OBSERVER_OIDC_AUTHORITY", null), ("OBSERVER_OIDC_AUDIENCE", null),
+            ("OBSERVER_OIDC_CLIENT_ID", null), ("OBSERVER_OIDC_ALLOW_HTTP", null),
+            ("OBSERVER_SELF_OTLP", null), ("OBSERVER_SELF_OTLP_HTTP", null), ("OBSERVER_SELF_ENV", null));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+
+        var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+        var config = await client.GetFromJsonAsync<SpaConfig>("/config.json");
+
+        Assert.Null(bearer.Authority);
+        Assert.True(bearer.RequireHttpsMetadata);
+        Assert.Equal(new SpaConfig("", "", "tamp-observer", "", "dev"), config);
+    }
+
+    [Fact]
+    public async Task Self_telemetry_gives_the_spa_a_project_to_report_under()
+    {
+        // Nothing listens on the collector address; the exporter fails quietly in the background, which is
+        // exactly the floor's contract for an unreachable self-telemetry collector.
+        using var env = new EnvScope(
+            ("OBSERVER_SELF_OTLP", "http://127.0.0.1:1"),
+            ("OBSERVER_SELF_OTLP_HTTP", null),
+            ("OBSERVER_SELF_PROJECT", "observer-self"),
+            ("OBSERVER_SELF_ENV", "ci"));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+
+        var config = await client.GetFromJsonAsync<SpaConfig>("/config.json");
+
+        Assert.Equal("observer-self", config!.ClientProjectKey);
+        Assert.Equal("ci", config.Environment);
+    }
+
+    private static string Flatten(Exception ex)
+    {
+        var messages = new List<string>();
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+            messages.Add(e.Message);
+        return string.Join(" | ", messages);
+    }
+
+    /// <summary>The real host with only the IdP and the admission list swapped, so the storage wiring under
+    /// test is exactly what Program.cs built. No endpoint used here touches the database.</summary>
+    private sealed class BareFactory : WebApplicationFactory<Program>
+    {
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddAuthentication(TestAuthHandler.SchemeName)
+                    .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
+                services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(true, Role.Admin));
+                services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
+            });
+    }
+}
+
+/// <summary>Sets environment variables for one test and restores their previous values afterwards.</summary>
+public sealed class EnvScope : IDisposable
+{
+    private readonly List<(string Name, string? Previous)> _saved = [];
+
+    public EnvScope(params (string Name, string? Value)[] vars)
+    {
+        foreach (var (name, value) in vars)
+        {
+            _saved.Add((name, Environment.GetEnvironmentVariable(name)));
+            Environment.SetEnvironmentVariable(name, value);
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (var (name, previous) in _saved)
+            Environment.SetEnvironmentVariable(name, previous);
+    }
+}
+
+/// <summary>Tests that change process environment variables. Run alone, after the parallel collections, so no
+/// other host boots while a variable is set.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class EnvironmentCollection
+{
+    public const string Name = "process-environment";
+}
