@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toPayload } from "./sink";
 import type { AppError, ErrorKind } from "./stores/errors.svelte";
+
+const cfg = vi.hoisted(() => ({ clientProjectKey: "" }));
+vi.mock("./config", () => ({ loadConfig: async () => ({ ...cfg }) }));
+vi.mock("./replay/recorder", () => ({ currentSessionId: () => "sess-1" }));
 
 // tamp-observer#14: this function had `level: e.kind === "console" ? "error" : "error"` -- a
 // conditional that returned the same value whichever way it went, so every client event reached the
@@ -35,7 +39,7 @@ describe("toPayload level mapping", () => {
     }
   });
 
-  it("does not collapse to a single level — the #14 regression", () => {
+  it("does not collapse to a single level (the #14 regression)", () => {
     // The guard with teeth: if someone sets every entry to the same value again, this fails.
     const levels = new Set(
       (["console", "network", "server", "unhandled"] as ErrorKind[]).map((k) => toPayload(error(k)).level),
@@ -65,5 +69,143 @@ describe("toPayload passthrough", () => {
 
     expect(Number.isNaN(p.atUnixMs)).toBe(false);
     expect(p.atUnixMs).toBeGreaterThanOrEqual(before);
+  });
+});
+
+// The transport half: installClientSink wires the store to /ingest/client. Each test gets fresh sink and
+// error-store modules (both hold module state), a fake fetch, and fake timers for the flush interval.
+describe("installClientSink", () => {
+  const fetchMock = vi.fn();
+  let sink: typeof import("./sink");
+  let errors: typeof import("./stores/errors.svelte").errors;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    cfg.clientProjectKey = "client-key";
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response(null, { status: 202 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.resetModules();
+    sink = await import("./sink");
+    errors = (await import("./stores/errors.svelte")).errors;
+  });
+
+  afterEach(() => {
+    sink.stopClientSink();
+    vi.useRealTimers();
+  });
+
+  const capture = (message: string, over: Partial<AppError> = {}) =>
+    errors.capture({ kind: "server", context: "test", message, ...over }, { echo: false });
+  const sentEvents = (call: number): { message: string }[] =>
+    JSON.parse(fetchMock.mock.calls[call][1].body as string).events;
+
+  it("stays unregistered when the deployment has no client project key", async () => {
+    cfg.clientProjectKey = "";
+    await sink.installClientSink();
+
+    capture("boom");
+    await vi.advanceTimersByTimeAsync(10000);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards errors captured before it installed, oldest first", async () => {
+    capture("first");
+    capture("second");
+
+    await sink.installClientSink();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/ingest/client");
+    expect(init.headers["X-Tamp-Project-Key"]).toBe("client-key");
+    const body = JSON.parse(init.body as string);
+    expect(body.sessionId).toBe("sess-1");
+    expect(body.events.map((e: { message: string }) => e.message)).toEqual(["first", "second"]);
+  });
+
+  it("batches captures and ships them on the flush interval", async () => {
+    await sink.installClientSink();
+    capture("a");
+    capture("b");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentEvents(0).map((e) => e.message)).toEqual(["a", "b"]);
+  });
+
+  it("flushes early once a full batch of 25 is queued, and never sends more than 25 at once", async () => {
+    await sink.installClientSink();
+    for (let i = 0; i < 30; i++) capture(`m${i}`);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentEvents(0)).toHaveLength(25);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sentEvents(1).map((e) => e.message)).toEqual(["m25", "m26", "m27", "m28", "m29"]);
+  });
+
+  it("never forwards failures of its own relays, which would feed the sink", async () => {
+    await sink.installClientSink();
+    capture("relay", { url: "/ingest/client" });
+    capture("replay", { url: "https://host.invalid/ingest/replay" });
+    capture("real", { url: "/api/issues" });
+
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(sentEvents(0).map((e) => e.message)).toEqual(["real"]);
+  });
+
+  it("requeues a batch that failed to send and retries it on the next flush", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    await sink.installClientSink();
+    capture("kept");
+
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sentEvents(1).map((e) => e.message)).toEqual(["kept"]);
+  });
+
+  it("flushes with keepalive when the page is hidden or unloaded", async () => {
+    await sink.installClientSink();
+
+    capture("on hide");
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    capture("on pagehide");
+    window.dispatchEvent(new Event("pagehide"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock.mock.calls.map((c) => c[1].keepalive)).toEqual([true, true]);
+    expect(sentEvents(0).map((e) => e.message)).toEqual(["on hide"]);
+    expect(sentEvents(1).map((e) => e.message)).toEqual(["on pagehide"]);
+  });
+
+  it("ignores a visibility change that is not a hide", async () => {
+    await sink.installClientSink();
+    capture("x");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("stops forwarding and flushing once stopped", async () => {
+    await sink.installClientSink();
+    sink.stopClientSink();
+
+    capture("after stop");
+    await vi.advanceTimersByTimeAsync(20000);
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

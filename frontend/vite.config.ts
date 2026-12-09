@@ -13,35 +13,34 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
   },
-  // Unit tests for the SPA's pure logic (tamp-observer#19). The frontend had NO test runner at all,
-  // which is why every frontend file reported 0% coverage and why #14 -- a conditional that returned
-  // the same value either way -- could not have been caught by a test.
-  //
-  // Scoped to src/lib/**: formatting, mapping and transport shaping, which are pure functions worth
-  // pinning. Component rendering is deliberately out of scope here; it needs jsdom and a different
-  // conversation about what a component test should assert.
+  // Unit tests for the SPA's logic (tamp-observer#19, TOBS-51): formatting, routing, the stores, the
+  // observability adapter, the error sink and the auth/transport helpers. Component rendering is out of
+  // scope; it needs a different conversation about what a component test should assert.
   test: {
     include: ["src/**/*.test.ts"],
-    environment: "node",
+    // happy-dom, not node: the router, the filter store, the observability adapter and the sink all
+    // touch window/location/history/XHR at module load, so they cannot even be imported under node.
+    environment: "happy-dom",
+    // Every test starts from fresh fakes so one file's stubbed fetch cannot leak into another test.
+    unstubGlobals: true,
+    unstubEnvs: true,
+    restoreMocks: true,
     coverage: {
-      // istanbul, not v8: the v8 provider did not remap through the TypeScript source maps here,
-      // reporting format.ts as 100% functions / 100% branches but 0% LINES. Lines are exactly what
-      // Sonar's lcov ingestion reads, so v8 would have produced a test suite that runs, passes, and
-      // still shows every file at 0% coverage -- a worse outcome than having no runner, because it
-      // looks like it is working (tamp-observer#19).
+      // v8 with vitest 4's AST-aware remapping maps cleanly through both the TypeScript source maps and
+      // the Svelte compiler's maps for the runes modules (*.svelte.ts). The failure modes recorded on
+      // tamp-observer#19 (v8 reporting 100% functions but 0% lines, istanbul aborting on the runes files)
+      // do not reproduce since the test stack moved to vitest 4. The check is the report itself: a file
+      // with partial tests shows partial, line-accurate coverage, not 0% or a blanket 100%.
       provider: "v8",
-      reporter: ["text", "lcov"],
+      // lcov paths are written relative to the REPO root (frontend/src/...), which is the base directory
+      // the Sonar scan resolves them against. Relative to frontend/ they would not match any indexed file.
+      reporter: ["text", ["lcov", { projectRoot: ".." }]],
       reportsDirectory: "../artifacts/test-results/frontend",
-      // `all: true` (the default) makes the provider instrument every matched file, including
-      // untested ones, so a single file it cannot parse aborts the whole run with
-      // "Coverage must be initialized with a path or an object". Svelte runes files (*.svelte.ts)
-      // are the ones that break it here, so they are excluded -- they are component state, which
-      // this suite does not try to cover anyway.
-      include: ["src/lib/**/*.ts"],
-      exclude: ["src/lib/**/*.svelte.ts", "src/lib/**/*.test.ts", "src/lib/api/schema.d.ts"],
-      // Report untested matched files as 0% rather than omitting them. Omitting them would make the
-      // percentage flattering and meaningless -- 100% "of the two files that have tests".
-      all: true,
+      // Every TypeScript source the Sonar scan indexes, tested or not: an untested file reports 0% here
+      // rather than being omitted, so the percentage cannot flatter itself by only counting tested files.
+      // .svelte components are not listed because Sonar does not index them as code.
+      include: ["src/**/*.ts"],
+      exclude: ["src/**/*.test.ts", "src/**/*.d.ts"],
     },
   },
   server: {
