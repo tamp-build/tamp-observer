@@ -9,6 +9,7 @@ using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Api.Tests;
 
@@ -132,6 +133,7 @@ public sealed class JwtApiFactory(
     {
         // No background database work (TOBS-131): the fast lane must never reach a real Postgres.
         builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
+        builder.UseSetting(ObserverSchemaStartup.EnabledKey, "0");
         if (maxUploadMb is { } mb)
             builder.UseSetting(SymbolLimits.MaxUploadKey, mb.ToString(System.Globalization.CultureInfo.InvariantCulture));
         builder.ConfigureTestServices(services =>

@@ -44,7 +44,9 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
     [Fact]
     public async Task Report_reads_the_rollup_retention_postgres_and_valkey()
     {
-        await RollupSchema.EnsureAsync(_conn);
+        // Every table up front, as a started process has them (TOBS-152): the sink, the retention pass and the report
+        // below then only read and write rows, and never create a table between them.
+        await ObserverSchema.ApplyAsync(_docs, _conn);
         // Two minutes back is inside both the 15 min KPI window and the 1 h history, and is a whole minute.
         var bucket = HealthLogic.CompleteWindow(DateTimeOffset.UtcNow, TimeSpan.FromMinutes(2)).StartUnixNano;
         var rows = new[]

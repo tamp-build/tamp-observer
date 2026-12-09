@@ -10,6 +10,7 @@ using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.ClickHouse;
 using Tamp.Observer.Storage.DuckDb;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -243,6 +244,7 @@ public sealed class StartupConfigTests
     {
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0") // TOBS-131: no background database work
+                .UseSetting(ObserverSchemaStartup.EnabledKey, "0") // TOBS-152: no schema apply either
                 .ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)

@@ -32,15 +32,8 @@ public sealed class HealthWatcherTests
 
         /// <summary>The alerts written with the events, as the Postgres store writes them to the outbox (TOBS-128).</summary>
         public List<AlertEvent> Alerts { get; } = [];
-        public int Ensured { get; private set; }
         public bool FailWrites { get; set; }
         private long _next = 1;
-
-        public Task EnsureAsync(CancellationToken ct)
-        {
-            Ensured++;
-            return Task.CompletedTask;
-        }
 
         public Task<IReadOnlyList<HealthEventRow>> OpenEventsAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<HealthEventRow>>(Rows.Where(r => r.EndedAt is null && r.Severity != "info").ToList());
@@ -152,7 +145,6 @@ public sealed class HealthWatcherTests
 
         Assert.Equal(0, rig.Observations);
         Assert.Empty(rig.Store.Rows);
-        Assert.Equal(1, rig.Store.Ensured); // the table is ensured once whatever the lock
     }
 
     [Fact]
