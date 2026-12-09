@@ -24,6 +24,9 @@ extensions:
   # Edge AGENT role (TOBS-41): persist filelog read offsets to a host checkpoint dir so an agent pod restart
   # resumes where it left off instead of re-reading (dupes) or skipping (loss). Gateway role ignores it.
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.166.0
+  # GATEWAY role, ingest auth (ADR 0020): shared-secret bearer token on the OTLP receivers, switched on by merging
+  # config.ingest-auth.bearer.yaml. Off (and unused) when no token is configured.
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/bearertokenauthextension v0.166.0
 
 processors:
   # Minimal processor for the gateway role; the collector stays a dumb fast pipe (ADR 0003/0004).

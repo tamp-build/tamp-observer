@@ -15,6 +15,9 @@ Then point your app's OTLP exporter at `localhost:4317` (gRPC) or `:4318` (HTTP)
 Telemetry must carry a `tamp.project.key` resource attribute matching the Project key, or it is quarantined,
 not admitted (ADR 0004/0007).
 
+The collector ports are published on `127.0.0.1` only and ingest is unauthenticated until you set a token. To
+accept OTLP from another host, read [Ingest authentication](#ingest-authentication) first.
+
 ### Session replay (rrweb)
 
 The SPA records its own session with rrweb and ships it to the replay front door, keyed to the project
@@ -104,6 +107,9 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
+| `OBSERVER_OTLP_TOKEN` | collector | a random token             | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020). |
+| `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
+| `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 
 > `OBSERVER_DB` is an **Npgsql** connection string, not a URL:
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at
@@ -290,3 +296,129 @@ mapped, or not mapped to that project. A `401` usually means the token's audienc
 
 Remove the dev default from `docker-compose.yml` (and the `tamp-observer-ci-dev` client from the Dex config)
 when you point at a real IdP.
+## Ingest authentication
+
+The OTLP front door (gRPC `4317`, HTTP `4318`) can require a **shared-secret bearer token** (ADR 0020). It is
+**off by default**: with no token configured the collector admits any OTLP that reaches it, exactly as before.
+Remember that `tamp.project.key` is a routing label, not a secret; it is not what keeps strangers out.
+
+When a token is configured, every OTLP request must carry `Authorization: Bearer <token>`. A request with no token
+or a wrong one is refused by the collector itself, before the pipeline, and never reaches the raw bucket:
+
+| Transport | Refusal                  |
+|-----------|--------------------------|
+| gRPC      | status `Unauthenticated` |
+| HTTP      | `401 Unauthorized`       |
+
+This is meant for **server-side senders**, which can keep a secret. Do not put the token in a browser or mobile
+app; anything shipped to a client is public (browser senders are a separate, future design, see ADR 0020).
+
+### Never expose the collector publicly
+
+The token is one layer, not a perimeter. Whatever else you do:
+
+* Keep the collector off the public internet. Compose publishes 4317/4318 on `127.0.0.1` by default; set
+  `OBSERVER_OTLP_BIND` (for example `0.0.0.0`, or better one private interface address) only when other hosts
+  must reach it, and only with a token set. On Kubernetes the collector Service is cluster-internal; think twice
+  before enabling the chart's OTLP ingress.
+* The collector speaks **plaintext**. A bearer token over plaintext is readable by anyone on the path, so any sender
+  outside the host or cluster must reach it through TLS terminated in front of it (a reverse proxy or ingress).
+* One token covers every Project. Anyone holding it can write into any Project, so treat it like a database
+  password: give it only to senders you trust, and rotate it when a sender is retired.
+
+### Turning it on
+
+Generate a random token. Hex keeps it free of characters that need escaping in env files and headers:
+
+```
+openssl rand -hex 32
+```
+
+**Docker Compose.** Put it in `.env` next to `docker-compose.yml` (gitignored) or export it in the shell, then
+recreate the collector:
+
+```
+# .env
+OBSERVER_OTLP_TOKEN=<token>
+```
+
+```
+docker compose up -d collector
+```
+
+The token selects the auth config by itself: a set, non-empty `OBSERVER_OTLP_TOKEN` makes compose start the
+collector with `ingest-auth.bearer.yaml` merged over the gateway config; unset, it merges `ingest-auth.yaml`, which
+adds nothing. The Valkey overlay does the same. To check it, send an empty OTLP/HTTP request with and without the
+token:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' -d '{}' \
+  http://localhost:4318/v1/traces                                   # 401
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' -d '{}' \
+  -H "Authorization: Bearer <token>" http://localhost:4318/v1/traces               # 200
+```
+
+**Helm.** Create the Secret yourself and point the chart at it:
+
+```
+kubectl create secret generic observer-ingest-auth --from-literal=otlp-token=<token>
+```
+
+```yaml
+collector:
+  ingestAuth:
+    enabled: true
+    existingSecret: observer-ingest-auth
+    tokenKey: otlp-token                    # default
+    previousTokenKey: otlp-token-previous   # default; optional key, used during a rollover
+```
+
+For a throwaway dev cluster you can instead set `collector.ingestAuth.token` and let the chart create the Secret;
+never commit a real token in a values file. The chart's edge log agent (`logAgent.enabled`) is an OTLP sender
+too, and is given the token automatically.
+
+If the token variable is present but empty, the collector refuses to start rather than run with a guessable
+credential. Look for a `no bearer token provided` error in its log.
+
+### Sending the token from a server-side sender
+
+Any OpenTelemetry SDK or collector can add the header. With the standard SDK environment variables:
+
+```
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.internal:4318
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>
+```
+
+The OpenTelemetry spec percent-decodes `OTEL_EXPORTER_OTLP_HEADERS` values, so the space is written `%20`. If your
+SDK predates that and sends `%20` literally (you will see 401s), use a literal space instead. The header name is
+case-insensitive; gRPC senders send it as `authorization` metadata, which is the same thing.
+
+From another collector (for example an edge agent forwarding to this one), set the header on its exporter:
+
+```yaml
+exporters:
+  otlp:
+    endpoint: collector.example.internal:4317
+    headers:
+      authorization: "Bearer ${env:OBSERVER_OTLP_TOKEN}"
+```
+
+**Not yet token-aware:** the API's own self-telemetry and its browser-telemetry relay (`OBSERVER_SELF_OTLP`) do not
+send the token, so the collector refuses them while auth is on. Leave auth off on an instance that depends on
+them, or accept losing that self-telemetry until they learn the token.
+
+### Rotating the token
+
+The collector accepts two tokens at once, so senders never all have to switch at the same instant. The token is
+read at startup, so each step that changes it restarts the collector (OTLP senders retry through the brief gap).
+
+1. **Add the new token alongside the old one.** Make the new token current and keep the old one as previous:
+   * Compose: `OBSERVER_OTLP_TOKEN=<new>` and `OBSERVER_OTLP_TOKEN_PREVIOUS=<old>` in `.env`, then
+     `docker compose up -d collector`.
+   * Helm: set `otlp-token` to the new token and `otlp-token-previous` to the old one in the Secret, then
+     `kubectl rollout restart deployment/<release>-tamp-observer-collector` (and the log agent DaemonSet, if
+     enabled). A chart-created Secret rolls the pods by itself on `helm upgrade`.
+2. **Move every sender to the new token.** Both are accepted throughout.
+3. **Retire the old token.** Remove `OBSERVER_OTLP_TOKEN_PREVIOUS` (Compose) or the `otlp-token-previous` key
+   (Helm) and restart the collector again. The old token is now refused.

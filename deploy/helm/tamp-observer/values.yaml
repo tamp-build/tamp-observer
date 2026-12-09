@@ -64,6 +64,21 @@ collector:
   service:
     grpcPort: 4317
     httpPort: 4318
+  # OTLP ingest auth (ADR 0020): a shared-secret bearer token required on both OTLP receivers (gRPC 4317, HTTP 4318).
+  # Off by default, which leaves ingestion exactly as before. Senders then send `Authorization: Bearer <token>`.
+  # The token is read from a Kubernetes Secret, never from the image. Rotation: put the new token in tokenKey and
+  # the old one in previousTokenKey, roll the collector, move senders, then drop previousTokenKey and roll again.
+  # See docs/deployment.md, "Ingest authentication".
+  ingestAuth:
+    enabled: false
+    # Name of an existing Secret holding the token(s). Recommended outside dev.
+    existingSecret: ""
+    tokenKey: otlp-token                    # required key: the current token
+    previousTokenKey: otlp-token-previous   # optional key: a second accepted token during a rollover
+    # Dev convenience only, used when existingSecret is empty: the chart creates the Secret from these values.
+    # Never commit a real token in a values file.
+    token: ""
+    previousToken: ""
 
 # ---- Edge log-agent (TOBS-41): DaemonSet that tails node container logs for workloads with no OTLP appender ----
 # Off by default; it is an opt-in adapter for a specific external workload (Sample), not core to the platform.

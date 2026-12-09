@@ -1,0 +1,8 @@
+# Edge log-agent fragment (TOBS-41) for a gateway that requires the OTLP ingest token (ADR 0020). Merged after
+# config.logagent.yaml with a second --config when ingest auth is on; it adds the bearer header to the agent's
+# OTLP exporter. A header rather than the bearertokenauth client authenticator: that authenticator insists on
+# transport security, and the agent to gateway hop is in-cluster plaintext.
+exporters:
+  otlp:
+    headers:
+      authorization: "Bearer ${env:OBSERVER_OTLP_TOKEN}"

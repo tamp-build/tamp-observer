@@ -64,6 +64,13 @@ spec:
     metadata:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "log-agent") | nindent 8 }}
+      {{- with .Values.collector.ingestAuth }}
+      {{- if and .enabled (not .existingSecret) }}
+      annotations:
+        # Roll the agents when the chart-created ingest token changes; they read it at startup.
+        checksum/ingest-auth: {{ printf "%s/%s" .token .previousToken | sha256sum }}
+      {{- end }}
+      {{- end }}
     spec:
       serviceAccountName: {{ $agentName }}
       # The agent reads node log files owned by root; no app ports are exposed.
@@ -73,8 +80,18 @@ spec:
         - name: log-agent
           image: {{ include "tamp-observer.image" (dict "root" . "repository" .Values.collector.repository "tag" .Values.collector.tag) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: ["--config", "/etc/observer/collector.logagent.yaml"]
+          args:
+            - "--config"
+            - "/etc/observer/collector.logagent.yaml"
+            {{- if .Values.collector.ingestAuth.enabled }}
+            # The gateway requires the OTLP ingest token (ADR 0020): this fragment sends it as a bearer header.
+            - "--config"
+            - "/etc/observer/collector.logagent.auth.yaml"
+            {{- end }}
           env:
+            {{- if .Values.collector.ingestAuth.enabled }}
+            {{- include "tamp-observer.ingestAuthTokenEnv" . | nindent 12 }}
+            {{- end }}
             # Where the agent ships enriched OTLP logs: the central gateway collector Service, gRPC 4317.
             - name: OBSERVER_GATEWAY_OTLP
               value: {{ .Values.logAgent.gatewayOtlp | default (printf "%s.%s.svc:%d" $collectorHost .Release.Namespace (int .Values.collector.service.grpcPort)) | quote }}

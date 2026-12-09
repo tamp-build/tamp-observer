@@ -17,6 +17,22 @@ Next steps:
        kubectl exec deploy/{{ include "tamp-observer.fullname" . }}-evaluator -- \
          dotnet Tamp.Observer.Evaluator.Host.dll allow-user you@example.com admin
   3. Point apps' OTLP at the collector service (or your ingress host); open the UI on the api host and sign in.
+{{- if .Values.collector.ingestAuth.enabled }}
+
+OTLP ingest auth (ADR 0020) is ON: senders must send `Authorization: Bearer <token>` on gRPC 4317 and HTTP 4318,
+  else gRPC Unauthenticated / HTTP 401. Token: Secret "{{ include "tamp-observer.ingestAuthSecretName" . }}", key "{{ .Values.collector.ingestAuth.tokenKey }}".
+  {{- if .Values.api.selfTelemetry.enabled }}
+  WARNING: api.selfTelemetry is enabled, but the api does not send the ingest token yet, so its own telemetry and
+  the browser-telemetry relay will be refused by the collector.
+  {{- end }}
+{{- else }}
+
+OTLP ingest auth is OFF: the collector admits any OTLP that reaches it. Keep it off the public internet, or set
+  collector.ingestAuth.enabled with a token (docs/deployment.md, "Ingest authentication").
+  {{- if .Values.ingress.enabled }}
+  WARNING: ingress.enabled publishes OTLP/HTTP at {{ .Values.ingress.hosts.otlpHttp }} with no token required.
+  {{- end }}
+{{- end }}
 {{- if .Values.logAgent.enabled }}
 
 Edge log-agent (TOBS-41) is ENABLED: a DaemonSet tails node container logs and ships OTLP to the collector at
