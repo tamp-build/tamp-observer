@@ -79,6 +79,10 @@ public static class ServiceCollectionExtensions
                     .AddHttpClientInstrumentation()
                     // tamp ADR 0018: subscribe to the build ActivitySources so a tamp build in-process is observed.
                     .AddSource("Tamp.Build*");
+                // Before every other processor: it finishes recording an exception that escaped the request
+                // pipeline as the span ends (TOBS-121), so the adopter's processors and the exporter see the result.
+                if (options.CaptureUnhandledExceptions)
+                    t.AddProcessor(new EscapedExceptionProcessor());
                 if (options.CaptureSessionId)
                     t.AddProcessor(new SessionIdSpanProcessor());
                 foreach (var c in options.TracingConfigurators)
