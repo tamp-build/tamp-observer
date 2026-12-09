@@ -180,6 +180,7 @@ public sealed class IssueTriageApiTests
         {
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0"); // TOBS-131: no background database work
             builder.UseSetting(ObserverSchemaStartup.EnabledKey, "0"); // TOBS-152: no schema apply either
+            builder.UseSetting(ReplayRetentionSettings.EnabledKey, "0");
             builder.ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)

@@ -48,6 +48,7 @@ public sealed class TestHostIsolationTests
             using var factory = create();
             var hosted = factory.Services.GetServices<IHostedService>().Select(s => s.GetType()).ToList();
             Assert.False(hosted.Contains(typeof(HealthWatcher)), $"{type.Name} starts the health watcher");
+            Assert.False(hosted.Contains(typeof(ReplayRetentionService)), $"{type.Name} starts the replay retention pass");
         }
     }
 

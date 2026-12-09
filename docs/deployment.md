@@ -40,6 +40,30 @@ docker compose run --rm evaluator create-project tamp-observer "tamp-observer"
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
 (a filesystem path by default). Consent and smart-capture (ADR 0011) are not wired yet.
 
+#### Replay retention
+
+The API removes replay sessions whose last chunk arrived more than `OBSERVER_REPLAY_RETENTION_DAYS` ago (default 30,
+the same as raw telemetry), once an hour (TOBS-126). Age is the time the server received each chunk, never a time the
+browser stated, so a session that is still receiving chunks is kept however long ago it started. The pass runs in the
+API, not in the evaluator's retention pass, because the blobs are on the API's volume (ADR 0024 section 6); with more
+than one API replica, a Postgres advisory lock lets one of them run it at a time.
+
+Each pass removes session metadata first, in batches of at most 500 sessions per transaction, and then those
+sessions' blobs. A pass that stops in between leaves only blobs with no metadata, never a listed session whose
+recording is gone, and every pass also removes such orphan blobs once their newest chunk is older than the window. A
+blob with no metadata whose chunk is recent is a chunk still being recorded, and is kept.
+
+The Storage & health page lists replay in the retention section as "Session replay (metadata + blobs)": its keep
+window, its size (the metadata table plus the payload bytes its sessions recorded, not a reading of the volume), its
+oldest session by last chunk, and a warning when the last replay pass failed or none ran for two hours.
+`OBSERVER_REPLAY_RETENTION_ENABLED=0` turns the pass off, and the replay volume then grows without bound. In the
+chart these are `api.replayBlob.retentionDays` (empty follows `evaluator.retention.telemetryDays`) and
+`api.replayBlob.retentionEnabled`:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer --set api.replayBlob.retentionDays=14
+```
+
 #### Browser ingest limits
 
 The two browser front doors have explicit caps (TOBS-125). Each is read once at startup; a missing or invalid value
@@ -298,6 +322,8 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". |
 | `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. |
 | `OBSERVER_REPLAY_MAX_CHUNK_MB`   | api | MB (1 to 256)            | `16`       | Largest replay chunk `/ingest/replay` accepts; larger gets 413. See "Browser ingest limits". |
+| `OBSERVER_REPLAY_RETENTION_DAYS` | api | days (> 0)               | `30`       | Keep window for replay sessions and blobs, by last chunk received. See "Replay retention". |
+| `OBSERVER_REPLAY_RETENTION_ENABLED` | api | `1` \| `0`              | `1`        | `0` turns the replay retention pass off. |
 | `OBSERVER_CLIENT_MAX_BATCH_KB`   | api | KB (1 to 65536)          | `1024`     | Largest browser-telemetry batch `/ingest/client` accepts; larger gets 413. |
 | `OBSERVER_CLIENT_MAX_EVENTS`     | api | events (1 to 10000)      | `100`      | Most events in one browser-telemetry batch; more gets 413. |
 | `OBSERVER_CLIENT_MAX_FIELD_CHARS`| api | characters (256 to 1048576) | `16384` | Longest string kept in a browser-telemetry event; longer is cut, not refused. |

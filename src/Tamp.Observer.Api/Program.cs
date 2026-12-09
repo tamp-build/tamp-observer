@@ -202,6 +202,18 @@ if (healthWatch.Enabled && !generatingOpenApi)
     builder.Services.AddHostedService<AlertDeliveryWorker>();
 }
 
+// Replay retention (TOBS-126): sessions whose last chunk arrived more than OBSERVER_REPLAY_RETENTION_DAYS ago (default
+// 30, the raw telemetry default) are removed hourly, metadata first and then their blobs, with orphan blobs swept up.
+// It runs here, not in the evaluator's retention pass, because the blobs are on this process's volume (ADR 0024
+// section 6). OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off; a test host turns it off with the same setting.
+var replayRetention = ReplayRetentionSettings.From(key => builder.Configuration[key]);
+if (replayRetention.Enabled && !generatingOpenApi)
+{
+    builder.Services.AddHostedService(sp => new ReplayRetentionService(
+        connectionString, sp.GetRequiredService<IDocumentStore>(), sp.GetRequiredService<IReplayBlobStore>(),
+        replayRetention.Policy, sp.GetRequiredService<ILogger<ReplayRetentionService>>()));
+}
+
 // The alert history (TOBS-99): the evaluator records issue alerts and the health watcher health alerts, in Postgres
 // whatever the telemetry tier; the Alerts page and issue detail read it here.
 builder.Services.AddSingleton<IAlertHistoryReader>(sp =>

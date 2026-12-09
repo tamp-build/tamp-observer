@@ -177,7 +177,8 @@ public static class HealthReport
         var history = HealthLogic.History(
             await IngestSeriesAsync(store, HealthLogic.CompleteWindow(now, historyWindow.Span), historyWindow.Buckets, ct),
             historyWindow, thresholds);
-        var retention = HealthLogic.Retention(await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now);
+        var retention = HealthLogic.Retention(
+            await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now, await ReplayRetentionStatusAsync(docs, ct));
 
         var kpis = new HealthKpis(
             IngestRatePerSec: ingestRate, FreshnessP95Sec: freshnessP95Sec,
@@ -228,6 +229,20 @@ public static class HealthReport
         {
             await using var s = docs.QuerySession();
             return await s.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The API replay retention pass's last report (TOBS-126), or null when absent or unreadable.</summary>
+    public static async Task<ReplayRetentionStatus?> ReplayRetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
+    {
+        try
+        {
+            await using var s = docs.QuerySession();
+            return await s.LoadAsync<ReplayRetentionStatus>(ReplayRetentionStatus.SingletonId, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

@@ -314,6 +314,7 @@ public sealed class StartupConfigTests
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0") // TOBS-131: no background database work
                 .UseSetting(ObserverSchemaStartup.EnabledKey, "0") // TOBS-152: no schema apply either
+                .UseSetting(ReplayRetentionSettings.EnabledKey, "0")
                 .ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)
