@@ -28,6 +28,10 @@ public sealed partial class IngestEvaluator(
 {
     private const int BatchSize = 500;
 
+    // Re-projections of one event after an Issue changed under it (TOBS-73). Each conflict means a human status
+    // change landed between the read and the write, which is rare even on a hot Issue.
+    private const int MaxIssueWriteAttempts = 8;
+
     private readonly IDocumentStore _store = store;
     private readonly IRawBucketReader _bucket = bucket;
     private readonly IEventSink _sink = sink;
@@ -39,6 +43,9 @@ public sealed partial class IngestEvaluator(
 
     [LoggerMessage(Level = LogLevel.Information, Message = "quarantined receipt {ReceiptId}: {Reason}")]
     private partial void LogQuarantined(string receiptId, string reason);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "receipt {ReceiptId}: an Issue changed after it was read (attempt {Attempt}); re-projecting")]
+    private partial void LogIssueWriteConflict(string receiptId, int attempt);
 
     /// <summary>Process every ready event currently in the raw bucket, in arrival order.</summary>
     public async Task<DrainStats> DrainAsync(CancellationToken ct = default)
@@ -89,7 +96,30 @@ public sealed partial class IngestEvaluator(
             return false;
         }
 
-        await using var read = _store.QuerySession();
+        // The projection reads each Issue at a version and the sink writes it back only at that version (TOBS-73).
+        // If a human status change landed in between, nothing was written: re-project the whole event from a fresh
+        // read on top of the newer Issue, so both the status change and this event's counts survive (and a resolved
+        // Issue recurring in a later version still regresses). Out of attempts, the failure propagates and the item
+        // stays in the spool for the next drain.
+        return await WriteConflictRetry.RunAsync(
+            token => AdmitAsync(item, resources, token),
+            ex => ex is IssueWriteConflictException,
+            MaxIssueWriteAttempts,
+            ct,
+            (failedAttempt, token) =>
+            {
+                LogIssueWriteConflict(item.Envelope.ReceiptId, failedAttempt);
+                return WriteConflictRetry.JitteredPause(failedAttempt, token);
+            });
+    }
+
+    /// <summary>Validate, resolve, project and write one parsed event. Returns true if admitted, false if
+    /// quarantined. Throws <see cref="IssueWriteConflictException"/> when an Issue changed under the projection.</summary>
+    private async Task<bool> AdmitAsync(RawBucketItem item, IReadOnlyList<ParsedResource> resources, CancellationToken ct)
+    {
+        // A lightweight session rather than a query-only one, used for reads only: it records the stored version of
+        // each document it loads, which the Issue projection hands to the sink (TOBS-73). It is never saved.
+        await using var read = _store.LightweightSession();
         var resolver = new BatchResolver(read);
         var issueProjector = new IssueProjector(read);
 
@@ -265,7 +295,7 @@ public sealed partial class IngestEvaluator(
         rollup.AttributeBytes(item.Payload.Length);
         var batch = new AdmittedBatch(
             resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
-            issueProjector.Touched.ToList(), rollup.Build(), metrics);
+            issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions);
         await _sink.WriteAsync(batch, ct);
 
         // Fan out alerts (new / regressed Issues) after the write succeeds, off the critical path.

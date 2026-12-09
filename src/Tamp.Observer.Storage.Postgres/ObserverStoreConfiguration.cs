@@ -75,10 +75,14 @@ public static class ObserverStoreConfiguration
             .Index(x => x.TimeUnixNano);
 
         // Issue model (ADR 0015): one Issue per (Project, Service, Fingerprint); queried by status/recency.
+        // Optimistic concurrency (TOBS-73): the evaluator's projection and a human status change both write the whole
+        // Issue, so each writes only on top of the version it read and re-reads on a conflict. Without it, a
+        // projection that loaded the Issue just before a Resolve/Ignore stored the old status straight back.
         options.Schema.For<Issue>()
             .UniqueIndex(x => x.ProjectId, x => x.ServiceId, x => x.Fingerprint)
             .Index(x => x.Status)
-            .Index(x => x.LastSeenAtUtc);
+            .Index(x => x.LastSeenAtUtc)
+            .UseOptimisticConcurrency(true);
 
         // Issue triage (TOBS-26): assignee + Area tags, one document per Issue, apart from the Issue so the
         // evaluator's whole-document projection can never overwrite it. Optimistic concurrency so concurrent edits

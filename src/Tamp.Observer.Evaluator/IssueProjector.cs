@@ -10,13 +10,23 @@ namespace Tamp.Observer.Evaluator;
 /// resolved issue to regressed when it recurs in a later version (ADR 0008 sequence). Stateful per event
 /// so repeated occurrences of one fingerprint aggregate into a single upsert, mirroring the entity
 /// resolver (ADR 0004). The collected issues (new or updated) go into the admit batch for the sink.
+///
+/// Every existing Issue is projected from the stored version it was read at (<see cref="Versions"/>), and the sink
+/// writes it back only if it is still at that version (TOBS-73). A human status change that lands between this
+/// read and the write therefore makes the write fail instead of being overwritten, and the evaluator re-projects
+/// the event on top of it. <paramref name="read"/> must record versions as it loads (a lightweight session does; a
+/// query-only session does not), or existing Issues carry no version and the sink refuses them.
 /// </summary>
 public sealed class IssueProjector(IQuerySession read)
 {
     private readonly Dictionary<string, Issue> _touched = [];
     private readonly List<AlertEvent> _alerts = [];
+    private readonly Dictionary<Guid, Guid> _versions = [];
 
     public IReadOnlyCollection<Issue> Touched => _touched.Values;
+
+    /// <summary>The stored version each existing touched Issue was read at, by Issue id. New Issues are absent.</summary>
+    public IReadOnlyDictionary<Guid, Guid> Versions => _versions;
 
     /// <summary>Alerts raised this event: a NewIssue on first sight, a RegressedIssue on a resolved-to-regressed flip.</summary>
     public IReadOnlyList<AlertEvent> Alerts => _alerts;
@@ -32,7 +42,12 @@ public sealed class IssueProjector(IQuerySession read)
         {
             issue = await read.Query<Issue>().SingleOrDefaultAsync(
                 i => i.ProjectId == projectId && i.ServiceId == serviceId && i.Fingerprint == fingerprint, ct);
-            if (issue is null)
+            if (issue is not null)
+            {
+                if (read.VersionFor(issue) is Guid version)
+                    _versions[issue.Id] = version;
+            }
+            else
             {
                 created = true;
                 issue = new Issue
@@ -62,14 +77,7 @@ public sealed class IssueProjector(IQuerySession read)
             issue.AffectedVersionSequences.Add(versionSequence);
 
         // Regression: a resolved issue recurs in a version later than the one it was resolved in.
-        var regressedNow = false;
-        if (issue.Status == IssueStatus.Resolved
-            && issue.ResolvedInVersionSequence is long resolvedSeq
-            && versionSequence > resolvedSeq)
-        {
-            issue.Status = IssueStatus.Regressed;
-            regressedNow = true;
-        }
+        var regressedNow = issue.RegressIfRecurredAfterResolve(versionSequence);
 
         if (created)
             _alerts.Add(Alert(AlertKind.NewIssue, issue, versionSequence));

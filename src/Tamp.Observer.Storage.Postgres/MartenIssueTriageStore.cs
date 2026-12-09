@@ -158,7 +158,7 @@ public sealed class MartenIssueTriageStore(IDocumentStore store) : IIssueTriageS
                 await s.SaveChangesAsync(ct);
                 return new TriageResult(TriageOutcome.Ok, triage);
             }
-            catch (Exception ex) when (attempt < MaxAttempts && IsWriteConflict(ex))
+            catch (Exception ex) when (attempt < MaxAttempts && MartenWriteConflicts.IsWriteConflict(ex))
             {
                 // Someone else wrote first: pause briefly, then go round again on a fresh load. The jitter only
                 // spreads retries apart; it is not security-sensitive.
@@ -166,12 +166,4 @@ public sealed class MartenIssueTriageStore(IDocumentStore store) : IIssueTriageS
             }
         }
     }
-
-    // Marten reports a lost optimistic-concurrency race as a concurrency exception, and a lost race to create the
-    // document as an already-exists exception; either may arrive wrapped in an AggregateException.
-    private static bool IsWriteConflict(Exception ex) => ex switch
-    {
-        AggregateException agg => agg.InnerExceptions.Count > 0 && agg.InnerExceptions.All(IsWriteConflict),
-        _ => ex is JasperFx.ConcurrencyException or JasperFx.DocumentAlreadyExistsException,
-    };
 }
