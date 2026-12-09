@@ -248,6 +248,26 @@ One implementation detail worth knowing if you tinker: the issuer is `http://id.
 (browsers resolve `*.localhost` to loopback automatically) and the API container (reaches it via a
 `host-gateway` entry in `docker-compose.yml`). That sidesteps the usual OIDC-in-Docker issuer-mismatch trap.
 
+### Hostnames on Kubernetes
+
+The chart's host values are placeholders (`*.example.com`). Every install sets its own, typically in a values file
+kept with the deployment rather than in this repository:
+
+```yaml
+api:
+  oidc:
+    authority: "https://auth.your-domain/dex"
+dex:
+  issuer: "https://auth.your-domain/dex"
+  redirectUris: ["https://observer.your-domain/", "https://observer.your-domain/callback"]
+  allowedOrigins: ["https://observer.your-domain"]
+ingress:            # only when ingress.enabled
+  hosts: { api: observer.your-domain, auth: auth.your-domain, otlpHttp: otlp.your-domain }
+```
+
+An existing install that relied on the chart's previous built-in hosts must add these values (in particular
+`dex.allowedOrigins`, which is easy to miss) before upgrading, or sign-in fails on CORS.
+
 ### Using your own identity provider (production, connected dev, or air-gapped)
 
 Point the API at your IdP and drop the bundled one:
