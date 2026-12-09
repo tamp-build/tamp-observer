@@ -136,14 +136,50 @@ public sealed record EnvironmentCount(Guid? EnvironmentId, long Count);
 public sealed record TraceView(IReadOnlyList<IngestedSpan> Spans, IReadOnlyList<IngestedLog> Logs);
 
 /// <summary>
+/// A log's place in the explorer's order (TOBS-150): its time, then its document id. Every tier sorts logs by time and
+/// breaks a tie on the id compared as its lowercase text form (TOBS-143), so a page boundary that falls between two
+/// rows of the same nanosecond is still a single point, and "load older" resumes exactly after the last row it served.
+/// </summary>
+public readonly record struct LogKey(long TimeUnixNano, Guid Id)
+{
+    /// <summary>The key of a log as served.</summary>
+    public static LogKey Of(IngestedLog log) => new(log.TimeUnixNano, log.Id);
+}
+
+/// <summary>
+/// A log's place in received order (TOBS-150), which live tail follows: the time the ingest front door accepted the
+/// record, in whole Unix microseconds as the tier stores it, then the document id as its lowercase text form. Received
+/// order rather than event time, so a row that arrives late, carrying an event time older than the rows already
+/// tailed, still appears. The microseconds are the tier's own value (Postgres keeps received time to the microsecond),
+/// so a key handed back by a tier always names exactly one point in that tier's order.
+/// </summary>
+public readonly record struct LogReceipt(long ReceivedUnixMicros, Guid Id) : IComparable<LogReceipt>
+{
+    /// <summary>Received order: the microseconds, then the id as lowercase text, as every tier sorts.</summary>
+    public int CompareTo(LogReceipt other) =>
+        ReceivedUnixMicros != other.ReceivedUnixMicros
+            ? ReceivedUnixMicros.CompareTo(other.ReceivedUnixMicros)
+            : string.CompareOrdinal(Id.ToString(), other.Id.ToString());
+
+    /// <summary>The position a tail reads everything received from <paramref name="at"/> (to the microsecond) on
+    /// after: the last place in the microsecond before it.</summary>
+    public static LogReceipt StartingAt(DateTimeOffset at) =>
+        new((at.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10 - 1, MaxId);
+
+    /// <summary>The received time as a <see cref="DateTimeOffset"/>.</summary>
+    public DateTimeOffset ReceivedAt => DateTimeOffset.UnixEpoch.AddTicks(ReceivedUnixMicros * 10);
+
+    // ffffffff-ffff-ffff-ffff-ffffffffffff: the last id in text order, so "after (t, MaxId)" is "received after t".
+    private static readonly Guid MaxId = new(Enumerable.Repeat((byte)0xff, 16).ToArray());
+}
+
+/// <summary>
 /// Scope for a log query (TOBS-38 logs explorer). A Project + window, plus optional narrowing filters:
 /// Service / Environment / Version entity refs, minimum OTLP severity, exact logger Category
 /// (<c>attributes["log.category"]</c>), case-insensitive free-text <see cref="Search"/> over the body, and the
-/// correlation keys TraceId / SessionId. <see cref="BeforeUnixNano"/> pages OLDER records (keyset pagination:
-/// return rows strictly before this time, newest first) so the explorer can "load older" without OFFSET scans.
-/// <see cref="AfterUnixNano"/> + <see cref="Ascending"/> drive live tail: return rows strictly NEWER than the
-/// cursor, oldest-first, so the client appends and advances the cursor each poll (pull-based tail, no persistent
-/// connection -- consistent with the air-gap posture).
+/// correlation keys TraceId / SessionId. <see cref="Before"/> pages OLDER records (keyset pagination over
+/// <see cref="LogKey"/>, TOBS-150: return rows strictly before that (time, id), newest first) so the explorer can "load
+/// older" without OFFSET scans and without skipping or repeating rows that share the boundary's nanosecond.
 /// All filters are optional; the baseline query (project + window, newest-first, bounded by Limit) is unchanged.
 /// </summary>
 public sealed record LogQuery(
@@ -158,9 +194,32 @@ public sealed record LogQuery(
     Guid? VersionId = null,
     string? TraceId = null,
     string? SessionId = null,
-    long? BeforeUnixNano = null,
-    long? AfterUnixNano = null,
+    LogKey? Before = null,
     bool Ascending = false);
+
+/// <summary>
+/// Scope for a live-tail poll (TOBS-150): the logs of a Project received strictly after <see cref="After"/>, oldest
+/// received first, narrowed by the same filters the explorer offers a tail. There is no event-time window: a row is in
+/// the tail because it arrived, whatever time it carries.
+/// </summary>
+public sealed record LogTailQuery(
+    Guid ProjectId,
+    LogReceipt After,
+    Guid? ServiceId = null,
+    int? MinSeverityNumber = null,
+    int Limit = 200,
+    string? Category = null,
+    string? Search = null)
+{
+    /// <summary>The narrowing filters as a <see cref="LogQuery"/> (window and cursor unset), so a tier applies them
+    /// exactly as it does for the explorer.</summary>
+    public LogQuery Filters => new(ProjectId, new TimeWindow(long.MinValue, long.MaxValue), ServiceId, MinSeverityNumber,
+        Limit, Category, Search);
+}
+
+/// <summary>A live-tail page: the logs in received order and the position of the last of them, as the tier holds it,
+/// which is where the next poll resumes. <see cref="Last"/> is null when the page is empty.</summary>
+public sealed record LogTailPage(IReadOnlyList<IngestedLog> Logs, LogReceipt? Last);
 
 /// <summary>The latest occurrence of an Issue: the span or log that most recently matched it, with the
 /// correlation keys needed for the walk (ADR 0014). Fingerprint links it back to its Issue (needed when the
@@ -191,6 +250,10 @@ public interface IObservabilityStore
 
     /// <summary>Recent logs for a Project over the window, newest first (the log explorer, ADR 0006).</summary>
     Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default);
+
+    /// <summary>The logs received after the query's position, oldest received first (live tail, TOBS-150), with the
+    /// position of the last one served.</summary>
+    Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default);
 
     /// <summary>The latest error occurrence (span or log) stamped with the given Issue fingerprint, or null if
     /// none is stored. Drives the correlation walk: from an Issue to its most recent trace and session.</summary>

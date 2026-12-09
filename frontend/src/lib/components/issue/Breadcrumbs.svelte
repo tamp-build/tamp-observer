@@ -55,7 +55,7 @@
       occurrenceSpanId: corr.spanId ?? null,
       spans: trace?.data?.spans ?? [],
       traceLogs: trace?.data?.logs ?? [],
-      sessionLogs: session?.data ?? [],
+      sessionLogs: session?.data?.logs ?? [],
     });
     loading = false;
   }

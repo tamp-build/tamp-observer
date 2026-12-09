@@ -255,6 +255,7 @@ public sealed class CorrelationBuilderTests
         public Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default) => throw Unexpected();
         public Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default) => throw Unexpected();
         public Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default) => throw Unexpected();
+        public Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default) => throw Unexpected();
         public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => throw Unexpected();
         public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) => throw Unexpected();
         public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) => throw Unexpected();

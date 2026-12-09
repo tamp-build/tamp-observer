@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     rolled_up UInt8 DEFAULT 0,
     receipt_id String,
     received_at DateTime64(9, 'UTC'),
-    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
+    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4,
+    INDEX idx_received_at received_at TYPE minmax GRANULARITY 1
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, time_unix_nano)
   TTL toDateTime(received_at) + INTERVAL {retentionDays} DAY";
 
@@ -89,6 +90,12 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     // FIRST keeps the column order identical to a freshly created table.
     private static string AddId(string table) =>
         $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS id UUID FIRST";
+
+    // Live tail reads logs in received order (TOBS-150). Rows land in received order, so each new part spans a short
+    // stretch of received_at, and a poll's lower bound skips every part and granule wholly before it. Parts written
+    // before the index existed carry none and are read in full until a merge rewrites them.
+    private const string AddReceivedAtIndex =
+        $"ALTER TABLE {LogsTable} ADD INDEX IF NOT EXISTS idx_received_at received_at TYPE minmax GRANULARITY 1";
 
     private static string AddFingerprintIndex(string table) =>
         $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4";
@@ -122,6 +129,8 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             // TOBS-143: the document id, which tables created before it existed read as the empty id.
             AddId(SpansTable),
             AddId(LogsTable),
+            // TOBS-150: live tail's received-order bound.
+            AddReceivedAtIndex,
             // TOBS-85: let a retried insert (same deduplication token) be dropped instead of duplicated.
             EnableDedup(SpansTable),
             EnableDedup(LogsTable),

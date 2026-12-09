@@ -155,7 +155,7 @@ public sealed class ApiCorrectnessTests
         "/traces/t-1", "/traces/t-1/correlation", "/sessions", $"/sessions/{Session}", $"/sessions/{Session}/events",
         $"/sessions/{Session}/correlation", "/issues", $"/issues/{Guid.NewGuid()}", "/issues/by-fingerprint?fingerprint=f",
         "/issues/counts", "/issues/triage", "/symbols", $"/versions/{Guid.NewGuid()}/symbols/missing",
-        "/logs?start=0&end=1", "/logs/tail?after=0", "/alerts", $"/issues/{Guid.NewGuid()}/last-alert", "/areas", "/assignees",
+        "/logs?start=0&end=1", "/logs/tail", "/alerts", $"/issues/{Guid.NewGuid()}/last-alert", "/areas", "/assignees",
     ];
 
     [Theory]
@@ -242,8 +242,10 @@ public sealed class ApiCorrectnessTests
     [InlineData("/logs?start=0&end=10&limit=0", "limit")]
     [InlineData("/logs?start=0&end=10&minSeverity=0", "minSeverity")]
     [InlineData("/logs?start=0&end=10&minSeverity=25", "minSeverity")]
-    [InlineData("/logs/tail?after=0&limit=-1", "limit")]
-    [InlineData("/logs/tail?after=0&minSeverity=99", "minSeverity")]
+    [InlineData("/logs?start=0&end=10&cursor=not-a-cursor", "cursor")]
+    [InlineData("/logs/tail?limit=-1", "limit")]
+    [InlineData("/logs/tail?minSeverity=99", "minSeverity")]
+    [InlineData("/logs/tail?cursor=not-a-cursor", "cursor")]
     [InlineData("/sessions?limit=0", "limit")]
     [InlineData("/alerts?limit=0", "limit")]
     [InlineData("/alerts?cursor=not-a-cursor", "cursor")]

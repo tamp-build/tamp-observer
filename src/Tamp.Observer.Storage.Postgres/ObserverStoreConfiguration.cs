@@ -62,11 +62,14 @@ public static class ObserverStoreConfiguration
             .Index(x => x.TraceId)
             .Index(x => x.StartUnixNano);
 
+        // Logs are also read in received order: live tail follows ReceivedAt (TOBS-150), so a row carrying an old
+        // event time still shows when it arrives, and each poll is a range over this index.
         options.Schema.For<IngestedLog>()
             .Index(x => x.ServiceId)
             .Index(x => x.VersionId)
             .Index(x => x.TraceId)
-            .Index(x => x.TimeUnixNano);
+            .Index(x => x.TimeUnixNano)
+            .Index(x => x.ReceivedAt);
 
         // Gauge/sum metric points (ADR 0004 admit path, TOBS-43): queried by name over a time window.
         options.Schema.For<IngestedMetric>()

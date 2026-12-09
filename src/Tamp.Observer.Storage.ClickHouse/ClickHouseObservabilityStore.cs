@@ -236,69 +236,119 @@ ORDER BY time_unix_nano, toString(id)";
     {
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
-        var where = "project_id = {projectId:UUID} AND time_unix_nano >= {start:Int64} AND time_unix_nano < {end:Int64}";
-        if (query.ServiceId is not null)
-            where += " AND service_id = {serviceId:UUID}";
-        if (query.EnvironmentId is not null)
-            where += " AND environment_id = {envId:UUID}";
-        if (query.VersionId is not null)
-            where += " AND version_id = {verId:UUID}";
-        if (query.MinSeverityNumber is not null)
-            where += " AND severity_number >= {minSev:Int32}";
-        if (!string.IsNullOrEmpty(query.TraceId))
-            where += " AND trace_id = {traceId:String}";
-        if (!string.IsNullOrEmpty(query.Category))
-            where += " AND JSONExtractString(attributes, 'log.category') = {category:String}";
-        if (!string.IsNullOrEmpty(query.SessionId))
-            where += " AND JSONExtractString(attributes, 'tamp.session.id') = {sessionId:String}";
-        if (!string.IsNullOrEmpty(query.Search))
-            // A literal substring (TOBS-124): no LIKE pattern, so '%', '_' and '\' match only themselves.
-            where += " AND positionCaseInsensitiveUTF8(body, {search:String}) > 0";
-        if (query.BeforeUnixNano is not null)
-            where += " AND time_unix_nano < {before:Int64}";
-        if (query.AfterUnixNano is not null)
-            where += " AND time_unix_nano > {after:Int64}";
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        var where = "project_id = {projectId:UUID} AND time_unix_nano >= {start:Int64} AND time_unix_nano < {end:Int64}"
+            + NarrowLogs(cmd, query);
+        if (query.Before is { } before)
+        {
+            // Keyset on (time, id) (TOBS-150): strictly before the last row served, the id compared as text like the
+            // order. The plain time bound keeps the primary key's time range tight.
+            where += " AND time_unix_nano <= {before:Int64}"
+                + " AND (time_unix_nano < {before:Int64} OR toString(id) < {beforeId:String})";
+            cmd.AddParameter("before", "Int64", before.TimeUnixNano);
+            cmd.AddParameter("beforeId", "String", before.Id.ToString());
+        }
 
         var logs = new List<IngestedLog>();
         var order = query.Ascending ? "ASC" : "DESC";
-        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         // Ties on time break on the document id as text, the same way on every tier (TOBS-143).
         cmd.CommandText = $@"
-SELECT id, project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
-       trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at
+SELECT {LogColumns}
 FROM {ClickHouseSchema.LogsTable} WHERE {where}
 ORDER BY time_unix_nano {order}, toString(id) {order} LIMIT {{limit:UInt32}}";
         // Bound rather than interpolated. The value was already safe -- an int from a
         // clamped request -- but binding it leaves no interpolated caller-derived value in
         // the SQL text at all, which is what csharpsquid:S2077 actually asks for.
-        cmd.AddParameter("limit", "UInt32", query.Limit <= 0 ? 200 : Math.Clamp(query.Limit, 1, 10_000));
+        cmd.AddParameter("limit", "UInt32", LogLimit(query.Limit));
         cmd.AddParameter("projectId", "UUID", query.ProjectId);
         cmd.AddParameter("start", "Int64", query.Window.StartUnixNano);
         cmd.AddParameter("end", "Int64", query.Window.EndUnixNano);
-        if (query.ServiceId is not null)
-            cmd.AddParameter("serviceId", "UUID", query.ServiceId.Value);
-        if (query.EnvironmentId is not null)
-            cmd.AddParameter("envId", "UUID", query.EnvironmentId.Value);
-        if (query.VersionId is not null)
-            cmd.AddParameter("verId", "UUID", query.VersionId.Value);
-        if (query.MinSeverityNumber is not null)
-            cmd.AddParameter("minSev", "Int32", query.MinSeverityNumber.Value);
-        if (!string.IsNullOrEmpty(query.TraceId))
-            cmd.AddParameter("traceId", "String", query.TraceId);
-        if (!string.IsNullOrEmpty(query.Category))
-            cmd.AddParameter("category", "String", query.Category);
-        if (!string.IsNullOrEmpty(query.SessionId))
-            cmd.AddParameter("sessionId", "String", query.SessionId);
-        if (!string.IsNullOrEmpty(query.Search))
-            cmd.AddParameter("search", "String", query.Search);
-        if (query.BeforeUnixNano is not null)
-            cmd.AddParameter("before", "Int64", query.BeforeUnixNano.Value);
-        if (query.AfterUnixNano is not null)
-            cmd.AddParameter("after", "Int64", query.AfterUnixNano.Value);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
             logs.Add(MapLog(reader));
         return logs;
+    }
+
+    public async Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        // Received order (TOBS-150): the key is received_at in whole microseconds, then the id as text. The plain bound
+        // on received_at is what the minmax skip index prunes parts and granules by; the key comparison is exact.
+        cmd.CommandText = $@"
+SELECT {LogColumns}, toUnixTimestamp64Micro(received_at) AS received_us
+FROM {ClickHouseSchema.LogsTable}
+WHERE project_id = {{projectId:UUID}} AND received_at >= fromUnixTimestamp64Micro({{after:Int64}})
+  AND (toUnixTimestamp64Micro(received_at) > {{after:Int64}} OR toString(id) > {{afterId:String}}){NarrowLogs(cmd, query.Filters)}
+ORDER BY received_us ASC, toString(id) ASC LIMIT {{limit:UInt32}}";
+        cmd.AddParameter("projectId", "UUID", query.ProjectId);
+        cmd.AddParameter("after", "Int64", query.After.ReceivedUnixMicros);
+        cmd.AddParameter("afterId", "String", query.After.Id.ToString());
+        cmd.AddParameter("limit", "UInt32", LogLimit(query.Limit));
+        var logs = new List<IngestedLog>();
+        LogReceipt? last = null;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var log = MapLog(reader);
+            logs.Add(log);
+            last = new LogReceipt(Convert.ToInt64(reader["received_us"]), log.Id);
+        }
+        return new LogTailPage(logs, last);
+    }
+
+    private const string LogColumns = @"id, project_id, service_id, environment_id, version_id, time_unix_nano, severity_number,
+       severity_text, body, trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at";
+
+    private static int LogLimit(int limit) => limit <= 0 ? 200 : Math.Clamp(limit, 1, 10_000);
+
+    // The explorer's narrowing filters as a WHERE suffix, binding each one used. Shared by the window read and the tail.
+    private static string NarrowLogs(ClickHouseCommand cmd, LogQuery query)
+    {
+        var where = "";
+        if (query.ServiceId is not null)
+        {
+            where += " AND service_id = {serviceId:UUID}";
+            cmd.AddParameter("serviceId", "UUID", query.ServiceId.Value);
+        }
+        if (query.EnvironmentId is not null)
+        {
+            where += " AND environment_id = {envId:UUID}";
+            cmd.AddParameter("envId", "UUID", query.EnvironmentId.Value);
+        }
+        if (query.VersionId is not null)
+        {
+            where += " AND version_id = {verId:UUID}";
+            cmd.AddParameter("verId", "UUID", query.VersionId.Value);
+        }
+        if (query.MinSeverityNumber is not null)
+        {
+            where += " AND severity_number >= {minSev:Int32}";
+            cmd.AddParameter("minSev", "Int32", query.MinSeverityNumber.Value);
+        }
+        if (!string.IsNullOrEmpty(query.TraceId))
+        {
+            where += " AND trace_id = {traceId:String}";
+            cmd.AddParameter("traceId", "String", query.TraceId);
+        }
+        if (!string.IsNullOrEmpty(query.Category))
+        {
+            where += " AND JSONExtractString(attributes, 'log.category') = {category:String}";
+            cmd.AddParameter("category", "String", query.Category);
+        }
+        if (!string.IsNullOrEmpty(query.SessionId))
+        {
+            where += " AND JSONExtractString(attributes, 'tamp.session.id') = {sessionId:String}";
+            cmd.AddParameter("sessionId", "String", query.SessionId);
+        }
+        if (!string.IsNullOrEmpty(query.Search))
+        {
+            // A literal substring (TOBS-124): no LIKE pattern, so '%', '_' and '\' match only themselves.
+            where += " AND positionCaseInsensitiveUTF8(body, {search:String}) > 0";
+            cmd.AddParameter("search", "String", query.Search);
+        }
+        return where;
     }
 
     // The Issue correlation walk (ADR 0014) over the fingerprint column (TOBS-35). Each lookup takes the newest

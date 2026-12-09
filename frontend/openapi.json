@@ -2729,15 +2729,10 @@
             }
           },
           {
-            "name": "before",
+            "name": "cursor",
             "in": "query",
             "schema": {
-              "pattern": "^-?(?:0|[1-9]\\d*)$",
-              "type": [
-                "integer",
-                "string"
-              ],
-              "format": "int64"
+              "type": "string"
             }
           }
         ],
@@ -2757,10 +2752,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/IngestedLog"
-                  }
+                  "$ref": "#/components/schemas/LogPageView"
                 }
               }
             }
@@ -2798,16 +2790,10 @@
             }
           },
           {
-            "name": "after",
+            "name": "cursor",
             "in": "query",
-            "required": true,
             "schema": {
-              "pattern": "^-?(?:0|[1-9]\\d*)$",
-              "type": [
-                "integer",
-                "string"
-              ],
-              "format": "int64"
+              "type": "string"
             }
           },
           {
@@ -2873,10 +2859,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/IngestedLog"
-                  }
+                  "$ref": "#/components/schemas/LogTailView"
                 }
               }
             }
@@ -5412,6 +5395,27 @@
           }
         }
       },
+      "LogPageView": {
+        "required": [
+          "logs",
+          "nextCursor"
+        ],
+        "type": "object",
+        "properties": {
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestedLog"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
       "LogsOnTrace": {
         "required": [
           "total",
@@ -5450,6 +5454,24 @@
               "null",
               "string"
             ]
+          }
+        }
+      },
+      "LogTailView": {
+        "required": [
+          "logs",
+          "cursor"
+        ],
+        "type": "object",
+        "properties": {
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestedLog"
+            }
+          },
+          "cursor": {
+            "type": "string"
           }
         }
       },
