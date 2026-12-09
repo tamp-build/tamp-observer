@@ -385,16 +385,22 @@ An existing install that relied on the chart's previous built-in hosts must add 
 **The raw bucket is Valkey, always.** The file spool is the single-host floor: on Kubernetes the collector and the
 evaluator are separate Deployments, usually on different nodes, with no volume in common, and a ReadWriteMany spool
 (NFS or similar) shared between them is not something the chart supports. So `collector.rawBucket` must be `valkey`
-and `valkey.enabled` must be `true` (both are the defaults). Every component reads the tier from one chart helper, and
-any other combination fails `helm install` / `helm upgrade` / `helm template` with the reason, rather than deploying a
-collector and an evaluator that disagree:
+(the default), and the chart always deploys its own Valkey. Every component reads the tier from one chart helper, and
+any other value fails `helm install` / `helm upgrade` / `helm template` with the reason, rather than deploying a
+collector and an evaluator that disagree.
+
+There is no `valkey.enabled` (TOBS-122). It used to exist, but with no external Valkey setting `true` was its only
+working value. A values file written for the older chart that still sets `valkey.enabled: false` fails the render
+with a message saying the setting was removed; `valkey.enabled: true` is what the chart does anyway, so it is ignored
+(delete it when convenient):
 
 | Values | Result |
 |--------|--------|
-| `collector.rawBucket=valkey`, `valkey.enabled=true` (the defaults) | Valkey raw bucket |
-| `collector.rawBucket=file`, with either `valkey.enabled` | Refused: the file spool is not supported on Kubernetes |
-| `collector.rawBucket=valkey`, `valkey.enabled=false` | Refused: there is no external Valkey setting |
+| `collector.rawBucket=valkey` (the default) | Valkey raw bucket |
+| `collector.rawBucket=file` | Refused: the file spool is not supported on Kubernetes |
 | any other `collector.rawBucket` | Refused |
+| `valkey.enabled=false` (left over from an older values file) | Refused: the setting was removed, Valkey is always deployed |
+| `valkey.enabled=true` (left over) | Ignored |
 
 Valkey runs with persistence off (ADR 0004): it is a transient buffer, so it has no volume.
 
@@ -413,8 +419,8 @@ The other workloads need nothing: the collector and evaluator have no volume, so
 its config from a ConfigMap, the log agent runs as root against host paths, and Postgres is deliberately left without
 `fsGroup` because its official image starts as root, takes ownership of `PGDATA` and sets it `0700` before dropping to
 the `postgres` user. `HelmLint` fails if any rendered pod that mounts a PersistentVolumeClaim sets no `fsGroup`
-(Postgres is the one listed exception), if the collector and evaluator do not both use Valkey, and if any of the
-refused combinations above renders.
+(Postgres is the one listed exception), if the collector and evaluator do not both use Valkey, if any of the
+refused values above renders, and if the leftover `valkey.enabled=true` does not.
 
 **Upgrading an existing install.** Adding the securityContext changes the api's pod template, so `helm upgrade`
 replaces the api pod (it uses the `Recreate` strategy, so there is a short gap). On the first mount, if the replay
@@ -423,6 +429,54 @@ file in the volume once; that walk is proportional to the number of replay chunk
 runs. `OnRootMismatch` is what keeps it to once: later mounts see a matching root and skip the walk, where the default
 policy (`Always`) would repeat it on every pod start. On volume types that ignore `fsGroup` (above), nothing is
 changed and nothing is walked.
+
+### Pod security on Kubernetes
+
+Every pod the chart runs sets `securityContext.runAsNonRoot: true` (TOBS-122), except two that need root:
+
+| Pod | User | Pod securityContext | Container |
+|-----|------|---------------------|-----------|
+| collector | 65532 (distroless `nonroot`, from the image) | `runAsNonRoot` | hardened, read-only root |
+| evaluator, and the provision Job (same image) | 1654 (from the image) | `runAsNonRoot` | hardened, read-only root |
+| api | 1654 (from the image) | `runAsNonRoot`, `fsGroup` (above) | unchanged |
+| valkey | 999:1000 (pinned by the chart) | `runAsNonRoot`, `runAsUser: 999`, `runAsGroup: 1000` | hardened, read-only root |
+| dex | 1001:1001 (pinned by the chart) | `runAsNonRoot`, `runAsUser: 1001`, `runAsGroup: 1001` | hardened, read-only root, in-memory `/tmp` |
+| postgres | root, then `postgres` | none | unchanged: the image starts as root to own `PGDATA` |
+| log agent (opt-in) | root | `runAsUser: 0` | unchanged: it reads root-owned node log files |
+
+"Hardened" is the container securityContext `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and
+`readOnlyRootFilesystem: true`. With `runAsNonRoot` an image that regressed to root is refused by the kubelet
+(`CreateContainerConfigError`) instead of running as root.
+
+Why the two upstream images get a pinned user:
+
+- **Valkey** (`valkey/valkey:8-alpine`) declares no user: it starts as root and its entrypoint drops to its `valkey`
+  user (uid 999, gid 1000). The chart starts it as that user directly, so the entrypoint skips its root-only `chown`
+  and the pod never holds root. Persistence is off (ADR 0004), so Valkey writes nothing and the read-only root is fine.
+- **Dex** (`dexidp/dex`) runs as its `dex` user, but declares it by name, and the kubelet cannot check a name against
+  `runAsNonRoot`, so the chart pins uid 1001. Dex keeps its state in memory, but its entrypoint renders the config to a
+  temporary file under `/tmp` before starting, so the chart mounts a 1 Mi in-memory `emptyDir` there.
+
+If you point `valkey.image` or `dex.image` at an image with a different user, set `runAsUser` / `runAsGroup` to match.
+The evaluator and collector keep nothing on disk; with a read-only root the .NET diagnostics socket the evaluator
+would create under `/tmp` is unavailable, so `dotnet-counters` / `dotnet-trace` cannot attach to it in place.
+
+Each is a value: `<component>.podSecurityContext` for `collector`, `evaluator`, `valkey`, `dex` and `api`, and
+`<component>.containerSecurityContext` for `collector`, `evaluator`, `valkey` and `dex`. The provision Job
+(`logAgent.provisionProject`) runs the evaluator image and uses the evaluator's two values. Overrides work like
+`api.podSecurityContext` above: set the whole map to `null` in a values file (or `--set collector.podSecurityContext=null`)
+to drop it and let the platform supply its own (an OpenShift restricted SCC assigns uids itself and rejects a fixed
+`runAsUser`), or null single keys the same way; an empty `{}` merges with the chart defaults and changes nothing.
+
+`HelmLint` fails, in every render mode, if any rendered workload other than Postgres and the log agent lacks
+`runAsNonRoot: true`, if the collector, evaluator, provision Job, Valkey or Dex lacks its hardened container settings
+or its pinned user, or if Dex's `/tmp` volume is missing.
+
+**Upgrading an existing install.** The new securityContexts change the pod templates of the collector, evaluator,
+Valkey and Dex, so `helm upgrade` rolls those four. Valkey's buffer is in memory, so anything the evaluator had not
+drained yet is lost with the old pod, as on any Valkey restart; upgrade at a quiet moment or let the evaluator catch
+up first. Dex keeps its sessions and signing keys in memory too, so, as on any Dex restart, signed-in users may have to
+sign in again. If your values set `valkey.enabled: false`, remove it before upgrading; the render refuses it.
 
 ### Using your own identity provider (production, connected dev, or air-gapped)
 
