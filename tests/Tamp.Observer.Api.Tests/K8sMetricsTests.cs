@@ -14,16 +14,54 @@ public sealed class K8sMetricsTests
     // ---- CPU quantities ----
 
     [Theory]
-    [InlineData("3m", 3)]
-    [InlineData("250m", 250)]
-    [InlineData("123456n", 0.123456)]
-    [InlineData("1500u", 1.5)]
-    [InlineData("1", 1000)]
-    [InlineData("2", 2000)]
-    [InlineData("0.5", 500)]
-    public void Cpu_quantities_convert_to_millicores(string quantity, double expected)
+    // plain cores, integer and decimal
+    [InlineData("0", 0L)]
+    [InlineData("1", 1000L)]
+    [InlineData("2", 2000L)]
+    [InlineData("+2", 2000L)]
+    [InlineData("0.5", 500L)]
+    [InlineData(".5", 500L)]
+    [InlineData("1.25", 1250L)]
+    // milli
+    [InlineData("3m", 3L)]
+    [InlineData("250m", 250L)]
+    [InlineData("1500m", 1500L)]
+    // micro and nano (metrics.k8s.io reports usage in nanocores)
+    [InlineData("1500u", 2L)]
+    [InlineData("2000u", 2L)]
+    [InlineData("1000000n", 1L)]
+    [InlineData("5000000n", 5L)]
+    [InlineData("1500000000n", 1500L)]
+    // decimal SI
+    [InlineData("1k", 1_000_000L)]
+    [InlineData("2K", 2_000_000L)]
+    [InlineData("1M", 1_000_000_000L)]
+    // exponent forms, either case, signed
+    [InlineData("1e3", 1_000_000L)]
+    [InlineData("1E3", 1_000_000L)]
+    [InlineData("5E-1", 500L)]
+    [InlineData("5e-1", 500L)]
+    [InlineData("12e+1", 120_000L)]
+    [InlineData("1.5e0", 1500L)]
+    [InlineData("0e40", 0L)]
+    // fractional millicores round up, as Kubernetes' Quantity.MilliValue() does
+    [InlineData("123456n", 1L)]
+    [InlineData("1n", 1L)]
+    [InlineData("0.0001", 1L)]
+    [InlineData("1e-12", 1L)]
+    [InlineData("1e-40", 1L)]
+    [InlineData("1500500n", 2L)]
+    public void Cpu_quantities_convert_to_whole_millicores_for_every_form_in_the_grammar(string quantity, long expected)
     {
-        Assert.Equal(expected, K8sMetrics.Millicores(quantity), precision: 9);
+        Assert.Equal(expected, K8sMetrics.Millicores(quantity));
+    }
+
+    [Fact]
+    public void E_alone_is_exa_but_E_followed_by_a_number_is_an_exponent_for_cpu_too()
+    {
+        Assert.Equal(9_000_000_000_000_000_000L, K8sMetrics.Millicores("9P")); // 9e18 millicores, just under long.MaxValue
+        Assert.Null(K8sMetrics.Millicores("1E")); // 1 exa-core is 10^21 millicores: valid, but not representable
+        Assert.Equal(3_000_000L, K8sMetrics.Millicores("3E3"));
     }
 
     [Theory]
@@ -31,9 +69,22 @@ public sealed class K8sMetricsTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("garbage")]
-    public void Missing_or_unparseable_cpu_reads_as_zero_rather_than_throwing(string? quantity)
+    [InlineData("m")]            // no number
+    [InlineData("12Q")]          // unknown suffix
+    [InlineData("1 m")]          // space inside the quantity
+    [InlineData("1.2.3")]
+    [InlineData("1e")]           // exponent with no digits
+    [InlineData("0x10")]
+    [InlineData("NaN")]
+    [InlineData("Infinity")]
+    [InlineData("1e40")]         // valid quantity, but past long.MaxValue millicores
+    [InlineData("1e99999999999")]
+    [InlineData("1e2147483647")]
+    [InlineData("9223372036854775808m")]
+    public void Missing_unparseable_or_unrepresentable_cpu_is_unknown_not_zero(string? quantity)
     {
-        Assert.Equal(0, K8sMetrics.Millicores(quantity));
+        // Null is shown as unknown; zero would claim the pod uses no CPU.
+        Assert.Null(K8sMetrics.Millicores(quantity));
     }
 
     // ---- memory quantities ----
@@ -178,7 +229,7 @@ public sealed class K8sMetricsTests
     {
         var api = K8sMetrics.Merge(Pods, Metrics).Single(p => p.Pod == "api-0");
 
-        Assert.Equal(125, api.CpuMillicores!.Value, precision: 9); // 120m + 5,000,000n (5m)
+        Assert.Equal(125, api.CpuMillicores); // 120m + 5,000,000n (5m)
         Assert.Equal(256L * 1024 * 1024, api.MemoryBytes);         // 200Mi + 56Mi
     }
 
@@ -236,6 +287,33 @@ public sealed class K8sMetricsTests
 
         Assert.Equal(0, worker.CpuMillicores);
         Assert.Equal(0, worker.MemoryBytes);
+    }
+
+    [Fact]
+    public void One_unparseable_container_cpu_makes_the_pods_cpu_unknown_rather_than_under_counted()
+    {
+        const string metrics = """
+            { "items": [ { "metadata": { "name": "api-0" },
+                           "containers": [ { "usage": { "cpu": "10m", "memory": "64Mi" } },
+                                           { "usage": { "cpu": "lots", "memory": "5Mi" } } ] } ] }
+            """;
+
+        var api = K8sMetrics.Merge(Pods, metrics).Single(p => p.Pod == "api-0");
+
+        Assert.Null(api.CpuMillicores);
+        Assert.Equal(69L * 1024 * 1024, api.MemoryBytes); // memory is unaffected
+    }
+
+    [Fact]
+    public void A_container_with_no_cpu_usage_field_makes_the_pods_cpu_unknown()
+    {
+        const string metrics = """
+            { "items": [ { "metadata": { "name": "api-0" },
+                           "containers": [ { "usage": { "cpu": "10m", "memory": "64Mi" } },
+                                           { "usage": { "memory": "5Mi" } } ] } ] }
+            """;
+
+        Assert.Null(K8sMetrics.Merge(Pods, metrics).Single(p => p.Pod == "api-0").CpuMillicores);
     }
 
     [Fact]
