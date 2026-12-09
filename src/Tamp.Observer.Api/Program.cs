@@ -325,7 +325,7 @@ api.MapGet("/projects/{projectId:guid}/versions", async (Guid projectId, IDocume
             .Where(v => v.ProjectId == projectId)
             .OrderByDescending(v => v.Sequence)
             .ToListAsync(ct);
-        return versions.Select(v => new VersionSummary(v.Id, v.ServiceId, v.VersionString, v.Sequence)).ToList();
+        return versions.Select(v => new VersionSummary(v.Id, v.ServiceId, v.VersionString, v.Sequence, v.FirstSeenAtUtc)).ToList();
     })
     .WithName("ListVersions")
     .Produces<IReadOnlyList<VersionSummary>>();
@@ -947,6 +947,9 @@ api.MapGet("/projects/{projectId:guid}/alerts", async (
     .WithName("ProjectAlerts")
     .Produces<AlertsView>()
     .Produces(StatusCodes.Status403Forbidden);
+
+// Issue triage (assign, Area tags) and the issue-detail side reads (TOBS-26).
+api.MapIssueTriage();
 
 // Client-side routes (deep links into the SPA) fall back to index.html. API/health/openapi routes are
 // already matched above, so this only catches unmatched GETs; it is a no-op when wwwroot is absent.

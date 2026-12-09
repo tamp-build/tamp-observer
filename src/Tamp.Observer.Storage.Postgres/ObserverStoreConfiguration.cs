@@ -80,6 +80,13 @@ public static class ObserverStoreConfiguration
             .Index(x => x.Status)
             .Index(x => x.LastSeenAtUtc);
 
+        // Issue triage (TOBS-26): assignee + Area tags, one document per Issue, apart from the Issue so the
+        // evaluator's whole-document projection can never overwrite it. Optimistic concurrency so concurrent edits
+        // to one Issue retry rather than lose each other.
+        options.Schema.For<IssueTriage>()
+            .Index(x => x.ProjectId)
+            .UseOptimisticConcurrency(true);
+
         // Installation-wide settings singleton, incl. enforcement posture (ADR 0002).
         options.Schema.For<InstanceSettings>();
 

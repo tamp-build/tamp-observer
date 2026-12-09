@@ -37,6 +37,10 @@ public sealed record MetricBucket(long StartUnixNano, double Value);
 /// (TOBS-27). Stacktrace is the raw string; the API parses it into frames.</summary>
 public sealed record ExceptionDetail(string? Type, string? Message, string? Stacktrace);
 
+/// <summary>How many occurrences of an Issue landed in one Environment over a window (TOBS-26 environment breakdown).
+/// EnvironmentId is null for occurrences that arrived with no <c>deployment.environment</c>.</summary>
+public sealed record EnvironmentCount(Guid? EnvironmentId, long Count);
+
 /// <summary>The spans and logs sharing a trace id (the correlation walk, ADR 0010).</summary>
 public sealed record TraceView(IReadOnlyList<IngestedSpan> Spans, IReadOnlyList<IngestedLog> Logs);
 
@@ -123,6 +127,13 @@ public interface IObservabilityStore
     /// <summary>The exception detail (type/message/stacktrace attributes) of the most recent occurrence carrying
     /// one for the fingerprint, or null (TOBS-27). Drives the stack-trace panel.</summary>
     Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default);
+
+    /// <summary>Occurrences (error spans + error logs) stamped with the Issue fingerprint over the window, counted per
+    /// Environment, largest first, unattributed last on a tie (TOBS-26). Drives the issue detail's environment
+    /// breakdown. Default empty until a provider implements it.</summary>
+    Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
+        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<EnvironmentCount>>([]);
 
     /// <summary>The latest error occurrence tied to a session id, or null. Anchors the correlation walk on a
     /// session (the replay page) and resolves back to its Issue via the occurrence fingerprint.</summary>

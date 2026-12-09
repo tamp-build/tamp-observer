@@ -36,6 +36,9 @@ public static class ServiceCollectionExtensions
         // Issue read/write (ADR 0015); Postgres-canonical, not a per-engine translator.
         services.AddSingleton<IIssueStore, MartenIssueStore>();
 
+        // Issue triage (assignee + Area tags) and the Area vocabulary (TOBS-26, ADR 0007).
+        services.AddSingleton<IIssueTriageStore, MartenIssueTriageStore>();
+
         // Symbol artifact store (ADR 0017); the symbolicator itself lives in the Symbolication assembly.
         services.AddSingleton<ISymbolArtifactStore, MartenSymbolArtifactStore>();
 

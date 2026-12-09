@@ -313,6 +313,50 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             attrs.GetValueOrDefault("exception.stacktrace"));
     }
 
+    public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
+        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
+    {
+        // Pushed down as a GROUP BY over the span and log documents (an issue can have many occurrences, so they are
+        // never materialized here). The time predicate is written exactly as Marten's computed index on the time
+        // field is, so the window narrows through that index before the fingerprint is compared.
+        var byEnv = new Dictionary<Guid, long>();
+        long unassigned = 0;
+        await using var conn = await OpenAsync(ct);
+        foreach (var (table, timeField) in new[] { ("mt_doc_ingestedspan", "StartUnixNano"), ("mt_doc_ingestedlog", "TimeUnixNano") })
+        {
+            var sql = $"SELECT data ->> 'EnvironmentId', COUNT(*) FROM {ObserverStoreConfiguration.SchemaName}.{table} "
+                + $"WHERE CAST(data ->> '{timeField}' as bigint) >= @s AND CAST(data ->> '{timeField}' as bigint) < @e "
+                + "AND data ->> 'ProjectId' = @p AND data ->> 'Fingerprint' = @fp "
+                + "GROUP BY 1";
+            try
+            {
+                await using var cmd = new NpgsqlCommand(sql, conn);
+                cmd.Parameters.AddWithValue("p", projectId.ToString());
+                cmd.Parameters.AddWithValue("fp", fingerprint);
+                cmd.Parameters.AddWithValue("s", window.StartUnixNano);
+                cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    var n = reader.GetInt64(1);
+                    if (!reader.IsDBNull(0) && Guid.TryParse(reader.GetString(0), out var env))
+                        byEnv[env] = byEnv.GetValueOrDefault(env) + n;
+                    else
+                        unassigned += n;
+                }
+            }
+            catch (PostgresException ex) when (ex.SqlState == "42P01")
+            {
+                // No documents of this kind written yet.
+            }
+        }
+
+        var result = byEnv.Select(kv => new EnvironmentCount(kv.Key, kv.Value)).ToList();
+        if (unassigned > 0)
+            result.Add(new EnvironmentCount(null, unassigned));
+        return result.OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId).ToList();
+    }
+
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
