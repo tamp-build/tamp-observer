@@ -1,6 +1,7 @@
 using System.Data;
 using DuckDB.NET.Data;
 using Npgsql;
+using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Xunit;
@@ -119,7 +120,7 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         Assert.Empty(await reads.GetOperationSeriesAsync(query, buckets: 2));
         Assert.Empty(await reads.GetIssueSeriesAsync(p, Window, buckets: 2));
         Assert.Empty(await reads.GetLatestMetricsAsync(p, Window));
-        Assert.Equal([new MetricBucket(0, 0), new MetricBucket(500, 0)],
+        Assert.Equal([new MetricBucket(0, null), new MetricBucket(500, null)],
             await reads.GetMetricSeriesAsync(p, "queue.depth", Window, buckets: 2));
     }
 
@@ -182,7 +183,7 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         }
 
         // The same connection now sees all three tables, without a restart or a reconnect.
-        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300)], await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300, MetricKinds.Gauge, 1)], await reads.GetLatestMetricsAsync(project, Window));
         Assert.Equal([new MetricBucket(0, 4)], await reads.GetMetricSeriesAsync(project, "queue.depth", Window, buckets: 1));
         var view = await reads.GetTraceAsync(project, "trace");
         Assert.Equal("op", Assert.Single(view.Spans).Name);
@@ -222,7 +223,7 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
             s.Store(Metric(project, svc, "queue.depth", 4, 300));
             await s.SaveChangesAsync();
         }
-        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300)], await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300, MetricKinds.Gauge, 1)], await reads.GetLatestMetricsAsync(project, Window));
         Assert.InRange(reads.CatalogRefreshCount, before, before + 1);
     }
 

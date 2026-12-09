@@ -194,13 +194,13 @@ public sealed class ReadEndpointTests
     public async Task Latest_metrics_are_served_for_the_window()
     {
         using var app = new ApiFactory();
-        app.Store.LatestMetrics.Add(new MetricLatest("up", Service, 1, 99));
+        app.Store.LatestMetrics.Add(new MetricLatest("up", Service, 1, 99, MetricKinds.Gauge, 1));
         using var client = app.CreateAuthedClient();
 
         var rows = await client.GetFromJsonAsync<List<MetricLatest>>($"/api/projects/{Project}/metrics?start=1&end=2");
 
         Assert.Equal(new TimeWindow(1, 2), app.Store.LastWindow);
-        Assert.Equal(new MetricLatest("up", Service, 1, 99), Assert.Single(rows!));
+        Assert.Equal(new MetricLatest("up", Service, 1, 99, MetricKinds.Gauge, 1), Assert.Single(rows!));
     }
 
     [Fact]
