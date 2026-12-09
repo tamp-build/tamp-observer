@@ -48,8 +48,47 @@
           "required": true
         },
         "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ingest/replay/policy": {
+      "get": {
+        "tags": [
+          "Tamp.Observer.Api"
+        ],
+        "operationId": "ReplayPolicy",
+        "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayPolicyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }
@@ -5269,6 +5308,21 @@
               "string"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "ReplayPolicyResponse": {
+        "required": [
+          "minimumMaskingLevel",
+          "enforced"
+        ],
+        "type": "object",
+        "properties": {
+          "minimumMaskingLevel": {
+            "type": "string"
+          },
+          "enforced": {
+            "type": "boolean"
           }
         }
       },

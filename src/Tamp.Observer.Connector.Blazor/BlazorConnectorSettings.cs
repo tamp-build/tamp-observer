@@ -15,7 +15,8 @@ internal sealed record BrowserClientConfig(
     string? Version,
     bool Replay,
     bool Errors,
-    string? ServiceName = null);
+    string? ServiceName = null,
+    string MaskingLevel = "default");
 
 /// <summary>
 /// The Blazor connector configuration after the environment fallback (explicit option first, environment second).
@@ -62,9 +63,19 @@ internal sealed class BlazorConnectorSettings
                 FirstNonBlank(options.ServiceVersion, Get(resource, "service.version")),
                 options.CaptureReplay,
                 options.CaptureErrors,
-                FirstNonBlank(options.ServiceName, configuration[ServiceNameKey], Get(resource, "service.name"))),
+                FirstNonBlank(options.ServiceName, configuration[ServiceNameKey], Get(resource, "service.name")),
+                MaskingLevelName(options.MaskingLevel)),
         };
     }
+
+    /// <summary>The level as the browser module and the front door spell it. A value outside the enum (a cast integer)
+    /// fails closed to strict rather than to something weaker than the app asked for.</summary>
+    internal static string MaskingLevelName(ReplayMaskingLevel level) => level switch
+    {
+        ReplayMaskingLevel.Inputs => "inputs",
+        ReplayMaskingLevel.Default => "default",
+        _ => "strict",
+    };
 
     private static BlazorConnectorSettings Disabled(string reason) => new() { DisabledReason = reason };
 

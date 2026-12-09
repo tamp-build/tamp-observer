@@ -2,6 +2,7 @@
 // recorder, ADR 0010), browser error capture, and the session-id correlation (ADR 0010 section 4), all posting to
 // a tamp-observer session front door. Framework neutral: the Blazor entry (blazor.ts) is a thin initializer over it.
 import { startRecording, type Recording } from "../replay/recorder";
+import { DEFAULT_MASKING_LEVEL, parseMaskingLevel, type MaskingLevel } from "../replay/masking";
 import { installErrorCapture, type ErrorCapture, type ListenerTarget, type ReportedError } from "./errors";
 import { resolveSessionId, writeSessionCookie, type SessionStore } from "./session";
 
@@ -19,6 +20,9 @@ export interface BrowserConfig {
   version?: string | null;
   /** Record a session replay. Default true. */
   replay?: boolean;
+  /** The replay masking level asked for: "strict", "default" or "inputs" (masking.ts). Default "default". The
+   *  project's floor raises it before recording starts; an unknown value is treated as strict. */
+  maskingLevel?: MaskingLevel;
   /** Capture browser errors. Default true. */
   errors?: boolean;
 }
@@ -55,6 +59,8 @@ export function normalizeConfig(config: unknown): BrowserConfig | null {
     version: text(c.version),
     replay: c.replay !== false,
     errors: c.errors !== false,
+    // Absent means the default; a value that is present but unknown fails closed rather than open.
+    maskingLevel: c.maskingLevel === undefined || c.maskingLevel === null ? DEFAULT_MASKING_LEVEL : (parseMaskingLevel(c.maskingLevel) ?? "strict"),
   };
 }
 
@@ -112,7 +118,7 @@ export function start(config: unknown): string | null {
     s.recording = startRecording(
       cfg.projectKey,
       { environment: cfg.environment, version: cfg.version },
-      { sessionId, ingestUrl: replayUrl, unrecorded: [clientUrl] },
+      { sessionId, ingestUrl: replayUrl, unrecorded: [clientUrl], maskingLevel: cfg.maskingLevel },
     );
   }
   return sessionId;

@@ -4,8 +4,9 @@ The tamp-observer connector for Blazor: the browser archetype. It adds, in eithe
 WebAssembly, and static SSR pages):
 
 - **Session replay**: the same rrweb recorder the tamp-observer UI records itself with. The DOM is captured as a
-  structured event log, input values are masked in the browser before anything is sent, and console and network
-  breadcrumbs (method, path, status, duration; never bodies, headers or query strings) are interleaved.
+  structured event log, masked in the browser before anything is sent (see "Privacy and masking levels"), and
+  console and network breadcrumbs (method, path, status, duration; never bodies, headers or query strings) are
+  interleaved.
 - **Error capture**: uncaught script errors, failed resource loads and unhandled promise rejections, plus, in
   WebAssembly, .NET exceptions logged at Error or above (which never reach `window.onerror`). Messages and stacks are
   scrubbed of secret-shaped values, emails and query strings.
@@ -153,6 +154,7 @@ Every option is optional in code; the environment (or, in WebAssembly, `wwwroot/
 | `ServiceVersion` | `service.version` stated on each session, and on each browser error if that service already has the version. | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | none |
 | `DeploymentEnvironment` | `deployment.environment` stated on each session, and on each browser error if the project already has the environment. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none (the observer's own environment) |
 | `CaptureReplay` | Record a session replay. | none | `true` |
+| `MaskingLevel` | How much of the page the replay masks in the browser: `ReplayMaskingLevel.Strict`, `Default` or `Inputs` (see "Privacy and masking levels"). A minimum: the project's enforcement can raise it, never lower it. | none | `Default` |
 | `CaptureErrors` | Capture browser errors, and .NET exceptions in WebAssembly. | none | `true` |
 
 Registration overloads: `builder.AddTampObserverBlazor(configure?)` on an `IHostApplicationBuilder` reads
@@ -196,20 +198,66 @@ is safe to leave the component in place and switch the connector on by configura
 
 `IngestEndpoint` is either an absolute `http(s)` URL of the tamp-observer API, or a path on your app's own origin
 (e.g. `/observer`) that a reverse proxy forwards to it. The browser posts to `{IngestEndpoint}/ingest/replay` and
-`{IngestEndpoint}/ingest/client` with an `X-Tamp-Project-Key` header and a JSON body, so a cross-origin endpoint needs
+`{IngestEndpoint}/ingest/client` with an `X-Tamp-Project-Key` header and a JSON body (and reads
+`{IngestEndpoint}/ingest/replay/policy` the same way before recording), so a cross-origin endpoint needs
 the tamp-observer API to allow your app's origin in CORS. A same-origin path behind your reverse proxy avoids that
 entirely and is the simplest setup.
 
-## Privacy
+## Privacy and masking levels
 
-- Input values are masked in the browser before anything is sent (`tamp.masking.level = inputs`). Page text and
-  images are not masked; mark sensitive regions with rrweb's `rr-mask` (text masked), `rr-block` (element replaced by
-  a placeholder) or `rr-ignore` (input events not recorded) classes.
+Masking happens in the browser at record time, before a chunk is sent, so nothing unmasked ever reaches the observer
+and nothing masked can be recovered there. `MaskingLevel` chooses how much:
+
+| Level | Page text | Images, video, canvas, SVG | Inputs | Text attributes (`title`, `alt`, `placeholder`, ARIA labels) | Console breadcrumbs |
+|---|---|---|---|---|---|
+| `Strict` | every visible character replaced by `*` (whitespace kept, so the layout still wraps) | replaced by a placeholder of the same size | masked | masked, and `value` too | masked |
+| `Default` (the default) | scrubbed of pattern-matched PII: emails, long numbers, tokens, JWTs, secret-shaped `key=value` pairs | recorded | masked | scrubbed the same way | scrubbed |
+| `Inputs` | recorded | recorded | masked | recorded | scrubbed |
+
+`Default` is best effort: patterns miss names, addresses, free text and anything drawn rather than written. **Strict is
+the only hard guarantee.** Canvas recording and image inlining are off at every level, and network bodies and headers
+are never recorded. Every level still records page paths (without query strings) in the page URL and network rows.
+
+The session states the level it was actually recorded at (`tamp.masking.level`), and the replay header shows it.
+
+### Class hooks
+
+Mark elements in your own markup to mask more than the level does, at any level:
+
+| Class | Effect |
+|---|---|
+| `tamp-mask` | The element's text (and its descendants') is masked character by character. |
+| `tamp-block` | The element is not recorded at all; the replay shows an empty placeholder of the same size. |
+| `tamp-ignore` | Input events on the element are not recorded. |
+
+rrweb's own `rr-mask`, `rr-block` and `rr-ignore` classes keep working too.
+
+```razor
+<div class="tamp-mask">@customer.FullName</div>
+<img class="tamp-block" src="@customer.AvatarUrl" />
+```
+
+### Enforcement
+
+Before it records, the browser asks the observer for the project's masking floor (`GET {IngestEndpoint}/ingest/replay/policy`
+with the project key) and records at whichever is stricter, `MaskingLevel` or the floor. When the project's effective
+enforcement mode is enforcing (set on the project, on the instance, or forced by a locked instance floor), the floor
+is strict, and the observer refuses (`403`) any replay chunk that does not state `strict`, so a client that skips
+the check still cannot store a weaker replay. Under advisory the floor is `inputs` and your `MaskingLevel` decides.
+
+If the floor cannot be read (the observer is unreachable, the key is unknown, or the observer predates the policy
+endpoint), the browser records at `Strict`: failing closed costs replay fidelity, failing open could record what the
+project forbids. If enforcement is switched on while a page is recording, the next chunk is refused and that page stops
+recording; the next page load records at strict.
+
+### Everything else
+
 - No user identity is attached to a session (`tamp.identity.mode = off`), only the opaque session id.
 - Network breadcrumbs keep the method, path, status, duration and trace id; never bodies, headers or query strings.
   Page URLs lose their query string too.
 - Console breadcrumbs and error messages are scrubbed of secret-shaped values (`password=`, bearer tokens, JWTs,
-  emails, long numbers, long tokens) and truncated.
+  emails, long numbers, long tokens) and truncated. Error messages sent to `/ingest/client` are scrubbed the same way
+  at every masking level; the masking level governs the replay.
 - The session cookie holds only the opaque id. Whether it needs consent where you operate is your call; switch the
   connector off by configuration if it does and you have none.
 

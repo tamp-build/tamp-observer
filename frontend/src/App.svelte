@@ -76,10 +76,14 @@
     if (!session.notAdmitted) {
       await instance.load();
       const cfg = await loadConfig();
-      recording = startRecording(cfg.clientProjectKey || "spa", {
-        environment: environmentFromServer() ? cfg.environment : null,
-        version: __TAMP_WEB_VERSION__,
-      });
+      // The observer UI records itself at strict, always (TOBS-107): what it renders is other projects' telemetry,
+      // and a replay of it would copy that data into this UI's own project, outside the source project's access and
+      // masking policy. Strict keeps what debugging the UI needs (layout, navigation, clicks, network rows).
+      recording = startRecording(
+        cfg.clientProjectKey || "spa",
+        { environment: environmentFromServer() ? cfg.environment : null, version: __TAMP_WEB_VERSION__ },
+        { maskingLevel: "strict" },
+      );
       // Land the user back where they were before the IdP round-trip, if anywhere (TOBS-40).
       const returnTo = takeReturnTo();
       if (returnTo && returnTo !== "/" && returnTo !== route.path) {

@@ -254,15 +254,41 @@ app.MapPost("/ingest/replay", async (
             return Results.BadRequest(invalid);
 
         await using var qs = docs.QuerySession();
-        var project = await qs.Query<Project>().Where(p => p.Key == key).FirstOrDefaultAsync(ct);
-        if (project is null)
+        if (await ReplayMaskingPolicy.ResolveAsync(qs, key, ct) is not { } front)
             return Results.Unauthorized();
+        // Masking below strict is a loosening (ADR 0002/0010, TOBS-107): under enforcing (or a locked floor) a chunk
+        // that does not state strict is refused before anything is stored. 403, not 422: the chunk is well-formed and
+        // the key is valid; the project's posture forbids it, and no edit of this payload can make its events strict.
+        if (ReplayMaskingPolicy.Refusal(front.Gate, body.Attributes) is { } refused)
+            return Results.Problem(refused, statusCode: StatusCodes.Status403Forbidden, title: "Replay masking below strict is refused");
 
-        await ReplayIngest.AcceptAsync(project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, ct);
+        await ReplayIngest.AcceptAsync(front.Project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, ct);
         return Results.Accepted();
     })
     .AllowAnonymous()
-    .WithName("IngestReplay");
+    .WithName("IngestReplay")
+    .Produces(StatusCodes.Status202Accepted)
+    .Produces(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status401Unauthorized)
+    .ProducesProblem(StatusCodes.Status403Forbidden);
+
+// The replay masking floor for the project behind a front-door key (TOBS-107): the recorder asks before it records
+// and never records below it. Anonymous like the front door itself and keyed the same way; it reveals only whether
+// the project enforces strict masking, which any capture refused at the front door would learn anyway.
+app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs, CancellationToken ct) =>
+    {
+        var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
+        if (string.IsNullOrEmpty(key))
+            return Results.Unauthorized();
+        await using var qs = docs.QuerySession();
+        if (await ReplayMaskingPolicy.ResolveAsync(qs, key, ct) is not { } front)
+            return Results.Unauthorized();
+        return Results.Ok(ReplayMaskingPolicy.Describe(front.Gate));
+    })
+    .AllowAnonymous()
+    .WithName("ReplayPolicy")
+    .Produces<ReplayPolicyResponse>()
+    .Produces(StatusCodes.Status401Unauthorized);
 
 // Browser telemetry relay (ADR 0018): the SPA and the embedded connectors capture browser errors and ship them here;
 // browsers cannot hold the Access-gated OTLP endpoint, so the API relays them to the collector as OTLP logs under the

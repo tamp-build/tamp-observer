@@ -193,6 +193,38 @@ public sealed class SettingsTests
         Assert.Equal(JsonValueKind.Null, root.GetProperty("environment").ValueKind);
         Assert.True(root.GetProperty("replay").GetBoolean());
         Assert.True(root.GetProperty("errors").GetBoolean());
+        Assert.Equal("default", root.GetProperty("maskingLevel").GetString());
+    }
+
+    [Theory]
+    [InlineData(ReplayMaskingLevel.Inputs, "inputs")]
+    [InlineData(ReplayMaskingLevel.Default, "default")]
+    [InlineData(ReplayMaskingLevel.Strict, "strict")]
+    public void The_masking_level_reaches_the_browser_config(ReplayMaskingLevel level, string expected)
+    {
+        var settings = Resolve(o =>
+        {
+            o.ProjectKey = "shop";
+            o.IngestEndpoint = "/observer";
+            o.MaskingLevel = level;
+        });
+
+        Assert.Equal(expected, settings.Client!.MaskingLevel);
+        using var doc = JsonDocument.Parse(settings.ClientJson());
+        Assert.Equal(expected, doc.RootElement.GetProperty("maskingLevel").GetString());
+    }
+
+    [Fact]
+    public void A_masking_level_outside_the_enum_fails_closed_to_strict()
+    {
+        var settings = Resolve(o =>
+        {
+            o.ProjectKey = "shop";
+            o.IngestEndpoint = "/observer";
+            o.MaskingLevel = (ReplayMaskingLevel)7;
+        });
+
+        Assert.Equal("strict", settings.Client!.MaskingLevel);
     }
 
     [Fact]
@@ -202,5 +234,6 @@ public sealed class SettingsTests
 
         Assert.True(options.CaptureReplay);
         Assert.True(options.CaptureErrors);
+        Assert.Equal(ReplayMaskingLevel.Default, options.MaskingLevel);
     }
 }

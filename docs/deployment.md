@@ -29,12 +29,46 @@ docker compose run --rm evaluator create-project spa-demo "SPA Demo"
 ```
 
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
-(a filesystem path by default). Masking is client-side (inputs masked by default, ADR 0010); consent and
-smart-capture (ADR 0011) are not wired yet.
+(a filesystem path by default). Consent and smart-capture (ADR 0011) are not wired yet.
 
 The floor is Postgres-only: no Valkey, no ClickHouse. The collector lands OTLP to a file spool, the evaluator
 drains it to Postgres, and the API serves both the read interface and the built Svelte SPA (ADR 0014) from one
 container.
+
+#### Replay masking and enforcement
+
+Masking is client-side, at record time, before any chunk ships (ADR 0010 section 5). The recorder has three
+levels:
+
+* `strict`: every visible character of page text is replaced by `*`; images, video, audio, canvas, SVG and
+  iframes are replaced by placeholders; text-bearing attributes (`title`, `alt`, `placeholder`, ARIA labels,
+  `value`) and console breadcrumb text are masked; all inputs are masked. The only hard guarantee.
+* `default`: all inputs masked; page text, text-bearing attributes and console text scrubbed of pattern-matched
+  PII (emails, long numbers, tokens, secret-shaped values). Best effort: it misses names and anything that is not
+  text.
+* `inputs`: input values masked; page text and images recorded as they are.
+
+Pages can mask more with the `tamp-mask` (text masked), `tamp-block` (element replaced by a placeholder) and
+`tamp-ignore` (input events not recorded) classes, at any level. Canvas recording and network bodies and headers are
+never recorded. Each session states the level it was recorded at (`tamp.masking.level`).
+
+Masking below strict is a loosening under the enforcement mode (ADR 0002). For each project the front door answers
+`GET /ingest/replay/policy` (anonymous, keyed by the `X-Tamp-Project-Key` header like `/ingest/replay`):
+
+```json
+{ "minimumMaskingLevel": "strict", "enforced": true }
+```
+
+`strict` / `true` when the project's effective mode is enforcing (its own override, the instance mode, or a locked
+instance floor a project cannot lower), otherwise `inputs` / `false`. The recorder reads it before it records and
+records at the stricter of that and the level it was configured with; if it cannot read it, it records at strict.
+Under enforcement `POST /ingest/replay` also refuses, with `403` and a problem body, any chunk that does not state
+`tamp.masking.level = strict` (a lower level, an unknown one, or none), so a client that ignores the policy cannot
+store a weaker replay. Advisory accepts every chunk, as before.
+
+The observer UI records its own sessions at `strict` whatever the policy says: what it renders is other projects'
+telemetry, and a replay of it would copy that data into the UI's own project, outside the source project's access and
+masking policy. The Blazor connector defaults to `default` and takes a `MaskingLevel` option; see its README.
 
 ### Backfilling the rollup
 
