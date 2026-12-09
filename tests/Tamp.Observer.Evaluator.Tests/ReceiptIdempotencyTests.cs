@@ -160,12 +160,49 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
         // resource gets one quarantine record (not a whole-item record on top).
         await LandAsync(kind, "traces", Traces());
         const int limit = 3;
+        var counted = new Snapshot(Spans: 0, Logs: 0, IssueCount: 1, Issues: 1, SignalEvents: 3, Operations: 3, IssueRollup: 1, Alerts: 1, Ledger: 1, Pending: 1);
+
+        var (failures, last) = await DrainWithRefusingTelemetryAsync(kind, limit, counted);
+
+        Assert.Equal(limit, failures);
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), last);
+        Assert.Equal(counted, await SnapshotAsync());
+        await using var q = _store.QuerySession();
+        var record = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.Equal(0, record.ResourceIndex);
+        Assert.StartsWith("admitted to the system of record, but its telemetry never reached the telemetry tier", record.Reason);
+        Assert.Equal(3, record.RecordCount);
+        Assert.Equal("acme", record.ClaimedProjectKey);
+        Assert.Equal(0, await RemainingAsync(kind));
+    }
+
+    /// <summary>TOBS-195: a resource admitted under a padded project key (trimmed on admit, TOBS-192) whose telemetry
+    /// the tier then gives up on is quarantined under the trimmed key, the project it was admitted to, not the padded
+    /// one as sent.</summary>
+    [Fact]
+    public async Task A_padded_project_key_given_up_on_by_the_telemetry_tier_is_quarantined_under_its_trimmed_name()
+    {
+        await LandAsync("spool", "traces", Traces(projectKey: "  acme\t"));
+        var counted = new Snapshot(Spans: 0, Logs: 0, IssueCount: 1, Issues: 1, SignalEvents: 3, Operations: 3, IssueRollup: 1, Alerts: 1, Ledger: 1, Pending: 1);
+
+        var (_, last) = await DrainWithRefusingTelemetryAsync("spool", limit: 2, counted);
+
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), last);
+        await using var q = _store.QuerySession();
+        var record = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.StartsWith("admitted to the system of record, but its telemetry never reached the telemetry tier", record.Reason);
+        Assert.Equal(("acme", "api"), (record.ClaimedProjectKey, record.ClaimedServiceName));
+    }
+
+    // Drain against a telemetry tier that refuses every write (not transiently) until the raw bucket gives up after
+    // limit attempts: each failed drain leaves Postgres as counted. The failed drains, and the one that gave up.
+    private async Task<(int Failures, DrainStats? Last)> DrainWithRefusingTelemetryAsync(string kind, int limit, Snapshot counted)
+    {
         var tiered = new CompositeTieredEventSink(new MartenEventSink(_store), new RefusingTelemetrySink(), new PostgresAdmissionLedger(_store));
         await using var reader = new OpenReader(kind == "spool"
             ? new FileSpoolRawBucketReader(_spoolDir) { RetryBackoff = TimeSpan.Zero, MaxAttempts = limit }
             : new ValkeyRawBucketReader(valkey.ConnectionString, _stream) { RetryBackoff = TimeSpan.Zero, MaxDeliveries = limit });
         var evaluator = NewEvaluator(reader.Reader, tiered);
-        var counted = new Snapshot(Spans: 0, Logs: 0, IssueCount: 1, Issues: 1, SignalEvents: 3, Operations: 3, IssueRollup: 1, Alerts: 1, Ledger: 1, Pending: 1);
 
         var failures = 0;
         DrainStats? last = null;
@@ -181,16 +218,7 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
                 Assert.Equal(counted, await SnapshotAsync());
             }
         }
-
-        Assert.Equal(limit, failures);
-        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), last);
-        Assert.Equal(counted, await SnapshotAsync());
-        await using var q = _store.QuerySession();
-        var record = await q.Query<QuarantinedEvent>().SingleAsync();
-        Assert.Equal(0, record.ResourceIndex);
-        Assert.StartsWith("admitted to the system of record, but its telemetry never reached the telemetry tier", record.Reason);
-        Assert.Equal(3, record.RecordCount);
-        Assert.Equal(0, await RemainingAsync(kind));
+        return (failures, last);
     }
 
     [Fact]
@@ -371,10 +399,10 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
         await s.SaveChangesAsync();
     }
 
-    private static Resource Resource()
+    private static Resource Resource(string projectKey = "acme")
     {
         var resource = new Resource();
-        resource.Attributes.Add(Attr(ResourceKeys.ProjectKey, "acme"));
+        resource.Attributes.Add(Attr(ResourceKeys.ProjectKey, projectKey));
         resource.Attributes.Add(Attr(ResourceKeys.ServiceName, "api"));
         resource.Attributes.Add(Attr(ResourceKeys.ServiceVersion, "1.0"));
         return resource;
@@ -383,7 +411,7 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
     private static ulong Now => (ulong)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L);
 
     // Three spans of one operation, one of them an error: one Issue, one alert.
-    private static byte[] Traces()
+    private static byte[] Traces(string projectKey = "acme")
     {
         var spans = Enumerable.Range(0, 3).Select(i =>
         {
@@ -405,7 +433,7 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
         });
         return new TracesData
         {
-            ResourceSpans = { new ResourceSpans { Resource = Resource(), ScopeSpans = { new ScopeSpans { Spans = { spans } } } } },
+            ResourceSpans = { new ResourceSpans { Resource = Resource(projectKey), ScopeSpans = { new ScopeSpans { Spans = { spans } } } } },
         }.ToByteArray();
     }
 

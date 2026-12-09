@@ -659,7 +659,9 @@ public sealed partial class IngestEvaluator(
             if (recorded.Contains(ids[index]))
                 continue;
             var res = resources[index];
-            kept.Add(RejectResource(item, res, index, reason, res.Attributes.Get(ResourceKeys.ProjectKey),
+            // The key as the admit path read it (TOBS-192, TOBS-195): trimmed, so the record names the project the
+            // resource was admitted to.
+            kept.Add(RejectResource(item, res, index, reason, Project.NormalizeKey(res.Attributes.Get(ResourceKeys.ProjectKey)),
                 res.Attributes.Get(ResourceKeys.ServiceName), at));
         }
         if (kept.Count == 0)

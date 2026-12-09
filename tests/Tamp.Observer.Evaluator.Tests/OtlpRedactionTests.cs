@@ -12,7 +12,8 @@ namespace Tamp.Observer.Evaluator.Tests;
 
 /// <summary>
 /// TOBS-181: a payload kept for quarantine has its credential-bearing attributes gated as admitted telemetry's are,
-/// in every attribute list of the payload and in key-value lists nested in an attribute value (TOBS-191).
+/// in every attribute list of the payload and in key-value lists nested in an attribute value (TOBS-191) or in a
+/// structured log body (TOBS-195).
 /// Payloads are built and read back with the official OTLP types, never the evaluator's trimmed schema. Fast lane.
 /// </summary>
 public sealed class OtlpRedactionTests
@@ -344,6 +345,88 @@ public sealed class OtlpRedactionTests
         var payload = new LogsData
         {
             ResourceLogs = { new ResourceLogs { ScopeLogs = { new ScopeLogs { Scope = new InstrumentationScope { Name = "lib" }, LogRecords = { record } } } } },
+        }.ToByteArray();
+
+        Assert.Same(payload, OtlpRedaction.RedactPayload("logs", payload));
+    }
+
+    // ---- TOBS-195: a structured log body ----
+
+    [Fact]
+    public void A_key_value_list_log_body_has_its_sensitive_keys_gated_at_any_depth()
+    {
+        // body = { message = "login", password = secret, request = { headers = [ { cookie = secret, accept = json } ] } }
+        var headers = new KeyValueList { Values = { Attr("cookie", Secret), Attr("accept", "application/json") } };
+        var request = new KeyValueList
+        {
+            Values =
+            {
+                new KeyValue
+                {
+                    Key = "headers",
+                    Value = new AnyValue { ArrayValue = new ArrayValue { Values = { new AnyValue { KvlistValue = headers }, new AnyValue { StringValue = "raw" } } } },
+                },
+            },
+        };
+        var body = new KeyValueList
+        {
+            Values =
+            {
+                Attr("message", "login"),
+                Attr("password", Secret),
+                new KeyValue { Key = "request", Value = new AnyValue { KvlistValue = request } },
+            },
+        };
+        var record = new LogRecord
+        {
+            TimeUnixNano = 1, ObservedTimeUnixNano = 2, SeverityNumber = SeverityNumber.Warn, SeverityText = "WARN",
+            Body = new AnyValue { KvlistValue = body }, Flags = 1,
+            TraceId = ByteString.CopyFrom(new byte[16]), SpanId = ByteString.CopyFrom(new byte[8]),
+        };
+        record.Attributes.Add(Attr("user.tier", "gold"));
+        var payload = new LogsData { ResourceLogs = { new ResourceLogs { ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } } };
+
+        AssertRedactsTo("logs", payload, d =>
+        {
+            var gated = d.ResourceLogs[0].ScopeLogs[0].LogRecords[0].Body.KvlistValue.Values;
+            Gate(gated, "password");
+            Gate(gated[2].Value.KvlistValue.Values[0].Value.ArrayValue.Values[0].KvlistValue.Values, "cookie");
+        });
+    }
+
+    [Fact]
+    public void An_array_log_body_has_the_sensitive_keys_of_its_key_value_lists_gated()
+    {
+        var first = new KeyValueList { Values = { Attr("api_key", Secret), Attr("step", "1") } };
+        var second = new KeyValueList { Values = { Attr("step", "2") } };
+        var record = new LogRecord
+        {
+            TimeUnixNano = 1,
+            Body = new AnyValue
+            {
+                ArrayValue = new ArrayValue
+                {
+                    Values = { new AnyValue { KvlistValue = first }, new AnyValue { KvlistValue = second }, new AnyValue { IntValue = 7 } },
+                },
+            },
+        };
+        var payload = new LogsData { ResourceLogs = { new ResourceLogs { ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } } };
+
+        AssertRedactsTo("logs", payload, d =>
+            Gate(d.ResourceLogs[0].ScopeLogs[0].LogRecords[0].Body.ArrayValue.Values[0].KvlistValue.Values, "api_key"));
+    }
+
+    [Fact]
+    public void A_log_body_with_nothing_sensitive_or_of_another_type_is_kept_byte_for_byte()
+    {
+        var body = new KeyValueList { Values = { Attr("message", "ok"), Attr("gen_ai.usage.output_tokens", "48") } };
+        var structured = new LogRecord { TimeUnixNano = 1, Body = new AnyValue { KvlistValue = body } };
+        // A string body is a message, not a key: even one that mentions a credential names nothing to gate.
+        var text = new LogRecord { TimeUnixNano = 2, Body = new AnyValue { StringValue = "password reset requested" } };
+        var bytes = new LogRecord { TimeUnixNano = 3, Body = new AnyValue { BytesValue = ByteString.CopyFromUtf8("blob") } };
+        var payload = new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { ScopeLogs = { new ScopeLogs { LogRecords = { structured, text, bytes } } } } },
         }.ToByteArray();
 
         Assert.Same(payload, OtlpRedaction.RedactPayload("logs", payload));

@@ -393,8 +393,9 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   kept bytes as in admitted telemetry (TOBS-181): the key stays and the value becomes `[tamp:not-captured]`, in
   every attribute list of the payload (resource, instrumentation scope, span, span event, span link and log record
   attributes, every kind of metric data point, exemplars and metric metadata), and in key-value lists nested in an
-  attribute value at any depth (TOBS-191). A log record's body is not an attribute and is kept as sent, and so is an
-  item whose bytes do not parse: nothing in it can be found to gate. The payloads live in the Postgres table
+  attribute value at any depth (TOBS-191). A log record's body that is a key-value list (or an array of them) is
+  gated the same way (TOBS-195); a string body names no key and is kept as sent, and so is an item whose bytes do not
+  parse: nothing in it can be found to gate. The payloads live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
   than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one
