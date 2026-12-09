@@ -379,7 +379,24 @@ request that declares its length is refused before the body is read, and one sen
 soon as it passes the cap, so an oversized upload is never held in memory whole. The cap replaces the web server's
 own default for this route in both directions, so raising it above 30 MB works without other changes. A proxy or
 ingress in front of the API has its own body limit, which must be at least as large: ingress-nginx defaults to
-1 MB, raised with the `nginx.ingress.kubernetes.io/proxy-body-size` annotation (`ingress.annotations` in the chart).
+1 MB, raised with the `nginx.ingress.kubernetes.io/proxy-body-size` annotation.
+
+The chart sets that annotation for you when `ingress.className` is `nginx` (or, with no class name, when
+`ingress.annotations` carries `kubernetes.io/ingress.class: nginx`): it follows `api.symbols.maxUploadMb`, so the
+default cap renders `proxy-body-size: "20m"`, and an out-of-range cap renders the same 20 MB fallback the API uses.
+The chart has a single ingress for the API, sign-in and OTLP/HTTP hosts, so the limit applies to all three. A
+`nginx.ingress.kubernetes.io/proxy-body-size` you set yourself in `ingress.annotations` always wins, for example to
+allow larger OTLP batches:
+
+```yaml
+ingress:
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "64m"
+```
+
+Any other ingress controller or proxy is not configured by the chart; raise its limit by hand. When the ingress
+refuses an upload, the Symbols page shows the bare status (for example `413 Payload Too Large`); when the API
+refuses it, the page shows the API's message, which states the limit.
 
 Parsed maps are cached in the API process, so opening an Issue does not reload and re-decode its maps each time.
 The cache is bounded by an approximate size, `OBSERVER_SYMBOLS_CACHE_MB` (default 128; 0 turns it off): each map is
