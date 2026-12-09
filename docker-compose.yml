@@ -165,6 +165,11 @@ services:
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
       # Replay blobs (TOBS-117) on a named volume, so recordings survive the container being recreated.
       OBSERVER_REPLAY_BLOB: /data/replay
+      # Replay retention (TOBS-126): sessions whose last chunk arrived more than this many days ago are removed hourly,
+      # metadata and blobs. The API runs the pass because the blobs are on its volume. Default 30, the raw telemetry
+      # window; OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off.
+      OBSERVER_REPLAY_RETENTION_DAYS: "${OBSERVER_REPLAY_RETENTION_DAYS:-30}"
+      OBSERVER_REPLAY_RETENTION_ENABLED: "${OBSERVER_REPLAY_RETENTION_ENABLED:-1}"
       # Alert delivery (TOBS-128), for the health watcher's alerts: they go through a transactional outbox and a delivery worker, off the ingest path.
       # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
       # to the cap, for at most the given attempts, then recorded as failed in the alert history.

@@ -132,6 +132,7 @@ public sealed class JwtApiFactory(
     {
         // No background database work (TOBS-131): the fast lane must never reach a real Postgres.
         builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
+        builder.UseSetting(ReplayRetentionSettings.EnabledKey, "0");
         if (maxUploadMb is { } mb)
             builder.UseSetting(SymbolLimits.MaxUploadKey, mb.ToString(System.Globalization.CultureInfo.InvariantCulture));
         builder.ConfigureTestServices(services =>

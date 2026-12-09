@@ -60,6 +60,11 @@ Reminders:
     aggregates after {{ .Values.evaluator.retention.rollupDays }}d (evaluator, hourly; ClickHouse uses native TTL). Issues/entities are kept.
   - The alert history (TOBS-99) is pruned after {{ .Values.evaluator.retention.alertDays }}d, closed health events after
     {{ .Values.evaluator.retention.healthEventDays }}d.
+  {{- if .Values.api.replayBlob.retentionEnabled }}
+  - Session replay (TOBS-126) is pruned by the api, metadata and blobs, {{ .Values.api.replayBlob.retentionDays | default .Values.evaluator.retention.telemetryDays }}d after a session's last chunk.
+  {{- else }}
+  - WARNING: api.replayBlob.retentionEnabled is false: nothing prunes session replay and its volume grows without bound.
+  {{- end }}
   {{- if and .Values.dex.enabled (not .Values.dex.github.clientId) }}
   - WARNING: dex.enabled but dex.github.clientId is empty. Set it (and secrets.dexGithubClientSecret) or logins fail.
   {{- end }}

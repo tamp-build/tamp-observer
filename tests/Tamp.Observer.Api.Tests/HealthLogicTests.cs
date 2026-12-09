@@ -769,4 +769,75 @@ public sealed class HealthLogicTests
         var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
         Assert.Equal(((int?)null, "off"), (old.KeepDays, old.Status));
     }
+
+    // ----- replay retention (TOBS-126) -----
+
+    private static ReplayRetentionStatus ReplayStatus(DateTimeOffset? lastRun, string? error = null) => new()
+    {
+        RetentionDays = 30,
+        IntervalMinutes = 60,
+        LastRunAt = lastRun,
+        LastSessionsRemoved = 4,
+        LastError = error,
+    };
+
+    [Fact]
+    public void Retention_shows_replay_with_the_replay_pass_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new(RetentionInventory.Replay, 4096, DaysAgo(12))];
+        var r = HealthLogic.Retention(inventory, Status(Now.AddMinutes(-10)), Now, ReplayStatus(Now.AddMinutes(-15)));
+
+        var row = Assert.Single(r.Types);
+        Assert.Equal(("Session replay (metadata + blobs)", 30, 4096L, "ok", (string?)null),
+            (row.Label, row.KeepDays!.Value, row.SizeBytes!.Value, row.Status, row.Note));
+        Assert.Equal(10, r.LastPurgeRemoved); // the evaluator's pass only; replay reports on its own row
+    }
+
+    [Fact]
+    public void Replay_without_its_own_report_invents_no_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new(RetentionInventory.Replay, 4096, DaysAgo(12))];
+        // The evaluator's report says nothing about replay: the API's pass has not reported yet.
+        var row = Assert.Single(HealthLogic.Retention(inventory, Status(Now.AddMinutes(-10)), Now, replay: null).Types);
+        Assert.Equal(((int?)null, "off"), (row.KeepDays, row.Status));
+
+        var zero = ReplayStatus(Now.AddMinutes(-10));
+        zero.RetentionDays = 0;
+        Assert.Equal("off", Assert.Single(HealthLogic.Retention(inventory, null, Now, zero).Types).Status);
+    }
+
+    [Fact]
+    public void Replay_flags_old_records_and_a_failed_or_missed_replay_pass()
+    {
+        RetentionInventoryRow[] stale = [new(RetentionInventory.Replay, 10, DaysAgo(40))];
+        var old = Assert.Single(HealthLogic.Retention(stale, null, Now, ReplayStatus(Now.AddMinutes(-5))).Types);
+        Assert.Equal("warn", old.Status);
+
+        RetentionInventoryRow[] fresh = [new(RetentionInventory.Replay, 10, DaysAgo(2))];
+        var failed = Assert.Single(HealthLogic.Retention(fresh, null, Now, ReplayStatus(Now.AddMinutes(-5), "replay prune failed: disk")).Types);
+        Assert.Equal(("warn", "The last replay pass failed: replay prune failed: disk"), (failed.Status, failed.Note));
+
+        var missed = Assert.Single(HealthLogic.Retention(fresh, null, Now, ReplayStatus(Now.AddHours(-3))).Types);
+        Assert.Equal(("warn", HealthLogic.ReplayMissedPassNote), (missed.Status, missed.Note));
+    }
+
+    [Theory]
+    [InlineData(null, null, true, 30)]
+    [InlineData("0", "7", false, 7)]
+    [InlineData("off", "-3", false, 30)]
+    [InlineData("1", "abc", true, 30)]
+    [InlineData(" true ", "90", true, 90)]
+    public void Replay_retention_settings_default_to_on_and_the_raw_telemetry_window(
+        string? enabled, string? days, bool on, int keep)
+    {
+        var settings = ReplayRetentionSettings.From(key => key switch
+        {
+            ReplayRetentionSettings.EnabledKey => enabled,
+            ReplayRetentionSettings.DaysKey => days,
+            _ => null,
+        });
+        Assert.Equal((on, keep), (settings.Enabled, settings.RetentionDays));
+        Assert.Equal((TimeSpan.FromDays(keep), TimeSpan.FromHours(1), ReplayRetention.DefaultBatchSize),
+            (settings.Policy.Window, settings.Policy.Interval, settings.Policy.BatchSize));
+    }
 }

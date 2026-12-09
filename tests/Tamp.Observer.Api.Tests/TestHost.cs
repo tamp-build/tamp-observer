@@ -362,6 +362,14 @@ public sealed class FakeReplayBlobStore : IReplayBlobStore
         lock (list)
             return Task.FromResult<IReadOnlyList<byte[]>>(list.Select(c => c.Bytes).ToList());
     }
+
+    // Retention (TOBS-126) is proven against the file store in the Postgres integration tests; this double keeps no
+    // receive times, so it has nothing to age out.
+    public Task<int> DeleteChunksAsync(Guid projectId, string sessionId, DateTimeOffset receivedBefore, CancellationToken ct = default) =>
+        Task.FromResult(0);
+
+    public IAsyncEnumerable<ReplayBlobSession> ListSessionsAsync(DateTimeOffset receivedBefore, CancellationToken ct = default) =>
+        AsyncEnumerable.Empty<ReplayBlobSession>();
 }
 
 /// <summary>Boots the real API pipeline with the external IdP and the stores swapped for test doubles. The
@@ -400,6 +408,7 @@ public sealed class ApiFactory(
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
+        builder.UseSetting(ReplayRetentionSettings.EnabledKey, "0");
         foreach (var (key, value) in settings ?? new Dictionary<string, string>())
             builder.UseSetting(key, value);
         builder.ConfigureTestServices(services =>

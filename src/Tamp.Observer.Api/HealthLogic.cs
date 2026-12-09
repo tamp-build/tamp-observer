@@ -377,6 +377,7 @@ public static class HealthLogic
         ["rollup"] = "Rollup (charts, sparklines)",
         ["health-events"] = "Health events",
         ["alerts"] = "Alert history",
+        [RetentionInventory.Replay] = "Session replay (metadata + blobs)",
     };
 
     /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
@@ -396,10 +397,13 @@ public static class HealthLogic
     /// The retention section: per type keep window, size, oldest record and the scheduler's last and next purge.
     /// Keep windows come only from what the scheduler reported (<paramref name="status"/>); with no report they stay
     /// null and the section says so. A type whose oldest record is older than its keep window plus two scheduler
-    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed.
+    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed. Replay is pruned by
+    /// the API, not the evaluator (TOBS-126), so its row takes its keep window, cadence and failures from
+    /// <paramref name="replay"/>, the replay pass's own report.
     /// </summary>
     public static RetentionView Retention(
-        IReadOnlyList<RetentionInventoryRow>? inventory, RetentionStatus? status, DateTimeOffset now)
+        IReadOnlyList<RetentionInventoryRow>? inventory, RetentionStatus? status, DateTimeOffset now,
+        ReplayRetentionStatus? replay = null)
     {
         var interval = status is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
         var next = status?.LastRunAt is { } last && interval is { } iv ? last + iv : (DateTimeOffset?)null;
@@ -407,6 +411,11 @@ public static class HealthLogic
         var rows = new List<RetentionRow>();
         foreach (var inv in inventory ?? [])
         {
+            if (inv.Type == RetentionInventory.Replay)
+            {
+                rows.Add(ReplayRow(inv, replay, now));
+                continue;
+            }
             int? keep = status is null ? null : inv.Type switch
             {
                 "rollup" => status.RollupRetentionDays,
@@ -434,6 +443,26 @@ public static class HealthLogic
             status is null ? null : RetentionRunner.Removed(status),
             rows, VolumeNote);
     }
+
+    // The replay row (TOBS-126): keep window and cadence from the API's replay pass, which reports apart from the
+    // evaluator's scheduler; a failed or missed replay pass flags the row, since the scheduler status above does not
+    // cover it.
+    private static RetentionRow ReplayRow(RetentionInventoryRow inv, ReplayRetentionStatus? replay, DateTimeOffset now)
+    {
+        int? keep = replay is { RetentionDays: > 0 } ? replay.RetentionDays : null;
+        var interval = replay is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(replay.IntervalMinutes) : (TimeSpan?)null;
+        var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
+        var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
+        if (keep is not null && replay!.LastError is { } error)
+            (rowStatus, note) = ("warn", $"The last replay pass failed: {error}");
+        else if (keep is not null && replay!.LastRunAt is { } last && interval is { } iv && now > last + iv + iv)
+            (rowStatus, note) = ("warn", ReplayMissedPassNote);
+        return new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note);
+    }
+
+    /// <summary>The replay row's note when the API's replay pass has missed its passes.</summary>
+    public const string ReplayMissedPassNote =
+        "The replay retention pass has missed its last pass. Is it turned off (OBSERVER_REPLAY_RETENTION_ENABLED)?";
 
     /// <summary>The note for a scheduler that has missed its passes.</summary>
     public const string MissedPassNote = "The retention scheduler has missed its last pass. Is the evaluator running?";
