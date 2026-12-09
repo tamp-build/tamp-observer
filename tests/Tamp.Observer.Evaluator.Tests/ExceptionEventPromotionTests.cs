@@ -1,6 +1,8 @@
 using Google.Protobuf;
 using Tamp.Observer.Evaluator;
-using Tamp.Observer.Evaluator.Otlp;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Resource.V1;
+using OpenTelemetry.Proto.Trace.V1;
 using Xunit;
 
 namespace Tamp.Observer.Evaluator.Tests;
@@ -147,10 +149,10 @@ public sealed class ExceptionEventPromotionTests
         TraceId = ByteString.CopyFrom(new byte[16]),
         SpanId = ByteString.CopyFrom(new byte[8]),
         Name = "POST /checkout",
-        Kind = 2,
+        Kind = Span.Types.SpanKind.Server,
         StartTimeUnixNano = 1000,
         EndTimeUnixNano = 1100,
-        Status = new Status { Code = 2, Message = Message },
+        Status = new Status { Code = Status.Types.StatusCode.Error, Message = Message },
     };
 
     private static ParsedSpan ParseSingle(Span span)
