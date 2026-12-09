@@ -17,6 +17,9 @@ exporters:
     addr: localhost:6379
     stream_key: tamp.observer.raw
     source: otlp
+    # timeout, retry_on_failure and sending_queue keep the exporter's bounded defaults (5s per attempt, a failed
+    # landing retried for up to 60s, an in-memory queue of 100 batches; TOBS-190). See docs/deployment.md,
+    # "Landing retries in the collector". Persistent and batching queues are refused (they lose the receipt id).
   debug:
     verbosity: normal
 
