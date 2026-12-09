@@ -67,4 +67,24 @@ public interface IReplayBlobStore
 
     /// <summary>Read back every chunk for a session, in arrival order. Empty if the session has no blob.</summary>
     Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Retention (TOBS-126): remove a session's chunks that the store received before <paramref name="receivedBefore"/>,
+    /// and the session's blob once no chunk is left. Age is the store's own receive time, never a time the client
+    /// supplied (ADR 0008). A chunk received at or after the cutoff is kept, so a chunk that arrives while retention
+    /// removes its session survives. Returns the chunks removed; a session with no blob removes none.
+    /// </summary>
+    Task<int> DeleteChunksAsync(Guid projectId, string sessionId, DateTimeOffset receivedBefore, CancellationToken ct = default);
+
+    /// <summary>
+    /// Retention (TOBS-126): every session blob whose newest chunk the store received before
+    /// <paramref name="receivedBefore"/>, so the retention pass can find orphan blobs (blobs whose session metadata is
+    /// gone). Streamed, so the caller can work in bounded batches; the caller may delete what it has been given while
+    /// it reads on.
+    /// </summary>
+    IAsyncEnumerable<ReplayBlobSession> ListSessionsAsync(DateTimeOffset receivedBefore, CancellationToken ct = default);
 }
+
+/// <summary>A session blob as the blob store holds it (TOBS-126): whose it is and when the store received its newest
+/// chunk.</summary>
+public sealed record ReplayBlobSession(Guid ProjectId, string SessionId, DateTimeOffset LastReceivedAtUtc);
