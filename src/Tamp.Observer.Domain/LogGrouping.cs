@@ -41,6 +41,7 @@ public static partial class LogGrouping
         var s = body.Trim();
         s = GuidRegex().Replace(s, "#");
         s = HexRegex().Replace(s, "#");
+        s = HexIdRegex().Replace(s, "#");
         s = NumberRegex().Replace(s, "#");
         s = WhitespaceRegex().Replace(s, " ").Trim();
         return s.Length <= 200 ? s : s[..200];
@@ -51,6 +52,12 @@ public static partial class LogGrouping
 
     [GeneratedRegex("0x[0-9a-fA-F]+")]
     private static partial Regex HexRegex();
+
+    // A bare hex id of 8 or more characters (a trace, request or payment id without 0x). It must contain a digit, so
+    // an ordinary word made only of a-f letters ("deadbeef", "facade") is left alone (TOBS-144). Without this pass the
+    // number pass would turn "a1b2c3d4" and "9f8e7d6c" into different keys.
+    [GeneratedRegex(@"\b(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}\b")]
+    private static partial Regex HexIdRegex();
 
     [GeneratedRegex(@"\d+(\.\d+)?")]
     private static partial Regex NumberRegex();

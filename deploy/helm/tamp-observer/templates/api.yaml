@@ -152,6 +152,15 @@ spec:
               value: {{ .Values.api.healthEvents.openAfterSec | toString | quote }}
             - name: OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC
               value: {{ .Values.api.healthEvents.closeAfterSec | toString | quote }}
+            {{- /* Alert delivery (TOBS-128): the outbox worker's per-channel timeout and retry policy. */}}
+            - name: OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC
+              value: {{ .Values.alerting.channelTimeoutSec | toString | quote }}
+            - name: OBSERVER_ALERT_MAX_ATTEMPTS
+              value: {{ .Values.alerting.maxAttempts | toString | quote }}
+            - name: OBSERVER_ALERT_RETRY_BASE_SEC
+              value: {{ .Values.alerting.retryBaseSec | toString | quote }}
+            - name: OBSERVER_ALERT_RETRY_MAX_SEC
+              value: {{ .Values.alerting.retryMaxSec | toString | quote }}
           ports:
             - name: http
               containerPort: 8080

@@ -5,8 +5,9 @@ namespace Tamp.Observer.Storage.Postgres;
 
 /// <summary>
 /// Instance-wide reads over the materialized signal rollup on the Postgres floor (TOBS-33). The evaluator keeps
-/// the rollup in Postgres whatever the read tier is (CompositeTieredEventSink routes rollups there), so the
-/// Storage and health page can always read it here, even when the API's read store is DuckDB or ClickHouse.
+/// the rollup in Postgres whatever the read tier is (CompositeTieredEventSink routes rollups there). The Postgres
+/// floor serves its ingest-health read from here, and so does the ClickHouse store through the floor (TOBS-135);
+/// DuckDB reads the same tables through its attach.
 /// </summary>
 public static class RollupReads
 {

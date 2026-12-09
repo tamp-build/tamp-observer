@@ -8,9 +8,9 @@ using Xunit;
 namespace Tamp.Observer.Api.Tests;
 
 /// <summary>
-/// The health watcher's orchestration (TOBS-33) over in-memory doubles of the log, the lock and the channels:
-/// skip without the lock, open then resolve with an alert each, resume across a restart without a duplicate,
-/// resync after a failed write, and best-effort delivery. The Postgres versions of the log and the lock are
+/// The health watcher's orchestration (TOBS-33) over in-memory doubles of the log and the lock: skip without the
+/// lock, open then resolve with an alert each written with its event (TOBS-128), resume across a restart without a
+/// duplicate, and resync after a failed write. The Postgres versions of the log, its outbox writes and the lock are
 /// covered by the integration tests.
 /// </summary>
 public sealed class HealthWatcherTests
@@ -29,6 +29,9 @@ public sealed class HealthWatcherTests
     internal sealed class MemoryEventStore : IHealthEventStore
     {
         public List<HealthEventRow> Rows { get; } = [];
+
+        /// <summary>The alerts written with the events, as the Postgres store writes them to the outbox (TOBS-128).</summary>
+        public List<AlertEvent> Alerts { get; } = [];
         public int Ensured { get; private set; }
         public bool FailWrites { get; set; }
         private long _next = 1;
@@ -50,6 +53,7 @@ public sealed class HealthWatcherTests
                 return Task.FromResult((existing, false));
             var row = new HealthEventRow(_next++, open.Key.Component, open.Key.Rule, open.Severity, open.Message, open.StartedAt, null);
             Rows.Add(row);
+            Alerts.Add(AlertEvent.ForHealth(HealthWatcher.Alert(row)));
             return Task.FromResult((row, true));
         }
 
@@ -68,6 +72,7 @@ public sealed class HealthWatcherTests
             if (i < 0)
                 return Task.FromResult<HealthEventRow?>(null);
             Rows[i] = Rows[i] with { EndedAt = close.EndedAt };
+            Alerts.Add(AlertEvent.ForHealth(HealthWatcher.Alert(Rows[i])));
             return Task.FromResult<HealthEventRow?>(Rows[i]);
         }
     }
@@ -93,19 +98,6 @@ public sealed class HealthWatcherTests
         }
     }
 
-    private sealed class RecordingDispatcher : IAlertDispatcher
-    {
-        public List<AlertEvent> Sent { get; } = [];
-        public bool Throw { get; set; }
-
-        public Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
-        {
-            if (Throw) throw new InvalidOperationException("channel down");
-            Sent.AddRange(alerts);
-            return Task.CompletedTask;
-        }
-    }
-
     private static HealthView View(string valkeyStatus, int? restarts = null) => new(
         "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"), false,
         [new ComponentHealth("Valkey", "streams", valkeyStatus, null, null, null, restarts, null)], null,
@@ -115,7 +107,7 @@ public sealed class HealthWatcherTests
     {
         public MemoryEventStore Store { get; init; } = new();
         public FlagLock Lock { get; } = new();
-        public RecordingDispatcher Alerts { get; } = new();
+        public List<AlertEvent> Alerts => Store.Alerts;
         public FakeTimeProvider Time { get; } = new(T0);
         public string ValkeyStatus { get; set; } = "ok";
         public int? Restarts { get; set; }
@@ -137,8 +129,7 @@ public sealed class HealthWatcherTests
                 Observations++;
                 return Task.FromResult(new HealthObservation(View(ValkeyStatus, Restarts), null, RawBucket));
             },
-            _ => Task.FromResult<IEnforcementGate>(new EnforcementGate(EnforcementMode.Advisory)),
-            Alerts, NullLogger<HealthWatcher>.Instance, Time);
+            NullLogger<HealthWatcher>.Instance, Time);
 
         public async Task<bool> Tick(HealthWatcher? w = null, int advanceSec = 30)
         {
@@ -175,7 +166,7 @@ public sealed class HealthWatcherTests
 
         var open = Assert.Single(rig.Store.Rows);
         Assert.Equal(("Valkey", "status", "crit", T0), (open.Component, open.Rule, open.Severity, open.StartedAt));
-        var opened = Assert.Single(rig.Alerts.Sent);
+        var opened = Assert.Single(rig.Alerts);
         Assert.Equal(AlertKind.Health, opened.Kind);
         Assert.False(opened.Health!.Resolved);
 
@@ -185,11 +176,11 @@ public sealed class HealthWatcherTests
         Assert.Null(rig.Store.Rows[0].EndedAt);
         await rig.Tick();                // t=150: closed, ended at 90
         Assert.Equal(T0.AddSeconds(90), rig.Store.Rows[0].EndedAt);
-        Assert.Equal(2, rig.Alerts.Sent.Count);
-        Assert.True(rig.Alerts.Sent[1].Health!.Resolved);
+        Assert.Equal(2, rig.Alerts.Count);
+        Assert.True(rig.Alerts[1].Health!.Resolved);
         Assert.Empty(rig.Watcher.OpenKeys);
         // Both alerts name the logged event that raised them, so the event log can show their outcomes (TOBS-101).
-        Assert.Equal([open.Id, open.Id], rig.Alerts.Sent.Select(a => a.Health!.EventId!.Value));
+        Assert.Equal([open.Id, open.Id], rig.Alerts.Select(a => a.Health!.EventId!.Value));
     }
 
     [Fact]
@@ -232,7 +223,7 @@ public sealed class HealthWatcherTests
         await second.Tick();
         await second.Tick();
         Assert.Single(store.Rows);
-        Assert.Empty(second.Alerts.Sent);
+        Assert.Single(store.Alerts); // still only the first watcher's open alert
         Assert.Equal([new HealthKey("Valkey", "status")], second.Watcher.OpenKeys);
 
         second.ValkeyStatus = "ok";
@@ -240,7 +231,8 @@ public sealed class HealthWatcherTests
         await second.Tick();
         await second.Tick();
         Assert.NotNull(store.Rows[0].EndedAt);
-        Assert.True(Assert.Single(second.Alerts.Sent).Health!.Resolved);
+        Assert.Equal(2, store.Alerts.Count);
+        Assert.True(store.Alerts[1].Health!.Resolved);
     }
 
     [Fact]
@@ -252,7 +244,7 @@ public sealed class HealthWatcherTests
         rig.Store.FailWrites = true;
         Assert.True(await rig.Tick());   // the open fails: logged, resync flagged
         Assert.Empty(rig.Store.Rows);
-        Assert.Empty(rig.Alerts.Sent);
+        Assert.Empty(rig.Alerts);
 
         rig.Store.FailWrites = false;
         await rig.Tick();                // resync: nothing open in the log, pending restarts
@@ -260,18 +252,7 @@ public sealed class HealthWatcherTests
         Assert.Empty(rig.Store.Rows);
         await rig.Tick();
         Assert.Single(rig.Store.Rows);
-        Assert.Single(rig.Alerts.Sent);
-    }
-
-    [Fact]
-    public async Task Alert_delivery_failure_does_not_lose_the_event()
-    {
-        var rig = new Rig { ValkeyStatus = "crit" };
-        rig.Alerts.Throw = true;
-        await rig.Tick();
-        await rig.Tick();
-        Assert.True(await rig.Tick());
-        Assert.Single(rig.Store.Rows);
+        Assert.Single(rig.Alerts);
     }
 
     [Fact]
@@ -289,7 +270,7 @@ public sealed class HealthWatcherTests
         await rig.Tick();
         await rig.Tick();
         Assert.NotNull(store.Rows[0].EndedAt);
-        Assert.Equal(T0.AddHours(-1), Assert.Single(rig.Alerts.Sent).Health!.StartedAt);
+        Assert.Equal(T0.AddHours(-1), Assert.Single(rig.Alerts).Health!.StartedAt);
     }
 
     [Fact]
@@ -340,7 +321,7 @@ public sealed class HealthWatcherTests
         for (var i = 0; i < 4; i++) await rig.Tick();
 
         Assert.False(RestartsOpen(rig));
-        Assert.Empty(rig.Alerts.Sent);
+        Assert.Empty(rig.Alerts);
     }
 
     [Fact]

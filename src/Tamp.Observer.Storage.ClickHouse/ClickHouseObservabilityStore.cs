@@ -12,9 +12,133 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// intents as the Postgres provider, but the analytical reductions are pushed DOWN into ClickHouse as
 /// native <c>quantile</c> and <c>GROUP BY</c> rather than reduced in-process. This is the concrete payoff
 /// of a capability-based interface over shared SQL: the columnar engine does what it is good at.
+/// <para>Not everything lives on this tier (ADR 0005). The tiered sink keeps metric points in Postgres, the system of
+/// record, and the raw-bucket wait the ingest-health history needs exists only in the Postgres signal rollup, so
+/// those reads are answered by <paramref name="systemOfRecord"/> (the Postgres floor's store) rather than from an
+/// empty ClickHouse table (TOBS-135).</para>
 /// </summary>
-public sealed class ClickHouseObservabilityStore(string connectionString) : IObservabilityStore
+public sealed class ClickHouseObservabilityStore(string connectionString, IObservabilityStore systemOfRecord) : IObservabilityStore
 {
+    private readonly IObservabilityStore _systemOfRecord = systemOfRecord ?? throw new ArgumentNullException(nameof(systemOfRecord));
+
+    // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch).
+    public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
+        _systemOfRecord.GetLatestMetricsAsync(projectId, window, ct);
+
+    public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) =>
+        _systemOfRecord.GetMetricSeriesAsync(projectId, name, window, buckets, serviceId, ct);
+
+    // The ClickHouse signal rollup carries counts and latency, but not the raw-bucket wait; the instance-wide history
+    // is the Postgres rollup's, which the evaluator maintains whatever the telemetry tier.
+    public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) =>
+        _systemOfRecord.GetIngestHealthSeriesAsync(window, buckets, ct);
+
+    /// <summary>For each operation with error occurrences in the window, the fingerprint it hit most often (TOBS-32),
+    /// grouped here per (operation, fingerprint) over the span table; the top-per-operation pick is shared with the
+    /// other tiers. An empty fingerprint belongs to no Issue (TOBS-76), and <c>!= ''</c> is false for NULL too.</summary>
+    public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
+    {
+        var where = SpanWhere(query, out var hasService);
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT name, assumeNotNull(fingerprint) AS fp, count() AS c
+FROM {ClickHouseSchema.SpansTable} WHERE {where} AND {HasIssueFingerprint}
+GROUP BY name, fp";
+        BindSpanParams(cmd, query, hasService);
+        var rows = new List<(string, string, long)>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            rows.Add(((string)reader["name"], (string)reader["fp"], Convert.ToInt64(reader["c"])));
+        return OperationIssue.TopPerOperation(rows);
+    }
+
+    /// <summary>Every error occurrence (span or log carrying an Issue fingerprint) tied to the session, oldest first,
+    /// at most <paramref name="limit"/> (TOBS-30). Each signal is bounded on its own and the two are merged spans
+    /// first on a tie, exactly as the Postgres floor merges them.</summary>
+    public async Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(
+        Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default)
+    {
+        var take = limit <= 0 ? 100 : Math.Min(limit, 1000);
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        var spans = await SessionOccurrencesAsync(conn, "span", projectId, sessionId, take, ct);
+        var logs = await SessionOccurrencesAsync(conn, "log", projectId, sessionId, take, ct);
+        return spans.Concat(logs).OrderBy(o => o.AtUnixNano).Take(take).ToList();
+    }
+
+    private static async Task<List<IssueOccurrence>> SessionOccurrencesAsync(
+        ClickHouseConnection conn, string source, Guid projectId, string sessionId, int take, CancellationToken ct)
+    {
+        var (table, time) = source == "span"
+            ? (ClickHouseSchema.SpansTable, "start_unix_nano")
+            : (ClickHouseSchema.LogsTable, "time_unix_nano");
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT {time} AS at_nano, CAST(trace_id AS Nullable(String)) AS trace_id, CAST(span_id AS Nullable(String)) AS span_id,
+       service_id, fingerprint
+FROM {table}
+WHERE project_id = {{projectId:UUID}} AND {HasIssueFingerprint} AND {SessionExpr} = {{sessionId:String}}
+ORDER BY at_nano ASC LIMIT {{limit:UInt32}}";
+        cmd.AddParameter("projectId", "UUID", projectId);
+        cmd.AddParameter("sessionId", "String", sessionId);
+        cmd.AddParameter("limit", "UInt32", take);
+        var found = new List<IssueOccurrence>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            found.Add(new IssueOccurrence(
+                source,
+                Convert.ToInt64(reader["at_nano"]),
+                NullableString(reader, "trace_id"),
+                NullableString(reader, "span_id"),
+                sessionId,
+                (Guid)reader["service_id"],
+                NullableString(reader, "fingerprint")));
+        return found;
+    }
+
+    /// <summary>For each session, the number of distinct Issues it hit (TOBS-30), from the issue-session set this
+    /// tier's rollup keeps (the same set behind the per-issue session counts) and its backfill twin. Null when the
+    /// set does not exist yet: the count is unknown, not zero, as on the Postgres floor.</summary>
+    public async Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(
+        Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (sessionIds.Count == 0)
+            return counts;
+
+        const string Where = "project_id = {projectId:UUID} AND has({ids:Array(String)}, session_id)";
+        string Sql(bool withBackfill) => $@"
+SELECT session_id, uniqExact(fingerprint) AS n
+FROM (
+    SELECT session_id, fingerprint FROM {ClickHouseRollupSchema.SessionTable} WHERE {Where}"
+            + (!withBackfill ? "" : $@"
+    UNION ALL
+    SELECT session_id, fingerprint FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SessionTable)} WHERE {Where}")
+            + @"
+)
+GROUP BY session_id";
+        void Bind(ClickHouseCommand cmd)
+        {
+            cmd.AddParameter("projectId", "UUID", projectId);
+            cmd.AddParameter("ids", "Array(String)", sessionIds.ToArray());
+        }
+        void OnRow(DbDataReader reader) => counts[(string)reader["session_id"]] = Convert.ToInt32(reader["n"]);
+
+        try
+        {
+            await ReadRollupOnceAsync(Sql(true), Bind, OnRow, ct);
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownTable)
+        {
+            // The twin is missing (TOBS-79): count from the live set alone; if that is missing too, the count is unknown.
+            try { await ReadRollupOnceAsync(Sql(false), Bind, OnRow, ct); }
+            catch (ClickHouseServerException ex2) when (ex2.ErrorCode == UnknownTable) { return null; }
+        }
+        return counts;
+    }
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
         var where = SpanWhere(query, out var hasService);
@@ -531,6 +655,9 @@ LIMIT {{limit:UInt32}}";
 
     // The browser-minted session correlation key inside the attributes JSON ('' when absent).
     private const string SessionExpr = "JSONExtractString(attributes, 'tamp.session.id')";
+
+    // An occurrence belongs to an Issue only when its fingerprint is non-empty (TOBS-76); NULL != '' is not true.
+    private const string HasIssueFingerprint = "fingerprint != ''";
 
     private async Task<IssueOccurrence?> LatestOccurrenceAsync(Guid projectId, string match, string value, CancellationToken ct)
     {

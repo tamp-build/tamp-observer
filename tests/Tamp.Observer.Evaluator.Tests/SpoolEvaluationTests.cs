@@ -7,7 +7,10 @@ using Tamp.Observer.RawBucket.Abstractions;
 using Tamp.Observer.RawBucket.FileSpool;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
-using Tamp.Observer.Evaluator.Otlp;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Logs.V1;
+using OpenTelemetry.Proto.Resource.V1;
+using OpenTelemetry.Proto.Trace.V1;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Xunit;
@@ -18,7 +21,8 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// Proves the evaluator (ADR 0004) consumes the spool end to end: OTLP resource attributes are
 /// parsed from landed bytes, a trusted Project gates admission, Service/Environment/Version are
 /// discovered and provisioned, and unknown projects are quarantined. Uses OTLP bytes built with the
-/// same wire-compatible schema the evaluator reads (field numbers match real collector output).
+/// official OTLP types (vendored opentelemetry-proto) or exported by the real OpenTelemetry .NET SDK, never
+/// the evaluator's own trimmed schema (TOBS-138).
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -161,30 +165,78 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal("INFO", log.SeverityText);
     }
 
-    private sealed class CollectingDispatcher : Tamp.Observer.Alerting.IAlertDispatcher
+    /// <summary>
+    /// TOBS-138: a gauge and a sum exported by the real OpenTelemetry .NET SDK land as metric rows stamped with the
+    /// resolved entities, and the metric reads the Overview panel uses (latest value per name and the per-name series)
+    /// return them. Before the fix the parser read ScopeMetrics' instrumentation scope as the metric list, so no metric
+    /// was ever stored and both reads came back empty.
+    /// </summary>
+    [Fact]
+    public async Task Sdk_exported_gauge_and_sum_are_stored_and_read_back()
     {
-        public List<Tamp.Observer.Alerting.AlertEvent> Alerts { get; } = [];
-        public Task DispatchAsync(IReadOnlyList<Tamp.Observer.Alerting.AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
+        await SeedProjectAsync("acme");
+        var before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
+        Land("metrics", SdkOtlpExport.Metrics(SdkOtlpExport.Resource("acme", "api", "v1", "prod"), meter =>
         {
-            Alerts.AddRange(alerts);
-            return Task.CompletedTask;
+            meter.CreateGauge<double>("queue.depth").Record(42.5, new KeyValuePair<string, object?>("queue", "orders"));
+            var requests = meter.CreateCounter<long>("requests");
+            requests.Add(3);
+            requests.Add(4);
+        }));
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        Guid projectId, serviceId, versionId;
+        await using (var q = _store.QuerySession())
+        {
+            projectId = (await q.Query<Project>().SingleAsync(p => p.Key == "acme")).Id;
+            serviceId = (await q.Query<Service>().SingleAsync(s => s.ProjectId == projectId)).Id;
+            versionId = (await q.Query<ServiceVersion>().SingleAsync(v => v.ServiceId == serviceId)).Id;
+
+            var rows = (await q.Query<IngestedMetric>().ToListAsync()).OrderBy(m => m.Name, StringComparer.Ordinal).ToList();
+            Assert.Equal([("queue.depth", 42.5), ("requests", 7.0)], rows.Select(m => (m.Name, m.Value)));
+            Assert.All(rows, m =>
+            {
+                Assert.Equal(projectId, m.ProjectId);
+                Assert.Equal(serviceId, m.ServiceId);
+                Assert.Equal(versionId, m.VersionId);
+                Assert.NotNull(m.EnvironmentId);
+                Assert.Equal("instance-1", m.InstanceId);
+                Assert.True(m.TimeUnixNano >= before, "the SDK stamps the collection time");
+            });
+            Assert.Equal("orders", rows[0].Attributes["queue"]);
         }
+
+        var window = new TimeWindow(before, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000 + 60_000_000_000);
+        var reads = new MartenObservabilityStore(_store, _conn);
+
+        var latest = await reads.GetLatestMetricsAsync(projectId, window);
+        Assert.Equal([("queue.depth", serviceId, 42.5), ("requests", serviceId, 7.0)], latest.Select(m => (m.Name, m.ServiceId, m.Value)));
+
+        var series = await reads.GetMetricSeriesAsync(projectId, "queue.depth", window, buckets: 4, serviceId);
+        Assert.Equal(4, series.Count);
+        Assert.Contains(series, b => b.Value == 42.5);
     }
+
+    /// <summary>The alerts the admit passes wrote to the outbox (TOBS-128), oldest first.</summary>
+    private async Task<List<Tamp.Observer.Alerting.AlertEvent>> OutboxAlertsAsync() =>
+        [.. (await AlertOutbox.ListAsync(_conn, Tamp.Observer.Alerting.AlertSources.Evaluator)).Select(r => r.Alert)];
 
     [Fact]
     public async Task Alerts_on_new_then_regressed_issue()
     {
         await SeedProjectAsync("acme");
-        var dispatcher = new CollectingDispatcher();
-        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher);
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
 
         LandErrorTrace("acme", "api", "v1", "Boom");
         await evaluator.DrainAsync();
-        Assert.Single(dispatcher.Alerts);
-        Assert.Equal(Tamp.Observer.Alerting.AlertKind.NewIssue, dispatcher.Alerts[0].Kind);
-        // TOBS-98: the alert is built after the write that numbered the new Issue, so it names it ISS-1.
-        Assert.Equal(1, dispatcher.Alerts[0].ShortId);
-        Assert.StartsWith("[NEW] ISS-1 Boom", Tamp.Observer.Alerting.AlertText.Format(dispatcher.Alerts[0]));
+        var alerts = await OutboxAlertsAsync();
+        Assert.Single(alerts);
+        Assert.Equal(Tamp.Observer.Alerting.AlertKind.NewIssue, alerts[0].Kind);
+        // TOBS-98: the alert is built in the write that numbered the new Issue, so it names it ISS-1.
+        Assert.Equal(1, alerts[0].ShortId);
+        Assert.StartsWith("[NEW] ISS-1 Boom", Tamp.Observer.Alerting.AlertText.Format(alerts[0]));
 
         await using (var s = _store.LightweightSession())
         {
@@ -197,43 +249,55 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
 
         LandErrorTrace("acme", "api", "v2", "Boom");
         await evaluator.DrainAsync();
-        Assert.Equal(2, dispatcher.Alerts.Count);
-        Assert.Equal(Tamp.Observer.Alerting.AlertKind.RegressedIssue, dispatcher.Alerts[1].Kind);
-        Assert.Equal(1, dispatcher.Alerts[1].ShortId);
+        alerts = await OutboxAlertsAsync();
+        Assert.Equal(2, alerts.Count);
+        Assert.Equal(Tamp.Observer.Alerting.AlertKind.RegressedIssue, alerts[1].Kind);
+        Assert.Equal(1, alerts[1].ShortId);
     }
 
     private sealed class TestChannel(string name, bool reachback = false, Exception? fails = null) : Tamp.Observer.Alerting.INotificationChannel
     {
+        private int _sent;
+        private int _started;
+
         public string Name => name;
         public bool IsReachback => reachback;
-        public int Sent { get; private set; }
+        public int Sent => Volatile.Read(ref _sent);
+
+        /// <summary>Sends begun, completed or not.</summary>
+        public int Started => Volatile.Read(ref _started);
+
+        /// <summary>When set, a send never completes and ignores its token, like a server that accepts the connection
+        /// and then says nothing.</summary>
+        public bool Hangs { get; set; }
 
         public Task SendAsync(Tamp.Observer.Alerting.AlertEvent alert, CancellationToken ct = default)
         {
+            Interlocked.Increment(ref _started);
+            if (Hangs)
+                return new TaskCompletionSource().Task;
             if (fails is not null)
                 throw fails;
-            Sent++;
+            Interlocked.Increment(ref _sent);
             return Task.CompletedTask;
         }
     }
 
-    private sealed class ThrowingRecorder : Tamp.Observer.Alerting.IAlertRecorder
-    {
-        public Task RecordAsync(IReadOnlyList<Tamp.Observer.Alerting.DispatchedAlert> alerts, CancellationToken ct = default) =>
-            throw new Npgsql.NpgsqlException("the alert history is unreachable");
-    }
+    private Tamp.Observer.Alerting.AlertDelivery Delivery(
+        IReadOnlyList<Tamp.Observer.Alerting.INotificationChannel> channels,
+        Tamp.Observer.Alerting.AlertDeliveryOptions? options = null,
+        IReadOnlyDictionary<Tamp.Observer.Alerting.AlertKind, IReadOnlySet<string>>? routing = null,
+        EnforcementMode mode = EnforcementMode.Advisory) =>
+        new(new PostgresAlertOutbox(_conn, Tamp.Observer.Alerting.AlertSources.Evaluator),
+            _ => Task.FromResult(new Tamp.Observer.Alerting.AlertChannelSet(channels, routing, new EnforcementGate(mode))),
+            options ?? new Tamp.Observer.Alerting.AlertDeliveryOptions(), NullLogger.Instance);
 
-    /// <summary>TOBS-99: the alert a pass raises is recorded with what each enabled channel did, including a channel
-    /// that failed, and the failing channel does not fail the pass.</summary>
+    /// <summary>TOBS-99, TOBS-128: the alert a pass raises is delivered by the outbox worker and recorded with what each
+    /// enabled channel did, including a channel that failed (here on its only allowed attempt).</summary>
     [Fact]
     public async Task An_alert_fired_by_an_ingest_pass_is_recorded_with_each_channels_outcome()
     {
         await SeedProjectAsync("acme");
-        await using (var s = _store.LightweightSession())
-        {
-            s.Store(new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing });
-            await s.SaveChangesAsync();
-        }
         var smtp = new TestChannel("smtp");
         var slack = new TestChannel("slack", reachback: true);
         var telegram = new TestChannel("telegram", reachback: true);
@@ -242,13 +306,13 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         {
             [Tamp.Observer.Alerting.AlertKind.NewIssue] = new HashSet<string> { "smtp", "slack", "webhook" },
         };
-        var dispatcher = new Tamp.Observer.Alerting.AlertDispatcher(
-            [smtp, slack, telegram, webhook], routing: routing, recorder: new PostgresAlertRecorder(_conn));
-        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher);
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
 
         LandErrorTrace("acme", "api", "v1", "Boom");
         var before = DateTimeOffset.UtcNow;
         Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+        var delivery = Delivery([smtp, slack, telegram, webhook], new() { MaxAttempts = 1 }, routing, EnforcementMode.Enforcing);
+        Assert.Equal(1, await delivery.DeliverDueAsync());
 
         var project = await ProjectIdAsync("acme");
         Issue issue;
@@ -264,33 +328,118 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
                 new AlertDeliveryRow("smtp", "sent", null),
                 new AlertDeliveryRow("slack", "skipped", "Reachback channel refused under Enforcing mode."),
                 new AlertDeliveryRow("telegram", "not-routed", Tamp.Observer.Alerting.AlertDispatcher.NotRoutedReason),
-                new AlertDeliveryRow("webhook", "failed", "Response status code does not indicate success: 502 (Bad Gateway)."),
+                new AlertDeliveryRow("webhook", "failed", Tamp.Observer.Alerting.AlertDelivery.GaveUp(
+                    "Response status code does not indicate success: 502 (Bad Gateway).", 1)),
             ],
             row.Deliveries);
         Assert.Equal((1, 0, 0), (smtp.Sent, slack.Sent, telegram.Sent));
         Assert.Equal(row.Id, (await AlertHistory.LatestForIssueAsync(_conn, project, issue.Id))!.Id);
     }
 
-    /// <summary>TOBS-99: recording is best-effort (ADR 0016). A history write that fails is reported, and the pass that
-    /// raised the alert still admits its event and delivers the alert.</summary>
+    /// <summary>TOBS-128: a channel that never answers holds up only its own alert. Ingest of the items after it
+    /// carries on at full speed while the delivery worker is stuck on the hung send, and every item is acknowledged as
+    /// soon as it is committed.</summary>
     [Fact]
-    public async Task A_recording_failure_never_fails_ingest()
+    public async Task A_hung_channel_does_not_delay_ingest()
     {
         await SeedProjectAsync("acme");
-        var smtp = new TestChannel("smtp");
-        var reported = new List<Exception>();
-        var dispatcher = new Tamp.Observer.Alerting.AlertDispatcher(
-            [smtp], recorder: new ThrowingRecorder(), onRecordError: reported.Add);
-        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher);
+        var smtp = new TestChannel("smtp") { Hangs = true };
+        var delivery = Delivery([smtp], new() { ChannelTimeout = TimeSpan.FromMinutes(2), PollInterval = TimeSpan.FromMilliseconds(50) });
+        var worker = new Tamp.Observer.Alerting.AlertDeliveryWorker(delivery, NullLogger<Tamp.Observer.Alerting.AlertDeliveryWorker>.Instance);
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
 
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            LandErrorTrace("acme", "api", "v1", "FirstBoom");
+            Assert.Equal(1, (await evaluator.DrainAsync()).Admitted);
+            for (var i = 0; i < 200 && smtp.Started == 0; i++)
+                await Task.Delay(25);
+            Assert.Equal(1, smtp.Started); // the worker is now stuck on the first alert's send
+
+            // Each later item, each raising a new Issue alert of its own, is admitted and acknowledged promptly. The
+            // bound is generous for a slow CI box and far below the 2-minute channel timeout.
+            for (var n = 0; n < 5; n++)
+            {
+                LandErrorTrace("acme", "api", "v1", $"LaterBoom{n}");
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"drain took {clock.Elapsed}");
+                Assert.Empty(Directory.GetFiles(_spoolDir));
+            }
+
+            Assert.Equal(1, smtp.Started); // still on the first alert
+            Assert.Equal(6, (await AlertOutbox.ListAsync(_conn, Tamp.Observer.Alerting.AlertSources.Evaluator)).Count);
+            await using var q = _store.QuerySession();
+            Assert.Equal(6, await q.Query<Issue>().CountAsync());
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>TOBS-128: an evaluator that dies after the admit commit and before delivering leaves the alert in the
+    /// outbox, committed with its Issue; the next process delivers it exactly once, and no later pass sends it
+    /// again.</summary>
+    [Fact]
+    public async Task An_alert_committed_before_a_crash_is_delivered_once_after_the_restart()
+    {
+        await SeedProjectAsync("acme");
         LandErrorTrace("acme", "api", "v1", "Boom");
-        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+        // The first process admits the item and dies before any delivery ran (no worker here at all).
+        Assert.Equal(1, (await new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store),
+            NullLogger<IngestEvaluator>.Instance).DrainAsync()).Admitted);
+        var pending = Assert.Single(await AlertOutbox.ListAsync(_conn));
+        Assert.Null(pending.CompletedAt);
 
-        Assert.Empty(Directory.GetFiles(_spoolDir)); // acknowledged, not left for a retry
+        // The restarted process delivers it.
+        var smtp = new TestChannel("smtp");
+        Assert.Equal(1, await Delivery([smtp]).DeliverDueAsync());
+        // And no later pass, of this process or another, sends it again.
+        Assert.Equal(0, await Delivery([smtp]).DeliverDueAsync());
+        Assert.Equal(0, await Delivery([smtp]).DeliverDueAsync());
+
         Assert.Equal(1, smtp.Sent);
-        Assert.IsType<Npgsql.NpgsqlException>(Assert.Single(reported));
-        await using var q = _store.QuerySession();
-        Assert.Equal(1, (await q.Query<Issue>().SingleAsync()).Count);
+        var project = await ProjectIdAsync("acme");
+        var row = Assert.Single((await AlertHistory.ProjectPageAsync(_conn, project, 10)).Rows);
+        Assert.Equal([new AlertDeliveryRow("smtp", "sent", null)], row.Deliveries);
+        Assert.NotNull(Assert.Single(await AlertOutbox.ListAsync(_conn)).CompletedAt);
+    }
+
+    /// <summary>TOBS-128: a worker that dies part-way through delivering (one channel sent, the next hung) leaves its
+    /// claim to lapse. The next worker sends only the channel that had not taken the alert, and the alert is recorded
+    /// once with both outcomes.</summary>
+    [Fact]
+    public async Task A_worker_that_dies_mid_delivery_is_taken_over_without_a_second_send()
+    {
+        await SeedProjectAsync("acme");
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        await new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store),
+            NullLogger<IngestEvaluator>.Instance).DrainAsync();
+
+        var smtp = new TestChannel("smtp");
+        var slack = new TestChannel("slack") { Hangs = true };
+        var options = new Tamp.Observer.Alerting.AlertDeliveryOptions { ChannelTimeout = TimeSpan.FromMinutes(2), Lease = TimeSpan.FromSeconds(2) };
+        using (var death = new CancellationTokenSource())
+        {
+            var dying = Delivery([smtp, slack], options).DeliverNextAsync(death.Token);
+            for (var i = 0; i < 200 && slack.Started == 0; i++)
+                await Task.Delay(25);
+            Assert.Equal((1, 1), (smtp.Sent, slack.Started));
+            await death.CancelAsync(); // the process dies mid-send
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dying);
+        }
+
+        // Within the lease nobody takes it; once it lapses the next worker does.
+        slack.Hangs = false;
+        Assert.Equal(0, await Delivery([smtp, slack], options).DeliverDueAsync());
+        await Task.Delay(options.Lease + TimeSpan.FromMilliseconds(500));
+        Assert.Equal(1, await Delivery([smtp, slack], options).DeliverDueAsync());
+
+        Assert.Equal((1, 1), (smtp.Sent, slack.Sent)); // smtp is not sent again
+        var row = Assert.Single((await AlertHistory.ProjectPageAsync(_conn, await ProjectIdAsync("acme"), 10)).Rows);
+        Assert.Equal([new AlertDeliveryRow("smtp", "sent", null), new AlertDeliveryRow("slack", "sent", null)], row.Deliveries);
     }
 
     [Fact]
@@ -602,10 +751,9 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
     public async Task A_resolve_racing_a_recurrence_in_a_later_version_still_regresses()
     {
         await SeedProjectAsync("acme");
-        var dispatcher = new CollectingDispatcher();
         var reader = new FileSpoolRawBucketReader(_spoolDir);
         LandErrorTrace("acme", "api", "v1", "Boom");
-        await new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher).DrainAsync();
+        await new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance).DrainAsync();
         var issueId = await SingleIssueIdAsync();
         var project = await ProjectIdAsync("acme");
 
@@ -615,7 +763,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var sink = new InterleavingSink(new MartenEventSink(_store), async () =>
             Assert.True(await issues.SetStatusAsync(project, issueId, IssueStatus.Resolved, resolvedInVersionSequence: 1)));
         LandErrorTrace("acme", "api", "v2", "Boom");
-        await new IngestEvaluator(_store, reader, sink, NullLogger<IngestEvaluator>.Instance, dispatcher).DrainAsync();
+        await new IngestEvaluator(_store, reader, sink, NullLogger<IngestEvaluator>.Instance).DrainAsync();
 
         await using var q = _store.QuerySession();
         var issue = await q.LoadAsync<Issue>(issueId);
@@ -624,7 +772,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(2, issue.Count);
         Assert.Equal(
             [Tamp.Observer.Alerting.AlertKind.NewIssue, Tamp.Observer.Alerting.AlertKind.RegressedIssue],
-            dispatcher.Alerts.Select(a => a.Kind));
+            (await OutboxAlertsAsync()).Select(a => a.Kind));
     }
 
     [Fact]
@@ -856,10 +1004,10 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
             TraceId = ByteString.CopyFrom(new byte[16]),
             SpanId = ByteString.CopyFrom(new byte[8]),
             Name = "GET /x",
-            Kind = 2,
+            Kind = Span.Types.SpanKind.Server,
             StartTimeUnixNano = 1000,
             EndTimeUnixNano = 1100,
-            Status = new Status { Code = 2, Message = "boom" },
+            Status = new Status { Code = Status.Types.StatusCode.Error, Message = "boom" },
         };
         span.Attributes.Add(new KeyValue { Key = ResourceKeys.ExceptionType, Value = new AnyValue { StringValue = exceptionType } });
         var data = new TracesData
@@ -874,10 +1022,10 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         TraceId = ByteString.CopyFrom(new byte[16]),
         SpanId = ByteString.CopyFrom(new byte[8]),
         Name = "POST /checkout",
-        Kind = 2,
+        Kind = Span.Types.SpanKind.Server,
         StartTimeUnixNano = start,
         EndTimeUnixNano = start + 100,
-        Status = new Status { Code = 2, Message = ExMessage },
+        Status = new Status { Code = Status.Types.StatusCode.Error, Message = ExMessage },
     };
 
     private static Span.Types.Event ExceptionEvent(string type, string message, string stack)
@@ -920,10 +1068,10 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
             TraceId = ByteString.CopyFrom(new byte[16]),
             SpanId = ByteString.CopyFrom(new byte[8]),
             Name = "GET /checkout",
-            Kind = 2,
+            Kind = Span.Types.SpanKind.Server,
             StartTimeUnixNano = 1000,
             EndTimeUnixNano = 1250,
-            Status = new Status { Code = 1 },
+            Status = new Status { Code = Status.Types.StatusCode.Ok },
         };
         var data = new TracesData
         {
@@ -938,7 +1086,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
-            SeverityNumber = 9,
+            SeverityNumber = SeverityNumber.Info,
             SeverityText = "INFO",
             Body = new AnyValue { StringValue = body },
         };
@@ -954,7 +1102,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
-            SeverityNumber = 17,
+            SeverityNumber = SeverityNumber.Error,
             SeverityText = "ERROR",
             Body = new AnyValue { StringValue = body },
         };
@@ -980,7 +1128,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
-            SeverityNumber = 17,
+            SeverityNumber = SeverityNumber.Error,
             SeverityText = "Error",
             Body = new AnyValue { StringValue = "Unhandled exception in circuit 'abc123'." },
         };

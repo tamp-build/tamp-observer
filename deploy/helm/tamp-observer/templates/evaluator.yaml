@@ -6,6 +6,11 @@ metadata:
     {{- include "tamp-observer.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  # One evaluator at a time (TOBS-132). It reads the raw bucket under a fixed consumer name so a new pod takes over the
+  # entries the old one left pending at once; a rolling update would run both on that name, and each would be handed
+  # the same pending entries.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "evaluator") | nindent 6 }}
@@ -44,6 +49,15 @@ spec:
               value: {{ .Values.evaluator.retention.healthEventDays | toString | quote }}
             - name: OBSERVER_ALERT_HISTORY_RETENTION_DAYS
               value: {{ .Values.evaluator.retention.alertDays | toString | quote }}
+            {{- /* Alert delivery (TOBS-128): the outbox worker's per-channel timeout and retry policy. */}}
+            - name: OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC
+              value: {{ .Values.alerting.channelTimeoutSec | toString | quote }}
+            - name: OBSERVER_ALERT_MAX_ATTEMPTS
+              value: {{ .Values.alerting.maxAttempts | toString | quote }}
+            - name: OBSERVER_ALERT_RETRY_BASE_SEC
+              value: {{ .Values.alerting.retryBaseSec | toString | quote }}
+            - name: OBSERVER_ALERT_RETRY_MAX_SEC
+              value: {{ .Values.alerting.retryMaxSec | toString | quote }}
             {{- with .Values.evaluator.publicUrl }}
             - name: OBSERVER_PUBLIC_URL
               value: {{ . | quote }}
