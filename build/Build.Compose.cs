@@ -36,8 +36,9 @@ partial class Build
 
     Target ComposeLint => _ => _
         .Description("Resolve the compose stack alone and with each overlay, and check every service that mounts the shared "
-            + "spool can use it without root: it waits for spool-init and joins the spool group spool-init grants (TOBS-112). "
-            + "Needs the docker CLI, not a daemon.")
+            + "spool can use it without root: it waits for spool-init and joins the spool group spool-init grants (TOBS-112), "
+            + "and that a stack with Valkey runs it with the append-only file on, fsynced at least every second, on a named "
+            + "volume (TOBS-132). Needs the docker CLI, not a daemon.")
         .Executes(() =>
         {
             var failures = new List<string>();
@@ -59,6 +60,14 @@ partial class Build
                 Console.WriteLine(problems.Count == 0
                     ? $"  {name}: spool permissions and raw bucket wired"
                     : $"  {name}: {problems.Count} problem(s)");
+
+                if (!services.TryGetProperty(ValkeyService, out var valkey))
+                    continue;
+                var valkeyProblems = ValkeyPersistenceProblems(valkey);
+                failures.AddRange(valkeyProblems.Select(p => $"{name}: {p}"));
+                Console.WriteLine(valkeyProblems.Count == 0
+                    ? $"  {name}: valkey persists its stream (AOF on a named volume)"
+                    : $"  {name}: {valkeyProblems.Count} valkey persistence problem(s)");
             }
             if (failures.Count > 0)
                 throw new InvalidOperationException("ComposeLint:\n  " + string.Join("\n  ", failures));
@@ -159,6 +168,40 @@ partial class Build
         // No user means the image's, and busybox runs as root.
         static bool IsRoot(JsonElement service) =>
             User(service).Split(':')[0] is "" or "0" or "root";
+    }
+
+    const string ValkeyService = "valkey";
+
+    /// <summary>
+    /// TOBS-132: what would make Valkey lose the raw bucket on a restart. The collector acknowledges a sender once its
+    /// XADD succeeds, so the stream has to be on disk: the append-only file on, fsynced every second (or every write),
+    /// in Valkey's data directory /data, which has to be a named volume so it outlives the container.
+    /// </summary>
+    static List<string> ValkeyPersistenceProblems(JsonElement valkey)
+    {
+        var problems = new List<string>();
+        var args = valkey.TryGetProperty("command", out var cmd) && cmd.ValueKind == JsonValueKind.Array
+            ? cmd.EnumerateArray().Select(a => a.GetString() ?? "").ToList()
+            : [];
+        string? Flag(string name)
+        {
+            var i = args.LastIndexOf(name);
+            return i >= 0 && i + 1 < args.Count ? args[i + 1] : null;
+        }
+        if (Flag("--appendonly") != "yes")
+            problems.Add($"{ValkeyService} does not run with --appendonly yes, so a restart loses every undrained entry "
+                + $"(command: {string.Join(' ', args)}).");
+        if (Flag("--appendfsync") is not ("everysec" or "always"))
+            problems.Add($"{ValkeyService} does not set --appendfsync everysec (or always) (command: {string.Join(' ', args)}).");
+
+        var dataVolume = valkey.TryGetProperty("volumes", out var volumes)
+            && volumes.EnumerateArray().Any(v =>
+                v.TryGetProperty("type", out var t) && t.GetString() == "volume"
+                && v.TryGetProperty("source", out var src) && !string.IsNullOrEmpty(src.GetString())
+                && v.TryGetProperty("target", out var target) && target.GetString() == "/data");
+        if (!dataVolume)
+            problems.Add($"{ValkeyService} does not mount a named volume at /data, so its append-only file dies with the container.");
+        return problems;
     }
 
     // ----- Smoke: the real images against a real spool volume (nightly) -----

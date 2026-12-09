@@ -54,7 +54,7 @@ public sealed class TestAuthHandler(
 /// </summary>
 public sealed class FakeObservabilityStore : IObservabilityStore
 {
-    public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99);
+    public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99, ErrorCount: 7);
 
     public SpanQuery? LastSpanQuery { get; private set; }
     public LogQuery? LastLogQuery { get; private set; }
@@ -121,6 +121,15 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         return Task.FromResult<IReadOnlyList<IssueSeries>>(IssueSeriesRows);
     }
 
+    /// <summary>What <see cref="GetIssueSessionCountAsync"/> answers; null is a tier that cannot.</summary>
+    public long? IssueSessions { get; set; }
+
+    public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        LastWindow = window;
+        return Task.FromResult(IssueSessions);
+    }
+
     public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
         LastSpanQuery = query;
@@ -158,6 +167,35 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         LastStacktraceQuery = (versionId, limit);
         return Task.FromResult(Stacktraces);
     }
+
+    public List<OperationIssue> OperationIssueRows { get; } = [];
+    public List<EnvironmentCount> EnvironmentCounts { get; } = [];
+    public List<IssueOccurrence> SessionOccurrences { get; } = [];
+
+    /// <summary>What GetSessionIssueCountsAsync answers; null (the default) models counts that cannot be known yet.</summary>
+    public IReadOnlyDictionary<string, int>? SessionIssueCounts { get; set; }
+
+    /// <summary>What GetIngestHealthSeriesAsync answers; null (the default) models a rollup not created yet.</summary>
+    public IReadOnlyList<IngestHealthBucket>? IngestHealth { get; set; }
+
+    // These do not touch the Last* recorders: the endpoints that call them read other members too, and a test asserting
+    // what one of those received must not see it overwritten.
+
+    public Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<OperationIssue>>(OperationIssueRows);
+
+    public Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
+        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<EnvironmentCount>>(EnvironmentCounts);
+
+    public Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<IssueOccurrence>>(SessionOccurrences);
+
+    public Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default) =>
+        Task.FromResult(SessionIssueCounts);
+
+    public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) =>
+        Task.FromResult(IngestHealth);
 }
 
 /// <summary>An in-memory symbol artifact store with the Marten store's semantics: one artifact per release file,

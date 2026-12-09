@@ -1,13 +1,16 @@
 using Google.Protobuf;
 using Tamp.Observer.Evaluator;
-using Tamp.Observer.Evaluator.Otlp;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Resource.V1;
+using OpenTelemetry.Proto.Trace.V1;
 using Xunit;
 
 namespace Tamp.Observer.Evaluator.Tests;
 
 /// <summary>
-/// Pure unit tests for OTLP parsing (no containers): resource-attribute and span extraction from the
-/// trimmed OTLP schema, and signal routing. Runs in the fast unit lane (not tagged Integration).
+/// Pure unit tests for OTLP parsing (no containers): resource-attribute and span extraction, and signal routing.
+/// Payloads are built with the official OTLP types (vendored opentelemetry-proto), never the evaluator's own trimmed
+/// schema, so a field the trimmed schema gets wrong cannot hide (TOBS-138). Runs in the fast unit lane.
 /// </summary>
 public sealed class OtlpParserTests
 {
@@ -23,10 +26,10 @@ public sealed class OtlpParserTests
             TraceId = ByteString.CopyFrom(new byte[16]),
             SpanId = ByteString.CopyFrom(new byte[8]),
             Name = "GET /checkout",
-            Kind = 2,
+            Kind = Span.Types.SpanKind.Server,
             StartTimeUnixNano = 100,
             EndTimeUnixNano = 250,
-            Status = new Status { Code = 1 },
+            Status = new Status { Code = Status.Types.StatusCode.Ok },
         };
         var data = new TracesData
         {

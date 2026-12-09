@@ -111,6 +111,35 @@ public sealed class ReadEndpointTests
         Assert.Equal(2, row.Sessions);
     }
 
+    [Fact]
+    public async Task Issue_sessions_returns_the_distinct_count_over_the_window()
+    {
+        using var app = new ApiFactory();
+        app.Store.IssueSeriesRows.Add(new IssueSeries("fp-1", [1], 2));
+        app.Store.IssueSeriesRows.Add(new IssueSeries("fp-2", [1], 2));
+        app.Store.IssueSessions = 3;
+        using var client = app.CreateAuthedClient();
+
+        var view = await client.GetFromJsonAsync<IssueSessionCount>($"/api/projects/{Project}/issues/sessions?start=5&end=50");
+
+        // The tier's distinct answer, not the 4 the per-issue counts sum to.
+        Assert.Equal(3, view!.Sessions);
+        Assert.Equal(new TimeWindow(5, 50), app.Store.LastWindow);
+    }
+
+    [Fact]
+    public async Task Issue_sessions_is_null_when_the_tier_cannot_answer_and_needs_a_window()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+
+        var view = await client.GetFromJsonAsync<IssueSessionCount>($"/api/projects/{Project}/issues/sessions?start=0&end=1");
+        Assert.Null(view!.Sessions);
+
+        var missing = await client.GetAsync($"/api/projects/{Project}/issues/sessions");
+        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+    }
+
     [Theory]
     [InlineData(0, 10)]
     [InlineData(-3, 10)]
@@ -264,6 +293,68 @@ public sealed class ReadEndpointTests
         Assert.Equal("c", q.Category);
         Assert.Equal("s", q.Search);
     }
+
+    // Above 2^53 (9007199254740992): as a JSON number a browser reads this back as 1796822528155326976.
+    private const long PastDoublePrecision = 1796822528155327100;
+
+    [Fact]
+    public async Task Log_timestamps_go_out_as_exact_strings_and_round_trip_as_cursors()
+    {
+        // TOBS-139: the SPA pages and tails logs with the timeUnixNano it was sent. As a JSON number that value
+        // lost its low bits in the browser, so the tail re-sent rows and "load older" skipped or repeated them.
+        using var app = new ApiFactory();
+        var log = Log("t-1", 9, "edge");
+        log.TimeUnixNano = PastDoublePrecision;
+        app.Store.Logs.Add(log);
+        using var client = app.CreateAuthedClient();
+
+        using var doc = JsonDocument.Parse(await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}"));
+        var time = doc.RootElement[0].GetProperty("timeUnixNano");
+        Assert.Equal(JsonValueKind.String, time.ValueKind);
+        Assert.Equal("1796822528155327100", time.GetString());
+        // Other numbers keep their shape: only Unix-nanosecond timestamps are strings.
+        Assert.Equal(JsonValueKind.Number, doc.RootElement[0].GetProperty("severityNumber").ValueKind);
+
+        // The string sent back as a cursor is the exact value, both ways.
+        await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}&before={time.GetString()}");
+        Assert.Equal(PastDoublePrecision, app.Store.LastLogQuery!.BeforeUnixNano);
+        await client.GetStringAsync($"/api/projects/{Project}/logs/tail?after={time.GetString()}");
+        Assert.Equal(PastDoublePrecision, app.Store.LastLogQuery!.AfterUnixNano);
+
+        // A typed .NET client reads the string straight back into the long.
+        var typed = await client.GetFromJsonAsync<List<IngestedLog>>($"/api/projects/{Project}/logs?start=0&end=1");
+        Assert.Equal(PastDoublePrecision, Assert.Single(typed!).TimeUnixNano);
+    }
+
+    [Fact]
+    public async Task Span_timestamps_are_strings_and_durations_stay_numbers()
+    {
+        using var app = new ApiFactory();
+        app.Store.Traces["t-1"] = new TraceView(
+            [Span("t-1", "s-1", "GET /a", PastDoublePrecision, PastDoublePrecision + 1500, 0)], []);
+        using var client = app.CreateAuthedClient();
+
+        using var doc = JsonDocument.Parse(await client.GetStringAsync($"/api/projects/{Project}/traces/t-1"));
+        var span = doc.RootElement.GetProperty("spans")[0];
+
+        Assert.Equal("1796822528155327100", span.GetProperty("startUnixNano").GetString());
+        Assert.Equal("1796822528155328600", span.GetProperty("endUnixNano").GetString());
+        Assert.Equal(1500, span.GetProperty("durationNano").GetInt64());
+    }
+
+    [Fact]
+    public void Unix_nano_fields_read_either_shape_and_write_a_string()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        UnixNanoJson.Apply(options);
+
+        Assert.Equal("""{"atUnixNano":"1796822528155327100","maybeUnixNano":null,"durationNano":7}""",
+            JsonSerializer.Serialize(new NanoProbe(PastDoublePrecision, null, 7), options));
+        Assert.Equal(new NanoProbe(PastDoublePrecision, 5, 7),
+            JsonSerializer.Deserialize<NanoProbe>("""{"atUnixNano":1796822528155327100,"maybeUnixNano":"5","durationNano":7}""", options));
+    }
+
+    public sealed record NanoProbe(long AtUnixNano, long? MaybeUnixNano, long DurationNano);
 
     [Fact]
     public async Task Log_tail_requires_a_cursor()
@@ -436,6 +527,7 @@ public sealed class ReadEndpointTests
         "/latency?start=0&end=1",
         "/series?start=0&end=1",
         "/issues/series?start=0&end=1",
+        "/issues/sessions?start=0&end=1",
         "/operations?start=0&end=1&limit=1",
         "/operations/series?start=0&end=1&limit=1",
         "/metrics?start=0&end=1",

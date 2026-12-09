@@ -481,7 +481,8 @@ partial class Build : TampBuild
             + "is Valkey on every component, every pod with a writable PVC sets fsGroup, and an unsupported or "
             + "contradictory raw-bucket choice fails the render with its reason (TOBS-115), every pod but the listed "
             + "root ones sets runAsNonRoot and the non-root components run hardened containers, and a leftover "
-            + "valkey.enabled=false is refused (TOBS-122).")
+            + "valkey.enabled=false is refused (TOBS-122), and Valkey keeps its stream in an append-only file on a PVC "
+            + "unless persistence is turned off, with Valkey and the evaluator one pod at a time (TOBS-132).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -498,6 +499,7 @@ partial class Build : TampBuild
                         : $"HelmLint: {mode.Name} leaves ingest auth off, but the api has an OBSERVER_OTLP_TOKEN env.");
                 Console.WriteLine($"  {mode.Name}: api OBSERVER_OTLP_TOKEN {(sendsToken ? "wired" : "absent")}, as expected");
                 HelmCheckRawBucket(mode.Name);
+                HelmCheckValkeyPersistence(mode.Name, mode.Values.GetValueOrDefault("valkey.persistence.enabled") != "false");
                 HelmCheckWritableVolumes(mode.Name);
                 HelmCheckPodSecurity(mode.Name);
 
@@ -543,6 +545,47 @@ partial class Build : TampBuild
         if (problems.Count > 0)
             throw new InvalidOperationException($"HelmLint: {mode}: raw bucket is inconsistent: {string.Join("; ", problems)}.");
         Console.WriteLine($"  {mode}: raw bucket is Valkey on the collector and evaluator, and Valkey is deployed");
+    }
+
+    // TOBS-132: the collector acknowledges a sender once its XADD succeeds, so Valkey keeps the stream in an append-only
+    // file on a PVC unless persistence is turned off. The root filesystem is read-only, so the data directory has to be
+    // the mounted volume, and uid 999 can only write it through fsGroup. Valkey and the evaluator each run one pod at a
+    // time: the volume is ReadWriteOnce, and the evaluator reads the stream under one fixed consumer name.
+    void HelmCheckValkeyPersistence(string mode, bool persist)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var valkey = ReadRendered((templates / "valkey.yaml").Value);
+        var evaluator = ReadRendered((templates / "evaluator.yaml").Value);
+        var problems = new List<string>();
+        var hasPvc = Regex.IsMatch(valkey, @"^kind: PersistentVolumeClaim\s*$", RegexOptions.Multiline);
+        var args = Regex.Match(valkey, @"^\s+args: \[(.*)\]\s*$", RegexOptions.Multiline).Groups[1].Value;
+        if (persist)
+        {
+            if (!hasPvc)
+                problems.Add("no Valkey PersistentVolumeClaim");
+            foreach (var flag in new[] { @"""--dir"", ""/data""", @"""--appendonly"", ""yes""", @"""--appendfsync"", ""everysec""" })
+                if (!args.Contains(flag, StringComparison.Ordinal))
+                    problems.Add($"Valkey's args lack {flag} (args: {args})");
+            if (!HasYamlLine(valkey, "mountPath: /data") || !Regex.IsMatch(valkey, @"^\s+claimName: \S+-valkey-data\s*$", RegexOptions.Multiline))
+                problems.Add("Valkey does not mount its data PVC at /data");
+            if (!HasYamlLine(YamlBlocks(valkey, 6, "securityContext"), "fsGroup: 1000"))
+                problems.Add("the Valkey pod sets no fsGroup: 1000, so uid 999 cannot write a root-owned volume");
+        }
+        else
+        {
+            if (hasPvc || HasYamlLine(valkey, "mountPath: /data"))
+                problems.Add("persistence is off but Valkey still has a data PVC");
+            if (!args.Contains(@"""--appendonly"", ""no""", StringComparison.Ordinal))
+                problems.Add($"persistence is off but Valkey's args do not turn the append-only file off (args: {args})");
+        }
+        foreach (var (name, doc) in new[] { ("valkey", valkey), ("evaluator", evaluator) })
+            if (!Regex.IsMatch(doc, @"^  strategy:\n    type: Recreate\s*$", RegexOptions.Multiline))
+                problems.Add($"the {name} Deployment does not use the Recreate strategy");
+        if (problems.Count > 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: Valkey persistence: {string.Join("; ", problems)}.");
+        Console.WriteLine(persist
+            ? $"  {mode}: Valkey keeps its stream in an AOF on a PVC at /data (fsGroup 1000); Valkey and evaluator recreate"
+            : $"  {mode}: Valkey persistence off, memory only, no PVC; Valkey and evaluator recreate");
     }
 
     // Pods allowed to mount a writable PVC without fsGroup, and why. Anything else that mounts one must set it.
@@ -824,6 +867,11 @@ partial class Build : TampBuild
         {
             ["ingress.enabled"] = "true",
             ["ingress.className"] = "traefik",
+        }),
+        // TOBS-132: Valkey persistence turned off renders a memory-only Valkey with no volume.
+        ("valkey-persistence-off", false, null, new()
+        {
+            ["valkey.persistence.enabled"] = "false",
         }),
     ];
 }

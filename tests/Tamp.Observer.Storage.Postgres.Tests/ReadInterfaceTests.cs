@@ -192,8 +192,9 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
             (name: "op", start: 1000, duration: 10, status: 0),
             ("op", 1100, 20, 0),
             ("op", 1200, 30, 0),
-            ("op", 1300, 40, 0),
-            ("op", 1400, 50, 0));
+            ("op", 1300, 40, 2),
+            ("op", 1400, 50, 2),
+            ("op", 9000, 60, 2)); // outside the window
 
         var p = await _reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(1000, 2000)));
 
@@ -201,6 +202,8 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
         Assert.Equal(30, p.P50);
         Assert.Equal(50, p.P95);
         Assert.Equal(50, p.P99);
+        // The failures among the same spans the count covers (TOBS-140).
+        Assert.Equal(2, p.ErrorCount);
     }
 
     [Fact]

@@ -22,6 +22,9 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
     private readonly string _spans = $"pg.{schema}.mt_doc_ingestedspan";
     private readonly string _logs = $"pg.{schema}.mt_doc_ingestedlog";
     private readonly string _metrics = $"pg.{schema}.mt_doc_ingestedmetric";
+    // The signal rollup and its backfill twin (RollupSchema on the Postgres floor): plain tables, not documents.
+    private readonly string _signalRollup = $"pg.{schema}.observer_rollup_signal";
+    private readonly string _signalRollupBackfill = $"pg.{schema}.observer_rollup_signal_backfill";
 
     // One long-lived in-process DuckDB connection with the Postgres attach held open, reused across reads
     // (TOBS-34). The connection is single-threaded, so access is serialized through the gate; with the attach
@@ -55,7 +58,8 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
 SELECT count(*) AS c,
        quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.5) AS p50,
        quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.95) AS p95,
-       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.99) AS p99
+       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.99) AS p99,
+       count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e
 FROM {_spans} WHERE {where}";
 
         var result = new LatencyPercentiles(0, 0, 0, 0);
@@ -64,7 +68,7 @@ FROM {_spans} WHERE {where}";
         {
             var count = Convert.ToInt64(r["c"]);
             if (count > 0)
-                result = new LatencyPercentiles(count, Dbl(r["p50"]), Dbl(r["p95"]), Dbl(r["p99"]));
+                result = new LatencyPercentiles(count, Dbl(r["p50"]), Dbl(r["p95"]), Dbl(r["p99"]), Convert.ToInt64(r["e"]));
         }, ct);
         return result;
     }
@@ -550,6 +554,112 @@ FROM {_metrics} WHERE {where}";
         return series;
     }
 
+    /// <summary>
+    /// The instance-wide ingest-health history (TOBS-33) from the Postgres signal rollup, read through the attach and
+    /// reduced in DuckDB per (output bucket, signal), then folded with <see cref="IngestHealthFolder"/> exactly as the
+    /// Postgres floor folds it. Volume adds the backfill twin (TOBS-74); the raw-bucket wait comes from the live rollup
+    /// only, since a backfill has no wait to report. Null, as on the floor, when there is no rollup to read yet: the
+    /// table or its wait columns do not exist. A missing twin alone reads the live rollup (TOBS-79).
+    /// </summary>
+    public async Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default)
+    {
+        var folder = new IngestHealthFolder(window, buckets);
+        (string, object)[] bind = [("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", folder.WidthNano)];
+        const string InWindow = "bucket_start >= $start AND bucket_start < $end";
+
+        // The wait histogram summed element-wise per output bucket; rows written before it was measured are NULL.
+        var admitSql = $@"
+SELECT b, i, CAST(sum(v) AS BIGINT) AS total FROM (
+    SELECT (bucket_start - $start) // $width AS b, unnest(admit_hist) AS v, generate_subscripts(admit_hist, 1) AS i
+    FROM {_signalRollup} WHERE {InWindow} AND admit_hist IS NOT NULL
+) GROUP BY b, i";
+        string CountsSql(bool withBackfill) => $@"
+SELECT (bucket_start - $start) // $width AS b, signal,
+       CAST(sum(event_count) AS BIGINT) AS c, CAST(sum(error_count) AS BIGINT) AS e,
+       CAST(sum(bytes) AS BIGINT) AS bt, CAST(max(admit_max) AS BIGINT) AS am
+FROM (
+    SELECT bucket_start, signal, event_count, error_count, bytes, admit_max FROM {_signalRollup} WHERE {InWindow}"
+            + (!withBackfill ? "" : $@"
+    UNION ALL
+    SELECT bucket_start, signal, event_count, error_count, bytes, admit_max FROM {_signalRollupBackfill} WHERE {InWindow}")
+            + @"
+) GROUP BY b, signal";
+
+        var admit = new Dictionary<long, SortedDictionary<long, long>>();
+        var counts = new List<(long B, string Signal, long Count, long Errors, long Bytes, long AdmitMax)>();
+        await using (var lease = await OpenAsync(ct))
+        {
+            var read = await TryReadRollupAsync(lease.Conn, admitSql, bind, r =>
+            {
+                var b = Convert.ToInt64(r["b"]);
+                if (!admit.TryGetValue(b, out var slots)) admit[b] = slots = [];
+                slots[Convert.ToInt64(r["i"])] = Convert.ToInt64(r["total"]);
+            }, ct);
+            if (read != RollupRead.Ok)
+                return null;
+
+            void Count(DbDataReader r) => counts.Add((Convert.ToInt64(r["b"]), (string)r["signal"],
+                Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), Convert.ToInt64(r["bt"]), Convert.ToInt64(r["am"])));
+            read = await TryReadRollupAsync(lease.Conn, CountsSql(withBackfill: true), bind, Count, ct);
+            if (read == RollupRead.MissingTable)
+                read = await TryReadRollupAsync(lease.Conn, CountsSql(withBackfill: false), bind, Count, ct);
+            if (read != RollupRead.Ok)
+                return null;
+        }
+
+        foreach (var (b, signal, count, errors, bytes, admitMax) in counts)
+        {
+            // The wait histogram is per output bucket, not per signal: hand it over once per bucket.
+            admit.Remove(b, out var slots);
+            folder.Add(signal, window.StartUnixNano + b * folder.WidthNano, count, errors, bytes, slots?.Values.ToArray(), admitMax);
+        }
+        return folder.Build();
+    }
+
+    private enum RollupRead { Ok, MissingTable, MissingColumn }
+
+    // A rollup read through the attach, reporting what was missing rather than reading it as empty: the ingest-health
+    // history answers "no rollup yet" (null) where document reads answer "no rows". A table or column created after the
+    // attach is invisible to the cached catalog (TOBS-59), so a miss refreshes it once and retries. A table is first
+    // asked of Postgres directly, so one that does not exist leaves the cache alone (TOBS-85). Binding fails before
+    // any row is produced, so the retry never double-counts.
+    private async Task<RollupRead> TryReadRollupAsync(
+        DuckDBConnection conn, string sql, (string Name, object Value)[] bind, Action<DbDataReader> row, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            await using var cmd = Command(conn, sql, bind);
+            DbDataReader reader;
+            try
+            {
+                reader = await cmd.ExecuteReaderAsync(ct);
+            }
+            catch (DuckDBException ex) when (IsMissingTable(ex))
+            {
+                if (attempt > 0 || (MissingTableName(ex) is { } table && !await ExistsInPostgresAsync(conn, table, ct)))
+                    return RollupRead.MissingTable;
+                await RefreshCatalogAsync(conn, ct);
+                continue;
+            }
+            catch (DuckDBException ex) when (IsMissingColumn(ex))
+            {
+                if (attempt > 0)
+                    return RollupRead.MissingColumn;
+                await RefreshCatalogAsync(conn, ct);
+                continue;
+            }
+            await using (reader)
+                while (await reader.ReadAsync(ct))
+                    row(reader);
+            return RollupRead.Ok;
+        }
+    }
+
+    // "Binder Error: Referenced column "admit_hist" not found in FROM clause!" (matched on the message, as for tables).
+    private static bool IsMissingColumn(DuckDBException ex) =>
+        ex.Message.Contains("Binder Error: Referenced column", StringComparison.Ordinal)
+        && ex.Message.Contains("not found", StringComparison.Ordinal);
+
     private static double ParseDouble(object value) =>
         value is DBNull or null ? 0 : double.TryParse(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0;
 
@@ -558,7 +668,6 @@ FROM {_metrics} WHERE {where}";
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
         var byFp = new Dictionary<string, long[]>();
-        var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
 
@@ -584,8 +693,31 @@ GROUP BY fp, b";
                 }, ct);
         }
 
-        // Distinct sessions per fingerprint, windowed like the Postgres provider's session dedup set: a
-        // (fingerprint, service, session) counts when its LAST occurrence (spans and logs together) falls in the window.
+        await Bucketize(_spans, "StartUnixNano");
+        await Bucketize(_logs, "TimeUnixNano");
+
+        var sessions = (await SessionsInWindowAsync(conn, projectId, window, ct))
+            .GroupBy(k => k.Fp, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Select(k => k.Sid).Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
+        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+    }
+
+    /// <summary>Distinct sessions across every Issue (TOBS-140): the (fingerprint, service, session) set that
+    /// <see cref="GetIssueSeriesAsync"/> counts per fingerprint, with each session counted once.</summary>
+    public async Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        await using var lease = await OpenAsync(ct);
+        return (await SessionsInWindowAsync(lease.Conn, projectId, window, ct))
+            .Select(k => k.Sid).Distinct(StringComparer.Ordinal).LongCount();
+    }
+
+    /// <summary>The (fingerprint, service, session) triples whose LAST occurrence (spans and logs together) falls in
+    /// the window: the windowing of the Postgres provider's session dedup set.</summary>
+    private async Task<List<(string Fp, string Svc, string Sid)>> SessionsInWindowAsync(
+        DuckDBConnection conn, Guid projectId, TimeWindow window, CancellationToken ct)
+    {
+        var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
+
         async Task LastSeen(string table, string timeField)
         {
             var sql = $@"
@@ -606,16 +738,12 @@ GROUP BY fp, svc, sid";
             }, ct);
         }
 
-        await Bucketize(_spans, "StartUnixNano");
-        await Bucketize(_logs, "TimeUnixNano");
         await LastSeen(_spans, "StartUnixNano");
         await LastSeen(_logs, "TimeUnixNano");
-
-        var sessions = lastSeen
+        return lastSeen
             .Where(kv => kv.Value >= window.StartUnixNano && kv.Value < window.EndUnixNano)
-            .GroupBy(kv => kv.Key.Fp, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Select(kv => kv.Key.Sid).Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
-        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+            .Select(kv => kv.Key)
+            .ToList();
     }
 
     public async Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
