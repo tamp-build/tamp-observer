@@ -262,7 +262,9 @@ public sealed partial class IngestEvaluator(
                 continue;
             }
 
-            if (string.IsNullOrEmpty(serviceName))
+            // A blank service.name names no service, as a blank instance id or version names none (TOBS-137, TOBS-156).
+            // Whitespace service.name follow-up (ticket id pending).
+            if (string.IsNullOrWhiteSpace(serviceName))
             {
                 rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ServiceName}", project.Key, null, quarantinedAt));
                 continue;

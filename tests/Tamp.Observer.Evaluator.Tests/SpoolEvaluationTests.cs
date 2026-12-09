@@ -113,6 +113,28 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Contains(ResourceKeys.ProjectKey, quarantined.Reason);
     }
 
+    /// <summary>A blank service.name names no service, exactly like a missing one: the resource is quarantined
+    /// with the same reason, as docs/deployment.md promises, rather than admitted under a blank Service.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\t\n")]
+    public async Task A_blank_service_name_is_quarantined_as_missing(string service)
+    {
+        await SeedProjectAsync("acme");
+        LandTraces("acme", service, "1.0", "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var quarantined = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.Equal(($"missing {ResourceKeys.ServiceName}", "acme", (string?)null),
+            (quarantined.Reason, quarantined.ClaimedProjectKey, quarantined.ClaimedServiceName));
+        Assert.Empty(await q.Query<Service>().ToListAsync());
+        Assert.Empty(await q.Query<IngestedSpan>().ToListAsync());
+    }
+
     [Fact]
     public async Task Repeated_versions_get_monotonic_sequences_per_service()
     {
