@@ -125,16 +125,24 @@ public sealed class ConcurrentEvaluatorTests(PostgresFixture pg) : IClassFixture
     {
         var log = new ListLogger();
         var lifetime = new Lifetime();
-        var gate = Gate(log, lifetime, () => { });
+        // The gate's sessions carry a name of their own, so the test cuts only the gate's backend (TOBS-164), never
+        // another session that happens to hold an advisory lock on the same server.
+        var appName = "gate-" + Guid.NewGuid().ToString("N")[..12];
+        var gate = Gate(log, lifetime, () => { }, new NpgsqlConnectionStringBuilder(_conn) { ApplicationName = appName }.ConnectionString);
         await gate.StartAsync(CancellationToken.None);
 
-        // Cut the session that holds the lock, as a Postgres restart or a dropped connection would.
+        // Cut the session that holds the lock, as a Postgres restart or a dropped connection would: exactly one
+        // backend, the gate's, holding the evaluator writer lock.
         await using (var conn = new NpgsqlConnection(_conn))
         {
             await conn.OpenAsync();
             await using var kill = new NpgsqlCommand(
-                "SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory' AND granted "
-                + "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())", conn);
+                "SELECT count(pg_terminate_backend(a.pid)) FROM pg_stat_activity a "
+                + "JOIN pg_locks l ON l.pid = a.pid AND l.locktype = 'advisory' AND l.granted "
+                + "AND l.classid = (@key >> 32)::oid AND l.objid = (@key & 4294967295)::oid AND l.objsubid = 1 "
+                + "WHERE a.application_name = @app", conn);
+            kill.Parameters.AddWithValue("key", EvaluatorWriterLock.DefaultKey);
+            kill.Parameters.AddWithValue("app", appName);
             Assert.Equal(1L, await kill.ExecuteScalarAsync());
         }
 
@@ -143,8 +151,8 @@ public sealed class ConcurrentEvaluatorTests(PostgresFixture pg) : IClassFixture
         await gate.StopAsync(CancellationToken.None);
     }
 
-    private EvaluatorWriterLock Gate(ListLogger log, Lifetime lifetime, Action boot) =>
-        new(_conn, _ => { boot(); return Task.CompletedTask; }, lifetime, log)
+    private EvaluatorWriterLock Gate(ListLogger log, Lifetime lifetime, Action boot, string? connectionString = null) =>
+        new(connectionString ?? _conn, _ => { boot(); return Task.CompletedTask; }, lifetime, log)
         {
             PollInterval = TimeSpan.FromMilliseconds(100),
             CheckInterval = TimeSpan.FromMilliseconds(100),
