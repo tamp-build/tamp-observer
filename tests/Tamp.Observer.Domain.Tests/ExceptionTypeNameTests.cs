@@ -128,6 +128,17 @@ public sealed class ExceptionTypeNameTests
 
     private sealed class Failure<T> : Exception;
 
+    [Fact]
+    public void An_overlong_or_pathological_value_is_not_a_type_name()
+    {
+        var longName = "App." + new string('A', ExceptionTypeName.MaxTypeNameLength);
+        var pathological = string.Concat(Enumerable.Repeat("a.", 200)) + "!";
+
+        Assert.Null(ExceptionTypeName.FromErrorType(longName));
+        Assert.Null(ExceptionTypeName.FromErrorType(pathological));
+        Assert.Equal("App.Ok", ExceptionTypeName.FromErrorType("App.Ok"));
+    }
+
     private static class Nested
     {
         public sealed class Inner : Exception;

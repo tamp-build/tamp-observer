@@ -23,7 +23,7 @@ public static partial class ExceptionTypeName
     // A namespaced type name: at least one namespace segment, then optional enclosing types joined by '+', then the
     // type itself, which starts with an upper-case letter. Generic arity (`1) is allowed on types, not namespaces.
     // "System.InvalidOperationException", "App.Outer+Inner", "App.Failure`1", "java.net.UnknownHostException".
-    [GeneratedRegex(@"^(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+(?:[A-Za-z_$][A-Za-z0-9_$]*(?:`[0-9]+)?\+)*[A-Z][A-Za-z0-9_$]*(?:`[0-9]+)?$")]
+    [GeneratedRegex(@"^(?:[A-Za-z_$][A-Za-z0-9_$]*\.)+(?:[A-Za-z_$][A-Za-z0-9_$]*(?:`[0-9]+)?\+)*[A-Z][A-Za-z0-9_$]*(?:`[0-9]+)?$", RegexOptions.None, matchTimeoutMilliseconds: 100)]
     private static partial Regex NamespacedTypePattern();
 
     /// <summary>
@@ -87,8 +87,22 @@ public static partial class ExceptionTypeName
     private static string? NamespacedType(string value)
     {
         var type = OpenGeneric(value);
-        return NamespacedTypePattern().IsMatch(type) ? type : null;
+        // Attribute values come from any sender: bound the input and the match time so a hostile value cannot make
+        // the evaluator backtrack. Real type names are far shorter than the cap.
+        if (type.Length > MaxTypeNameLength)
+            return null;
+        try
+        {
+            return NamespacedTypePattern().IsMatch(type) ? type : null;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
     }
+
+    /// <summary>The longest value treated as a type name; anything longer is not one.</summary>
+    public const int MaxTypeNameLength = 512;
 
     // The type's own name, without namespace or enclosing types: what Type.Name gives ("Inner", "Failure`1").
     private static string SimpleName(string fullName) => fullName[(fullName.LastIndexOfAny(['.', '+']) + 1)..];
