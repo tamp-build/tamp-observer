@@ -336,10 +336,11 @@ public sealed partial class IngestEvaluator(
         for (var index = 0; index < resources.Count; index++)
         {
             var res = resources[index];
-            var key = res.Attributes.Get(ResourceKeys.ProjectKey);
+            // Surrounding whitespace is not part of the key (TOBS-192), and a blank key names no project, exactly like
+            // a missing one (TOBS-182).
+            var key = Project.NormalizeKey(res.Attributes.Get(ResourceKeys.ProjectKey));
             var serviceName = res.Attributes.Get(ResourceKeys.ServiceName);
-            // A blank key names no project, exactly like a missing one (TOBS-182).
-            if (string.IsNullOrWhiteSpace(key))
+            if (key is null)
             {
                 rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ProjectKey}", null, serviceName, quarantinedAt));
                 continue;

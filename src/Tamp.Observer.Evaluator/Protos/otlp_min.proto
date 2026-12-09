@@ -8,6 +8,11 @@ syntax = "proto3";
 // attribute values) come with deep reconstruction (ADR 0009). Span events are read only far enough
 // to find OTel `exception` events (TOBS-91, ADR 0015).
 //
+// Some messages and fields are declared only so the quarantine redaction (OtlpRedaction, TOBS-181/191) can reach
+// every attribute list in a payload: instrumentation scope, span link, histogram, exponential histogram, summary and
+// exemplar attributes, metric metadata, and the array and key-value list values that nest further attributes. The
+// admit path reads none of them. Everything still undeclared parses as unknown fields and is written back unchanged.
+//
 // Every message and field here is checked against the official opentelemetry-proto definitions vendored
 // under tests/Tamp.Observer.Evaluator.Tests/Protos (OtlpSchemaConformanceTests): same number, name, type,
 // cardinality and oneof. A field added here that disagrees with OTLP fails that test (TOBS-138).
@@ -23,8 +28,18 @@ message AnyValue {
     bool bool_value = 2;
     int64 int_value = 3;
     double double_value = 4;
+    ArrayValue array_value = 5;
+    KeyValueList kvlist_value = 6;
     bytes bytes_value = 7;
   }
+}
+
+message ArrayValue {
+  repeated AnyValue values = 1;
+}
+
+message KeyValueList {
+  repeated KeyValue values = 1;
 }
 
 message KeyValue {
@@ -34,6 +49,11 @@ message KeyValue {
 
 message Resource {
   repeated KeyValue attributes = 1;
+}
+
+// Only its attributes are declared (for the redaction); name and version round-trip as unknown fields.
+message InstrumentationScope {
+  repeated KeyValue attributes = 3;
 }
 
 // ---- traces ----
@@ -48,6 +68,7 @@ message ResourceSpans {
 }
 
 message ScopeSpans {
+  InstrumentationScope scope = 1;
   repeated Span spans = 2;
 }
 
@@ -61,6 +82,7 @@ message Span {
   fixed64 end_time_unix_nano = 8;
   repeated KeyValue attributes = 9;
   repeated Event events = 11;
+  repeated Link links = 13;
   Status status = 15;
 
   // A time-stamped annotation on the span. OTel records an exception as an event named `exception`
@@ -69,6 +91,11 @@ message Span {
     fixed64 time_unix_nano = 1;
     string name = 2;
     repeated KeyValue attributes = 3;
+  }
+
+  // A link to another span. Only its attributes are declared (for the redaction).
+  message Link {
+    repeated KeyValue attributes = 4;
   }
 }
 
@@ -89,6 +116,7 @@ message ResourceLogs {
 }
 
 message ScopeLogs {
+  InstrumentationScope scope = 1;
   repeated LogRecord log_records = 2;
 }
 
@@ -116,19 +144,25 @@ message ResourceMetrics {
   repeated ScopeMetrics scope_metrics = 2;
 }
 
-// Field 1 is the InstrumentationScope (not read here); the metrics are field 2, as in ScopeSpans/ScopeLogs.
+// Field 1 is the InstrumentationScope (only redacted, not read); the metrics are field 2, as in ScopeSpans/ScopeLogs.
 message ScopeMetrics {
+  InstrumentationScope scope = 1;
   repeated Metric metrics = 2;
 }
 
 message Metric {
   string name = 1;
-  // OTLP's `data` oneof. Histogram (9), ExponentialHistogram (10) and Summary (11) are not declared, so a metric
-  // carrying one parses with neither case set and is dropped (deferred, TOBS-43).
+  // OTLP's `data` oneof. Histogram (9), ExponentialHistogram (10) and Summary (11) are declared only so the
+  // redaction can reach their point attributes; the admit path reads gauge and sum alone and drops the rest
+  // (deferred, TOBS-43).
   oneof data {
     Gauge gauge = 5;
     Sum sum = 7;
+    Histogram histogram = 9;
+    ExponentialHistogram exponential_histogram = 10;
+    Summary summary = 11;
   }
+  repeated KeyValue metadata = 12;
 }
 
 message Gauge {
@@ -142,6 +176,7 @@ message Sum {
 message NumberDataPoint {
   repeated KeyValue attributes = 7;
   fixed64 time_unix_nano = 3;
+  repeated Exemplar exemplars = 5;
   // A oneof tracks presence: a point that sets neither field (no value at all) parses with no case set, and the parser
   // drops it (TOBS-158), while an explicit 0 still parses as as_double or as_int.
   oneof value {
@@ -151,4 +186,36 @@ message NumberDataPoint {
   // DataPointFlags bits (TOBS-155). Bit 0, FLAG_NO_RECORDED_VALUE, marks a point that carries no value (a series that
   // went stale); the parser drops such points instead of storing their zero value as a reading.
   uint32 flags = 8;
+}
+
+// The histogram, exponential histogram and summary points and the exemplar are declared down to their attributes
+// only, for the redaction; their values round-trip as unknown fields.
+message Histogram {
+  repeated HistogramDataPoint data_points = 1;
+}
+
+message HistogramDataPoint {
+  repeated Exemplar exemplars = 8;
+  repeated KeyValue attributes = 9;
+}
+
+message ExponentialHistogram {
+  repeated ExponentialHistogramDataPoint data_points = 1;
+}
+
+message ExponentialHistogramDataPoint {
+  repeated KeyValue attributes = 1;
+  repeated Exemplar exemplars = 11;
+}
+
+message Summary {
+  repeated SummaryDataPoint data_points = 1;
+}
+
+message SummaryDataPoint {
+  repeated KeyValue attributes = 7;
+}
+
+message Exemplar {
+  repeated KeyValue filtered_attributes = 7;
 }

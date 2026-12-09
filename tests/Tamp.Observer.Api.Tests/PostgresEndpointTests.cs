@@ -790,6 +790,35 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
             a => a.GetProperty("key").GetString()!,
             a => a.GetProperty("value").GetProperty("stringValue").GetString()!);
 
+    /// <summary>TOBS-192: whitespace around the front-door key is not part of it. Added without validation so the
+    /// padding reaches the API as sent.</summary>
+    [Fact]
+    public async Task Front_doors_take_a_padded_project_key_as_the_bare_key()
+    {
+        var project = await fx.NewProjectAsync();
+        var padded = $"  {project.Key}\t";
+
+        using var browser = fx.Anonymous();
+        Assert.True(browser.DefaultRequestHeaders.TryAddWithoutValidation("X-Tamp-Project-Key", padded));
+        var policy = await browser.GetAsync("/ingest/replay/policy");
+        var replay = await browser.PostAsJsonAsync("/ingest/replay",
+            new { sessionId = Guid.NewGuid().ToString(), events = new object[] { new { n = 1 } } });
+
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl));
+        using var relayed = relay.CreateClient();
+        Assert.True(relayed.DefaultRequestHeaders.TryAddWithoutValidation("X-Tamp-Project-Key", padded));
+        var client = await relayed.PostAsJsonAsync("/ingest/client",
+            new ClientTelemetryRequest(null, null, [new ClientEvent("script", "error", "boom", null, null, null, 1)]));
+
+        Assert.Equal(
+            (HttpStatusCode.OK, HttpStatusCode.Accepted, HttpStatusCode.Accepted),
+            (policy.StatusCode, replay.StatusCode, client.StatusCode));
+        using var sent = JsonDocument.Parse(Assert.Single(collector.Received).Body);
+        // Relayed under the key the project has, so the evaluator finds it too.
+        Assert.Equal(project.Key, Strings(sent.RootElement.GetProperty("resourceLogs")[0].GetProperty("resource"))["tamp.project.key"]);
+    }
+
     [Fact]
     public async Task Client_telemetry_with_an_unknown_project_key_is_not_relayed()
     {
