@@ -1,5 +1,23 @@
 {{- /* Always deployed: Valkey is the only raw bucket (TOBS-115), and there is no valkey.enabled (TOBS-122). The
 tamp-observer.rawBucket helper, which the collector and evaluator include, refuses a leftover valkey.enabled=false. */}}
+{{- $persist := .Values.valkey.persistence.enabled }}
+{{- if $persist }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "tamp-observer.valkeyHost" . }}-data
+  labels:
+    {{- include "tamp-observer.labels" . | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.valkey.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.valkey.persistence.size | quote }}
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -22,6 +40,9 @@ metadata:
     {{- include "tamp-observer.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  # One Valkey at a time: the data volume is ReadWriteOnce, and two would each hold half the stream.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "valkey") | nindent 6 }}
@@ -39,8 +60,15 @@ spec:
         - name: valkey
           image: {{ .Values.valkey.image | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # Transient raw-bucket buffer (ADR 0004): persistence off by design.
+          {{- if $persist }}
+          # TOBS-132: the collector acknowledges a sender once its XADD succeeds, so the stream is kept in an
+          # append-only file on the data volume, fsynced every second; a restart loses at most the last second. The
+          # root filesystem is read-only, so the data directory must be the mounted volume.
+          args: ["valkey-server", "--dir", "/data", "--appendonly", "yes", "--appendfsync", "everysec", "--save", ""]
+          {{- else }}
+          # valkey.persistence.enabled=false: memory only. A restart loses everything not yet drained.
           args: ["valkey-server", "--save", "", "--appendonly", "no"]
+          {{- end }}
           ports:
             - name: valkey
               containerPort: 6379
@@ -54,4 +82,13 @@ spec:
           {{- with .Values.valkey.containerSecurityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $persist }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "tamp-observer.valkeyHost" . }}-data
           {{- end }}

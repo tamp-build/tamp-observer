@@ -130,6 +130,29 @@ public sealed partial class IngestEvaluator(
     /// <summary>Returns true if the event was admitted, false if quarantined.</summary>
     private async Task<bool> ProcessAsync(RawBucketItem item, CancellationToken ct)
     {
+        // The bucket gave up on this item (TOBS-132): it failed or crashed the evaluator on every delivery, or it is
+        // malformed. Quarantine it with the bucket's reason so it stops blocking everything behind it.
+        if (item.QuarantineReason is { } givenUp)
+        {
+            await QuarantineAsync(item, givenUp, claimedProjectKey: null, ct);
+            return false;
+        }
+
+        try
+        {
+            return await EvaluateAsync(item, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && _bucket is IRawBucketFailureRecorder recorder)
+        {
+            // The item stays in the bucket and is delivered again; the bucket keeps the error for the quarantine reason
+            // if the item never gets through (TOBS-132). Recording never throws, so this exception is what propagates.
+            await recorder.RecordFailureAsync(item, ex, CancellationToken.None);
+            throw;
+        }
+    }
+
+    private async Task<bool> EvaluateAsync(RawBucketItem item, CancellationToken ct)
+    {
         IReadOnlyList<ParsedResource> resources;
         try
         {

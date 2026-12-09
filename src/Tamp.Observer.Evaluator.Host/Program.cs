@@ -23,6 +23,19 @@ var spoolDirectory = Environment.GetEnvironmentVariable("OBSERVER_SPOOL")
 // Raw-bucket tier dial (ADR 0004 section 2): "file" (floor) or "valkey" (high).
 var rawBucketTier = Environment.GetEnvironmentVariable("OBSERVER_RAWBUCKET") ?? "file";
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
+// Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
+// pending are redelivered to its successor at once; set a distinct one per evaluator only when running several. Entries
+// another consumer has left pending longer than the claim idle time are claimed. An entry delivered more than the max
+// deliveries without being consumed is quarantined with its last error instead of blocking the stream.
+var valkeyConsumer = Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CONSUMER");
+var valkeyClaimIdle = TimeSpan.FromSeconds(
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CLAIM_IDLE_SEC"), out var ci) && ci > 0
+        ? ci
+        : (int)ValkeyRawBucketReader.DefaultClaimIdle.TotalSeconds);
+var valkeyMaxDeliveries =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_MAX_DELIVERIES"), out var md) && md > 0
+        ? md
+        : ValkeyRawBucketReader.DefaultMaxDeliveries;
 // File spool only (TOBS-118): an unpaired spool file (an envelope whose payload is gone, a payload with no envelope, an
 // abandoned .tmp) is removed once its last write is older than this many seconds. Default 600; at least 60, far above
 // the collector's write window, so a pair still being written is never taken for an orphan.
@@ -137,7 +150,12 @@ await AlertHistorySchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
-    "valkey" => new ValkeyRawBucketReader(valkeyConnection),
+    "valkey" => new ValkeyRawBucketReader(valkeyConnection, consumerName: valkeyConsumer,
+        logger: sp.GetRequiredService<ILogger<ValkeyRawBucketReader>>())
+    {
+        ClaimIdle = valkeyClaimIdle,
+        MaxDeliveries = valkeyMaxDeliveries,
+    },
     // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116); orphans
     // past the grace period are removed and unreadable files skipped (TOBS-118).
     _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
