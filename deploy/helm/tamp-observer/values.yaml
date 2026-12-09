@@ -7,7 +7,7 @@ fullnameOverride: ""
 
 # Registry/pull defaults applied to the three first-party images (api, collector, evaluator).
 image:
-  registry: ""          # e.g. registry.home.local/ ; empty = docker default / local
+  registry: ""          # e.g. registry.example.internal/ ; empty = docker default / local
   pullPolicy: IfNotPresent
   tag: ""               # defaults to .Chart.AppVersion when empty
 
@@ -122,7 +122,7 @@ api:
       size: 20Gi
       storageClass: ""
   oidc:
-    authority: "https://auth.brewingcoder.com/dex"
+    authority: "https://auth.example.com/dex"   # set to your deployment's Dex (or other OIDC) issuer
     audience: "tamp-observer"
     clientId: "tamp-observer"   # the SPA's public PKCE client (the Dex staticClient id), served to the browser
     allowHttp: false
@@ -164,29 +164,29 @@ api:
 dex:
   enabled: true
   image: dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
-  issuer: "https://auth.brewingcoder.com/dex"
+  issuer: "https://auth.example.com/dex"   # the public URL Dex is served at; must match api.oidc.authority
   github:
     clientId: ""          # GitHub OAuth App client id (secret goes in secrets.dexGithubClientSecret)
   # Redirect URIs for the SPA public client (public PKCE client, no secret).
   redirectUris:
-    - "https://observer.brewingcoder.com/"
-    - "https://observer.brewingcoder.com/callback"
+    - "https://observer.example.com/"
+    - "https://observer.example.com/callback"
   # CORS origins the SPA calls Dex from (discovery + PKCE token exchange). Match the app's host(s).
   allowedOrigins:
-    - "https://observer.brewingcoder.com"
+    - "https://observer.example.com"
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: 200m, memory: 128Mi }
 
 # ---- Ingress (optional) ----
-# The lab reaches Services directly via a Cloudflare tunnel, so public ingress is off by default. Self-hosters
-# on a normal cluster enable this. gRPC (4317) needs backend-protocol GRPC on the collector host.
+# Off by default: some installs reach the Services another way (a tunnel or an existing proxy). Enable it on a
+# normal cluster. gRPC (4317) needs backend-protocol GRPC on the collector host.
 ingress:
   enabled: false
   className: nginx
   annotations: {}
   tls: []
   hosts:
-    api: observer.brewingcoder.com
-    auth: auth.brewingcoder.com
-    otlpHttp: otlp.brewingcoder.com
+    api: observer.example.com
+    auth: auth.example.com
+    otlpHttp: otlp.example.com

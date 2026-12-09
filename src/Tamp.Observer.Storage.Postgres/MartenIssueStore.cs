@@ -158,6 +158,16 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
             .FirstOrDefaultAsync(i => i.ProjectId == projectId && i.Fingerprint == fingerprint, ct);
     }
 
+    public async Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default)
+    {
+        // One COUNT per status, executed by Postgres: no Issue rows are loaded.
+        await using var s = _store.QuerySession();
+        var counts = new Dictionary<IssueStatus, int>();
+        foreach (var status in Enum.GetValues<IssueStatus>())
+            counts[status] = await s.Query<Issue>().CountAsync(i => i.ProjectId == projectId && i.Status == status, ct);
+        return counts;
+    }
+
     public Task<bool> SetStatusAsync(
         Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default) =>
         WriteConflictRetry.RunAsync(async token =>

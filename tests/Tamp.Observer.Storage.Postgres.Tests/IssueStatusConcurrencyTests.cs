@@ -153,6 +153,37 @@ public sealed class IssueStatusConcurrencyTests : IAsyncLifetime
         Assert.Null((await _issues.GetAsync(seeded.ProjectId, seeded.Id))!.ResolvedInVersionSequence);
     }
 
+    [Fact]
+    public async Task Counts_by_status_are_computed_in_the_database_per_project()
+    {
+        var project = Guid.NewGuid();
+        var statuses = new[]
+        {
+            IssueStatus.Unresolved, IssueStatus.Unresolved, IssueStatus.Unresolved,
+            IssueStatus.Resolved, IssueStatus.Regressed, IssueStatus.Regressed,
+        };
+        await using (var s = _store.LightweightSession())
+        {
+            foreach (var status in statuses)
+            {
+                var issue = NewIssue(project);
+                issue.Status = status;
+                s.Insert(issue);
+            }
+            s.Insert(NewIssue(Guid.NewGuid())); // another project: must not be counted
+            await s.SaveChangesAsync();
+        }
+
+        var counts = await _issues.CountByStatusAsync(project);
+
+        Assert.Equal(3, counts.GetValueOrDefault(IssueStatus.Unresolved));
+        Assert.Equal(1, counts.GetValueOrDefault(IssueStatus.Resolved));
+        Assert.Equal(2, counts.GetValueOrDefault(IssueStatus.Regressed));
+        Assert.Equal(0, counts.GetValueOrDefault(IssueStatus.Ignored));
+        Assert.Equal(6, counts.Values.Sum());
+        Assert.Equal(0, (await _issues.CountByStatusAsync(Guid.NewGuid())).Values.Sum());
+    }
+
     private static Issue NewIssue(Guid projectId) => new()
     {
         Id = Guid.NewGuid(),
