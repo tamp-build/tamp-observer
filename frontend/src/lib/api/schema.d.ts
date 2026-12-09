@@ -1388,7 +1388,7 @@ export interface components {
             /** Format: int64 */
             startUnixNano: number | string;
             /** Format: double */
-            value: number | string;
+            value: null | number | string;
         };
         MetricLatest: {
             name: string;
@@ -1398,6 +1398,9 @@ export interface components {
             value: (number | string) | ("NaN" | "Infinity" | "-Infinity");
             /** Format: int64 */
             timeUnixNano: number | string;
+            kind: string;
+            /** Format: int32 */
+            points: number | string;
         };
         MissingScriptsView: {
             /** Format: uuid */
@@ -2229,6 +2232,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChannelsView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
                 };
             };
             /** @description Forbidden */

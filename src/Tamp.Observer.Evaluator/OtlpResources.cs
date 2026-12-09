@@ -1,5 +1,6 @@
 using Google.Protobuf;
 using Tamp.Observer.Evaluator.Otlp;
+using MetricKinds = Tamp.Observer.Domain.MetricKinds;
 
 namespace Tamp.Observer.Evaluator;
 
@@ -57,9 +58,11 @@ public sealed record ParsedLog(
     long TimeUnixNano, int SeverityNumber, string? SeverityText, string? Body,
     string? TraceId, string? SpanId, IReadOnlyDictionary<string, string> Attributes);
 
-/// <summary>A gauge/sum number data point extracted from a metrics payload (TOBS-43).</summary>
+/// <summary>A gauge/sum number data point extracted from a metrics payload (TOBS-43). <paramref name="Kind"/> is
+/// <see cref="MetricKinds.Gauge"/> or <see cref="MetricKinds.Sum"/> (TOBS-155).</summary>
 public sealed record ParsedMetricPoint(
-    string Name, long TimeUnixNano, double Value, IReadOnlyDictionary<string, string> Attributes);
+    string Name, long TimeUnixNano, double Value, IReadOnlyDictionary<string, string> Attributes,
+    string Kind = MetricKinds.Gauge);
 
 /// <summary>One resource block with its resolved attributes and the signal bodies under it.</summary>
 public sealed record ParsedResource(
@@ -75,6 +78,9 @@ public sealed record ParsedResource(
 /// </summary>
 public static class OtlpParser
 {
+    /// <summary>OTLP <c>DataPointFlags.DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK</c>: bit 0 of a data point's flags.</summary>
+    public const uint NoRecordedValueFlag = 1;
+
     public static IReadOnlyList<ParsedResource> Parse(string signal, byte[] payload) => signal switch
     {
         "traces" => ParseTraces(payload),
@@ -131,18 +137,22 @@ public static class OtlpParser
                 {
                     // Gauge and Sum carry NumberDataPoints; histograms/summaries are deferred (TOBS-43) and parse
                     // with no data case set, so they are dropped here.
-                    var dataPoints = m.DataCase switch
+                    var (dataPoints, kind) = m.DataCase switch
                     {
-                        Metric.DataOneofCase.Gauge => m.Gauge.DataPoints,
-                        Metric.DataOneofCase.Sum => m.Sum.DataPoints,
-                        _ => null,
+                        Metric.DataOneofCase.Gauge => (m.Gauge.DataPoints, MetricKinds.Gauge),
+                        Metric.DataOneofCase.Sum => (m.Sum.DataPoints, MetricKinds.Sum),
+                        _ => (null, ""),
                     };
                     if (dataPoints is null)
                         continue;
                     foreach (var dp in dataPoints)
                     {
+                        // FLAG_NO_RECORDED_VALUE (TOBS-155): the point says it holds no value, so its zero is not a
+                        // reading. Stored, it would read as a real 0 and could become the latest value.
+                        if ((dp.Flags & NoRecordedValueFlag) != 0)
+                            continue;
                         var value = dp.ValueCase == NumberDataPoint.ValueOneofCase.AsInt ? dp.AsInt : dp.AsDouble;
-                        points.Add(new ParsedMetricPoint(m.Name, (long)dp.TimeUnixNano, value, StringAttrs(dp.Attributes)));
+                        points.Add(new ParsedMetricPoint(m.Name, (long)dp.TimeUnixNano, value, StringAttrs(dp.Attributes), kind));
                     }
                 }
             result.Add(new ParsedResource(Attrs(rm.Resource), [], [], points));

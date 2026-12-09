@@ -340,6 +340,7 @@ public sealed partial class IngestEvaluator(
                     EnvironmentId = environmentId,
                     VersionId = version.Id,
                     Name = mp.Name,
+                    Kind = mp.Kind,
                     Value = mp.Value,
                     TimeUnixNano = mp.TimeUnixNano,
                     InstanceId = instanceId,

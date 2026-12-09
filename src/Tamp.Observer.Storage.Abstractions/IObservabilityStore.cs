@@ -3,7 +3,15 @@ using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.Abstractions;
 
-/// <summary>A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano).</summary>
+/// <summary>
+/// A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano). An event belongs to it when its time
+/// (a span's start, a log's or a metric point's time) is at or after the start and strictly before the end, on every
+/// tier.
+/// <para>Reads served from the rollup (the span, operation and issue series and the top operations) can only see whole
+/// rollup buckets, so for them an event belongs to the window when its <see cref="RollupGrid">rollup bucket</see>
+/// start does (TOBS-143). Every tier answers those reads that way, the ones that scan raw events included, so they agree
+/// on any window; on a window whose ends lie on the rollup grid the two rules are the same.</para>
+/// </summary>
 public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
 /// <summary>Scope for an analytical span query: a Project, a window, and an optional Service filter.</summary>
@@ -11,8 +19,36 @@ public sealed record SpanQuery(Guid ProjectId, TimeWindow Window, Guid? ServiceI
 
 /// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
 /// many of those spans failed (OTLP status code 2). The Overview's requests and error-rate tiles both read Count and
-/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140).</summary>
+/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140). The percentiles are
+/// nearest-rank (<see cref="NearestRank"/>) on every tier (TOBS-143).</summary>
 public sealed record LatencyPercentiles(long Count, double P50, double P95, double P99, long ErrorCount = 0);
+
+/// <summary>
+/// The one percentile definition every tier uses for a percentile over raw spans (TOBS-143): nearest-rank. The p-th
+/// percentile of n values sorted ascending is the value at 1-based rank <c>ceil(p * n / 100)</c>, clamped to
+/// <c>[1, n]</c>, so it is always a duration that was actually observed.
+/// <para>Chosen over interpolating definitions (Postgres <c>percentile_cont</c>, DuckDB <c>quantile_cont</c>) and
+/// over engine-specific exact ones (ClickHouse <c>quantileExact</c>, which differs for even counts) because it is
+/// the only one every engine can compute identically: the rank is integer arithmetic,
+/// <c>(p * n + 99) / 100</c> with integer division, which each dialect writes the same way, and the answer is an
+/// element lookup in the sorted values, with no floating-point step that could round differently per engine. The
+/// tiers then agree to the nanosecond on the same data, which is what lets a parity test compare them exactly.</para>
+/// <para>Series p95 values served from a rollup (the Postgres and ClickHouse series reads) are a different, approximate
+/// statistic: see <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>.</para>
+/// </summary>
+public static class NearestRank
+{
+    /// <summary>The 1-based rank of the <paramref name="percent"/>-th percentile among <paramref name="count"/>
+    /// values: <c>ceil(percent * count / 100)</c> clamped to <c>[1, count]</c>, in exact integer arithmetic. Zero
+    /// when there are no values.</summary>
+    public static long Rank(long count, int percent) =>
+        count <= 0 ? 0 : Math.Clamp((percent * count + 99) / 100, 1, count);
+
+    /// <summary>The nearest-rank <paramref name="percent"/>-th percentile of values already sorted ascending, or 0 for
+    /// none.</summary>
+    public static long Of(IReadOnlyList<long> sortedAscending, int percent) =>
+        sortedAscending.Count == 0 ? 0 : sortedAscending[(int)Rank(sortedAscending.Count, percent) - 1];
+}
 
 /// <summary>Per-operation frequency and error count.</summary>
 public sealed record OperationStat(string Operation, long Count, long ErrorCount);
@@ -54,24 +90,33 @@ public sealed record OperationIssue(string Operation, string Fingerprint, long C
 }
 
 /// <summary>
-/// The latest value of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
-/// value and per-service up/down tiles. <paramref name="Value"/> is the newest point exactly as reported, so it can be
-/// NaN or +/-Infinity (TOBS-149): on the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and
-/// <c>"-Infinity"</c>, the same representation the stored point uses, and a finite value stays a JSON number.
+/// The latest reading of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
+/// value and per-service up/down tiles. It is taken at the newest timestamp the metric reported in the window, and
+/// when several points share that timestamp (one export carrying several attribute sets of the metric) they are
+/// combined by <see cref="MetricReadings"/> (TOBS-155): a sum adds them, a gauge averages them. <paramref name="Kind"/>
+/// says which rule applied (<c>"sum"</c> or <c>"gauge"</c>) and <paramref name="Points"/> how many points it
+/// combined, so the panel can say "sum of 3" rather than present one attribute set's value as the metric's.
+/// <paramref name="Value"/> can be NaN or +/-Infinity (TOBS-149) when every point at that timestamp was non-finite: on
+/// the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and <c>"-Infinity"</c>, the same
+/// representation the stored point uses, and a finite value stays a JSON number.
 /// </summary>
 public sealed record MetricLatest(
     string Name,
     Guid ServiceId,
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.AllowNamedFloatingPointLiterals)]
     double Value,
-    long TimeUnixNano);
+    long TimeUnixNano,
+    string Kind,
+    int Points);
 
 /// <summary>
-/// One bucket of a metric series: the bucket start (Unix nanos) and the gauge's last finite value in it (TOBS-43).
-/// Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value (TOBS-149), so a
-/// series value is always finite; a bucket with no finite point reads 0, like an empty one.
+/// One bucket of a metric series: the bucket start (Unix nanos) and the metric's reading at the newest instant in the
+/// bucket (TOBS-43), combined across the points that share that instant exactly as <see cref="MetricLatest"/> is
+/// (TOBS-155). Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value
+/// (TOBS-149), so a value is always finite. <paramref name="Value"/> is null when the bucket holds no finite point
+/// (TOBS-155): no data is a gap, never a 0 that reads like a real one.
 /// </summary>
-public sealed record MetricBucket(long StartUnixNano, double Value);
+public sealed record MetricBucket(long StartUnixNano, double? Value);
 
 /// <summary>The exception detail of an Issue's latest occurrence: the OTLP exception.* attributes, when present
 /// (TOBS-27). Stacktrace is the raw string; the API parses it into frames. ServiceId/VersionId identify the
@@ -182,11 +227,12 @@ public interface IObservabilityStore
     /// most often (TOBS-32).</summary>
     Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>Latest value per (metric name, service) over the window (TOBS-43).</summary>
+    /// <summary>Latest reading per (metric name, service) over the window (TOBS-43), combined as
+    /// <see cref="MetricReadings.Latest"/> combines it (TOBS-155).</summary>
     Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
-    /// <summary>Dense per-bucket last value of a named gauge over the window (TOBS-43), optionally for one service.
-    /// </summary>
+    /// <summary>Dense per-bucket reading of a named metric over the window (TOBS-43), optionally for one service, combined
+    /// as <see cref="MetricReadings.Series"/> combines it (TOBS-155); a bucket with no finite point is null.</summary>
     Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default);
 
     /// <summary>Instance-wide ingest-health history over the window (TOBS-33): per-signal event counts, errors,

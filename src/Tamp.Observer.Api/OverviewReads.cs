@@ -18,7 +18,9 @@ public sealed record ReleaseWindow(long StartUnixNano, long EndUnixNano, long Re
 /// One release on the Overview Releases rail (TOBS-32): a discovered Service version, its deploy time (when the
 /// version was first seen at the collector, ADR 0008; we do not take deploy events), the issues it introduced,
 /// brought back and closed, and the span error rate in equal windows either side of the deploy.
-/// <see cref="After"/> is clipped at now, so a fresh release reports what it has so far.
+/// <see cref="After"/> is clipped at now, so a fresh release reports what it has so far. Both windows are half-open
+/// and lie on the rollup grid (TOBS-143): the deploy minute opens After, and After runs to the end of the current
+/// minute, so every tier counts the same spans on each side.
 /// </summary>
 public sealed record ReleaseView(
     Guid VersionId,
@@ -87,13 +89,7 @@ public static class OverviewReads
         var result = new List<ReleaseView>(recent.Count);
         foreach (var v in recent)
         {
-            var deploy = ToNanos(v.FirstSeenAtUtc);
-            var span = window.Ticks * NanosPerTick;
-            var nowNanos = ToNanos(now);
-            var before = await RateAsync(store, projectId, v.ServiceId, deploy - span, deploy, ct);
-            var after = deploy < nowNanos
-                ? await RateAsync(store, projectId, v.ServiceId, deploy, Math.Min(deploy + span, nowNanos), ct)
-                : null;
+            var (before, after) = await RatesAroundAsync(store, projectId, v.ServiceId, ToNanos(v.FirstSeenAtUtc), ToNanos(now), window, ct);
 
             var onService = issues.Where(i => i.ServiceId == v.ServiceId).ToList();
             result.Add(new ReleaseView(
@@ -121,6 +117,28 @@ public static class OverviewReads
             return null;
         var later = issue.AffectedVersionSequences.Where(s => s > resolved).ToList();
         return later.Count > 0 ? later.Min() : null;
+    }
+
+    /// <summary>
+    /// The span error rate in the windows either side of a deploy (TOBS-32), each half-open and on the rollup grid
+    /// (TOBS-143). The rate is read from the rollup on the Postgres and ClickHouse tiers, which holds whole minutes, so
+    /// a boundary inside a minute would put that minute wholly on one side there while a tier scanning raw spans split
+    /// it, and the two disagreed. On the grid every tier counts the same spans: Before is
+    /// <c>[deploy minute - window, deploy minute)</c> and After is <c>[deploy minute, min(deploy minute + window, end
+    /// of the current minute))</c>, so the deploy minute counts as After, and After includes the minute in progress.
+    /// After is null when the deploy is not yet in the past.
+    /// </summary>
+    internal static async Task<(ReleaseWindow? Before, ReleaseWindow? After)> RatesAroundAsync(
+        IObservabilityStore store, Guid projectId, Guid serviceId, long deployNanos, long nowNanos, TimeSpan window,
+        CancellationToken ct = default)
+    {
+        var deploy = RollupGrid.Floor(deployNanos);
+        var span = RollupGrid.Ceiling(window.Ticks * NanosPerTick);
+        var before = await RateAsync(store, projectId, serviceId, deploy - span, deploy, ct);
+        var after = deployNanos < nowNanos
+            ? await RateAsync(store, projectId, serviceId, deploy, Math.Min(deploy + span, RollupGrid.Ceiling(nowNanos)), ct)
+            : null;
+        return (before, after);
     }
 
     private static async Task<ReleaseWindow?> RateAsync(

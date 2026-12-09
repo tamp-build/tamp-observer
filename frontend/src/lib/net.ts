@@ -40,3 +40,20 @@ export function problemMessage(error: unknown, params?: readonly string[]): stri
   const detail = (error as { detail?: unknown }).detail;
   return typeof detail === "string" && detail.trim() ? detail.trim() : null;
 }
+
+/** Field errors of a 400 validation problem by key (`smtp.host`, `email`), one message each. */
+export type FieldErrors = Record<string, string>;
+
+/** The field errors of a ValidationProblem body, or null when the body is not one (or names no field). Only the
+ *  first message per field is kept: the API sends one. */
+export function validationErrors(body: unknown): FieldErrors | null {
+  if (typeof body !== "object" || body === null) return null;
+  const errors = (body as { errors?: unknown }).errors;
+  if (typeof errors !== "object" || errors === null) return null;
+  const out: FieldErrors = {};
+  for (const [key, value] of Object.entries(errors as Record<string, unknown>)) {
+    const first = Array.isArray(value) ? value.find((m) => typeof m === "string" && m.trim()) : value;
+    if (typeof first === "string" && first.trim()) out[key] = first.trim();
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}

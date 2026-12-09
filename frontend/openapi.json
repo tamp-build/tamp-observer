@@ -446,6 +446,16 @@
               }
             }
           },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Forbidden"
           }
@@ -5521,6 +5531,7 @@
           "value": {
             "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
             "type": [
+              "null",
               "number",
               "string"
             ],
@@ -5533,7 +5544,9 @@
           "name",
           "serviceId",
           "value",
-          "timeUnixNano"
+          "timeUnixNano",
+          "kind",
+          "points"
         ],
         "type": "object",
         "properties": {
@@ -5571,6 +5584,17 @@
               "string"
             ],
             "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "points": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
           }
         }
       },

@@ -149,7 +149,8 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         using (var store = ObserverStore.For(_conn))
             await ObserverSchema.ApplyAsync(store, _conn);
         await ExecuteAsync($@"
-ALTER TABLE observer.{RollupSchema.SignalTable} DROP COLUMN admit_hist, DROP COLUMN admit_max;
+ALTER TABLE observer.{RollupSchema.SignalTable} DROP COLUMN admit_hist, DROP COLUMN admit_max, DROP COLUMN lat_max;
+ALTER TABLE observer.{RollupSchema.Backfill(RollupSchema.OperationTable)} DROP COLUMN lat_max;
 ALTER TABLE observer.{AlertHistorySchema.Table} DROP COLUMN sent_by;
 CREATE OR REPLACE FUNCTION observer.observer_hist_add(a bigint[], b bigint[]) RETURNS bigint[] AS $$ SELECT a; $$ LANGUAGE sql IMMUTABLE;");
 
@@ -161,8 +162,9 @@ CREATE OR REPLACE FUNCTION observer.observer_hist_add(a bigint[], b bigint[]) RE
         await using (var cols = new NpgsqlCommand(@"
 SELECT count(*) FROM information_schema.columns
 WHERE table_schema = 'observer' AND (table_name, column_name) IN
-    (('observer_rollup_signal', 'admit_hist'), ('observer_rollup_signal', 'admit_max'), ('observer_alert', 'sent_by'))", conn))
-            Assert.Equal(3L, (long)(await cols.ExecuteScalarAsync())!);
+    (('observer_rollup_signal', 'admit_hist'), ('observer_rollup_signal', 'admit_max'), ('observer_rollup_signal', 'lat_max'),
+     ('observer_rollup_operation_backfill', 'lat_max'), ('observer_alert', 'sent_by'))", conn))
+            Assert.Equal(5L, (long)(await cols.ExecuteScalarAsync())!);
         await using var fn = new NpgsqlCommand(
             "SELECT (observer.observer_hist_add(array_fill(1::bigint, ARRAY[32]), array_fill(2::bigint, ARRAY[32])))[32]", conn);
         Assert.Equal(3L, (long)(await fn.ExecuteScalarAsync())!);

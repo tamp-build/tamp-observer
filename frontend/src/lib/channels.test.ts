@@ -8,7 +8,7 @@ import { flushSync, mount, unmount } from "svelte";
 const { GET, PUT, POST } = vi.hoisted(() => ({ GET: vi.fn(), PUT: vi.fn(), POST: vi.fn() }));
 vi.mock("./api/client", () => ({ api: { GET, PUT, POST } }));
 
-import { INVALID_NOTICE, errorKey, saveOutcome, validationErrors } from "./channels";
+import { INVALID_NOTICE, errorKey, routingOutcome, saveOutcome, validationErrors } from "./channels";
 
 function view() {
   const f = (key: string, value: string | null, secret = false, set = false) => ({
@@ -84,6 +84,30 @@ describe("saveOutcome", () => {
     expect(saveOutcome("500 Internal Server Error", { title: "boom" })).toEqual({
       errors: {},
       notice: "Could not save (500 Internal Server Error).",
+    });
+  });
+});
+
+describe("routingOutcome", () => {
+  it("reports a save", () => {
+    expect(routingOutcome(null, undefined)).toEqual({ notice: "Routing saved.", bad: false });
+  });
+
+  it("names what the server refused (TOBS-153)", () => {
+    const outcome = routingOutcome("400 Bad Request", {
+      errors: { "rows[1].kind": ["unknown alert kind 'Pager'"], "rows[0].channels": ["unknown channel type 'fax'"] },
+    });
+    expect(outcome.bad).toBe(true);
+    expect(outcome.notice).toContain("Routing not saved:");
+    expect(outcome.notice).toContain("unknown alert kind 'Pager'");
+    expect(outcome.notice).toContain("unknown channel type 'fax'");
+    expect(outcome.notice).toContain("The stored routing is unchanged.");
+  });
+
+  it("reports any other failure by status", () => {
+    expect(routingOutcome("500 Internal Server Error", { title: "boom" })).toEqual({
+      notice: "Could not save routing (500 Internal Server Error).",
+      bad: true,
     });
   });
 });
@@ -217,5 +241,46 @@ describe("Channels page", () => {
 
     expect(host.querySelector(".notice")?.textContent).toBe("Could not save (503 Service Unavailable).");
     expect(host.querySelector("[data-field-error]")).toBeNull();
+  });
+  async function saveRouting(): Promise<HTMLElement> {
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Save routing"))!;
+    button.click();
+    await vi.waitFor(() => {
+      flushSync();
+      if (!host.querySelector(".routing-notice")) throw new Error("no routing notice yet");
+    });
+    return host.querySelector<HTMLElement>(".routing-notice")!;
+  }
+
+  it("shows the kinds and channels a routing save was refused for, beside its button (TOBS-153)", async () => {
+    const withKinds = { ...view(), alertKinds: [{ key: "NewIssue", name: "New issue", planned: false }], routing: [{ kind: "NewIssue", channels: ["smtp"] }] };
+    GET.mockResolvedValue(ok(withKinds));
+    PUT.mockResolvedValue({
+      data: undefined,
+      error: { title: "The routing was not saved.", status: 400, errors: { "rows[0].channels": ["unknown channel type 'fax' (known: smtp, slack, telegram)"] } },
+      response: { ok: false, status: 400, statusText: "Bad Request" },
+    });
+    await render();
+
+    const notice = await saveRouting();
+
+    expect(notice.textContent).toContain("Routing not saved:");
+    expect(notice.textContent).toContain("unknown channel type 'fax'");
+    expect(notice.classList.contains("bad")).toBe(true);
+    expect(notice.closest(".routing-foot")).not.toBeNull();
+    expect(PUT.mock.calls[0][0]).toBe("/api/channels/routing");
+    expect(PUT.mock.calls[0][1].body).toEqual({ rows: [{ kind: "NewIssue", channels: ["smtp"] }] });
+    // The matrix keeps what the admin ticked.
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Send New issue by smtp"]')!.checked).toBe(true);
+  });
+
+  it("reports a routing save that went through", async () => {
+    PUT.mockResolvedValue(ok(view()));
+    await render();
+
+    const notice = await saveRouting();
+
+    expect(notice.textContent).toBe("Routing saved.");
+    expect(notice.classList.contains("bad")).toBe(false);
   });
 });
