@@ -67,6 +67,25 @@ public sealed class CompositeTieredEventSinkTests
     }
 
     [Fact]
+    public async Task Rollup_lands_in_both_tiers_and_metrics_only_in_the_record()
+    {
+        var record = new CapturingSink();
+        var analytical = new CapturingSink();
+        var sut = new CompositeTieredEventSink(record, analytical);
+        var rollups = new RollupDelta([], [], [new IssueRollupRow(Guid.NewGuid(), Guid.NewGuid(), "fp", 0, 1)], []);
+        IReadOnlyList<IngestedMetric> metrics =
+            [new IngestedMetric { ProjectId = Guid.NewGuid(), Name = "up", ReceiptId = "r" }];
+
+        await sut.WriteAsync(FullBatch() with { Rollups = rollups, Metrics = metrics });
+
+        // Postgres keeps the canonical rollup; the analytical tier gets its own copy to serve its series reads.
+        Assert.Same(rollups, record.Written!.Rollups);
+        Assert.Same(rollups, analytical.Written!.Rollups);
+        Assert.Same(metrics, record.Written.Metrics);
+        Assert.Null(analytical.Written.Metrics);
+    }
+
+    [Fact]
     public async Task Skips_a_tier_with_nothing_for_it()
     {
         var record = new CapturingSink();

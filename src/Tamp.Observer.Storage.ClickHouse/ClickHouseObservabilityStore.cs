@@ -1,4 +1,5 @@
 using System.Data.Common;
+using ClickHouse.Client;
 using ClickHouse.Client.ADO;
 using ClickHouse.Client.Utility;
 using Tamp.Observer.Domain;
@@ -181,14 +182,93 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
     public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) =>
         LatestOccurrenceAsync(projectId, "fingerprint IS NOT NULL AND trace_id = {match:String}", traceId, ct);
 
-    public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<SeriesBucket>>([]);
+    // Series reads are served from the materialized rollup (TOBS-25 stage 5, ClickHouseRollupSchema). Each query
+    // re-aggregates by (key, rollup bucket) because merges are eventual, then the dense 60s rollup buckets are
+    // folded into the requested output buckets in process, with p95 derived from the summed latency histogram.
+    // That fold is the Postgres floor's, line for line, so the two tiers answer the same input identically.
+
+    public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
+    {
+        buckets = Math.Clamp(buckets, 1, 500);
+        var width = BucketWidth(query.Window, buckets);
+        var counts = new long[buckets];
+        var errors = new long[buckets];
+        var bytes = new long[buckets];
+        var lat = NewHistograms(buckets);
+
+        var sql = $@"
+SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat
+FROM {ClickHouseRollupSchema.SignalTable}
+WHERE {RollupWhere(query.ServiceId is not null)} AND signal = 'span'
+GROUP BY bucket_start";
+        await ReadRollupAsync(sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+        {
+            var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
+            counts[b] += Convert.ToInt64(reader["c"]);
+            errors[b] += Convert.ToInt64(reader["e"]);
+            bytes[b] += Convert.ToInt64(reader["b"]);
+            LatencyHistogram.AddInto(lat[b], Histogram(reader["lat"]));
+        }, ct);
+
+        var list = new List<SeriesBucket>(buckets);
+        for (var i = 0; i < buckets; i++)
+            list.Add(new SeriesBucket(
+                query.Window.StartUnixNano + (long)i * width, counts[i], errors[i],
+                (long)LatencyHistogram.Percentile(lat[i], 0.95), bytes[i]));
+        return list;
+    }
+
+    public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
+    {
+        buckets = Math.Clamp(buckets, 1, 500);
+        var width = BucketWidth(query.Window, buckets);
+        limit = limit <= 0 ? 10 : limit;
+        var byOp = new Dictionary<string, OperationAgg>(StringComparer.Ordinal);
+
+        var sql = $@"
+SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat
+FROM {ClickHouseRollupSchema.OperationTable}
+WHERE {RollupWhere(query.ServiceId is not null)}
+GROUP BY operation, bucket_start";
+        await ReadRollupAsync(sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+        {
+            var op = (string)reader["operation"];
+            if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new OperationAgg(buckets);
+            var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
+            var count = Convert.ToInt64(reader["c"]);
+            agg.Counts[b] += count;
+            agg.Errors[b] += Convert.ToInt64(reader["e"]);
+            LatencyHistogram.AddInto(agg.Lat[b], Histogram(reader["lat"]));
+            agg.Total += count;
+        }, ct);
+
+        return byOp
+            .OrderByDescending(kv => kv.Value.Total)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Take(limit)
+            .Select(kv =>
+            {
+                var all = LatencyHistogram.Empty();
+                var series = new List<SeriesBucket>(buckets);
+                long total = 0, errs = 0;
+                for (var i = 0; i < buckets; i++)
+                {
+                    LatencyHistogram.AddInto(all, kv.Value.Lat[i]);
+                    total += kv.Value.Counts[i];
+                    errs += kv.Value.Errors[i];
+                    series.Add(new SeriesBucket(
+                        query.Window.StartUnixNano + (long)i * width, kv.Value.Counts[i], kv.Value.Errors[i],
+                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95)));
+                }
+                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95), series);
+            })
+            .ToList();
+    }
 
     /// <summary>
-    /// Per-Issue occurrence series over the window (TOBS-25 intent, made possible on this tier by the TOBS-35
-    /// fingerprint column): spans and logs carrying a fingerprint are bucketed natively, and the distinct-session
-    /// count follows the Postgres floor's semantics, i.e. a session counts when the LATEST time it hit the Issue
-    /// (per service) falls inside the window.
+    /// Per-Issue occurrence series over the window from the issue rollup, plus the distinct-session count from
+    /// the issue-session set: a session counts when the LATEST time it hit the Issue (per service) falls inside
+    /// the window, the Postgres floor's semantics.
     /// </summary>
     public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
     {
@@ -197,59 +277,95 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         var byFp = new Dictionary<string, long[]>(StringComparer.Ordinal);
         var sessions = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        await using var conn = new ClickHouseConnection(connectionString);
-        await conn.OpenAsync(ct);
-
-        await using (var cmd = (ClickHouseCommand)conn.CreateCommand())
+        var occurrences = $@"
+SELECT fingerprint, bucket_start, sum(count) AS c
+FROM {ClickHouseRollupSchema.IssueTable}
+WHERE {RollupWhere(hasService: false)}
+GROUP BY fingerprint, bucket_start";
+        await ReadRollupAsync(occurrences, cmd => BindRollupScope(cmd, projectId, window, null), reader =>
         {
-            cmd.CommandText = $@"
-SELECT fp, intDiv(t - {{start:Int64}}, {{width:Int64}}) AS b, count() AS c
-FROM (
-    SELECT fingerprint AS fp, start_unix_nano AS t FROM {ClickHouseSchema.SpansTable}
-    WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL
-      AND start_unix_nano >= {{start:Int64}} AND start_unix_nano < {{end:Int64}}
-    UNION ALL
-    SELECT fingerprint AS fp, time_unix_nano AS t FROM {ClickHouseSchema.LogsTable}
-    WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL
-      AND time_unix_nano >= {{start:Int64}} AND time_unix_nano < {{end:Int64}}
-)
-GROUP BY fp, b";
-            BindWindow(cmd, projectId, window);
-            cmd.AddParameter("width", "Int64", width);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-            {
-                var fp = (string)reader["fp"];
-                if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
-                arr[ClampBucket(Convert.ToInt64(reader["b"]), buckets)] += Convert.ToInt64(reader["c"]);
-            }
-        }
+            var fp = (string)reader["fingerprint"];
+            if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
+            arr[BucketIndex(Convert.ToInt64(reader["bucket_start"]), window.StartUnixNano, width, buckets)] += Convert.ToInt64(reader["c"]);
+        }, ct);
 
-        await using (var cmd = (ClickHouseCommand)conn.CreateCommand())
-        {
-            cmd.CommandText = $@"
-SELECT fp, uniqExact(sid) AS n
+        var distinctSessions = $@"
+SELECT fingerprint, uniqExact(session_id) AS n
 FROM (
-    SELECT service_id, fp, sid, max(t) AS last_seen
-    FROM (
-        SELECT service_id, fingerprint AS fp, {SessionExpr} AS sid, start_unix_nano AS t FROM {ClickHouseSchema.SpansTable}
-        WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL AND {SessionExpr} != ''
-        UNION ALL
-        SELECT service_id, fingerprint AS fp, {SessionExpr} AS sid, time_unix_nano AS t FROM {ClickHouseSchema.LogsTable}
-        WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL AND {SessionExpr} != ''
-    )
-    GROUP BY service_id, fp, sid
+    SELECT fingerprint, service_id, session_id, max(last_seen_nano) AS last_seen
+    FROM {ClickHouseRollupSchema.SessionTable}
+    WHERE project_id = {{projectId:UUID}}
+    GROUP BY fingerprint, service_id, session_id
     HAVING last_seen >= {{start:Int64}} AND last_seen < {{end:Int64}}
 )
-GROUP BY fp";
-            BindWindow(cmd, projectId, window);
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                sessions[(string)reader["fp"]] = Convert.ToInt32(reader["n"]);
-        }
+GROUP BY fingerprint";
+        await ReadRollupAsync(distinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
+            reader => sessions[(string)reader["fingerprint"]] = Convert.ToInt32(reader["n"]), ct);
 
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
     }
+
+    private sealed class OperationAgg(int buckets)
+    {
+        public long[] Counts { get; } = new long[buckets];
+        public long[] Errors { get; } = new long[buckets];
+        public long[][] Lat { get; } = NewHistograms(buckets);
+        public long Total { get; set; }
+    }
+
+    private static long[][] NewHistograms(int buckets)
+    {
+        var lat = new long[buckets][];
+        for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
+        return lat;
+    }
+
+    private static string RollupWhere(bool hasService) =>
+        "project_id = {projectId:UUID} AND bucket_start >= {start:Int64} AND bucket_start < {end:Int64}"
+        + (hasService ? " AND service_id = {serviceId:UUID}" : "");
+
+    private static void BindRollupScope(ClickHouseCommand cmd, Guid projectId, TimeWindow window, Guid? serviceId)
+    {
+        BindWindow(cmd, projectId, window);
+        if (serviceId is Guid svc)
+            cmd.AddParameter("serviceId", "UUID", svc);
+    }
+
+    /// <summary>Run a rollup read, handing each row to <paramref name="onRow"/>. A rollup table that does not
+    /// exist yet (an API pointed at a tier the evaluator has not ensured) reads as empty, as on Postgres.</summary>
+    private async Task ReadRollupAsync(string sql, Action<ClickHouseCommand> bind, Action<DbDataReader> onRow, CancellationToken ct)
+    {
+        try
+        {
+            await using var conn = new ClickHouseConnection(connectionString);
+            await conn.OpenAsync(ct);
+            await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+            cmd.CommandText = sql;
+            bind(cmd);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                onRow(reader);
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownTable)
+        {
+            // Rollup not created yet: an empty series, not an error.
+        }
+    }
+
+    // ClickHouse server error code UNKNOWN_TABLE.
+    internal const int UnknownTable = 60;
+
+    /// <summary>A histogram value read back from <c>sumForEachMerge</c> as a long[], whatever array/element type
+    /// the driver materialized it as.</summary>
+    internal static long[] Histogram(object value) => value switch
+    {
+        long[] longs => longs,
+        System.Collections.IEnumerable items => items.Cast<object>().Select(o => Convert.ToInt64(o)).ToArray(),
+        _ => [],
+    };
+
+    internal static int BucketIndex(long t, long start, long width, int buckets) =>
+        ClampBucket((t - start) / width, buckets);
 
     /// <summary>The exception.* attributes of the Issue's latest occurrence (TOBS-27), span or log, or null when
     /// the fingerprint has no stored occurrence. Attributes the occurrence does not carry come back null.</summary>

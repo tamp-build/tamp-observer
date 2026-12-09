@@ -1,3 +1,5 @@
+using Tamp.Observer.Domain;
+using Tamp.Observer.Evaluator;
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
 using static Tamp.Observer.Storage.ClickHouse.Tests.Rows;
@@ -137,32 +139,36 @@ public sealed class ClickHouseIssueReadTests(ClickHouseFixture fx)
         Assert.Null(await _reads.GetLatestExceptionAsync(project, "fp-unknown"));
     }
 
+    /// <summary>End to end through the evaluator's accumulator: the per-Issue series is served from the issue
+    /// rollup (TOBS-25 stage 5) at its 60s granularity, and sessions follow the last-seen-in-window semantics.</summary>
     [Fact]
     public async Task Issue_series_buckets_occurrences_and_counts_distinct_sessions()
     {
+        const long m = RollupAccumulator.DefaultBucketNanos; // one rollup bucket (60s)
+        var t0 = ClickHouseRollupTests.RecentBucket() - 40 * m;
         var project = Guid.NewGuid();
         var svcA = Guid.NewGuid();
         var svcB = Guid.NewGuid();
         var version = Guid.NewGuid();
-        await _sink.WriteAsync(new AdmittedBatch([], [], [],
+        await WriteWithRollup(
         [
-            Span(project, svcA, version, "t", "op", 100, 5, 2, "fp-1", Session("sess-1")),
-            Span(project, svcA, version, "t", "op", 200, 5, 2, "fp-1", Session("sess-2")),
-            Span(project, svcB, version, "t", "op", 700, 5, 2, "fp-1", Session("sess-1")), // same session, other service
-            Span(project, svcA, version, "t", "op", 300, 5, 0), // not an occurrence
-            Span(project, svcA, version, "t", "op", 5000, 5, 2, "fp-1", Session("sess-late")), // outside the window
+            Span(project, svcA, version, "t", "op", t0 + 1, 5, 2, "fp-1", Session("sess-1")),
+            Span(project, svcA, version, "t", "op", t0 + m + 2, 5, 2, "fp-1", Session("sess-2")),
+            Span(project, svcB, version, "t", "op", t0 + 2 * m + 3, 5, 2, "fp-1", Session("sess-1")), // other service
+            Span(project, svcA, version, "t", "op", t0 + 4, 5, 0), // not an occurrence
+            Span(project, svcA, version, "t", "op", t0 + 9 * m, 5, 2, "fp-1", Session("sess-late")), // outside the window
         ],
         [
-            Log(project, svcA, version, null, "e", 600, 17, "fp-2"),
-            Log(project, svcA, version, null, "e", 900, 17, "fp-1", Session("sess-3")),
-        ], []));
+            Log(project, svcA, version, null, "e", t0 + 2 * m + 9, 17, "fp-2"),
+            Log(project, svcA, version, null, "e", t0 + 3 * m + 1, 17, "fp-1", Session("sess-3")),
+        ]);
 
-        var window = new TimeWindow(0, 1000);
+        var window = new TimeWindow(t0, t0 + 4 * m);
         var series = await _reads.GetIssueSeriesAsync(project, window, buckets: 2);
         Assert.Equal(2, series.Count);
 
         var fp1 = series.Single(s => s.Fingerprint == "fp-1");
-        Assert.Equal([2L, 2L], fp1.Buckets);   // [0,500): 100, 200; [500,1000): 700, 900
+        Assert.Equal([2L, 2L], fp1.Buckets);   // minutes 0-1: two; minutes 2-3: two
         Assert.Equal(3, fp1.Sessions);          // sess-1 (deduped across services), sess-2, sess-3
 
         var fp2 = series.Single(s => s.Fingerprint == "fp-2");
@@ -170,13 +176,25 @@ public sealed class ClickHouseIssueReadTests(ClickHouseFixture fx)
         Assert.Equal(0, fp2.Sessions);
 
         // A session whose latest hit is after the window does not count in it (the Postgres floor's semantics).
-        await _sink.WriteAsync(new AdmittedBatch([], [], [],
-            [Span(project, svcA, version, "t", "op", 4000, 5, 2, "fp-1", Session("sess-2"))], [], []));
+        await WriteWithRollup([Span(project, svcA, version, "t", "op", t0 + 8 * m, 5, 2, "fp-1", Session("sess-2"))], []);
         var again = await _reads.GetIssueSeriesAsync(project, window, buckets: 1);
         var fp1Again = again.Single(s => s.Fingerprint == "fp-1");
         Assert.Equal([4L], fp1Again.Buckets);
         Assert.Equal(2, fp1Again.Sessions); // sess-2 moved out; sess-1 + sess-3 remain
 
         Assert.Empty(await _reads.GetIssueSeriesAsync(Guid.NewGuid(), window, buckets: 4));
+    }
+
+    // Admit like the evaluator does: the telemetry plus the rollup deltas its accumulator folds from it.
+    private Task WriteWithRollup(IReadOnlyList<IngestedSpan> spans, IReadOnlyList<IngestedLog> logs)
+    {
+        var accum = new RollupAccumulator();
+        foreach (var s in spans)
+            accum.AddSpan(s.ProjectId, s.ServiceId, s.Name, s.StartUnixNano, s.DurationNano, s.StatusCode == 2,
+                s.Fingerprint, s.Attributes.GetValueOrDefault("tamp.session.id"), s.StartUnixNano);
+        foreach (var l in logs)
+            accum.AddLog(l.ProjectId, l.ServiceId, l.TimeUnixNano, l.SeverityNumber >= 17,
+                l.Fingerprint, l.Attributes.GetValueOrDefault("tamp.session.id"), l.TimeUnixNano);
+        return _sink.WriteAsync(new AdmittedBatch([], [], [], spans, logs, [], accum.Build()));
     }
 }

@@ -58,7 +58,10 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   the evaluator drains it with a consumer group. Valkey is a transient buffer (persistence off), not storage.
 * **ClickHouse tier** (ADR 0005): the analytical telemetry tier. Spans and logs are written to and read from
   ClickHouse; entities, issues, auth, and symbols stay in Postgres (the system of record). The evaluator uses
-  a composite sink to fan the one admitted batch across both engines.
+  a composite sink to fan the one admitted batch across both engines. The time-bucketed rollup behind the
+  series charts is kept in both: Postgres holds the canonical copy, and ClickHouse keeps its own materialized
+  copy (AggregatingMergeTree / SummingMergeTree, native TTL from `OBSERVER_ROLLUP_RETENTION_DAYS`) so its
+  series reads never fall back to a raw scan.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install

@@ -12,6 +12,10 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// the Postgres system of record (ADR 0005 section 7), so the entity lists are intentionally not written
 /// here; a composite tiered sink fans entities to Postgres and telemetry to ClickHouse. The Issue fingerprint
 /// stamped on error occurrences is written as its own column (TOBS-35) so Issue reads work on this tier.
+/// The batch's time-bucketed rollup deltas (TOBS-25) are appended to the ClickHouse rollup tables
+/// (<see cref="ClickHouseRollupSchema"/>) after the telemetry, so the tier's series reads are served from the
+/// rollup rather than a raw scan. ClickHouse has no multi-table transaction: the telemetry and rollup inserts
+/// are separate, each atomic on its own.
 /// </summary>
 public sealed class ClickHouseEventSink(string connectionString) : IEventSink
 {
@@ -28,9 +32,25 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
         "severity_text", "body", "trace_id", "span_id", "instance_id", "attributes", "fingerprint", "receipt_id", "received_at",
     ];
 
+    private static readonly string[] SignalRollupColumns =
+    [
+        "project_id", "service_id", "signal", "bucket_start", "event_count", "error_count", "bytes", "lat_hist", "fresh_hist",
+    ];
+
+    private static readonly string[] OperationRollupColumns =
+    [
+        "project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist",
+    ];
+
+    private static readonly string[] IssueRollupColumns = ["project_id", "service_id", "fingerprint", "bucket_start", "count"];
+
+    private static readonly string[] SessionRollupColumns =
+        ["project_id", "service_id", "fingerprint", "session_id", "last_seen_nano"];
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
-        if (batch.Spans.Count == 0 && batch.Logs.Count == 0)
+        var rollups = batch.Rollups ?? RollupDelta.Empty;
+        if (batch.Spans.Count == 0 && batch.Logs.Count == 0 && rollups.IsEmpty)
             return;
 
         await using var conn = new ClickHouseConnection(connectionString);
@@ -41,6 +61,29 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
 
         if (batch.Logs.Count > 0)
             await BulkInsert(conn, ClickHouseSchema.LogsTable, LogColumns, batch.Logs.Select(LogRow), ct);
+
+        // The rollup lands after the telemetry it summarizes. Signal and operation rows go into Null-engine
+        // input tables; their materialized views turn them into sumForEach states.
+        if (rollups.Signals.Count > 0)
+            await BulkInsert(conn, ClickHouseRollupSchema.SignalInput, SignalRollupColumns, rollups.Signals.Select(r => new object?[]
+            {
+                r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
+            }), ct);
+        if (rollups.Operations.Count > 0)
+            await BulkInsert(conn, ClickHouseRollupSchema.OperationInput, OperationRollupColumns, rollups.Operations.Select(o => new object?[]
+            {
+                o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist,
+            }), ct);
+        if (rollups.Issues.Count > 0)
+            await BulkInsert(conn, ClickHouseRollupSchema.IssueTable, IssueRollupColumns, rollups.Issues.Select(i => new object?[]
+            {
+                i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count,
+            }), ct);
+        if (rollups.Sessions.Count > 0)
+            await BulkInsert(conn, ClickHouseRollupSchema.SessionTable, SessionRollupColumns, rollups.Sessions.Select(se => new object?[]
+            {
+                se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano,
+            }), ct);
     }
 
     private static async Task BulkInsert(

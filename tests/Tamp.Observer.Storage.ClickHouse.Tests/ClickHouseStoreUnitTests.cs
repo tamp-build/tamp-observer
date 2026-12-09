@@ -38,4 +38,22 @@ public sealed class ClickHouseStoreUnitTests
     [InlineData(9, 4, 3)]
     public void Bucket_index_is_clamped_into_range(long index, int buckets, int expected) =>
         Assert.Equal(expected, ClickHouseObservabilityStore.ClampBucket(index, buckets));
+
+    [Fact]
+    public void Histogram_reads_any_driver_array_shape()
+    {
+        long[] longs = [1, 2, 3];
+        Assert.Same(longs, ClickHouseObservabilityStore.Histogram(longs));
+        Assert.Equal([4L, 5L], ClickHouseObservabilityStore.Histogram(new ulong[] { 4, 5 }));
+        Assert.Equal([6L], ClickHouseObservabilityStore.Histogram(new List<object> { 6 }));
+        Assert.Empty(ClickHouseObservabilityStore.Histogram(DBNull.Value));
+    }
+
+    [Theory]
+    [InlineData(1000, 1000, 250, 4, 0)]
+    [InlineData(1600, 1000, 250, 4, 2)]
+    [InlineData(5000, 1000, 250, 4, 3)]   // past the end clamps to the last bucket
+    [InlineData(500, 1000, 250, 4, 0)]    // before the start clamps to the first
+    public void Rollup_bucket_maps_into_the_output_bucket(long t, long start, long width, int buckets, int expected) =>
+        Assert.Equal(expected, ClickHouseObservabilityStore.BucketIndex(t, start, width, buckets));
 }

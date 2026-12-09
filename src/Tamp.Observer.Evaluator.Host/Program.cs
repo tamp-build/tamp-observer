@@ -106,7 +106,7 @@ if (sinkTier == "clickhouse")
     // Retry briefly so a just-started ClickHouse that is healthy but not yet query-ready does not crash boot.
     for (var attempt = 1; ; attempt++)
     {
-        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays); break; }
+        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays); break; }
         catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
     }
 }
