@@ -56,49 +56,36 @@ if (args.Length >= 2 && args[0] == "allow-user")
     return;
 }
 
-// Admin one-shot (TOBS-66): on the ClickHouse telemetry tier the raw spans/logs live in ClickHouse, so the backfill
-// folds them there, into the rollup's backfill twins. Unlike the Postgres one below it is idempotent (each run
-// rebuilds the twins and skips rows the live rollup already counted) and bounded by the rollup retention.
-// Usage: OBSERVER_SINK=clickhouse rollup-backfill
+// Admin one-shot (TOBS-66 / TOBS-74): backfill the TOBS-25 rollup from stored spans/logs so historical windows are
+// not blank before the rollup started being maintained on admit. Both tiers fold through the evaluator's own
+// RollupAccumulator into the rollup's backfill twins, never into the live rollup, so the run is idempotent: each
+// run rebuilds the twins from scratch and never refolds what the live rollup already counted, so it is safe to
+// re-run at any time, including while the evaluator is admitting. Events older than the rollup retention
+// (OBSERVER_ROLLUP_RETENTION_DAYS) are skipped. Usage: rollup-backfill (Postgres floor), or
+// OBSERVER_SINK=clickhouse rollup-backfill (ClickHouse tier, where the raw spans/logs live in ClickHouse).
+static RollupFold NewRollupFold()
+{
+    var fold = new RollupAccumulator();
+    return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
+}
+
 if (args.Length >= 1 && args[0] == "rollup-backfill" && Environment.GetEnvironmentVariable("OBSERVER_SINK") == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
     await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays);
-    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, () =>
-    {
-        var fold = new RollupAccumulator();
-        return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
-    }, rollupRetentionDays);
+    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays);
     Console.WriteLine($"rollup-backfill (clickhouse): folded {result.Spans} spans + {result.Logs} logs into "
         + $"{result.RollupRows} rollup rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
 }
 
-// Admin one-shot: backfill the TOBS-25 rollup from existing spans/logs so historical windows are not blank
-// before the rollup started being maintained on admit. Idempotency note: this increments the rollup, so run it
-// once against a fresh rollup. Usage: rollup-backfill
 if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
-    await RollupSchema.EnsureAsync(connectionString);
-    var accum = new RollupAccumulator();
-    long spanCount = 0, logCount = 0;
-    await using (var q = store.QuerySession())
-    {
-        await foreach (var s in q.Query<IngestedSpan>().ToAsyncEnumerable())
-        {
-            accum.AddStoredSpan(s);
-            spanCount++;
-        }
-        await foreach (var l in q.Query<IngestedLog>().ToAsyncEnumerable())
-        {
-            accum.AddStoredLog(l);
-            logCount++;
-        }
-    }
-    await new MartenEventSink(store).WriteAsync(new AdmittedBatch([], [], [], [], [], [], accum.Build()));
-    Console.WriteLine($"rollup-backfill: folded {spanCount} spans + {logCount} logs into the rollup");
+    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
+    Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
+        + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
 }
 

@@ -7,16 +7,6 @@ using Tamp.Observer.Storage.Abstractions;
 namespace Tamp.Observer.Storage.ClickHouse;
 
 /// <summary>
-/// One fold of stored telemetry into rollup deltas: feed it spans and logs, then <see cref="Build"/>. The evaluator
-/// supplies it from its <c>RollupAccumulator</c> (<c>AddStoredSpan</c> / <c>AddStoredLog</c>), the same fold the
-/// Postgres backfill uses, so the storage tier never re-implements the rollup's semantics.
-/// </summary>
-public sealed record RollupFold(Action<IngestedSpan> AddSpan, Action<IngestedLog> AddLog, Func<RollupDelta> Build);
-
-/// <summary>What a backfill run did: rows folded, rollup rows written, and the event-time lower bound applied.</summary>
-public sealed record RollupBackfillResult(long Spans, long Logs, long RollupRows, long CutoffUnixNano);
-
-/// <summary>
 /// The ClickHouse rollup backfill (TOBS-66): folds telemetry stored before the live rollup existed into the
 /// rollup's backfill twins (<see cref="ClickHouseRollupSchema.Backfill"/>), so historical windows are not blank on a
 /// tier that predates the rollup.

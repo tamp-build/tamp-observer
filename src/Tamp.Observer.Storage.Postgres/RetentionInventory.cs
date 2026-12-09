@@ -22,7 +22,8 @@ public static class RetentionInventory
         ("spans", ["mt_doc_ingestedspan"], "(data->>'StartUnixNano')::bigint"),
         ("logs", ["mt_doc_ingestedlog"], "(data->>'TimeUnixNano')::bigint"),
         ("metrics", ["mt_doc_ingestedmetric"], "(data->>'TimeUnixNano')::bigint"),
-        ("rollup", ["observer_rollup_signal", "observer_rollup_operation", "observer_rollup_issue", "observer_rollup_issue_session"], "bucket_start"),
+        // The backfill twins (TOBS-74) are part of the rollup's footprint and pruned with it.
+        ("rollup", [.. RollupSchema.RollupTables, .. RollupSchema.RollupTables.Select(RollupSchema.Backfill)], "bucket_start"),
         // Pruned by end time (open events are kept), so the oldest record is the earliest end, an open event
         // counting as ending now.
         ("health-events", [HealthEventSchema.Table], "(extract(epoch from COALESCE(ended_at, now())) * 1000000000)::bigint"),

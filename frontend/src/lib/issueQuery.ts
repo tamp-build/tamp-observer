@@ -82,11 +82,16 @@ export function nextSort(sort: IssueSortKey): IssueSortKey {
   return sort === "last" ? "events" : sort === "events" ? "first" : "last";
 }
 
-/** Distinct, sorted, non-empty areas (service namespaces) for the Area menu. */
-export function areasFrom(namespaces: (string | null | undefined)[]): string[] {
-  return [...new Set(namespaces.filter((n): n is string => !!n && n.trim() !== "").map((n) => n.trim()))].sort((a, b) =>
-    a.localeCompare(b),
-  );
+/** Distinct, sorted, non-empty areas for the Area menu: the Area vocabulary's names and the service namespaces,
+ *  which area: matches either way (TOBS-72). The server compares names case-insensitively, so names differing only
+ *  in case are one entry, spelled as first given (list the vocabulary first). */
+export function areasFrom(names: (string | null | undefined)[]): string[] {
+  const byKey = new Map<string, string>();
+  for (const n of names) {
+    const v = n?.trim();
+    if (v && !byKey.has(v.toLowerCase())) byKey.set(v.toLowerCase(), v);
+  }
+  return [...byKey.values()].sort((a, b) => a.localeCompare(b));
 }
 
 /** How a release moved the error rate: a change of at least one percentage point counts, either way. Unknown

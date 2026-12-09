@@ -48,7 +48,8 @@ An Issue occurrence is derived from admitted telemetry that denotes an error:
 * a log record with `SeverityNumber >= 17` (ERROR and above).
 
 Both may carry exception detail in attributes (`exception.type`, `exception.message`), per ADR 0009's
-attribute-carried exception richness.
+attribute-carried exception richness. A span may instead carry it in an OTel `exception` event; section 6
+folds that form into the attribute form on admit.
 
 ### 3. Fingerprint
 
@@ -78,6 +79,36 @@ admit) before the write, mirroring the entity resolver (ADR 0004).
 `ResolvedInVersionSequence`). `Resolved -> Regressed` is observed (section 4). `Regressed` is treated as
 active (like Unresolved) for alerting.
 
+### 6. Exceptions recorded as span events (TOBS-91)
+
+The OTel convention records an exception on a span as a span **event** named `exception` carrying
+`exception.type`, `exception.message` and `exception.stacktrace` (`Activity.AddException` in .NET, every
+SDK's `recordException`, the tamp .NET connector). The evaluator reads span events far enough to find
+these, and on admit, before fingerprinting or storage, **promotes** one into the span's own attributes:
+
+* **Attributes win.** If the span already carries any of the three `exception.*` attributes, nothing is
+  promoted. Senders that set the attributes today see no change, and an event's stack is never stitched
+  onto a different exception's type.
+* **The last `exception` event is promoted.** SDKs append the event when the exception is recorded, so
+  the list is in recording order, and when a span records several (a handled exception, then the one
+  that ended the request) the last is usually the one that escaped and set the Error status. List order
+  is used rather than event timestamps, which a caller may set explicitly. An event naming neither a type
+  nor a message (OTel requires one) is skipped.
+* **Only the three keys are copied**, into the stored span's attributes. Other span events are still not
+  stored.
+
+Promoting at admit, rather than teaching each read path about events, keeps every storage tier in parity
+with no read-path or schema change: the event form and the attribute form of the same exception get the
+same fingerprint and the same Issue, and the latest-exception read, the stack-trace panel's symbolication
+and the per-release stack set (Postgres, DuckDB and ClickHouse alike) read the promoted attributes as they
+already read the attribute form.
+
+`error.type` is **not** used as a fingerprint source. It names a class of error that is often not an
+exception type (an HTTP status code such as `500`, or `timeout`), so promoting it into `exception.type`
+would mislabel the Issue, and adding it to the grouping key would move existing Issues to new
+fingerprints for senders that set it today. Where the tamp connector sets it, the span also carries the
+`exception` event, which this section already reads with message and stack.
+
 ## Consequences
 
 ### Positive
@@ -95,8 +126,9 @@ active (like Unresolved) for alerting.
 
 ### Neutral / future-facing
 
-* Span **events** of type `exception` (richer than status+attributes) are not parsed yet (the trimmed OTLP
-  schema stops at span bodies); when added they become the preferred fingerprint source.
+* Span `exception` events are read and promoted into attributes on admit (section 6). They are a
+  fallback behind span attributes, not a preferred source: both forms fingerprint identically, so the
+  order only decides which wins when a span carries both.
 * Symbolication / source maps, alerting on new/regressed Issues, and the Issue UI are their own items.
 
 ## Links

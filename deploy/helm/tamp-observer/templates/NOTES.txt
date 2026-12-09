@@ -21,10 +21,7 @@ Next steps:
 
 OTLP ingest auth (ADR 0020) is ON: senders must send `Authorization: Bearer <token>` on gRPC 4317 and HTTP 4318,
   else gRPC Unauthenticated / HTTP 401. Token: Secret "{{ include "tamp-observer.ingestAuthSecretName" . }}", key "{{ .Values.collector.ingestAuth.tokenKey }}".
-  {{- if .Values.api.selfTelemetry.enabled }}
-  WARNING: api.selfTelemetry is enabled, but the api does not send the ingest token yet, so its own telemetry and
-  the browser-telemetry relay will be refused by the collector.
-  {{- end }}
+  Sent automatically by: the api{{ if .Values.logAgent.enabled }}, the log agent{{ end }}. Other senders need it in their OTLP headers.
 {{- else }}
 
 OTLP ingest auth is OFF: the collector admits any OTLP that reaches it. Keep it off the public internet, or set

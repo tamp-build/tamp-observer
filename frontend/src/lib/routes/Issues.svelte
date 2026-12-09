@@ -2,10 +2,12 @@
   // Issues list (README 7.1), matched to the design: regression callout, status tabs with counts, query +
   // Service/Area/Sort controls, bulk actions, and the dense issue table. The query field speaks the server's
   // grammar (TOBS-32: is:/service:/version:/area: + free text), so filtering and sorting run in the store over
-  // every issue, not over a loaded page. The Service and Area menus edit that same query string. Bulk Assign and
-  // Tag area stay disabled until per-issue assign/area mutations exist. At phone width (README 7.7, TOBS-31) rows
-  // are triage cards: tapping one opens the card detail sheet (Resolve / Mute) instead of the desktop page, and
-  // the bottom bar's Search tab lands here with `?search=1`, focusing the query field.
+  // every issue, not over a loaded page. The Service and Area menus edit that same query string; the Area menu offers
+  // the project's Area vocabulary and its service namespaces, since area: matches either (TOBS-72). The bulk bar
+  // (BulkActions) resolves, assigns, tags and mutes the selection through the per-issue endpoints. At phone width
+  // (README 7.7, TOBS-31) rows are triage cards: tapping one opens the card detail sheet (Resolve / Mute / Assign)
+  // instead of the desktop page, and the bottom bar's Search tab lands here with `?search=1`, focusing the query
+  // field.
   import { untrack } from "svelte";
   import { api } from "../api/client";
   import type { components } from "../api/schema";
@@ -21,6 +23,7 @@
   import ErrorState from "../components/ui/ErrorState.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import IssueSheet from "../components/IssueSheet.svelte";
+  import BulkActions from "../components/issue/BulkActions.svelte";
   import { filters } from "../stores/filters.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { areasFrom, nextSort, setTerm, tabFor, termValues, type IssueSortKey, type QueryKey } from "../issueQuery";
@@ -59,7 +62,7 @@
   let sortBy = $state<IssueSortKey>("last");
   let menu = $state<"service" | "area" | null>(null);
   let selected = $state<Set<string>>(new Set());
-  let bulkBusy = $state(false);
+  let vocabulary = $state<string[]>([]);
   let releases = $state<Release[] | null>(null);
   let sheet = $state<Issue | null>(null);
   let searching = $state(false);
@@ -67,7 +70,7 @@
   const canEdit = $derived(session.can("EditCapturePolicy", { project: projectId }));
   const projectName = $derived(instance.project(projectId)?.name ?? "Project");
   const serviceOptions = $derived(services.list(projectId));
-  const areaOptions = $derived(areasFrom(services.namespacesOf(projectId)));
+  const areaOptions = $derived(areasFrom([...vocabulary, ...services.namespacesOf(projectId)]));
   const activeService = $derived(termValues(applied, "service")[0] ?? null);
   const activeArea = $derived(termValues(applied, "area")[0] ?? null);
   const hasMore = $derived(issues.length >= limit);
@@ -142,18 +145,16 @@
     selected = next;
   }
 
-  async function applyBulk(status: string) {
-    if (!canEdit || selected.size === 0) return;
-    bulkBusy = true;
-    for (const id of selected) {
-      await api.POST("/api/projects/{projectId}/issues/{issueId}/status", {
-        params: { path: { projectId, issueId: id } },
-        body: { status, resolvedInVersionSequence: null },
-      });
-    }
-    selected = new Set();
-    bulkBusy = false;
-    await load();
+  async function bulkFinished(next: Set<string>) {
+    selected = next;
+    await Promise.all([load(), loadVocabulary()]);
+  }
+
+  // The Area vocabulary feeds the Area filter menu next to the service namespaces (a new tag shows up after a bulk
+  // tag adds it). A failed read just leaves the namespaces.
+  async function loadVocabulary() {
+    const { data } = await api.GET("/api/projects/{projectId}/areas", { params: { path: { projectId } } });
+    vocabulary = (data ?? []).map((a) => a.name);
   }
 
   function countFor(label: string): number | null {
@@ -235,6 +236,7 @@
       const tab = tabFor(q);
       if (tab) activeTab = tab;
       services.loadFor(projectId);
+      loadVocabulary();
       load();
     });
   });
@@ -298,7 +300,7 @@
           {#each areaOptions as area (area)}
             <button class="item mono" role="menuitem" class:on={activeArea === area} onclick={() => pick("area", area)}>{area}</button>
           {:else}
-            <p class="muted none">No areas yet. An area is a service's <span class="mono">service.namespace</span>.</p>
+            <p class="muted none">No areas yet. Tag an issue with an area, or set a service's <span class="mono">service.namespace</span>.</p>
           {/each}
         </div>
       {/if}
@@ -313,15 +315,9 @@
   </div>
 {/if}
 
-{#if canEdit}
-  <div class="bulk mob-hide">
-    <span class="muted">{selected.size} selected</span>
-    <button class="btn" disabled={selected.size === 0 || bulkBusy} onclick={() => applyBulk("Resolved")}>Resolve</button>
-    <button class="btn" disabled title="Assigning issues is not available yet">Assign</button>
-    <button class="btn" disabled title="Tagging issues with an area is not available yet">Tag area</button>
-    <button class="btn" disabled={selected.size === 0 || bulkBusy} onclick={() => applyBulk("Ignored")}>Mute</button>
-  </div>
-{/if}
+<div class="mob-hide">
+  <BulkActions {projectId} {selected} {canEdit} onfinished={bulkFinished} />
+</div>
 
 <section class="panel table">
   {#if loading}
@@ -390,7 +386,6 @@
   .regr-ct { background: var(--regr-bg); color: var(--regr-fg); }
   .tools { display: flex; flex-wrap: wrap; gap: var(--gap-2); padding-bottom: 8px; }
   .q { width: 280px; max-width: 100%; }
-  .bulk { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap-2); }
   .table { background: var(--table-bg); }
   .grid-wrap { min-width: 960px; }
   .tr { display: grid; grid-template-columns: 20px minmax(0, 1fr) 124px 72px 72px 108px 116px; gap: 14px; align-items: center; padding: 10px 14px; border-top: 1px solid var(--divider); }

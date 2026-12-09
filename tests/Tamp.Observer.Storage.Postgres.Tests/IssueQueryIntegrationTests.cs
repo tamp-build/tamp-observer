@@ -109,6 +109,52 @@ public sealed class IssueQueryIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Area_matches_triage_tags_with_the_namespace_as_fallback_for_untagged_issues()
+    {
+        var project = Guid.NewGuid();
+        var billingSvc = Guid.NewGuid();
+        var edgeSvc = Guid.NewGuid();
+        var billing = new Area { Id = Guid.NewGuid(), ProjectId = project, Name = "billing" };
+        var payments = new Area { Id = Guid.NewGuid(), ProjectId = project, Name = "payments" };
+        var gone = Guid.NewGuid(); // a tag whose Area is no longer in the vocabulary
+        var tagged = NewIssue(project, edgeSvc, "t1", "tagged billing on edge", null, IssueStatus.Unresolved, 1, 5, 0, 1);
+        var fallback = NewIssue(project, billingSvc, "f1", "untagged on billing", null, IssueStatus.Unresolved, 1, 4, 0, 1);
+        var retagged = NewIssue(project, billingSvc, "r1", "tagged payments on billing", null, IssueStatus.Resolved, 1, 3, 0, 1);
+        var staleTag = NewIssue(project, billingSvc, "s1", "only a stale tag on billing", null, IssueStatus.Unresolved, 1, 2, 0, 1);
+        var plain = NewIssue(project, edgeSvc, "p1", "untagged on edge", null, IssueStatus.Unresolved, 1, 1, 0, 1);
+        var otherProject = NewIssue(Guid.NewGuid(), billingSvc, "o1", "elsewhere", null, IssueStatus.Unresolved, 1, 6, 0, 1);
+        await Seed(tagged, fallback, retagged, staleTag, plain, otherProject);
+        await using (var s = _store.LightweightSession())
+        {
+            s.Store(billing, payments);
+            s.Store(
+                new IssueTriage { Id = tagged.Id, ProjectId = project, AreaIds = [billing.Id] },
+                new IssueTriage { Id = retagged.Id, ProjectId = project, AreaIds = [payments.Id] },
+                new IssueTriage { Id = staleTag.Id, ProjectId = project, AreaIds = [gone] },
+                // Assigned but never tagged: still untagged, so the namespace speaks for it.
+                new IssueTriage { Id = plain.Id, ProjectId = project, AssigneeEmail = "dev@example.com" });
+            await s.SaveChangesAsync();
+        }
+
+        async Task<string[]> Fps(IssueAreaFilter areas, IssueStatus[]? statuses = null) =>
+            (await _issues.QueryAsync(new IssueFilter(project, Statuses: statuses, Areas: areas))).Select(i => i.Fingerprint).ToArray();
+
+        // The tag alone.
+        Assert.Equal(["t1"], await Fps(new IssueAreaFilter([billing.Id], [])));
+        // Tag plus namespace fallback: the retagged issue is out (its tag speaks for it), the stale-tagged one is in.
+        Assert.Equal(["t1", "f1", "s1"], await Fps(new IssueAreaFilter([billing.Id], [billingSvc])));
+        // The namespace alone, with no matching vocabulary Area.
+        Assert.Equal(["p1"], await Fps(new IssueAreaFilter([], [edgeSvc])));
+        // Several Areas OR together.
+        Assert.Equal(["t1", "r1"], await Fps(new IssueAreaFilter([billing.Id, payments.Id], [])));
+        // Other constraints AND with it.
+        Assert.Equal(["r1"], await Fps(new IssueAreaFilter([payments.Id], [billingSvc]), [IssueStatus.Resolved]));
+        // Names that matched nothing match nothing.
+        Assert.Empty(await Fps(new IssueAreaFilter([], [])));
+        Assert.Empty(await Fps(new IssueAreaFilter([Guid.NewGuid()], [])));
+    }
+
+    [Fact]
     public async Task Sort_and_limit_apply_before_paging()
     {
         var project = Guid.NewGuid();

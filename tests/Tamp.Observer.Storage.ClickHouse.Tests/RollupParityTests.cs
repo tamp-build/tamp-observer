@@ -7,7 +7,7 @@ using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Testcontainers.PostgreSql;
 using Xunit;
-using static Tamp.Observer.Storage.ClickHouse.Tests.SeededTelemetry;
+using static Tamp.Observer.Tests.Shared.SeededTelemetry;
 
 namespace Tamp.Observer.Storage.ClickHouse.Tests;
 
@@ -73,9 +73,9 @@ public sealed class RollupParityTests(ClickHouseFixture fx) : IAsyncLifetime
     }
 
     /// <summary>
-    /// TOBS-66 acceptance: telemetry stored before either tier had a rollup, then backfilled on each tier by its
-    /// own one-shot (the Postgres fold over Marten documents, the ClickHouse backfill over its raw tables), reads the
-    /// same on both. A second ClickHouse run changes nothing.
+    /// TOBS-66 / TOBS-74 acceptance: telemetry stored before either tier had a rollup, then backfilled on each tier
+    /// by its own one-shot (the Postgres backfill over Marten documents, the ClickHouse backfill over its raw tables),
+    /// reads the same on both. A second run on each tier changes nothing.
     /// </summary>
     [Fact]
     public async Task ClickHouse_backfill_matches_the_Postgres_backfill_and_a_rerun_changes_nothing()
@@ -96,12 +96,13 @@ public sealed class RollupParityTests(ClickHouseFixture fx) : IAsyncLifetime
         var before = await chReads.GetSpanSeriesAsync(new SpanQuery(project, new TimeWindow(t0, t0 + 12 * Bucket)), 1);
         Assert.Equal(0, before[0].Count);
 
-        await PostgresBackfill(project);
+        await PostgresRollupBackfill.RunAsync(_store, _postgres.GetConnectionString(), NewFold);
         var first = await ClickHouseRollupBackfill.RunAsync(ch, NewFold);
         Assert.Equal(4 * 90, first.Spans);
         Assert.Equal(4 * 40, first.Logs);
         await AssertParity(chReads, project, services[1], t0);
 
+        await PostgresRollupBackfill.RunAsync(_store, _postgres.GetConnectionString(), NewFold);
         var second = await ClickHouseRollupBackfill.RunAsync(ch, NewFold);
         Assert.Equal((first.Spans, first.Logs, first.RollupRows), (second.Spans, second.Logs, second.RollupRows));
         await AssertParity(chReads, project, services[1], t0);
@@ -114,20 +115,6 @@ public sealed class RollupParityTests(ClickHouseFixture fx) : IAsyncLifetime
     {
         var accum = new RollupAccumulator();
         return new RollupFold(accum.AddStoredSpan, accum.AddStoredLog, accum.Build);
-    }
-
-    // The Postgres floor's backfill, as the evaluator's rollup-backfill one-shot does it, scoped to one project.
-    private async Task PostgresBackfill(Guid project)
-    {
-        var accum = new RollupAccumulator();
-        await using (var q = _store.QuerySession())
-        {
-            foreach (var s in await q.Query<IngestedSpan>().Where(s => s.ProjectId == project).ToListAsync())
-                accum.AddStoredSpan(s);
-            foreach (var l in await q.Query<IngestedLog>().Where(l => l.ProjectId == project).ToListAsync())
-                accum.AddStoredLog(l);
-        }
-        await _pgSink.WriteAsync(new AdmittedBatch([], [], [], [], [], [], accum.Build()));
     }
 
     private async Task AssertParity(ClickHouseObservabilityStore ch, Guid project, Guid service, long t0)

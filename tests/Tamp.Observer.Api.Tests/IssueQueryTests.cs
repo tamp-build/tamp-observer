@@ -144,8 +144,12 @@ public sealed class IssueQueryTests
         new() { Id = Guid.NewGuid(), ProjectId = Project, ServiceId = Api.Id, VersionString = "1.8.1", Sequence = 3 },
     ];
 
+    private static readonly Area BillingArea = new() { Id = Guid.NewGuid(), ProjectId = Project, Name = "billing" };
+    private static readonly Area AuthArea = new() { Id = Guid.NewGuid(), ProjectId = Project, Name = "auth" };
+    private static readonly Area[] Areas = [BillingArea, AuthArea];
+
     private static IssueFilter Resolve(string q, IssueStatus? status = null, Guid? service = null) =>
-        IssueQueryResolver.Resolve(Project, IssueQueryParser.Parse(q), Services, Versions, status, service);
+        IssueQueryResolver.Resolve(Project, IssueQueryParser.Parse(q), Services, Versions, status, service, areas: Areas);
 
     [Fact]
     public void No_terms_means_no_constraints()
@@ -194,26 +198,89 @@ public sealed class IssueQueryTests
     }
 
     [Fact]
-    public void Area_selects_services_in_that_namespace()
+    public void Area_resolves_to_the_vocabulary_and_the_namespace_fallback()
     {
-        var ids = Resolve("area:BILLING").ServiceIds!;
+        var f = Resolve("area:BILLING");
 
-        Assert.Equal(2, ids.Count);
-        Assert.Contains(Api.Id, ids);
-        Assert.Contains(Worker.Id, ids);
+        // The tag side: the vocabulary Area of that name. The fallback side: the services in that namespace.
+        Assert.Equal([BillingArea.Id], f.Areas!.AreaIds);
+        Assert.Equal(2, f.Areas.NamespaceServiceIds.Count);
+        Assert.Contains(Api.Id, f.Areas.NamespaceServiceIds);
+        Assert.Contains(Worker.Id, f.Areas.NamespaceServiceIds);
+        // area: no longer narrows the service set itself: a tag can place an issue in an Area from any service.
+        Assert.Null(f.ServiceIds);
+        Assert.False(f.MatchesNothing);
     }
 
     [Fact]
-    public void Service_and_area_intersect()
+    public void Area_that_is_only_a_tag_has_no_namespace_fallback()
     {
-        Assert.Equal([Worker.Id], Resolve("area:billing service:worker").ServiceIds);
-        Assert.Empty(Resolve("area:orders service:worker").ServiceIds!);
+        var f = Resolve("area:auth");
+
+        Assert.Equal([AuthArea.Id], f.Areas!.AreaIds);
+        Assert.Empty(f.Areas.NamespaceServiceIds);
+        Assert.False(f.MatchesNothing);
+    }
+
+    [Fact]
+    public void Area_that_is_only_a_namespace_still_matches_through_the_fallback()
+    {
+        var f = Resolve("area:orders");
+
+        Assert.Empty(f.Areas!.AreaIds);
+        Assert.Equal([OrdersApi.Id], f.Areas.NamespaceServiceIds);
+        Assert.False(f.MatchesNothing);
+    }
+
+    [Fact]
+    public void Area_values_or_together()
+    {
+        var f = Resolve("area:auth,orders");
+
+        Assert.Equal([AuthArea.Id], f.Areas!.AreaIds);
+        Assert.Equal([OrdersApi.Id], f.Areas.NamespaceServiceIds);
+    }
+
+    [Fact]
+    public void Unknown_area_matches_nothing()
+    {
+        var f = Resolve("area:nowhere");
+
+        Assert.Empty(f.Areas!.AreaIds);
+        Assert.Empty(f.Areas.NamespaceServiceIds);
+        Assert.True(f.MatchesNothing);
+    }
+
+    [Fact]
+    public void Area_without_a_vocabulary_falls_back_to_namespaces_alone()
+    {
+        var f = IssueQueryResolver.Resolve(Project, IssueQueryParser.Parse("area:billing"), Services, Versions);
+
+        Assert.Empty(f.Areas!.AreaIds);
+        Assert.Equal(2, f.Areas.NamespaceServiceIds.Count);
+    }
+
+    [Fact]
+    public void No_area_term_means_no_area_constraint()
+    {
+        Assert.Null(Resolve("service:api").Areas);
+    }
+
+    [Fact]
+    public void Service_and_area_are_separate_constraints()
+    {
+        var f = Resolve("area:orders service:worker");
+
+        // Both constraints reach the store, which ANDs them per issue.
+        Assert.Equal([Worker.Id], f.ServiceIds);
+        Assert.Equal([OrdersApi.Id], f.Areas!.NamespaceServiceIds);
     }
 
     [Fact]
     public void Service_parameter_intersects_with_terms()
     {
-        Assert.Equal([Api.Id], Resolve("area:billing", service: Api.Id).ServiceIds);
+        Assert.Equal([Api.Id], Resolve("service:api", service: Api.Id).ServiceIds);
+        Assert.Empty(Resolve("service:worker", service: Api.Id).ServiceIds!);
         Assert.Equal([Api.Id], Resolve("", service: Api.Id).ServiceIds);
     }
 

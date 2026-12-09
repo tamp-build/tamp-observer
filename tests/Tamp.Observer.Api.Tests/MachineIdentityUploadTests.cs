@@ -168,6 +168,21 @@ public sealed partial class MachineIdentityUploadTests
     }
 
     [Fact]
+    public async Task Correctly_signed_but_expired_machine_token_is_unauthenticated()
+    {
+        // Same issuer, audience, key and a mapped client: the only flaw is that the token has lapsed.
+        var version = _targets.AddVersion(_allowed);
+        using var app = Factory();
+        using var client = app.CreateClient();
+        client.Bearer(TestTokens.Machine(CiClient, expired: true));
+
+        var response = await Upload(client, _allowed, version.Id);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Empty(_artifacts.Saved);
+    }
+
+    [Fact]
     public async Task Human_editor_upload_keeps_working()
     {
         var version = _targets.AddVersion(_other); // any project: humans are not scoped by the machine mapping

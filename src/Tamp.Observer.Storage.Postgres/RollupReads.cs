@@ -13,16 +13,18 @@ public static class RollupReads
     private const string Schema = ObserverStoreConfiguration.SchemaName;
 
     // Counts per (output bucket, signal). The output bucket index is computed server-side so the row count is
-    // bounded by buckets x signals, not by rollup rows x services.
+    // bounded by buckets x signals, not by rollup rows x services. Volume adds the backfill twin (TOBS-74), which
+    // holds only what the live rollup never counted, exactly as the other rollup reads do.
     private static readonly string CountsSql = $@"
 SELECT (bucket_start - @s) / @w AS b, signal,
        sum(event_count)::bigint, sum(error_count)::bigint, sum(bytes)::bigint, max(admit_max)::bigint
-FROM {Schema}.observer_rollup_signal
-WHERE bucket_start >= @s AND bucket_start < @e
+FROM {RollupSchema.LiveAndBackfill(RollupSchema.SignalTable,
+    "bucket_start, signal, event_count, error_count, bytes, admit_max", "bucket_start >= @s AND bucket_start < @e")} r
 GROUP BY 1, 2";
 
     // The raw-bucket wait histogram summed element-wise per output bucket. Rows written before the wait was
-    // measured have a NULL admit_hist and contribute nothing.
+    // measured have a NULL admit_hist and contribute nothing. The backfill twin is not read: a backfill rebuilds
+    // counts from stored documents and has no raw-bucket wait to report.
     private static readonly string AdmitSql = $@"
 SELECT b, array_agg(total ORDER BY i)
 FROM (

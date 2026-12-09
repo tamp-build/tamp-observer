@@ -1,6 +1,6 @@
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
-using static Tamp.Observer.Storage.ClickHouse.Tests.SeededTelemetry;
+using static Tamp.Observer.Tests.Shared.SeededTelemetry;
 
 namespace Tamp.Observer.Storage.ClickHouse.Tests;
 
@@ -120,17 +120,5 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
         var none = await ClickHouseRollupBackfill.RunAsync(db, RollupParityTests.NewFold, retentionDays: 1, nowUnixNano: now + 10L * 86_400_000_000_000L);
         Assert.Equal(new RollupBackfillResult(0, 0, 0, none.CutoffUnixNano), none);
         Assert.Equal(0, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
-    }
-
-    private static async Task<string> Snapshot(ClickHouseObservabilityStore reads, Guid project, TimeWindow window)
-    {
-        var spans = await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 10);
-        var ops = await reads.GetOperationSeriesAsync(new SpanQuery(project, window), 10);
-        var issues = await reads.GetIssueSeriesAsync(project, window, 10);
-        return string.Join("\n",
-            string.Join(";", spans.Select(b => $"{b.StartUnixNano - window.StartUnixNano}:{b.Count}:{b.ErrorCount}:{b.P95Nano}:{b.Bytes}")),
-            string.Join(";", ops.Select(o => $"{o.Operation}:{o.Count}:{o.ErrorCount}:{o.P95Nano}:{string.Join(",", o.Buckets.Select(b => b.Count))}")),
-            string.Join(";", issues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)
-                .Select(i => $"{i.Fingerprint}:{i.Sessions}:{string.Join(",", i.Buckets)}")));
     }
 }

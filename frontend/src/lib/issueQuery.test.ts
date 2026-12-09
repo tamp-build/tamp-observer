@@ -66,6 +66,9 @@ describe("areasFrom", () => {
   it("dedupes, trims, drops empties and sorts", () => {
     expect(areasFrom(["billing", null, " core ", "", undefined, "billing"])).toEqual(["billing", "core"]);
   });
+  it("treats names differing only in case as one, keeping the first spelling", () => {
+    expect(areasFrom(["billing", "payments", "Billing", "Edge"])).toEqual(["billing", "Edge", "payments"]);
+  });
 });
 
 describe("releaseTrend", () => {

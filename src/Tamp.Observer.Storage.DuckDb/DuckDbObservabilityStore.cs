@@ -95,7 +95,7 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {top}";
 SELECT json_extract_string(data,'$.Name') AS name,
        json_extract_string(data,'$.Fingerprint') AS fp,
        count(*) AS c
-FROM {_spans} WHERE {where} AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+FROM {_spans} WHERE {where} AND {HasIssueFingerprint}
 GROUP BY name, fp";
 
         await using var lease = await OpenAsync(ct);
@@ -305,7 +305,7 @@ ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
     {
         // Latest error occurrence (has a fingerprint) carrying this session id.
         const string match = "json_extract_string(data,'$.Attributes.\"tamp.session.id\"') = $match"
-                           + " AND json_extract_string(data,'$.Fingerprint') IS NOT NULL";
+                           + " AND " + HasIssueFingerprint;
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
         var span = await LatestOccurrence(conn, _spans, "StartUnixNano", "span", projectId, match, sessionId, ct);
@@ -333,7 +333,7 @@ SELECT json_extract_string(data,'$.TraceId') AS trace_id,
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND json_extract_string(data,'$.Attributes.""tamp.session.id""') = $session
-  AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+  AND {HasIssueFingerprint}
 ORDER BY at_nano ASC LIMIT {take}";
             await using var cmd = Command(conn, sql, [("projectId", projectId.ToString()), ("session", sessionId)]);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -372,7 +372,7 @@ SELECT json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
        json_extract_string(data,'$.Fingerprint') AS fp
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
-  AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+  AND {HasIssueFingerprint}
   AND json_extract_string(data,'$.Attributes.""tamp.session.id""') IN ({inList})";
         var sql = $"SELECT sid, count(DISTINCT fp) AS n FROM ({Leg(_spans)} UNION ALL {Leg(_logs)}) GROUP BY sid";
 
@@ -619,7 +619,7 @@ GROUP BY fp, svc, sid";
     public async Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
     {
         const string match = "json_extract_string(data,'$.TraceId') = $match"
-                           + " AND json_extract_string(data,'$.Fingerprint') IS NOT NULL";
+                           + " AND " + HasIssueFingerprint;
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
         var span = await LatestOccurrence(conn, _spans, "StartUnixNano", "span", projectId, match, traceId, ct);
