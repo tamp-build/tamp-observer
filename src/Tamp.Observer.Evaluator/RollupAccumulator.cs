@@ -16,7 +16,7 @@ namespace Tamp.Observer.Evaluator;
 /// </summary>
 public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.DefaultBucketNanos, ClockSkewTolerance? clockSkew = null)
 {
-    public const long DefaultBucketNanos = 60_000_000_000L; // 60s
+    public const long DefaultBucketNanos = RollupGrid.BucketNanos; // 60s
 
     private sealed class SignalAgg
     {
@@ -25,12 +25,14 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         public readonly long[] Fresh = LatencyHistogram.Empty();
         public readonly long[] Admit = LatencyHistogram.Empty();
         public long AdmitMax;
+        public long LatMax;
     }
 
     private sealed class OpAgg
     {
         public long Count, Error;
         public readonly long[] Lat = LatencyHistogram.Empty();
+        public long LatMax;
     }
 
     private readonly Dictionary<(Guid P, Guid S, string Signal, long Bucket), SignalAgg> _signals = [];
@@ -50,7 +52,10 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         var sig = Signal(projectId, serviceId, "span", start);
         sig.Event++;
         if (isError) sig.Error++;
-        LatencyHistogram.Observe(sig.Lat, Math.Max(0, durationNano));
+        var duration = Math.Max(0, durationNano);
+        LatencyHistogram.Observe(sig.Lat, duration);
+        // The slowest span in the histogram (TOBS-143): bounds the percentile read back from it.
+        sig.LatMax = Math.Max(sig.LatMax, duration);
         LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - startUnixNano));
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
@@ -58,7 +63,8 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         if (!_ops.TryGetValue(opKey, out var op)) _ops[opKey] = op = new OpAgg();
         op.Count++;
         if (isError) op.Error++;
-        LatencyHistogram.Observe(op.Lat, Math.Max(0, durationNano));
+        LatencyHistogram.Observe(op.Lat, duration);
+        op.LatMax = Math.Max(op.LatMax, duration);
 
         Occurrence(projectId, serviceId, fingerprint, start, sessionId, at);
     }
@@ -151,11 +157,11 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
 
         var signals = new List<SignalRollupRow>(_signals.Count);
         foreach (var (k, a) in _signals)
-            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax));
+            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax, a.LatMax));
 
         var ops = new List<OperationRollupRow>(_ops.Count);
         foreach (var (k, a) in _ops)
-            ops.Add(new OperationRollupRow(k.P, k.S, k.Op, k.Bucket, a.Count, a.Error, a.Lat));
+            ops.Add(new OperationRollupRow(k.P, k.S, k.Op, k.Bucket, a.Count, a.Error, a.Lat, a.LatMax));
 
         var issues = new List<IssueRollupRow>(_issues.Count);
         foreach (var (k, c) in _issues)

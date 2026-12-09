@@ -15,6 +15,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// created before it existed are upgraded in place by an idempotent ADD COLUMN / ADD INDEX.
 /// <c>rolled_up</c> (TOBS-66) is 1 on rows whose contribution the live rollup already holds (the sink sets it when
 /// the batch carried rollup deltas) and 0 on everything older, which is exactly the set the rollup backfill folds.
+/// <c>id</c> (TOBS-143) is the document id the other tiers carry, so a span or log read back from this tier is the
+/// same object; rows stored before it existed read the empty id.
 /// </summary>
 public static class ClickHouseSchema
 {
@@ -32,6 +34,7 @@ public static class ClickHouseSchema
 
     private static string CreateSpans(int retentionDays) => $@"
 CREATE TABLE IF NOT EXISTS {SpansTable} (
+    id UUID,
     project_id UUID,
     service_id UUID,
     environment_id Nullable(UUID),
@@ -52,12 +55,14 @@ CREATE TABLE IF NOT EXISTS {SpansTable} (
     rolled_up UInt8 DEFAULT 0,
     receipt_id String,
     received_at DateTime64(9, 'UTC'),
-    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
+    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4,
+    INDEX idx_received_at received_at TYPE minmax GRANULARITY 1
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, start_unix_nano)
   TTL toDateTime(received_at) + INTERVAL {retentionDays} DAY";
 
     private static string CreateLogs(int retentionDays) => $@"
 CREATE TABLE IF NOT EXISTS {LogsTable} (
+    id UUID,
     project_id UUID,
     service_id UUID,
     environment_id Nullable(UUID),
@@ -74,7 +79,8 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     rolled_up UInt8 DEFAULT 0,
     receipt_id String,
     received_at DateTime64(9, 'UTC'),
-    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
+    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4,
+    INDEX idx_received_at received_at TYPE minmax GRANULARITY 1
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, time_unix_nano)
   TTL toDateTime(received_at) + INTERVAL {retentionDays} DAY";
 
@@ -84,13 +90,20 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     private static string AddRolledUp(string table) =>
         $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS rolled_up UInt8 DEFAULT 0 AFTER fingerprint";
 
+    // FIRST keeps the column order identical to a freshly created table.
+    private static string AddId(string table) =>
+        $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS id UUID FIRST";
+
+    // A min/max skip index on received_at. Rows land in received order, so each new part spans a short stretch of
+    // received_at, and a read bounded by received time skips every part and granule wholly outside it: live tail's
+    // received-order poll on logs (TOBS-150) and the received bound of a chart-time window on spans and logs
+    // (TOBS-156, see ReceivedBoundSql). Parts written before the index existed carry none and are read in full until a
+    // merge rewrites them.
+    private static string AddReceivedAtIndex(string table) =>
+        $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_received_at received_at TYPE minmax GRANULARITY 1";
+
     private static string AddFingerprintIndex(string table) =>
         $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4";
-
-    // TOBS-156: a min/max skip index on received_at. Rows arrive in received order, so each granule covers a narrow
-    // range and a read bounded by received time (a chart-time window, see ReceivedBoundSql) skips the rest.
-    private static string AddReceivedIndex(string table) =>
-        $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_received_at received_at TYPE minmax GRANULARITY 1";
 
     /// <summary>
     /// A raw row's chart time (TOBS-156) as a ClickHouse expression over <paramref name="timeColumn"/> (the row's own
@@ -153,11 +166,15 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             AddFingerprint(LogsTable),
             AddFingerprintIndex(SpansTable),
             AddFingerprintIndex(LogsTable),
-            AddReceivedIndex(SpansTable),
-            AddReceivedIndex(LogsTable),
             // TOBS-66: rows from before the live rollup read as 0 (not rolled up), which is what the backfill folds.
             AddRolledUp(SpansTable),
             AddRolledUp(LogsTable),
+            // TOBS-143: the document id, which tables created before it existed read as the empty id.
+            AddId(SpansTable),
+            AddId(LogsTable),
+            // TOBS-150, TOBS-156: reads bounded by received time.
+            AddReceivedAtIndex(SpansTable),
+            AddReceivedAtIndex(LogsTable),
             // TOBS-85: let a retried insert (same deduplication token) be dropped instead of duplicated.
             EnableDedup(SpansTable),
             EnableDedup(LogsTable),

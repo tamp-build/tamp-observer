@@ -19,7 +19,9 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
 
     public IDocumentStore Store { get; private set; } = null!;
 
-    /// <summary>The long-lived DuckDB reader shared across the class, as in production (TOBS-34).</summary>
+    /// <summary>The long-lived DuckDB reader shared across the class, as in production (TOBS-34). The read-path suites
+    /// seed nanosecond timestamps, so its rollup-shaped reads key events by an exact (1ns) grid rather than the 60s one
+    /// production uses (TOBS-143); the parity suites build their own reader on the production grid.</summary>
     public DuckDbObservabilityStore Reads { get; private set; } = null!;
 
     public string ConnectionString => TestPostgres.ConnectionString(_postgres);
@@ -30,7 +32,7 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         Store = ObserverStore.For(ConnectionString);
         await Store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
         await RollupSchema.EnsureAsync(ConnectionString);
-        Reads = new DuckDbObservabilityStore(ConnectionString);
+        Reads = new DuckDbObservabilityStore(ConnectionString) { RollupBucketNanos = 1 };
     }
 
     public async Task DisposeAsync()
@@ -103,11 +105,13 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         ReceivedAt = ReceivedWith(time),
     };
 
-    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time) => new()
+    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time,
+        string kind = MetricKinds.Gauge) => new()
     {
         ProjectId = project,
         ServiceId = service,
         Name = name,
+        Kind = kind,
         Value = value,
         TimeUnixNano = time,
         ReceiptId = Guid.NewGuid().ToString("N"),

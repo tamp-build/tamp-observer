@@ -28,8 +28,7 @@ public static class AlertOutboxSchema
 
     private const long DdlLockKey = 0x746F62735F616F31; // "tobs_ao1"
 
-    private static readonly string Create = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateTable = $@"
 CREATE TABLE IF NOT EXISTS {Qualified} (
     id              uuid        PRIMARY KEY,
     source          text        NOT NULL,
@@ -41,9 +40,13 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
     claim_token     uuid        NULL,
     deliveries      jsonb       NOT NULL DEFAULT '[]'::jsonb,
     completed_at    timestamptz NULL
-);
-CREATE INDEX IF NOT EXISTS {Table}_due ON {Qualified} (source, next_attempt_at) WHERE completed_at IS NULL;
-CREATE INDEX IF NOT EXISTS {Table}_completed ON {Qualified} (completed_at) WHERE completed_at IS NOT NULL;";
+);";
+
+    private static readonly (string Name, string Sql)[] Indexes =
+    [
+        ($"{Table}_due", $"CREATE INDEX IF NOT EXISTS {Table}_due ON {Qualified} (source, next_attempt_at) WHERE completed_at IS NULL;"),
+        ($"{Table}_completed", $"CREATE INDEX IF NOT EXISTS {Table}_completed ON {Qualified} (completed_at) WHERE completed_at IS NOT NULL;"),
+    ];
 
     /// <summary>Insert one alert, due at once, unless one with the same id exists. Marten positional parameters: id,
     /// source, kind, payload (jsonb text). Queued into an admit session so it commits with the Issues.</summary>
@@ -51,7 +54,8 @@ CREATE INDEX IF NOT EXISTS {Table}_completed ON {Qualified} (completed_at) WHERE
         $"INSERT INTO {Qualified} (id, source, kind, payload, raised_at, next_attempt_at) "
         + "VALUES (?, ?, ?, ?::jsonb, now(), now()) ON CONFLICT (id) DO NOTHING";
 
-    /// <summary>Create the table and its indexes if they do not exist (idempotent, safe to race).</summary>
+    /// <summary>Create the table and its indexes where they do not exist (idempotent, safe to race). On an
+    /// up-to-date database it only reads the catalog (TOBS-157).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
@@ -60,18 +64,13 @@ CREATE INDEX IF NOT EXISTS {Table}_completed ON {Qualified} (completed_at) WHERE
     }
 
     /// <summary>Create the table on an open connection (the admit sink's lazy ensure).</summary>
-    public static async Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default)
-    {
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
+    public static Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default) =>
+        SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
         {
-            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
-            await lockCmd.ExecuteNonQueryAsync(ct);
-        }
-        await using (var cmd = new NpgsqlCommand(Create, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-    }
+            plan.EnsureSchema().Table(Table, CreateTable);
+            foreach (var (name, sql) in Indexes)
+                plan.Index(name, sql);
+        }, ct);
 
     /// <summary>Delete completed alerts finished before <paramref name="cutoff"/> (the alert history's keep window).
     /// Pending ones are never pruned. Returns the rows removed; 0 when the table does not exist yet.</summary>

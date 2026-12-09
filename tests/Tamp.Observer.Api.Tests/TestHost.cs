@@ -100,6 +100,19 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         return Task.FromResult<IReadOnlyList<IngestedLog>>(Logs);
     }
 
+    public LogTailQuery? LastTailQuery { get; private set; }
+
+    /// <summary>Serves <see cref="Logs"/> as the tail page, each at the receipt <see cref="ReceiptOf"/> gives it.</summary>
+    public Func<IngestedLog, LogReceipt> ReceiptOf { get; set; } =
+        l => new LogReceipt((l.ReceivedAt.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10, l.Id);
+
+    public Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default)
+    {
+        LastTailQuery = query;
+        var page = Logs.Take(query.Limit).ToList();
+        return Task.FromResult(new LogTailPage(page, page.Count == 0 ? null : ReceiptOf(page[^1])));
+    }
+
     public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
         Task.FromResult(OccurrencesByFingerprint.GetValueOrDefault(fingerprint));
 
@@ -409,6 +422,8 @@ public sealed class ApiFactory(
     public FakeHealthEventReader HealthEvents { get; } = new();
     public FakeAlertRecorder Recorded { get; } = new();
     public FakeProjectDirectory Projects { get; } = new();
+    /// <summary>The clock the live tail's settle window reads.</summary>
+    internal HealthWatcherTests.FakeTimeProvider Clock { get; } = new(DateTimeOffset.Parse("2026-12-09T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
 
     /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
     public HttpClient CreateAuthedClient(string subject = "user-123")
@@ -442,6 +457,7 @@ public sealed class ApiFactory(
             services.AddSingleton<IHealthEventReader>(HealthEvents);
             services.AddSingleton<IAlertRecorder>(Recorded);
             services.AddSingleton<IProjectDirectory>(Projects);
+            services.AddSingleton<TimeProvider>(Clock);
         });
     }
 }

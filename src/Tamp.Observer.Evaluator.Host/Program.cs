@@ -29,9 +29,10 @@ var rawBucketTier = TierDials.RawBucket(Environment.GetEnvironmentVariable(TierD
 var sinkTier = TierDials.Sink(Environment.GetEnvironmentVariable(TierDials.SinkVariable));
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
 // Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
-// pending are redelivered to its successor at once; set a distinct one per evaluator only when running several. Entries
-// another consumer has left pending longer than the claim idle time are claimed. An entry delivered more than the max
-// deliveries without being consumed is quarantined with its last error instead of blocking the stream.
+// pending are redelivered to its successor at once. A standby evaluator can share it, since it reads only once it holds
+// the writer lock (TOBS-136). Entries another consumer has left pending longer than the claim idle time are claimed. An
+// entry delivered more than the max deliveries without being consumed is quarantined with its last error instead of
+// blocking the stream.
 var valkeyConsumer = Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CONSUMER");
 var valkeyClaimIdle = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CLAIM_IDLE_SEC"), out var ci) && ci > 0
@@ -63,6 +64,14 @@ var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERV
 // past bound on top of the window, and the API must be given the same values for the reads it answers from raw rows.
 var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
 
+// The admin one-shots below apply the schema too, so after an upgrade one of them may be the first process to start
+// and so the one that performs the version sequence repair (TOBS-136): log it as the hosts do (TOBS-157).
+static async Task ApplySchemaAsync(IDocumentStore store, string connectionString)
+{
+    using var loggers = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
+    await ObserverSchemaStartup.ApplyAndLogAsync(store, connectionString, loggers.CreateLogger<ObserverSchemaStartup>());
+}
+
 // Admin one-shot: create the trust-root Project (ADR 0007: a human creates projects; they are never
 // auto-created from telemetry). Usage: create-project <key> [name]
 if (args.Length >= 2 && args[0] == "create-project")
@@ -70,7 +79,7 @@ if (args.Length >= 2 && args[0] == "create-project")
     var key = args[1];
     var name = args.Length >= 3 ? args[2] : key;
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     await using var admin = store.LightweightSession();
     admin.Store(new Project { Key = key, Name = name, CreatedAtUtc = DateTimeOffset.UtcNow });
     await admin.SaveChangesAsync();
@@ -92,7 +101,7 @@ if (args.Length >= 2 && args[0] == "allow-user")
         return;
     }
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
     Console.WriteLine($"allowed '{AllowedIdentity.Normalize(email)}' as {role}");
     return;
@@ -125,7 +134,7 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse"
 if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
@@ -156,6 +165,23 @@ if (sinkTier == "clickhouse")
         catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
     }
 }
+
+// One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
+// lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
+// database logs that it is standing by and takes over when the first stops. Boot work that writes data runs once the
+// lock is held, before the first drain: the Issue short numbers (TOBS-65), which the evaluator assigns as it creates
+// Issues, so it owns the counter and ledger. The backfill numbers any Issue written before numbering existed: existing
+// Issues take the low numbers in first-seen order, and new ones continue after them.
+builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
+    connectionString,
+    async ct =>
+    {
+        var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);
+        if (backfilled > 0)
+            sp.GetRequiredService<ILogger<EvaluatorWriterLock>>().LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
+    },
+    sp.GetRequiredService<IHostApplicationLifetime>(),
+    sp.GetRequiredService<ILogger<EvaluatorWriterLock>>()));
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
@@ -240,13 +266,9 @@ var host = builder.Build();
 // purges by the retention pass), the alert history (TOBS-99) and outbox (TOBS-128), and the Issue short numbers
 // (TOBS-65). Postgres is always the system of record, so this runs whatever the telemetry-tier dial. Serialized with
 // the API's own apply and any other evaluator's by an advisory lock; on an existing schema it creates nothing.
-await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-
-// Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
-// The backfill ensures them, then numbers any Issue written before numbering existed, before the first drain:
-// existing Issues take the low numbers in first-seen order, and new ones continue after them.
-var backfilled = await IssueShortIds.BackfillAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-if (backfilled > 0)
-    Console.WriteLine($"issue short ids: numbered {backfilled} existing issue(s)");
+// It also repairs version sequences that concurrent evaluators duplicated before TOBS-136, before Marten builds the
+// unique (ServiceId, Sequence) index the duplicates would refuse (whichever process applies the schema first does it).
+await ObserverSchemaStartup.ApplyAndLogAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString,
+    host.Services.GetRequiredService<ILogger<ObserverSchemaStartup>>());
 
 await host.RunAsync();

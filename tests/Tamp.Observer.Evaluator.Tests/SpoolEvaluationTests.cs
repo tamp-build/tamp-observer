@@ -312,6 +312,30 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         await SdkMetricIngest.AssertReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
     }
 
+    /// <summary>
+    /// TOBS-155: an SDK stamps every attribute set of a metric with one collection time, so its points tie; each is
+    /// stored with the kind it came from (the reads add a sum's and average a gauge's). A point flagged
+    /// FLAG_NO_RECORDED_VALUE is not stored at all: its unset value would otherwise be a 0 newer than the real reading.
+    /// </summary>
+    [Fact]
+    public async Task Tied_points_keep_their_kind_and_no_recorded_value_points_are_not_stored()
+    {
+        var admitted = await SdkMetricIngest.AdmitTiesAsync(_store, new MartenEventSink(_store), "acme-ties");
+
+        await using (var q = _store.QuerySession())
+        {
+            var rows = await q.Query<IngestedMetric>().Where(m => m.ProjectId == admitted.ProjectId).ToListAsync();
+            Assert.Equal([5.0], rows.Where(m => m.Name == SdkMetricIngest.Connections).Select(m => m.Value));
+            var jobs = rows.Where(m => m.Name == SdkMetricIngest.Jobs).ToList();
+            Assert.Equal([3.0, 4, 5], jobs.Select(m => m.Value).Order());
+            Assert.All(jobs, m => Assert.Equal(MetricKinds.Sum, m.Kind));
+            Assert.Single(jobs.Select(m => m.TimeUnixNano).Distinct()); // the tie the reads have to resolve
+            Assert.All(rows.Where(m => m.Name != SdkMetricIngest.Jobs), m => Assert.Equal(MetricKinds.Gauge, m.Kind));
+        }
+
+        await SdkMetricIngest.AssertTieReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
+    }
+
     private static string ValueJson(string? document)
     {
         using var doc = JsonDocument.Parse(document!);
@@ -869,6 +893,8 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(IssueStatus.Regressed, issue!.Status);
         Assert.Equal(1L, issue.ResolvedInVersionSequence);
         Assert.Equal(2, issue.Count);
+        // v2 was first seen on the refused attempt; the re-projection reused the sequence it took then (TOBS-136).
+        Assert.Equal(2, (await q.Query<ServiceVersion>().SingleAsync(v => v.VersionString == "v2")).Sequence);
         Assert.Equal(
             [Tamp.Observer.Alerting.AlertKind.NewIssue, Tamp.Observer.Alerting.AlertKind.RegressedIssue],
             (await OutboxAlertsAsync()).Select(a => a.Kind));

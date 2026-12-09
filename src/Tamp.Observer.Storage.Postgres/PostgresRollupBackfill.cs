@@ -261,7 +261,7 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
         const NpgsqlDbType Hist = NpgsqlDbType.Array | NpgsqlDbType.Bigint;
 
         await CopyAsync(conn, RollupSchema.SignalTable,
-            "project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist",
+            "project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, lat_max",
             delta.Signals, async (w, r) =>
             {
                 await w.WriteAsync(r.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -273,9 +273,10 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(r.Bytes, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(r.LatHist, Hist, ct);
                 await w.WriteAsync(r.FreshHist, Hist, ct);
+                await w.WriteAsync(r.LatMaxNano, NpgsqlDbType.Bigint, ct);
             }, ct);
         await CopyAsync(conn, RollupSchema.OperationTable,
-            "project_id, service_id, operation, bucket_start, count, error_count, lat_hist",
+            "project_id, service_id, operation, bucket_start, count, error_count, lat_hist, lat_max",
             delta.Operations, async (w, o) =>
             {
                 await w.WriteAsync(o.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -285,6 +286,7 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(o.Count, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(o.ErrorCount, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(o.LatHist, Hist, ct);
+                await w.WriteAsync(o.LatMaxNano, NpgsqlDbType.Bigint, ct);
             }, ct);
         await CopyAsync(conn, RollupSchema.IssueTable,
             "project_id, service_id, fingerprint, bucket_start, count",

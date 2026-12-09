@@ -194,13 +194,13 @@ public sealed class ReadEndpointTests
     public async Task Latest_metrics_are_served_for_the_window()
     {
         using var app = new ApiFactory();
-        app.Store.LatestMetrics.Add(new MetricLatest("up", Service, 1, 99));
+        app.Store.LatestMetrics.Add(new MetricLatest("up", Service, 1, 99, MetricKinds.Gauge, 1));
         using var client = app.CreateAuthedClient();
 
         var rows = await client.GetFromJsonAsync<List<MetricLatest>>($"/api/projects/{Project}/metrics?start=1&end=2");
 
         Assert.Equal(new TimeWindow(1, 2), app.Store.LastWindow);
-        Assert.Equal(new MetricLatest("up", Service, 1, 99), Assert.Single(rows!));
+        Assert.Equal(new MetricLatest("up", Service, 1, 99, MetricKinds.Gauge, 1), Assert.Single(rows!));
     }
 
     [Fact]
@@ -255,9 +255,9 @@ public sealed class ReadEndpointTests
         var env = Guid.NewGuid();
         var ver = Guid.NewGuid();
 
-        var logs = await client.GetFromJsonAsync<List<IngestedLog>>(
+        var page = await client.GetFromJsonAsync<LogPageView>(
             $"/api/projects/{Project}/logs?start=10&end=20&service={Service}&minSeverity=13&category=App.Db&q=timeout" +
-            $"&environment={env}&version={ver}&traceId=t-9&sessionId=sess-1&before=15");
+            $"&environment={env}&version={ver}&traceId=t-9&sessionId=sess-1&cursor=15");
 
         var q = app.Store.LastLogQuery!;
         Assert.Equal(Project, q.ProjectId);
@@ -271,28 +271,86 @@ public sealed class ReadEndpointTests
         Assert.Equal(ver, q.VersionId);
         Assert.Equal("t-9", q.TraceId);
         Assert.Equal("sess-1", q.SessionId);
-        Assert.Equal(15, q.BeforeUnixNano);
-        Assert.Null(q.AfterUnixNano);
+        // An old time-only cursor still pages: strictly before that nanosecond (the empty id sorts first).
+        Assert.Equal(new LogKey(15, Guid.Empty), q.Before);
         Assert.False(q.Ascending);
-        Assert.Equal("boom", Assert.Single(logs!).Body);
+        Assert.Equal("boom", Assert.Single(page!.Logs).Body);
+        Assert.Null(page.NextCursor); // a short page: nothing older
     }
 
     [Fact]
-    public async Task Log_tail_reads_strictly_after_the_cursor_oldest_first()
+    public async Task A_full_logs_page_hands_out_a_cursor_that_pages_strictly_after_its_last_row()
+    {
+        using var app = new ApiFactory();
+        var newer = Log("t-1", 9, "newer");
+        newer.TimeUnixNano = 500;
+        var tied = Log("t-1", 9, "tied");
+        tied.TimeUnixNano = 500;
+        app.Store.Logs.AddRange([newer, tied]);
+        using var client = app.CreateAuthedClient();
+
+        var page = await client.GetFromJsonAsync<LogPageView>($"/api/projects/{Project}/logs?start=0&end=1000&limit=2");
+        Assert.NotNull(page!.NextCursor);
+        // Opaque: the id does not show through.
+        Assert.DoesNotContain(tied.Id.ToString("N"), page.NextCursor, StringComparison.OrdinalIgnoreCase);
+
+        await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end=1000&limit=2&cursor={page.NextCursor}");
+        // Time and id together, so the next page resumes between rows that share the nanosecond.
+        Assert.Equal(new LogKey(500, tied.Id), app.Store.LastLogQuery!.Before);
+    }
+
+    [Fact]
+    public async Task A_logs_page_is_served_at_most_a_thousand_rows()
     {
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
 
-        var response = await client.GetAsync($"/api/projects/{Project}/logs/tail?after=500&limit=5&category=c&q=s");
+        await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end=1&limit=50000");
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var q = app.Store.LastLogQuery!;
-        Assert.Equal(new TimeWindow(500, long.MaxValue), q.Window);
-        Assert.Equal(500, q.AfterUnixNano);
-        Assert.True(q.Ascending);
+        Assert.Equal(LogCursors.MaxPage, app.Store.LastLogQuery!.Limit);
+    }
+
+    [Fact]
+    public async Task Log_tail_without_a_cursor_starts_at_the_settle_horizon_and_hands_out_the_next()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+        var now = app.Clock.GetUtcNow();
+
+        var view = await client.GetFromJsonAsync<LogTailView>($"/api/projects/{Project}/logs/tail?limit=5&category=c&q=s");
+
+        var q = app.Store.LastTailQuery!;
+        Assert.Equal(LogTail.Start(now), q.After);
         Assert.Equal(5, q.Limit);
         Assert.Equal("c", q.Category);
         Assert.Equal("s", q.Search);
+        Assert.Empty(view!.Logs);
+        // Nothing was served: the next poll resumes at the horizon, which has not moved.
+        Assert.True(LogCursors.TryParseTail(view.Cursor, out var next));
+        Assert.Equal(LogTail.Start(now), next);
+    }
+
+    [Fact]
+    public async Task Log_tail_cursor_round_trips_and_resumes_after_the_last_row_of_a_full_page()
+    {
+        using var app = new ApiFactory();
+        var now = app.Clock.GetUtcNow();
+        // Two rows received well before the settle horizon, one late arrival carrying an old event time.
+        var first = Log("t-1", 9, "first");
+        first.ReceivedAt = now.AddMinutes(-2);
+        var late = Log("t-1", 9, "late");
+        late.TimeUnixNano = 1;
+        late.ReceivedAt = now.AddMinutes(-1);
+        app.Store.Logs.AddRange([first, late]);
+        using var client = app.CreateAuthedClient();
+        var start = LogCursors.Tail(LogReceipt.StartingAt(now.AddMinutes(-3)));
+
+        var view = await client.GetFromJsonAsync<LogTailView>($"/api/projects/{Project}/logs/tail?limit=2&cursor={start}");
+
+        Assert.Equal(LogReceipt.StartingAt(now.AddMinutes(-3)), app.Store.LastTailQuery!.After);
+        Assert.Equal(["first", "late"], view!.Logs.Select(l => l.Body));
+        await client.GetStringAsync($"/api/projects/{Project}/logs/tail?limit=2&cursor={view.Cursor}");
+        Assert.Equal(app.Store.ReceiptOf(late), app.Store.LastTailQuery!.After);
     }
 
     // Above 2^53 (9007199254740992): as a JSON number a browser reads this back as 1796822528155326976.
@@ -310,21 +368,23 @@ public sealed class ReadEndpointTests
         using var client = app.CreateAuthedClient();
 
         using var doc = JsonDocument.Parse(await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}"));
-        var time = doc.RootElement[0].GetProperty("timeUnixNano");
+        var row = doc.RootElement.GetProperty("logs")[0];
+        var time = row.GetProperty("timeUnixNano");
         Assert.Equal(JsonValueKind.String, time.ValueKind);
         Assert.Equal("1796822528155327100", time.GetString());
         // Other numbers keep their shape: only Unix-nanosecond timestamps are strings.
-        Assert.Equal(JsonValueKind.Number, doc.RootElement[0].GetProperty("severityNumber").ValueKind);
+        Assert.Equal(JsonValueKind.Number, row.GetProperty("severityNumber").ValueKind);
 
-        // The string sent back as a cursor is the exact value, both ways.
-        await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}&before={time.GetString()}");
-        Assert.Equal(PastDoublePrecision, app.Store.LastLogQuery!.BeforeUnixNano);
-        await client.GetStringAsync($"/api/projects/{Project}/logs/tail?after={time.GetString()}");
-        Assert.Equal(PastDoublePrecision, app.Store.LastLogQuery!.AfterUnixNano);
+        // The string sent back as an old time-only cursor is the exact value; so is the one inside an opaque cursor.
+        await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}&cursor={time.GetString()}");
+        Assert.Equal(PastDoublePrecision, app.Store.LastLogQuery!.Before!.Value.TimeUnixNano);
+        var full = await client.GetFromJsonAsync<LogPageView>($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}&limit=1");
+        await client.GetStringAsync($"/api/projects/{Project}/logs?start=0&end={long.MaxValue}&cursor={full!.NextCursor}");
+        Assert.Equal(new LogKey(PastDoublePrecision, log.Id), app.Store.LastLogQuery!.Before);
 
         // A typed .NET client reads the string straight back into the long.
-        var typed = await client.GetFromJsonAsync<List<IngestedLog>>($"/api/projects/{Project}/logs?start=0&end=1");
-        Assert.Equal(PastDoublePrecision, Assert.Single(typed!).TimeUnixNano);
+        var typed = await client.GetFromJsonAsync<LogPageView>($"/api/projects/{Project}/logs?start=0&end=1");
+        Assert.Equal(PastDoublePrecision, Assert.Single(typed!.Logs).TimeUnixNano);
     }
 
     [Fact]
@@ -357,16 +417,35 @@ public sealed class ReadEndpointTests
 
     public sealed record NanoProbe(long AtUnixNano, long? MaybeUnixNano, long DurationNano);
 
-    [Fact]
-    public async Task Log_tail_requires_a_cursor()
+    [Theory]
+    [InlineData("/logs?start=0&end=1&cursor=not-a-cursor")]
+    [InlineData("/logs/tail?cursor=not-a-cursor")]
+    // The old tail cursor was an event time, which received order cannot honour.
+    [InlineData("/logs/tail?cursor=1796822528155327100")]
+    public async Task A_log_cursor_the_endpoint_did_not_hand_out_is_refused(string path)
     {
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
 
-        var response = await client.GetAsync($"/api/projects/{Project}/logs/tail");
+        var response = await client.GetAsync($"/api/projects/{Project}{path}");
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.True(problem.RootElement.GetProperty("errors").TryGetProperty("cursor", out _));
         Assert.Null(app.Store.LastLogQuery);
+        Assert.Null(app.Store.LastTailQuery);
+    }
+
+    [Fact]
+    public async Task A_page_cursor_and_a_tail_cursor_are_not_interchangeable()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+        var page = LogCursors.Page(new LogKey(5, Guid.NewGuid()));
+        var tail = LogCursors.Tail(new LogReceipt(5, Guid.NewGuid()));
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/projects/{Project}/logs/tail?cursor={page}")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/projects/{Project}/logs?start=0&end=1&cursor={tail}")).StatusCode);
     }
 
     [Fact]
@@ -539,7 +618,7 @@ public sealed class ReadEndpointTests
         $"/sessions/{StoredSession}/events",
         "/issues",
         "/logs?start=0&end=1",
-        "/logs/tail?after=0",
+        "/logs/tail",
         "/alerts",
         "/traces/t-1/correlation",
         "/sessions/s-1/correlation",
@@ -550,9 +629,10 @@ public sealed class ReadEndpointTests
     public async Task Every_read_is_open_to_a_viewer(string path)
     {
         using var app = new ApiFactory(role: Role.Viewer);
-        // A trace and a session that exist: an empty one is a 404 (TOBS-146).
+        // A trace and a session that exist: an empty one is a 404 (TOBS-146), its correlation walk too (TOBS-153).
         app.Store.Traces["t-1"] = new TraceView([Span("t-1", "s-1", "GET /a", 0, 10, 0)], []);
         app.Blobs.Seed(Project, StoredSession, "[]");
+        await app.Replays.UpsertAsync(new ReplaySession { Id = Guid.NewGuid(), SessionId = "s-1", ProjectId = Project, EventCount = 1 });
         using var client = app.CreateAuthedClient();
 
         var response = await client.GetAsync($"/api/projects/{Project}{path}");

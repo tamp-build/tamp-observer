@@ -1,5 +1,6 @@
 using Marten;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Evaluator;
 
@@ -11,9 +12,15 @@ namespace Tamp.Observer.Evaluator;
 ///
 /// Project is the trust root and is never provisioned here: an unknown key resolves to null and the
 /// caller quarantines. Single-threaded, no cross-event cache yet; the natural-key unique indexes are the
-/// backstop against races (ADR 0004/0008 flag resolution caching/concurrency as later work).
+/// backstop against races (ADR 0004/0008 flag resolution caching/concurrency as later work). A new version's
+/// sequence comes from <paramref name="sequences"/>, the per-Service counter (TOBS-136), and is recorded in
+/// <paramref name="reservedSequences"/>, which the caller keeps across re-projections of one event so a retry does not
+/// take a second number for the same version.
 /// </summary>
-public sealed class BatchResolver(IQuerySession read)
+public sealed class BatchResolver(
+    IQuerySession read,
+    VersionSequenceAllocator sequences,
+    IDictionary<(Guid Service, string Version), long> reservedSequences)
 {
     private readonly List<Service> _newServices = [];
     private readonly List<DeploymentEnvironment> _newEnvironments = [];
@@ -102,14 +109,14 @@ public sealed class BatchResolver(IQuerySession read)
             return existing;
         }
 
-        // Next per-service sequence (ADR 0008): the max of committed state and versions already created
-        // for this service within the current event.
-        var dbMax = await read.Query<ServiceVersion>()
-            .Where(v => v.ServiceId == serviceId)
-            .OrderByDescending(v => v.Sequence)
-            .Select(v => v.Sequence)
-            .FirstOrDefaultAsync(ct);
-        var batchMax = _newVersions.Where(v => v.ServiceId == serviceId).Select(v => v.Sequence).DefaultIfEmpty(0).Max();
+        // Next per-service sequence (ADR 0008), from the Service's counter (TOBS-136): one atomic statement, so writers
+        // first-seeing different versions of a Service at once still get distinct, ordered numbers. A number this event
+        // already took for the version, on an attempt that was then refused and re-projected, is used again.
+        if (!reservedSequences.TryGetValue(key, out var sequence))
+        {
+            sequence = await sequences.NextAsync(serviceId, ct);
+            reservedSequences[key] = sequence;
+        }
 
         var created = new ServiceVersion
         {
@@ -117,7 +124,7 @@ public sealed class BatchResolver(IQuerySession read)
             ProjectId = projectId,
             ServiceId = serviceId,
             VersionString = effective,
-            Sequence = Math.Max(dbMax, batchMax) + 1,
+            Sequence = sequence,
             IsSynthetic = isSynthetic,
             FirstSeenAtUtc = firstSeen,
         };

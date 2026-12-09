@@ -30,8 +30,7 @@ public static class HealthEventSchema
     // the DDL, since two concurrent CREATE TABLE IF NOT EXISTS can still collide on the catalog.
     private const long DdlLockKey = 0x746F62735F686531; // "tobs_he1"
 
-    private static readonly string Create = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateTable = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     id         bigserial   PRIMARY KEY,
     component  text        NOT NULL,
@@ -40,24 +39,26 @@ CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     message    text        NOT NULL,
     started_at timestamptz NOT NULL,
     ended_at   timestamptz NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS {Table}_open ON {Schema}.{Table} (component, rule) WHERE ended_at IS NULL;
-CREATE INDEX IF NOT EXISTS {Table}_started ON {Schema}.{Table} (started_at);";
+);";
 
-    /// <summary>Create the table and its indexes if they do not exist (idempotent, safe to race).</summary>
+    private static readonly (string Name, string Sql)[] Indexes =
+    [
+        ($"{Table}_open", $"CREATE UNIQUE INDEX IF NOT EXISTS {Table}_open ON {Schema}.{Table} (component, rule) WHERE ended_at IS NULL;"),
+        ($"{Table}_started", $"CREATE INDEX IF NOT EXISTS {Table}_started ON {Schema}.{Table} (started_at);"),
+    ];
+
+    /// <summary>Create the table and its indexes where they do not exist (idempotent, safe to race). On an
+    /// up-to-date database it only reads the catalog (TOBS-157).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
+        await SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
         {
-            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
-            await lockCmd.ExecuteNonQueryAsync(ct);
-        }
-        await using (var cmd = new NpgsqlCommand(Create, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+            plan.EnsureSchema().Table(Table, CreateTable);
+            foreach (var (name, sql) in Indexes)
+                plan.Index(name, sql);
+        }, ct);
     }
 
     /// <summary>Delete closed events that ended before <paramref name="cutoff"/>. Open events are never pruned,
@@ -293,24 +294,48 @@ public static class HealthEventLog
 }
 
 /// <summary>
-/// The single-writer guard for the health watcher (TOBS-33): a session-level Postgres advisory lock held on a
-/// dedicated connection. Each tick the watcher asks <see cref="TryHoldAsync"/>; the replica that holds the lock
-/// keeps it for as long as its connection lives, every other replica gets false and skips the tick. When the
-/// holder dies its connection closes, Postgres releases the lock, and the next replica to try takes over.
+/// The single-writer guard for the health watcher (TOBS-33): a <see cref="HeldAdvisoryLock"/> on the key every API
+/// replica shares. Each tick the watcher asks <see cref="TryHoldAsync"/>; the replica that holds the lock keeps it for
+/// as long as its connection lives, every other replica gets false and skips the tick. When the holder dies its
+/// connection closes, Postgres releases the lock, and the next replica to try takes over.
 /// </summary>
 public sealed class HealthWatcherLock(string connectionString, long key = HealthWatcherLock.DefaultKey) : IAsyncDisposable
 {
     /// <summary>The advisory lock key shared by every API replica ("tobs_hw1").</summary>
     public const long DefaultKey = 0x746F62735F687731;
 
+    private readonly HeldAdvisoryLock _lock = new(connectionString, key);
+
+    /// <summary>True while this instance holds the lock (as of the last <see cref="TryHoldAsync"/>).</summary>
+    public bool Held => _lock.Held;
+
+    /// <summary>See <see cref="HeldAdvisoryLock.TryHoldAsync"/>.</summary>
+    public Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct = default) => _lock.TryHoldAsync(ct);
+
+    public ValueTask DisposeAsync() => _lock.DisposeAsync();
+}
+
+/// <summary>
+/// A session-level Postgres advisory lock held on a dedicated connection: the health watcher's single-writer guard
+/// (TOBS-33) and the evaluator's (TOBS-136). The lock lives exactly as long as the connection, so a holder that dies
+/// releases it with its session, and the next process to try takes over. Advisory locks are per database, so two
+/// installations sharing one Postgres server do not contend. It tries and holds, where <see cref="SessionAdvisoryLock"/>
+/// waits for a lock around one piece of DDL.
+/// </summary>
+public sealed class HeldAdvisoryLock(string connectionString, long key) : IAsyncDisposable
+{
     private NpgsqlConnection? _conn;
     private bool _held;
+
+    /// <summary>The advisory lock key.</summary>
+    public long Key => key;
 
     /// <summary>True while this instance holds the lock (as of the last <see cref="TryHoldAsync"/>).</summary>
     public bool Held => _held;
 
     /// <summary>Hold the lock, or confirm it is still held. Returns (held, acquiredNow): acquiredNow is true on the
-    /// tick the lock was (re)taken, when the caller must resync its state from the database.</summary>
+    /// call the lock was (re)taken, when the caller must resync its state from the database. A held lock is confirmed
+    /// by a round trip on its connection, so a session that died since the last call reports (false, false).</summary>
     public async Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct = default)
     {
         try
@@ -336,7 +361,7 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // A broken session has lost the lock with it; try again next tick.
+            // A broken session has lost the lock with it; try again next time.
             await ResetAsync();
             return (false, false);
         }
@@ -359,5 +384,6 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
         }
     }
 
+    /// <summary>Release the lock by closing its connection.</summary>
     public async ValueTask DisposeAsync() => await ResetAsync();
 }
