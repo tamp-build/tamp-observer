@@ -146,6 +146,8 @@ INSERT INTO observer.observer_rollup_signal VALUES
 
         // The evaluator's ensure adds the columns in place after DuckDB attached: the old row reads with no waits.
         await RollupSchema.EnsureAsync(_conn);
+        // The evaluator widens the key to the environment and version dimensions before it writes (TOBS-161).
+        await RollupSchema.EnsureDimensionKeysAsync(_conn);
         var upgraded = (await _pg.GetIngestHealthSeriesAsync(window, 1))!;
         Assert.Equal(7, upgraded.Single().CountBySignal["log"]);
         Assert.Equal(0, upgraded.Single().AdmitHist.Sum());
