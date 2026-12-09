@@ -64,15 +64,18 @@ public sealed class IssueShortIdTests(PostgresFixture pg) : IClassFixture<Postgr
     public async Task Concurrent_writers_creating_issues_get_unique_gapless_numbers_per_project()
     {
         var projects = new[] { Guid.NewGuid(), Guid.NewGuid() };
-        const int writers = 8;
-        const int batchesPerWriter = 6;
+        const int writers = 6;
+        const int batchesPerWriter = 8;
         const int issuesPerBatch = 3;
 
         // Each writer is its own store and sink, as a separate evaluator replica would be. Every batch creates Issues
         // in both Projects, so writers also contend across Projects (taken in id order, so they cannot deadlock).
+        // Each writer's pool is held to two connections (a batch's session, and the one-time schema check beside it),
+        // so the test stays within the Docker host's connection allowance beside the suite's other classes (TOBS-158).
+        var bounded = TestPostgres.WithMaxPoolSize(_conn, 2);
         var tasks = Enumerable.Range(0, writers).Select(w => Task.Run(async () =>
         {
-            using var store = ObserverStore.For(_conn);
+            using var store = ObserverStore.For(bounded);
             var sink = new MartenEventSink(store);
             for (var i = 0; i < batchesPerWriter; i++)
             {
