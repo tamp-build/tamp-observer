@@ -276,6 +276,13 @@ public sealed class FakeReplaySessionStore : IReplaySessionStore
     public Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
         Task.FromResult(Sessions.GetValueOrDefault((projectId, sessionId)));
 
+    public Task<ReplaySession> AdvanceAsync(
+        Guid projectId, string sessionId, Func<ReplaySession?, ReplaySession> advance, CancellationToken ct = default)
+    {
+        lock (Sessions)
+            return Task.FromResult(Sessions[(projectId, sessionId)] = advance(Sessions.GetValueOrDefault((projectId, sessionId))));
+    }
+
     public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(Sessions.Values
             .Where(s => s.ProjectId == projectId)
@@ -288,27 +295,46 @@ public sealed class FakeReplaySessionStore : IReplaySessionStore
 /// <summary>In-memory replay blob store (ADR 0010): chunks per (project, session) in arrival order.</summary>
 public sealed class FakeReplayBlobStore : IReplayBlobStore
 {
-    private readonly ConcurrentDictionary<(Guid, string), List<byte[]>> _chunks = new();
+    private readonly ConcurrentDictionary<(Guid, string), List<(string Key, byte[] Bytes)>> _chunks = new();
 
     public void Seed(Guid projectId, string sessionId, params string[] jsonChunks) =>
-        _chunks[(projectId, sessionId)] = jsonChunks.Select(Encoding.UTF8.GetBytes).ToList();
+        _chunks[(projectId, sessionId)] = jsonChunks.Select(c => (Guid.NewGuid().ToString("N"), Encoding.UTF8.GetBytes(c))).ToList();
 
-    public Task AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
+    public Task<string> AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
     {
-        _chunks.GetOrAdd((projectId, sessionId), _ => []).Add(chunk.ToArray());
+        var key = Guid.NewGuid().ToString("N");
+        var list = _chunks.GetOrAdd((projectId, sessionId), _ => []);
+        lock (list)
+            list.Add((key, chunk.ToArray()));
+        return Task.FromResult(key);
+    }
+
+    public Task DeleteChunkAsync(Guid projectId, string sessionId, string chunkKey, CancellationToken ct = default)
+    {
+        if (_chunks.TryGetValue((projectId, sessionId), out var list))
+            lock (list)
+                list.RemoveAll(c => c.Key == chunkKey);
         return Task.CompletedTask;
     }
 
-    public Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<byte[]>>(_chunks.TryGetValue((projectId, sessionId), out var list) ? list.ToList() : []);
+    public Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default)
+    {
+        if (!_chunks.TryGetValue((projectId, sessionId), out var list))
+            return Task.FromResult<IReadOnlyList<byte[]>>([]);
+        lock (list)
+            return Task.FromResult<IReadOnlyList<byte[]>>(list.Select(c => c.Bytes).ToList());
+    }
 }
 
 /// <summary>Boots the real API pipeline with the external IdP and the stores swapped for test doubles. The
 /// caller's <paramref name="role"/> sets their capabilities (when admitted). The fakes are exposed so a test can
 /// seed data and inspect what an endpoint asked the store for. The health watcher is off: it would otherwise
 /// create its table and take the advisory lock on whatever Postgres the default connection string reaches (a
-/// developer's local database), and the fast lane must never touch a real database.</summary>
-public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, FakeIssueStore? issues = null) : WebApplicationFactory<Program>
+/// developer's local database), and the fast lane must never touch a real database. <paramref name="settings"/> are
+/// extra configuration values (the API reads its limits through the configuration), applied as the host boots.</summary>
+public sealed class ApiFactory(
+    bool allowlisted = true, Role role = Role.Admin, FakeIssueStore? issues = null,
+    IReadOnlyDictionary<string, string>? settings = null) : WebApplicationFactory<Program>
 {
     // A document store aimed at a port nothing listens on. Every endpoint that reads Marten directly would
     // otherwise fall through to the API's default connection string (a developer's local Postgres), so a fast
@@ -336,6 +362,8 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
+        foreach (var (key, value) in settings ?? new Dictionary<string, string>())
+            builder.UseSetting(key, value);
         builder.ConfigureTestServices(services =>
         {
             // Swap the external IdP for a header-driven test scheme, and make it the default so the

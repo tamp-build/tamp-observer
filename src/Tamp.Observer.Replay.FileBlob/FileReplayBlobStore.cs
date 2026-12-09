@@ -8,17 +8,29 @@ namespace Tamp.Observer.Replay.FileBlob;
 /// arrival time so a lexicographic sort reconstructs chunk order. One file per chunk means bursty concurrent
 /// deliveries never contend on a lock or a shared file, and there is no newline-framing concern.
 /// </summary>
-public sealed class FileReplayBlobStore(string rootDirectory) : IReplayBlobStore
+public sealed partial class FileReplayBlobStore(string rootDirectory) : IReplayBlobStore
 {
     private readonly string _root = rootDirectory;
 
-    public async Task AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
+    public async Task<string> AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
     {
         var dir = SessionDirectory(projectId, sessionId);
         Directory.CreateDirectory(dir);
         // Ticks prefix orders chunks; the guid suffix makes concurrent arrivals in the same tick collision-free.
-        var file = Path.Combine(dir, $"{DateTime.UtcNow.Ticks:D19}-{Guid.NewGuid():N}.json");
-        await File.WriteAllBytesAsync(file, chunk.ToArray(), ct);
+        var key = $"{DateTime.UtcNow.Ticks:D19}-{Guid.NewGuid():N}.json";
+        await File.WriteAllBytesAsync(Path.Combine(dir, key), chunk.ToArray(), ct);
+        return key;
+    }
+
+    public Task DeleteChunkAsync(Guid projectId, string sessionId, string chunkKey, CancellationToken ct = default)
+    {
+        // Only a name this store minted: never let a caller's string reach outside the session directory.
+        if (!ChunkKeyPattern().IsMatch(chunkKey))
+            throw new ArgumentException("chunkKey is not a chunk key this store issued.", nameof(chunkKey));
+        var file = Path.Combine(SessionDirectory(projectId, sessionId), chunkKey);
+        if (File.Exists(file))
+            File.Delete(file);
+        return Task.CompletedTask;
     }
 
     public async Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default)
@@ -44,4 +56,7 @@ public sealed class FileReplayBlobStore(string rootDirectory) : IReplayBlobStore
             throw new ArgumentException("sessionId must be a UUID.", nameof(sessionId));
         return Path.Combine(_root, projectId.ToString("N"), sessionId);
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[0-9]{19}-[0-9a-f]{32}\.json\z")]
+    private static partial System.Text.RegularExpressions.Regex ChunkKeyPattern();
 }
