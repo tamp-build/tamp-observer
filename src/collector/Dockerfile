@@ -17,8 +17,14 @@ COPY --from=build /collector /collector
 # config by default, the Valkey config via the deploy/compose.valkey.yml overlay).
 COPY src/collector/config.docker.yaml /etc/observer/collector.yaml
 COPY src/collector/config.docker.valkey.yaml /etc/observer/collector.valkey.yaml
+# OTLP ingest auth fragments (ADR 0019), merged after either gateway config by a second --config. The deployment
+# picks one: ingest-auth.yaml adds nothing (no token, the floor); ingest-auth.bearer.yaml requires the bearer token
+# read from OBSERVER_OTLP_TOKEN at runtime. No token is ever baked into the image.
+COPY src/collector/config.ingest-auth.yaml /etc/observer/ingest-auth.yaml
+COPY src/collector/config.ingest-auth.bearer.yaml /etc/observer/ingest-auth.bearer.yaml
 # Edge log-agent role config (TOBS-41): same image, a second role selected by the DaemonSet's --config arg.
 COPY src/collector/config.logagent.yaml /etc/observer/collector.logagent.yaml
+COPY src/collector/config.logagent.auth.yaml /etc/observer/collector.logagent.auth.yaml
 # OTLP gRPC and HTTP front doors (ADR 0009).
 EXPOSE 4317 4318
 ENTRYPOINT ["/collector"]

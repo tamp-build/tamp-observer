@@ -305,16 +305,23 @@ class Build : TampBuild
             .AddPackage(".")));
 
     Target CollectorTest => _ => _
-        .Description("Run every collector module's Go unit tests with coverage (feeds SonarCloud Go coverage).")
+        .Description("Run every collector module's Go unit tests with coverage (feeds SonarCloud Go coverage), "
+            + "including the config tests that run the shipped collector configs in-process (ingest auth, ADR 0019).")
         .Executes(() =>
         {
             System.IO.Directory.CreateDirectory(GoCoverageDir.Value);
-            return CollectorModules.Select(module => Go.Test(GoBin, s => s
-                .SetWorkingDirectory(module)
-                .SetCover()
-                .SetCoverMode("atomic")
-                .SetCoverProfile(GoCoverageOf(module).Value)
-                .AllPackages())).ToList();
+            return CollectorModules.Select(module => Go.Test(GoBin, s =>
+            {
+                s.SetWorkingDirectory(module)
+                    .SetCover()
+                    .SetCoverMode("atomic")
+                    .SetCoverProfile(GoCoverageOf(module).Value)
+                    .AllPackages();
+                // configtest's inputs are the YAML configs one directory up, not Go source: never serve it from the
+                // test cache.
+                if (System.IO.Path.GetFileName(module.Value) == "configtest")
+                    s.Count = 1;
+            })).ToList();
         });
 
     Target CollectorCoverageMap => _ => _
@@ -396,10 +403,45 @@ class Build : TampBuild
     // ----- Helm chart (dogfood Tamp.Helm, rule #3; k8s deploy) -----
 
     Target HelmLint => _ => _
-        .Description("Lint the tamp-observer Helm chart (strict).")
-        .Executes(() => Helm.Lint(HelmBin, s =>
+        .Description("Lint (strict) and render the tamp-observer Helm chart once per OTLP ingest-auth mode (ADR 0019).")
+        .Executes(() => HelmModes.SelectMany(mode => new[]
         {
-            s.Chart = Chart.Value;
-            s.Strict = true;
+            Helm.Lint(HelmBin, s =>
+            {
+                s.Chart = Chart.Value;
+                s.Strict = true;
+                foreach (var (key, value) in mode.Values)
+                    s.Values[key] = value;
+            }),
+            // Lint reports a failed `required` only as INFO; a render fails on it, so render every mode as well.
+            Helm.Template(HelmBin, s =>
+            {
+                s.Release = "lint";
+                s.Chart = Chart.Value;
+                s.OutputDir = (Artifacts / "helm" / mode.Name).Value;
+                foreach (var (key, value) in mode.Values)
+                    s.Values[key] = value;
+            }),
         }));
+
+    static readonly (string Name, Dictionary<string, string> Values)[] HelmModes =
+    [
+        // Defaults: ingest auth off, the floor.
+        ("ingest-auth-off", []),
+        // Ingest auth on with a chart-created dev Secret (both tokens), plus the log-agent that must send the token.
+        ("ingest-auth-chart-secret", new()
+        {
+            ["collector.ingestAuth.enabled"] = "true",
+            ["collector.ingestAuth.token"] = "lint-current",
+            ["collector.ingestAuth.previousToken"] = "lint-previous",
+            ["logAgent.enabled"] = "true",
+        }),
+        // Ingest auth on, token from an existing Secret (no chart-created Secret, no checksum annotation).
+        ("ingest-auth-existing-secret", new()
+        {
+            ["collector.ingestAuth.enabled"] = "true",
+            ["collector.ingestAuth.existingSecret"] = "observer-ingest-auth",
+            ["logAgent.enabled"] = "true",
+        }),
+    ];
 }

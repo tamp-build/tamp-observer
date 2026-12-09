@@ -19,7 +19,12 @@ services:
     restart: unless-stopped
 
   collector:
-    command: ["--config", "/etc/observer/collector.valkey.yaml"]
+    # Same ingest-auth fragment selection as the floor (see docker-compose.yml); only the gateway config differs.
+    command:
+      - "--config"
+      - "/etc/observer/collector.valkey.yaml"
+      - "--config"
+      - "/etc/observer/ingest-auth${OBSERVER_OTLP_TOKEN:+.bearer}.yaml"
     environment:
       OBSERVER_VALKEY_ADDR: "valkey:6379"
     depends_on:

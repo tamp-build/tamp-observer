@@ -46,3 +46,17 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "tamp-observer.postgresHost" -}}{{ printf "%s-postgres" (include "tamp-observer.fullname" .) }}{{- end -}}
 {{- define "tamp-observer.valkeyHost" -}}{{ printf "%s-valkey" (include "tamp-observer.fullname" .) }}{{- end -}}
 {{- define "tamp-observer.collectorHost" -}}{{ printf "%s-collector" (include "tamp-observer.fullname" .) }}{{- end -}}
+
+{{/* OTLP ingest auth (ADR 0019): the Secret holding the token(s), existing or chart-created */}}
+{{- define "tamp-observer.ingestAuthSecretName" -}}
+{{- .Values.collector.ingestAuth.existingSecret | default (printf "%s-ingest-auth" (include "tamp-observer.fullname" .)) -}}
+{{- end -}}
+
+{{/* OTLP ingest auth: the current token as OBSERVER_OTLP_TOKEN, for the collector and for in-cluster senders */}}
+{{- define "tamp-observer.ingestAuthTokenEnv" -}}
+- name: OBSERVER_OTLP_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "tamp-observer.ingestAuthSecretName" . }}
+      key: {{ .Values.collector.ingestAuth.tokenKey }}
+{{- end -}}

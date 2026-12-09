@@ -1,0 +1,8 @@
+# OTLP ingest auth fragment: OFF (the dev floor). Merged after the gateway config with a second --config, this
+# file deliberately adds nothing, so a collector started without a token behaves exactly as before.
+#
+# Its sibling config.ingest-auth.bearer.yaml is the ON variant. The deployment chooses between the two:
+#   compose: --config /etc/observer/ingest-auth${OBSERVER_OTLP_TOKEN:+.bearer}.yaml
+#            (a set, non-empty token selects the bearer file; no token selects this one)
+#   helm:    collector.ingestAuth.enabled selects the bearer file
+# See docs/deployment.md, "Ingest authentication".

@@ -1,4 +1,6 @@
 {{- $collectorName := include "tamp-observer.collectorHost" . }}
+{{- $ingestAuth := .Values.collector.ingestAuth }}
+{{- $valkey := eq .Values.collector.rawBucket "valkey" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -31,18 +33,41 @@ spec:
     metadata:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "collector") | nindent 8 }}
+      {{- if and $ingestAuth.enabled (not $ingestAuth.existingSecret) }}
+      annotations:
+        # Roll the collector when the chart-created token changes (it reads the token at startup). With an
+        # existingSecret, roll it yourself after changing the Secret: kubectl rollout restart.
+        checksum/ingest-auth: {{ printf "%s/%s" $ingestAuth.token $ingestAuth.previousToken | sha256sum }}
+      {{- end }}
     spec:
       containers:
         - name: collector
           image: {{ include "tamp-observer.image" (dict "root" . "repository" .Values.collector.repository "tag" .Values.collector.tag) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if eq .Values.collector.rawBucket "valkey" }}
-          args: ["--config", "/etc/observer/collector.valkey.yaml"]
+          args:
+            - "--config"
+            - {{ ternary "/etc/observer/collector.valkey.yaml" "/etc/observer/collector.yaml" $valkey | quote }}
+            {{- if $ingestAuth.enabled }}
+            # OTLP ingest auth (ADR 0019): merge the bearer-token fragment over the gateway config.
+            - "--config"
+            - "/etc/observer/ingest-auth.bearer.yaml"
+            {{- end }}
+          {{- if or $valkey $ingestAuth.enabled }}
           env:
+            {{- if $valkey }}
             - name: OBSERVER_VALKEY_ADDR
               value: {{ printf "%s:6379" (include "tamp-observer.valkeyHost" .) | quote }}
-          {{- else }}
-          args: ["--config", "/etc/observer/collector.yaml"]
+            {{- end }}
+            {{- if $ingestAuth.enabled }}
+            {{- include "tamp-observer.ingestAuthTokenEnv" . | nindent 12 }}
+            # Optional: absent means "current token only". A present but empty key stops the collector starting.
+            - name: OBSERVER_OTLP_TOKEN_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tamp-observer.ingestAuthSecretName" . }}
+                  key: {{ $ingestAuth.previousTokenKey }}
+                  optional: true
+            {{- end }}
           {{- end }}
           ports:
             - name: otlp-grpc

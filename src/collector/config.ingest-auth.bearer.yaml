@@ -1,0 +1,39 @@
+# OTLP ingest auth fragment: ON (ADR 0019). Merged after any gateway config (config.docker.yaml,
+# config.docker.valkey.yaml) with a second --config, it requires a shared-secret bearer token on both OTLP front
+# doors:
+#   gRPC  :4317  metadata  authorization: Bearer <token>   (else codes.Unauthenticated)
+#   HTTP  :4318  header    Authorization: Bearer <token>   (else 401)
+# The receiver itself refuses a request without a valid token, before the pipeline, so it never reaches the raw
+# bucket.
+#
+# The token comes from the environment only; it is never baked into the image or committed.
+#   OBSERVER_OTLP_TOKEN           the current token (required when this file is loaded)
+#   OBSERVER_OTLP_TOKEN_PREVIOUS  optional second accepted token during a rollover; unset means "current only"
+# See docs/deployment.md, "Ingest authentication".
+extensions:
+  bearertokenauth/ingest:
+    tokens:
+      - ${env:OBSERVER_OTLP_TOKEN}
+      # Unset falls back to the current token rather than to an empty entry (see the guards below).
+      - ${env:OBSERVER_OTLP_TOKEN_PREVIOUS:-${env:OBSERVER_OTLP_TOKEN}}
+
+  # Fail-closed guards. The `tokens` list above does not reject an empty entry, and an empty entry makes the literal
+  # gRPC metadata value "Bearer " an accepted credential. These two instances authenticate nothing; they exist so
+  # their single-`token` validation refuses to start the collector when either variable is set but empty.
+  bearertokenauth/ingest-guard-current:
+    token: ${env:OBSERVER_OTLP_TOKEN}
+  bearertokenauth/ingest-guard-previous:
+    token: ${env:OBSERVER_OTLP_TOKEN_PREVIOUS:-${env:OBSERVER_OTLP_TOKEN}}
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        auth:
+          authenticator: bearertokenauth/ingest
+      http:
+        auth:
+          authenticator: bearertokenauth/ingest
+
+service:
+  extensions: [bearertokenauth/ingest, bearertokenauth/ingest-guard-current, bearertokenauth/ingest-guard-previous]

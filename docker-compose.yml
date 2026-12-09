@@ -8,6 +8,9 @@
 #   docker compose run --rm evaluator create-project my-app      # create a trust-root Project (ADR 0007)
 # Then point your app's OTLP exporter at localhost:4317 (gRPC) or :4318 (HTTP), and open http://localhost:8080.
 #
+# OTLP ingest is unauthenticated unless you set OBSERVER_OTLP_TOKEN (ADR 0019), and the collector ports are bound to
+# 127.0.0.1 unless you set OBSERVER_OTLP_BIND. See docs/deployment.md, "Ingest authentication".
+#
 # AuthN is always external (ADR 0013): set OBSERVER_OIDC_AUTHORITY/AUDIENCE to your IdP to reach /api. The SPA,
 # /health, and /openapi are anonymous.
 services:
@@ -44,9 +47,26 @@ services:
       context: .
       dockerfile: src/collector/Dockerfile
     container_name: tamp-observer-collector
+    # OTLP ingest auth (ADR 0019). The second --config is the auth fragment, chosen by the token itself: a set,
+    # non-empty OBSERVER_OTLP_TOKEN selects ingest-auth.bearer.yaml (bearer token required on 4317 and 4318);
+    # otherwise ingest-auth.yaml, which adds nothing, so with no token the floor behaves exactly as before.
+    # Put the token in .env (gitignored) or the shell, never in this file.
+    command:
+      - "--config"
+      - "/etc/observer/collector.yaml"
+      - "--config"
+      - "/etc/observer/ingest-auth${OBSERVER_OTLP_TOKEN:+.bearer}.yaml"
+    environment:
+      OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
+      # Second accepted token during a rollover. Unset means "current only": it falls back to the current token,
+      # because the collector refuses to start on a set-but-empty value.
+      OBSERVER_OTLP_TOKEN_PREVIOUS: "${OBSERVER_OTLP_TOKEN_PREVIOUS:-${OBSERVER_OTLP_TOKEN:-}}"
+    # Loopback only by default: senders on this host reach localhost:4317/4318, nothing else can. To accept OTLP
+    # from other hosts set OBSERVER_OTLP_BIND (e.g. 0.0.0.0, or one interface address) and set a token as well.
+    # Never expose the collector to the public internet.
     ports:
-      - "4317:4317"
-      - "4318:4318"
+      - "${OBSERVER_OTLP_BIND:-127.0.0.1}:4317:4317"
+      - "${OBSERVER_OTLP_BIND:-127.0.0.1}:4318:4318"
     volumes:
       - observer-spool:/spool
     restart: unless-stopped
