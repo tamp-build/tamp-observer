@@ -10,6 +10,7 @@ import {
   fmtOffset,
   matchesFilter,
   pathOf,
+  recordingProblem,
   traceLink,
   validTraceId,
   serverErrorOffset,
@@ -364,5 +365,50 @@ describe("issue short ids on server errors (TOBS-65)", () => {
     const plain = buildRows([], [{ ...numbered, issueShortId: null }], start).find((r) => r.kind === "server")!;
     expect(plain.text).toBe("NullReferenceException");
     expect(plain.issueKey).toBeUndefined();
+  });
+});
+
+// TOBS-147: the player threw "Cannot read properties of null (reading 'insertBefore')" on the repo's own synthetic
+// sessions, whose snapshot was an empty document. The recording is checked before the player is built.
+describe("recordingProblem", () => {
+  const meta: RrEvent = { type: 4, timestamp: 1, data: { href: "https://demo.local/checkout", width: 1280, height: 800 } };
+  const snapshot = (node: unknown): RrEvent => ({ type: 2, timestamp: 2, data: { node, initialOffset: { top: 0, left: 0 } } });
+  // The shape the test ingestor now sends: doctype, then html with a head and a body.
+  const page = {
+    type: 0,
+    id: 1,
+    childNodes: [
+      { type: 1, id: 2, name: "html", publicId: "", systemId: "" },
+      {
+        type: 2,
+        id: 3,
+        tagName: "html",
+        attributes: { lang: "en" },
+        childNodes: [
+          { type: 2, id: 4, tagName: "head", attributes: {}, childNodes: [] },
+          { type: 2, id: 7, tagName: "body", attributes: {}, childNodes: [{ type: 3, id: 9, textContent: "Checkout" }] },
+        ],
+      },
+    ],
+  };
+
+  it("accepts a snapshot of a real document", () => {
+    expect(recordingProblem([meta, snapshot(page)])).toBeNull();
+  });
+
+  it("names the empty document the old synthetic sessions carried", () => {
+    expect(recordingProblem([meta, snapshot({ type: 0, id: 1, childNodes: [] })])).toBe(
+      "its snapshot has an empty document, with no page element to rebuild.",
+    );
+    // A doctype alone is still no page.
+    expect(recordingProblem([meta, snapshot({ type: 0, id: 1, childNodes: [{ type: 1, id: 2, name: "html" }] })])).toMatch(/empty document/);
+  });
+
+  it("names a recording with no snapshot, or one that is not a document", () => {
+    expect(recordingProblem([meta, { type: 3, timestamp: 3, data: { source: 1 } }])).toBe("it has no full snapshot of the page to rebuild from.");
+    expect(recordingProblem([meta, snapshot({ type: 2, id: 1, tagName: "div", childNodes: [] })])).toBe(
+      "its snapshot does not start with a page document.",
+    );
+    expect(recordingProblem([meta, snapshot(null)])).toBe("its snapshot does not start with a page document.");
   });
 });

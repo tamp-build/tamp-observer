@@ -27,6 +27,7 @@
     issueCountLabel,
     maskingNote,
     maskingPill,
+    sessionDurationMs as sessionDurationMsOf,
     sessionUser,
     spanMs,
     summarizeUserAgent,
@@ -68,12 +69,7 @@
   const masking = $derived(maskingPill(attrs));
   const identity = $derived(identityPill(attrs));
   const user = $derived(sessionUser(attrs));
-  const sessionDurationMs = $derived.by(() => {
-    if (rr.length < 2) return spanMs(detail?.startedAtUtc, detail?.lastEventAtUtc);
-    let max = start;
-    for (const e of rr) if (e.timestamp > max) max = e.timestamp;
-    return max - start;
-  });
+  const sessionDurationMs = $derived(sessionDurationMsOf(rr, detail?.startedAtUtc, detail?.lastEventAtUtc));
   const sessionStartUrl = $derived(
     (rr.find((x) => x?.type === 4)?.data?.href as string | undefined) ?? detail?.startUrl ?? "",
   );

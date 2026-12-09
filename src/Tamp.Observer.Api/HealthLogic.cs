@@ -45,10 +45,20 @@ public static class HealthLogic
     public static string ValkeyStatus(ValkeyHealth? valkey, bool configured) =>
         !configured ? "off" : valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
 
-    /// <summary>The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey
-    /// is not a fault: there is no buffering to read, so it neither degrades nor fails the banner.</summary>
+    /// <summary>The storage tiers this instance runs (TOBS-147), from the startup selection: the one source the
+    /// pipeline, the tier cards and the components derive from.</summary>
+    public static StorageTiers Tiers(bool valkeyConfigured, string storeTier, bool clickHouse) =>
+        new(valkeyConfigured, storeTier, storeTier == "duckdb", clickHouse || storeTier == "clickhouse");
+
+    /// <summary>
+    /// The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey is not a
+    /// fault: there is no buffering to read, so it neither degrades nor fails the banner. A freshness p95 over its
+    /// target degrades it (TOBS-147): events are taking longer than promised to become queryable, which is the same
+    /// condition the health watcher logs as an event. Open health events are folded in by <see cref="WithOpenEvents"/>.
+    /// </summary>
     public static (string Status, string? Message) Overall(
-        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, RawBucketStatus? rawBucket = null)
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, RawBucketStatus? rawBucket = null,
+        double? freshnessP95Sec = null, double? freshnessTargetSec = null)
     {
         var lagging = valkey?.LaggingCount ?? 0;
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
@@ -57,12 +67,51 @@ public static class HealthLogic
             return ("critical", "Valkey is unreachable; ingest buffering cannot be read.");
         if (!postgresOk)
             return ("critical", "Postgres is unreachable.");
+        if (RawBucketFaultStatus(rawBucket) == "crit")
+            return ("critical", RawBucketFaultMessage(rawBucket));
         if (lagging > 0)
             return ("degraded", $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.");
         if (RawBucketFaultMessage(rawBucket) is { } fault)
             return ("degraded", fault);
+        if (freshnessP95Sec is { } fresh && freshnessTargetSec is { } target && fresh > target)
+            return ("degraded", $"Freshness p95 is {Sec(fresh)}, over the {Sec(target)} target: new events are taking longer than that to become queryable.");
         return ("healthy", null);
     }
+
+    /// <summary>
+    /// Fold the open health events into the overall status (TOBS-147): the banner can never read healthy while the
+    /// health-event log below it shows an open warning. An open critical event makes it critical, an open warning
+    /// degraded; a worse state already derived from the live report keeps its own message. Informational events
+    /// and closed ones are ignored. The message names the worst open event and how many others are open.
+    /// </summary>
+    public static (string Status, string? Message) WithOpenEvents(
+        (string Status, string? Message) overall, IReadOnlyList<HealthEventRow> events)
+    {
+        var open = events
+            .Where(e => e.EndedAt is null && e.Severity is "warn" or "crit")
+            .OrderByDescending(e => e.Severity == "crit")
+            .ThenBy(e => e.StartedAt)
+            .ToList();
+        if (open.Count == 0)
+            return overall;
+        var worst = open[0];
+        var eventStatus = worst.Severity == "crit" ? "critical" : "degraded";
+        if (Rank(overall.Status) >= Rank(eventStatus))
+            return overall;
+        var others = open.Count - 1;
+        var more = others == 0 ? "" : $" {others} other open health event{(others == 1 ? "" : "s")}.";
+        var label = HealthRuleKeys.Label(worst.Rule);
+        return (eventStatus, $"Open health event: {worst.Component}, {label.ToLowerInvariant()}. {worst.Message}{more}");
+    }
+
+    private static int Rank(string status) => status switch
+    {
+        "critical" => 2,
+        "degraded" => 1,
+        _ => 0,
+    };
+
+    private static string Sec(double v) => $"{v.ToString("0.##", CultureInfo.InvariantCulture)} s";
 
     /// <summary>
     /// The raw-bucket fault in a sentence or two, or null when there is none. Consumed events the evaluator could not
@@ -147,7 +196,9 @@ public static class HealthLogic
     {
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var lagging = valkey?.LaggingCount ?? 0;
-        var duck = storeTier == "duckdb";
+        // The same tier record the page's KPI tiles, tier cards and components read (TOBS-147).
+        var tiers = Tiers(valkeyConfigured, storeTier, clickHouse);
+        var duck = tiers.DuckDb;
         var valkeyStatus = ValkeyStatus(valkey, valkeyConfigured);
         return
         [
@@ -170,8 +221,8 @@ public static class HealthLogic
                 postgresOk ? null : StageReasons.Unreachable),
             new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read",
                 duck ? null : StageReasons.NotConfigured),
-            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics",
-                clickHouse ? null : StageReasons.NotConfigured),
+            new("ClickHouse", tiers.ClickHouse ? "ok" : "off", [tiers.ClickHouse ? "analytical tier" : "not configured"], "analytics",
+                tiers.ClickHouse ? null : StageReasons.NotConfigured),
         ];
     }
 
@@ -226,7 +277,7 @@ public static class HealthLogic
     /// </summary>
     public static IReadOnlyList<ComponentHealth> Components(
         ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, IReadOnlyList<PodMetrics> pods, DateTimeOffset now,
-        RawBucketStatus? rawBucket = null)
+        RawBucketStatus? rawBucket = null, string storeTier = "postgres")
     {
         var lagging = valkey?.LaggingCount ?? 0;
         // A lagging stream shows on the Evaluator row (it is the one falling behind), not on Valkey.
@@ -239,7 +290,7 @@ public static class HealthLogic
                 with { StatusWithoutRawBucketFault = evaluator.Status };
         return
         [
-            Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
+            Component("API", "api", ApiSubtitle(storeTier), "ok", pods, now),
             Component("Collector", "collector", "Go OTel", "ok", pods, now),
             evaluator,
             Component("Valkey", "valkey", valkeyConfigured ? "streams" : "not configured", valkeyStatus, pods, now),
@@ -247,6 +298,15 @@ public static class HealthLogic
             Component("Dex", "dex", "OIDC broker", "ok", pods, now),
         ];
     }
+
+    /// <summary>What the API row says it does: it serves the UI and the reads of the configured read store, with
+    /// DuckDB in-process only when DuckDB is that store (TOBS-147).</summary>
+    public static string ApiSubtitle(string storeTier) => storeTier switch
+    {
+        "duckdb" => "serves UI + DuckDB in-process",
+        "clickhouse" => "serves UI + reads ClickHouse",
+        _ => "serves UI + reads Postgres",
+    };
 
     /// <summary>The Evaluator's name in the components table: the row a raw-bucket fault degrades.</summary>
     public const string EvaluatorComponent = "Evaluator";

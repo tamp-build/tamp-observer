@@ -631,14 +631,18 @@ api.MapGet("/health/storage", async (HttpContext http, IAllowedIdentityStore all
 // AdministerInstance only. Poll from the UI while the tab is visible.
 // window = 1h (default) | 6h | 24h picks the history chart window (TOBS-33).
 api.MapGet("/health/overview", async (
-        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, string? window, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, IHealthEventReader log,
+        string? window, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
         // The startup selection, not the environment at request time (TOBS-75, as /health/storage does since TOBS-67).
         var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, window, ct);
-        return Results.Ok(view);
+        // The banner reflects every open warning in the health-event log (TOBS-147), so it never reads healthy above
+        // an ongoing incident.
+        var (status, message) = HealthLogic.WithOpenEvents((view.OverallStatus, view.OverallMessage), await HealthReport.OpenEventsAsync(log, ct));
+        return Results.Ok(view with { OverallStatus = status, OverallMessage = message });
     })
     .WithName("HealthOverview")
     .Produces<HealthView>()
@@ -970,10 +974,11 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
         var (catalogServices, catalogVersions, catalogAreas) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
         var filter = IssueQueryResolver.Resolve(
             projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100, catalogAreas);
-        return Results.Ok(await issues.QueryAsync(filter, ct));
+        // With the version strings (TOBS-147), so the list shows 1.3.0 rather than the version's sequence number.
+        return Results.Ok(await IssueListItems.WithVersionsAsync(projectId, await issues.QueryAsync(filter, ct), docs, ct));
     })
     .WithName("ListIssues")
-    .Produces<IReadOnlyList<Issue>>()
+    .Produces<IReadOnlyList<IssueListItem>>()
     .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -1189,7 +1194,10 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
             return denied;
         var occ = await store.GetLatestOccurrenceByTraceAsync(projectId, traceId, ct);
         var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
+        // With no error occurrence the walk still anchors on the trace, with no error step (TOBS-147).
+        var view = await CorrelationBuilder.BuildAsync(
+            projectId, occ ?? CorrelationBuilder.Anchor(traceId: traceId), issueId, errorType, issueShortId, store, replays, ct,
+            hasError: occ is not null);
         return Results.Ok(view);
     })
     .WithName("TraceCorrelation")
@@ -1207,9 +1215,11 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async 
             return denied;
         var occ = await store.GetLatestOccurrenceBySessionAsync(projectId, sessionId, ct);
         var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
-        // Even with no error occurrence, the walk still anchors on the session so the replay card renders.
-        occ ??= new IssueOccurrence("session", 0, null, null, sessionId, Guid.Empty, null);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
+        // Even with no error occurrence, the walk still anchors on the session so the replay card renders, with no
+        // error step (TOBS-147).
+        var view = await CorrelationBuilder.BuildAsync(
+            projectId, occ ?? CorrelationBuilder.Anchor(sessionId: sessionId), issueId, errorType, issueShortId, store, replays, ct,
+            hasError: occ is not null);
         return Results.Ok(view);
     })
     .WithName("SessionCorrelation")

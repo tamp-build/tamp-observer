@@ -19,12 +19,18 @@ namespace Tamp.Observer.Api;
 /// logs-on-trace and session replay. Shared by the issue/trace/session correlation endpoints (ADR 0014).</summary>
 public static class CorrelationBuilder
 {
+    /// <summary>
+    /// The walk from <paramref name="occ"/>. <paramref name="hasError"/> says whether there is an error to show
+    /// (TOBS-147): false when <paramref name="occ"/> is only an anchor (<see cref="Anchor"/>) for a session or trace
+    /// that had no error occurrence. By default there is one when there is an Issue or an occurrence.
+    /// </summary>
     public static async Task<CorrelationView> BuildAsync(
         Guid projectId, IssueOccurrence? occ, Guid? issueId, string? errorType, long? issueShortId,
-        IObservabilityStore store, IReplaySessionStore replays, CancellationToken ct)
+        IObservabilityStore store, IReplaySessionStore replays, CancellationToken ct, bool? hasError = null)
     {
+        var error = hasError ?? (issueId is not null || occ is not null);
         if (occ is null)
-            return new CorrelationView(issueId, errorType, null, null, null, null, null, null, null, issueShortId);
+            return new CorrelationView(issueId, errorType, null, null, null, null, null, null, null, issueShortId, error);
 
         TraceSummary? trace = null;
         LogsOnTrace? logs = null;
@@ -63,6 +69,12 @@ public static class CorrelationBuilder
         }
 
         return new CorrelationView(
-            issueId, errorType, occ.AtUnixNano, occ.TraceId, occ.SpanId, occ.SessionId, trace, logs, replay, issueShortId);
+            issueId, errorType, error ? occ.AtUnixNano : null, occ.TraceId, occ.SpanId, occ.SessionId, trace, logs, replay,
+            issueShortId, error);
     }
+
+    /// <summary>A stand-in occurrence that anchors the walk on a session or trace with no error occurrence
+    /// (TOBS-147), so the trace, logs and replay steps still render; build it with hasError false.</summary>
+    public static IssueOccurrence Anchor(string? traceId = null, string? sessionId = null) =>
+        new(traceId is not null ? "trace" : "session", 0, traceId, null, sessionId, Guid.Empty, null);
 }

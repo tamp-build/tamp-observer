@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -82,6 +83,29 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         var counts = await client.GetFromJsonAsync<IssueCounts>($"/api/projects/{project.Id}/issues/counts");
 
         Assert.Equal(new IssueCounts(2, 1, 1, 1, 5), counts);
+    }
+
+    [Fact]
+    public async Task Issue_list_carries_the_version_strings_not_just_the_sequences()
+    {
+        // TOBS-147: the list showed "1 -> 2" and "since v1" where the release is 1.2.0 and 1.3.0.
+        var project = await fx.NewProjectAsync();
+        var issue = NewIssue(project.Id, IssueStatus.Unresolved);
+        issue.FirstSeenVersionSequence = 1;
+        issue.LastSeenVersionSequence = 2;
+        ServiceVersion Version(long seq, string text) => new()
+        {
+            Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = issue.ServiceId, Sequence = seq, VersionString = text,
+            FirstSeenAtUtc = DateTimeOffset.UtcNow,
+        };
+        await fx.StoreAsync(issue, Version(1, "1.2.0"), Version(2, "1.3.0"));
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var listed = await viewer.GetFromJsonAsync<List<IssueListItem>>($"/api/projects/{project.Id}/issues");
+
+        var item = Assert.Single(listed!);
+        Assert.Equal((1L, 2L, "1.2.0", "1.3.0"), (item.FirstSeenVersionSequence, item.LastSeenVersionSequence, item.FirstSeenVersion, item.LastSeenVersion));
+        Assert.Null(item.ResolvedInVersion);
     }
 
     [Fact]
@@ -725,6 +749,31 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
+    }
+
+    [Fact]
+    public async Task Health_overview_banner_is_not_healthy_while_a_health_event_is_open()
+    {
+        // TOBS-147: the banner read "All systems healthy" above an open freshness warning in the event log.
+        await HealthEventSchema.EnsureAsync(fx.ConnectionString);
+        var (row, _) = await HealthEventLog.OpenAsync(
+            fx.ConnectionString, "Ingest", HealthRuleKeys.Freshness, "warn", "Freshness p95 is 40 s, over the 10 s target.",
+            DateTimeOffset.UtcNow.AddMinutes(-5));
+        try
+        {
+            using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+            var view = await admin.GetFromJsonAsync<HealthView>("/api/health/overview");
+
+            Assert.Equal("degraded", view!.OverallStatus);
+            Assert.Equal(
+                "Open health event: Ingest, freshness p95 over target. Freshness p95 is 40 s, over the 10 s target.",
+                view.OverallMessage);
+        }
+        finally
+        {
+            await HealthEventLog.CloseAsync(fx.ConnectionString, row.Id, DateTimeOffset.UtcNow);
+        }
     }
 
     private static Issue NewIssue(Guid projectId, IssueStatus status) => new()

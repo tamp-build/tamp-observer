@@ -281,14 +281,15 @@ public sealed class IssueEndpointTests
     }
 
     [Fact]
-    public async Task Trace_correlation_without_an_occurrence_is_empty()
+    public async Task Trace_correlation_without_an_occurrence_anchors_on_the_trace_with_no_error()
     {
+        // TOBS-147: a trace with no error still walks to itself, and says there is no error to show.
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
 
         var view = await client.GetFromJsonAsync<CorrelationView>($"/api/projects/{Project}/traces/nothing/correlation");
 
-        Assert.Equal(new CorrelationView(null, null, null, null, null, null, null, null, null), view);
+        Assert.Equal(new CorrelationView(null, null, null, "nothing", null, null, null, null, null, null, HasError: false), view);
     }
 
     [Fact]
@@ -303,6 +304,9 @@ public sealed class IssueEndpointTests
         Assert.Null(view!.IssueId);
         Assert.Equal("sess-9", view.SessionId);
         Assert.Equal(new ReplayLink("sess-9", true, 3), view.Replay);
+        // TOBS-147: no error occurrence, so no error step and no error time.
+        Assert.False(view.HasError);
+        Assert.Null(view.AtUnixNano);
     }
 
     [Fact]
@@ -318,6 +322,7 @@ public sealed class IssueEndpointTests
 
         Assert.Equal(issue.Id, view!.IssueId);
         Assert.Equal(new ReplayLink("sess-2", false, 0), view.Replay);
+        Assert.True(view.HasError);
     }
 
     /// <summary>TOBS-98: the walk from every anchor carries the Issue's short number, so the Error card shows and
