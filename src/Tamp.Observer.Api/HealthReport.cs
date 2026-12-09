@@ -1,5 +1,6 @@
 using Marten;
 using Npgsql;
+using System.Text.Json.Serialization;
 using StackExchange.Redis;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -32,7 +33,54 @@ public sealed record HealthView(
 public sealed record HealthKpis(
     double? IngestRatePerSec, double? FreshnessP95Sec, long BufferedPending, string? DominantStream,
     long Dropped24h, long Rejected24h, long DeadLetters);
-public sealed record PipelineStage(string Name, string Status, IReadOnlyList<string> Facts, string? Tag);
+/// <summary>
+/// One ingest pipeline stage. <paramref name="Reason"/> says why the stage is in its state, as one of the
+/// <see cref="StageReasons"/> codes the page maps to its label (TOBS-119): a warn stage is not always lagging.
+/// Null when the stage is ok, or when no reason is known; the page then falls back to a generic label for the status.
+/// </summary>
+public sealed record PipelineStage(string Name, string Status, IReadOnlyList<string> Facts, string? Tag, string? Reason = null);
+
+/// <summary>
+/// The reason codes a pipeline stage can carry (TOBS-119). Codes, not labels, so the page owns the wording; a page
+/// that meets a code it does not know shows a generic label for the status instead. Add a code here when a stage
+/// gains a new way to warn or fail.
+/// </summary>
+public static class StageReasons
+{
+    /// <summary>An optional tier that is not configured (status off).</summary>
+    public const string NotConfigured = "not-configured";
+
+    /// <summary>A configured component the API cannot reach (status crit).</summary>
+    public const string Unreachable = "unreachable";
+
+    /// <summary>A stream whose consumer group is falling behind (status warn).</summary>
+    public const string Lagging = "lagging";
+
+    /// <summary>Consumed events the evaluator could not remove from the raw bucket (status warn, TOBS-116).</summary>
+    public const string DeleteFailing = "delete-failing";
+
+    /// <summary>Removal is failing and the reader holds as many as it can track, so it admits nothing new (status crit).</summary>
+    public const string AdmissionPaused = "admission-paused";
+
+    /// <summary>Spool files the evaluator could not read; their events are skipped until a pass reads them (status
+    /// warn, TOBS-118).</summary>
+    public const string ReadFailing = "read-failing";
+
+    /// <summary>Orphaned spool files past their grace period the evaluator could not remove (status warn, TOBS-118).</summary>
+    public const string OrphansUndeletable = "orphans-undeletable";
+
+    /// <summary>The evaluator cannot list the spool directory, so nothing is read or admitted (status crit,
+    /// TOBS-123).</summary>
+    public const string SpoolUnlistable = "spool-unlistable";
+
+    /// <summary>Malformed spool envelopes, never admitted and removed once past the orphan grace (status warn,
+    /// TOBS-123).</summary>
+    public const string MalformedEnvelopes = "malformed-envelopes";
+
+    /// <summary>Spool envelopes whose payload path is rooted or outside the spool directory; the payload is never read
+    /// or removed and the envelope waits for an operator (status warn, TOBS-123).</summary>
+    public const string PayloadPathRejected = "payload-path-rejected";
+}
 public sealed record ValkeyHealth(ValkeyServer Server, IReadOnlyList<StreamStat> Streams, int LaggingCount);
 public sealed record ValkeyServer(
     long UsedMemoryBytes, long MaxMemoryBytes, string EvictionPolicy, string Persistence,
@@ -46,7 +94,16 @@ public sealed record TableSize(string Name, long Bytes);
 public sealed record DuckTier(bool Enabled, string Store);
 public sealed record ComponentHealth(
     string Name, string Subtitle, string Status, string? RunningDesired,
-    double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime);
+    double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime)
+{
+    /// <summary>
+    /// The status this row would have without the raw-bucket fault, set only on a row that fault degrades (the
+    /// Evaluator); null otherwise. The fault raises its own health event, so the health watcher judges the row by
+    /// this instead and opens one event per fault (TOBS-119). Internal to the watcher: not part of the API contract.
+    /// </summary>
+    [JsonIgnore]
+    public string? StatusWithoutRawBucketFault { get; init; }
+}
 
 /// <summary>One signal's throughput small multiple: events/s per bucket, or null with a note when the signal has
 /// no history to draw.</summary>
@@ -117,7 +174,7 @@ public static class HealthReport
         var pgOk = pg is not null;
         var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal, rawBucket);
         var (overall, overallMsg) = HealthLogic.Overall(valkey, valkeyConfigured, pgOk, rawBucket);
-        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now);
+        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now, rawBucket);
 
         return new HealthView(
             overall, overallMsg, kpis, pipeline, valkey, pg,

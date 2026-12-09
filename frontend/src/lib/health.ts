@@ -132,6 +132,38 @@ export function componentLabel(status: string): string {
   return status === "ok" ? "Healthy" : status === "warn" ? "Degraded" : status === "off" ? "Not configured" : "Down";
 }
 
+/** The labels for the reason codes a pipeline stage carries (TOBS-119). The API sends codes, the page owns the
+ *  wording. */
+const stageReasonLabels = new Map<string, string>([
+  ["lagging", "Lagging"],
+  ["delete-failing", "Delete failing"],
+  ["admission-paused", "Admission paused"],
+  ["read-failing", "Read failing"],
+  ["orphans-undeletable", "Orphans not removable"],
+  ["spool-unlistable", "Spool unlistable"],
+  ["malformed-envelopes", "Malformed envelopes"],
+  ["payload-path-rejected", "Payload path rejected"],
+  ["unreachable", "Unreachable"],
+]);
+
+/** A pipeline stage's status pill label, from its status and the reason the API gives for it (TOBS-119). A warn stage
+ *  is not always lagging (a raw-bucket fault warns the Evaluator stage), so the reason decides the wording. A
+ *  stage with no reason, or one this page does not know yet, falls back to a generic label for its status: Degraded
+ *  for warn, Down for crit. Off always reads Off. */
+export function stageLabel(status: string, reason?: string | null): string {
+  if (status === "ok") return "OK";
+  if (status === "off") return "Off";
+  const known = reason ? stageReasonLabels.get(reason) : undefined;
+  if (known) return known;
+  return status === "warn" ? "Degraded" : "Down";
+}
+
+/** A pipeline stage card's modifier class: w for warn, c for crit (TOBS-119, so a down stage stands out like a
+ *  lagging one), x for off (dashed, not configured), none for ok or anything unknown. */
+export function stageClass(status: string): string {
+  return status === "warn" ? "w" : status === "crit" ? "c" : status === "off" ? "x" : "";
+}
+
 /** Whether the report says Valkey is configured: its component row reads "off" when it is not. */
 export function valkeyConfigured(components: { name: string; status: string }[] | null | undefined): boolean {
   return (components ?? []).find((c) => c.name === "Valkey")?.status !== "off";
