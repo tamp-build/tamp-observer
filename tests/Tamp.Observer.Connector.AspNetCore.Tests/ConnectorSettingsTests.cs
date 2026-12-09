@@ -25,7 +25,7 @@ public sealed class ConnectorSettingsTests
             ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20env-token,X-Tenant=acme"),
             ("OTEL_SERVICE_NAME", "orders"),
             ("OTEL_RESOURCE_ATTRIBUTES",
-                "tamp.project.key=proj-1,service.namespace=backend,service.version=2.3.4,deployment.environment=staging"));
+                "tamp.project.key=proj-1,service.namespace=backend,service.version=2.3.4,deployment.environment=staging,service.instance.id=pod-7"));
 
         Assert.True(s.Enabled);
         Assert.Equal(new Uri("https://collector.example:4318"), s.Endpoint);
@@ -35,6 +35,7 @@ public sealed class ConnectorSettingsTests
         Assert.Equal("backend", s.ServiceNamespace);
         Assert.Equal("2.3.4", s.ServiceVersion);
         Assert.Equal("staging", s.DeploymentEnvironment);
+        Assert.Equal("pod-7", s.ServiceInstanceId);
         Assert.Equal(["Authorization", "X-Tenant"], s.Headers.Select(h => h.Key));
         Assert.Equal("Bearer env-token", s.Headers[0].Value.Reveal());
     }
@@ -51,12 +52,13 @@ public sealed class ConnectorSettingsTests
                 o.ServiceNamespace = "explicit-ns";
                 o.ServiceVersion = "9.9.9";
                 o.DeploymentEnvironment = "prod";
+                o.ServiceInstanceId = "explicit-pod";
             },
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://env:4318"),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
             ("OTEL_SERVICE_NAME", "env-svc"),
             ("OTEL_RESOURCE_ATTRIBUTES",
-                "tamp.project.key=env-key,service.namespace=env-ns,service.version=1.0.0,deployment.environment=dev"));
+                "tamp.project.key=env-key,service.namespace=env-ns,service.version=1.0.0,deployment.environment=dev,service.instance.id=env-pod"));
 
         Assert.Equal(new Uri("http://explicit:4317"), s.Endpoint);
         Assert.Equal(OtlpExportProtocol.Grpc, s.Protocol);
@@ -65,6 +67,7 @@ public sealed class ConnectorSettingsTests
         Assert.Equal("explicit-ns", s.ServiceNamespace);
         Assert.Equal("9.9.9", s.ServiceVersion);
         Assert.Equal("prod", s.DeploymentEnvironment);
+        Assert.Equal("explicit-pod", s.ServiceInstanceId);
     }
 
     [Fact]

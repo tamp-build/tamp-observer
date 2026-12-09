@@ -136,11 +136,12 @@ api:
   # machine identity, so CI uploads stay closed. A malformed value fails API startup. See docs/deployment.md.
   symbolUploadClients: ""
   # Source maps (TOBS-80). maxUploadMb is the largest map accepted on upload, from the Symbols page and from CI
-  # alike (OBSERVER_SYMBOLS_MAX_UPLOAD_MB, 1 to 256); a larger one is refused with 413. If an ingress sits in front,
-  # its own request-body limit must be at least as large (ingress-nginx defaults to 1m: set the
-  # nginx.ingress.kubernetes.io/proxy-body-size annotation). cacheMb is the approximate memory budget for parsed
-  # maps kept between stack-trace views (OBSERVER_SYMBOLS_CACHE_MB, 0 to 16384; 0 turns the cache off). A missing or
-  # invalid value falls back to the default shown here.
+  # alike (OBSERVER_SYMBOLS_MAX_UPLOAD_MB, 1 to 256); a larger one is refused with 413. An ingress in front has its
+  # own request-body limit, which must be at least as large: with ingress.className nginx the chart sets the
+  # nginx.ingress.kubernetes.io/proxy-body-size annotation to this cap (e.g. "20m") unless ingress.annotations
+  # already sets it; any other ingress controller needs its own limit raised by hand. cacheMb is the approximate
+  # memory budget for parsed maps kept between stack-trace views (OBSERVER_SYMBOLS_CACHE_MB, 0 to 16384; 0 turns
+  # the cache off). A missing or invalid value falls back to the default shown here.
   symbols:
     maxUploadMb: 20
     cacheMb: 128
@@ -192,7 +193,9 @@ dex:
 
 # ---- Ingress (optional) ----
 # Off by default: some installs reach the Services another way (a tunnel or an existing proxy). Enable it on a
-# normal cluster. gRPC (4317) needs backend-protocol GRPC on the collector host.
+# normal cluster. gRPC (4317) needs backend-protocol GRPC on the collector host. With className nginx the chart adds
+# nginx.ingress.kubernetes.io/proxy-body-size from api.symbols.maxUploadMb (ingress-nginx's own default of 1m would
+# refuse larger source-map uploads); an annotation of the same name in annotations below overrides it.
 ingress:
   enabled: false
   className: nginx

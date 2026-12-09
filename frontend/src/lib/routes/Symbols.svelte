@@ -19,6 +19,7 @@
     hasMap,
     missingSummary,
     pickVersion,
+    requestFailure,
     sourceMapProblem,
     versionLabel,
     versionParam,
@@ -112,19 +113,19 @@
     uploading = true;
     const file = target.trim();
     const versionId = selected.versionId;
-    const err = await guard("upload source map", async () => {
-      const { response } = await api.PUT("/api/projects/{projectId}/versions/{versionId}/symbols", {
-        params: { path: { projectId, versionId }, query: { file } },
-        // Send the map exactly as uploaded: it is already JSON, so skip the client's JSON.stringify.
-        body: text as unknown,
-        bodySerializer: (b: unknown) => b as string,
-        ...timeout(),
-      });
-      return response;
+    const { error: refusal, response } = await api.PUT("/api/projects/{projectId}/versions/{versionId}/symbols", {
+      params: { path: { projectId, versionId }, query: { file } },
+      // Send the map exactly as uploaded: it is already JSON, so skip the client's JSON.stringify.
+      body: text as unknown,
+      bodySerializer: (b: unknown) => b as string,
+      ...timeout(),
     });
     uploading = false;
-    notice = err ? { ok: false, text: `Upload failed (${err}).` } : { ok: true, text: `Source map for ${file} uploaded.` };
-    if (!err) {
+    // A refusal carries problem details whose detail says why (a 413 states the size limit): show that.
+    notice = response.ok
+      ? { ok: true, text: `Source map for ${file} uploaded.` }
+      : { ok: false, text: requestFailure("Upload", response.status, response.statusText, refusal) };
+    if (response.ok) {
       mapFile = null;
       target = "";
       if (fileInput) fileInput.value = "";

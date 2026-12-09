@@ -4,6 +4,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -149,6 +150,42 @@ public sealed class ConnectorRegistrationTests
 
         Assert.True(metricsCalled);
         Assert.True(loggingCalled);
+    }
+
+    [Theory]
+    [InlineData("explicit")]
+    [InlineData("environment")]
+    public void Service_instance_id_reaches_the_resource_instead_of_a_random_one(string source)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTampObserver(
+            source == "environment" ? TestConfig.From(("OTEL_RESOURCE_ATTRIBUTES", "service.instance.id=pod-7")) : TestConfig.Empty,
+            o =>
+            {
+                Configured(o);
+                if (source == "explicit")
+                    o.ServiceInstanceId = "pod-7";
+            });
+
+        using var provider = services.BuildServiceProvider();
+        var resource = provider.GetRequiredService<TracerProvider>().GetResource();
+
+        Assert.Contains(resource.Attributes, a => a.Key == "service.instance.id" && Equals(a.Value, "pod-7"));
+    }
+
+    [Fact]
+    public void Without_a_service_instance_id_the_SDK_generates_one()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTampObserver(TestConfig.Empty, Configured);
+
+        using var provider = services.BuildServiceProvider();
+        var resource = provider.GetRequiredService<TracerProvider>().GetResource();
+
+        var id = Assert.Single(resource.Attributes, a => a.Key == "service.instance.id").Value as string;
+        Assert.False(string.IsNullOrWhiteSpace(id));
     }
 
     [Fact]

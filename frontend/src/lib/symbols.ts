@@ -63,6 +63,21 @@ export function sourceMapProblem(text: string): string | null {
   return null;
 }
 
+/**
+ * The notice for a failed map upload. The API answers with problem details whose detail says what was
+ * wrong (for a 413, the size limit this server accepts), so show that; fall back to the status line when the
+ * body has no detail, e.g. a proxy or ingress in front of the API refused the request with its own page.
+ */
+export function requestFailure(action: string, status: number, statusText: string, body: unknown): string {
+  const detail =
+    typeof body === "object" && body !== null && typeof (body as { detail?: unknown }).detail === "string"
+      ? (body as { detail: string }).detail.trim()
+      : "";
+  if (detail) return `${action} failed: ${detail.replace(/\.$/, "")}.`;
+  const line = `${status} ${statusText}`.trim();
+  return `${action} failed (${line}).`;
+}
+
 /** Whether a generated file already has a map for the release (an upload would replace it). */
 export function hasMap(version: SymbolVersion | null, file: string): boolean {
   return !!version && version.maps.some((m) => m.generatedFile === file);

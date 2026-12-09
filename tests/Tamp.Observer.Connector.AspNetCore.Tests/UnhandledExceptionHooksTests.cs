@@ -50,7 +50,9 @@ public sealed class UnhandledExceptionHooksTests
         Assert.Equal(ex.Message, record.Attributes["exception.message"]);
         Assert.Equal(ex.ToString(), record.Attributes["exception.stacktrace"]);
         Assert.Equal(source, record.Attributes["exception.source"]);
-        Assert.Contains(ex.Message, record.Body);
+        // The log privacy default (TOBS-96): the body is the message template, and the exception text rides in
+        // the attributes above rather than in rendered free text.
+        Assert.Equal("Unhandled exception ({exception.source}): {exception.type}: {exception.message}", record.Body);
     }
 
     [Fact]

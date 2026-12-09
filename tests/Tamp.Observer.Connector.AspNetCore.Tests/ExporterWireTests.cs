@@ -60,8 +60,11 @@ public sealed class ExporterWireTests
             o => o.ConfigureTracing(t => t.AddSource(WireSource)));
 
         await using var provider = services.BuildServiceProvider();
+        // Resolve the provider before emitting: a span started while no TracerProvider listens is never recorded, and
+        // the export would then carry only the receiver's own instrumented request spans.
+        var tracer = provider.GetRequiredService<TracerProvider>();
         EmitSpan();
-        provider.GetRequiredService<TracerProvider>().ForceFlush(5000);
+        tracer.ForceFlush(5000);
 
         var export = (await receiver.WaitForPathsAsync("/v1/traces"))[0];
         Assert.Equal("Bearer from-env", export.Headers["Authorization"]);
