@@ -3,7 +3,15 @@ using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.Abstractions;
 
-/// <summary>A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano).</summary>
+/// <summary>
+/// A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano). An event belongs to it when its time
+/// (a span's start, a log's or a metric point's time) is at or after the start and strictly before the end, on every
+/// tier.
+/// <para>Reads served from the rollup (the span, operation and issue series and the top operations) can only see whole
+/// rollup buckets, so for them an event belongs to the window when its <see cref="RollupGrid">rollup bucket</see>
+/// start does (TOBS-143). Every tier answers those reads that way, the ones that scan raw events included, so they agree
+/// on any window; on a window whose ends lie on the rollup grid the two rules are the same.</para>
+/// </summary>
 public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
 /// <summary>Scope for an analytical span query: a Project, a window, and an optional Service filter.</summary>
@@ -11,8 +19,36 @@ public sealed record SpanQuery(Guid ProjectId, TimeWindow Window, Guid? ServiceI
 
 /// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
 /// many of those spans failed (OTLP status code 2). The Overview's requests and error-rate tiles both read Count and
-/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140).</summary>
+/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140). The percentiles are
+/// nearest-rank (<see cref="NearestRank"/>) on every tier (TOBS-143).</summary>
 public sealed record LatencyPercentiles(long Count, double P50, double P95, double P99, long ErrorCount = 0);
+
+/// <summary>
+/// The one percentile definition every tier uses for a percentile over raw spans (TOBS-143): nearest-rank. The p-th
+/// percentile of n values sorted ascending is the value at 1-based rank <c>ceil(p * n / 100)</c>, clamped to
+/// <c>[1, n]</c>, so it is always a duration that was actually observed.
+/// <para>Chosen over interpolating definitions (Postgres <c>percentile_cont</c>, DuckDB <c>quantile_cont</c>) and
+/// over engine-specific exact ones (ClickHouse <c>quantileExact</c>, which differs for even counts) because it is
+/// the only one every engine can compute identically: the rank is integer arithmetic,
+/// <c>(p * n + 99) / 100</c> with integer division, which each dialect writes the same way, and the answer is an
+/// element lookup in the sorted values, with no floating-point step that could round differently per engine. The
+/// tiers then agree to the nanosecond on the same data, which is what lets a parity test compare them exactly.</para>
+/// <para>Series p95 values served from a rollup (the Postgres and ClickHouse series reads) are a different, approximate
+/// statistic: see <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>.</para>
+/// </summary>
+public static class NearestRank
+{
+    /// <summary>The 1-based rank of the <paramref name="percent"/>-th percentile among <paramref name="count"/>
+    /// values: <c>ceil(percent * count / 100)</c> clamped to <c>[1, count]</c>, in exact integer arithmetic. Zero
+    /// when there are no values.</summary>
+    public static long Rank(long count, int percent) =>
+        count <= 0 ? 0 : Math.Clamp((percent * count + 99) / 100, 1, count);
+
+    /// <summary>The nearest-rank <paramref name="percent"/>-th percentile of values already sorted ascending, or 0 for
+    /// none.</summary>
+    public static long Of(IReadOnlyList<long> sortedAscending, int percent) =>
+        sortedAscending.Count == 0 ? 0 : sortedAscending[(int)Rank(sortedAscending.Count, percent) - 1];
+}
 
 /// <summary>Per-operation frequency and error count.</summary>
 public sealed record OperationStat(string Operation, long Count, long ErrorCount);

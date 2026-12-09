@@ -13,7 +13,8 @@ public sealed record RetentionPolicy(
     TimeSpan? QuarantinePayloads = null, long QuarantinePayloadMaxBytes = long.MaxValue);
 
 /// <summary>
-/// One retention pass (TOBS-24): prune raw telemetry and the rollup past their windows, then record what was done
+/// One retention pass (TOBS-24): prune raw telemetry and the rollup past their windows, clear Areas left under
+/// projects that do not exist (<see cref="OrphanAreas"/>, TOBS-153), then record what was done
 /// as the <see cref="RetentionStatus"/> singleton so the Storage and health page can show the schedule (TOBS-33).
 /// Best-effort throughout: a failed prune is captured in the status rather than thrown, and a failed status write
 /// is swallowed, so a pass never takes the evaluator down.
@@ -97,6 +98,16 @@ public static class RetentionRunner
             {
                 errors.Add($"quarantine payload prune failed: {ex.Message}");
             }
+        }
+        try
+        {
+            // Areas left under projects that do not exist (TOBS-153). Bookkeeping, not telemetry, so not counted as
+            // removed rows.
+            await OrphanAreas.RemoveAsync(store, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            errors.Add($"orphan area cleanup failed: {ex.Message}");
         }
         status.LastRunAt = now;
         status.LastError = errors.Count == 0 ? null : string.Join("; ", errors);

@@ -22,25 +22,26 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
 {
     private static readonly string[] SpanColumns =
     [
-        "project_id", "service_id", "environment_id", "version_id", "trace_id", "span_id",
+        "id", "project_id", "service_id", "environment_id", "version_id", "trace_id", "span_id",
         "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "duration_nano",
         "status_code", "status_message", "instance_id", "attributes", "fingerprint", "rolled_up", "receipt_id", "received_at",
     ];
 
     private static readonly string[] LogColumns =
     [
-        "project_id", "service_id", "environment_id", "version_id", "time_unix_nano", "severity_number",
+        "id", "project_id", "service_id", "environment_id", "version_id", "time_unix_nano", "severity_number",
         "severity_text", "body", "trace_id", "span_id", "instance_id", "attributes", "fingerprint", "rolled_up", "receipt_id", "received_at",
     ];
 
     private static readonly string[] SignalRollupColumns =
     [
         "project_id", "service_id", "signal", "bucket_start", "event_count", "error_count", "bytes", "lat_hist", "fresh_hist",
+        "lat_max",
     ];
 
     private static readonly string[] OperationRollupColumns =
     [
-        "project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist",
+        "project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist", "lat_max",
     ];
 
     private static readonly string[] IssueRollupColumns = ["project_id", "service_id", "fingerprint", "bucket_start", "count"];
@@ -105,11 +106,12 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.SignalInput, SignalRollupColumns, rollups.Signals.Select(r => new object?[]
             {
                 r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
+                r.LatMaxNano,
             }), ct);
         if (rollups.Operations.Count > 0)
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.OperationInput, OperationRollupColumns, rollups.Operations.Select(o => new object?[]
             {
-                o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist,
+                o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano,
             }), ct);
         if (rollups.Issues.Count > 0)
             await BulkInsert(conn, batchId, ClickHouseRollupSchema.IssueTable, IssueRollupColumns, rollups.Issues.Select(i => new object?[]
@@ -161,9 +163,21 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
         }
     }
 
+    // A span or log is given its document id here when it has none, as Marten gives one on store (TOBS-143): this tier
+    // is the only store a telemetry row reaches under the tiered sink, and a read must hand back the id it was written
+    // with. The id is set on the object itself, so a batch written to both tiers (the parity suites) carries one id.
+    private static Guid IdOf(Guid id, Action<Guid> assign)
+    {
+        if (id != Guid.Empty)
+            return id;
+        var created = Guid.CreateVersion7();
+        assign(created);
+        return created;
+    }
+
     private static object?[] SpanRow(IngestedSpan s, byte rolledUp) =>
     [
-        s.ProjectId, s.ServiceId, (object?)s.EnvironmentId, s.VersionId, s.TraceId, s.SpanId,
+        IdOf(s.Id, id => s.Id = id), s.ProjectId, s.ServiceId, (object?)s.EnvironmentId, s.VersionId, s.TraceId, s.SpanId,
         (object?)s.ParentSpanId, s.Name, s.Kind, s.StartUnixNano, s.EndUnixNano, s.DurationNano,
         s.StatusCode, (object?)s.StatusMessage, s.InstanceId, Json(s.Attributes), (object?)s.Fingerprint, rolledUp,
         s.ReceiptId, s.ReceivedAt.UtcDateTime,
@@ -171,7 +185,7 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
 
     private static object?[] LogRow(IngestedLog l, byte rolledUp) =>
     [
-        l.ProjectId, l.ServiceId, (object?)l.EnvironmentId, l.VersionId, l.TimeUnixNano, l.SeverityNumber,
+        IdOf(l.Id, id => l.Id = id), l.ProjectId, l.ServiceId, (object?)l.EnvironmentId, l.VersionId, l.TimeUnixNano, l.SeverityNumber,
         (object?)l.SeverityText, (object?)l.Body, (object?)l.TraceId, (object?)l.SpanId, l.InstanceId,
         Json(l.Attributes), (object?)l.Fingerprint, rolledUp, l.ReceiptId, l.ReceivedAt.UtcDateTime,
     ];

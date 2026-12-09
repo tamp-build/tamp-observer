@@ -11,7 +11,7 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// <summary>
 /// Proves the DuckDB on-demand accelerator (ADR 0005 middle tier) as a third IObservabilityStore
 /// translator: spans written to the Postgres system of record (via Marten) are aggregated by an embedded
-/// DuckDB attaching Postgres, with native quantile_cont / GROUP BY. Same interface as the Postgres and
+/// DuckDB attaching Postgres, with native nearest-rank percentiles / GROUP BY. Same interface as the Postgres and
 /// ClickHouse providers.
 /// </summary>
 [Trait("Category", "Integration")]
@@ -26,7 +26,8 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
         // A database of its own per test: DuckDB attaches the database as it stands when first queried.
         _conn = await pg.CreateDatabaseAsync();
         _store = ObserverStore.For(_conn);
-        _reads = new DuckDbObservabilityStore(_conn);
+        // Nanosecond timestamps: key the rollup-shaped reads by an exact grid (TOBS-143).
+        _reads = new DuckDbObservabilityStore(_conn) { RollupBucketNanos = 1 };
     }
 
     public async Task DisposeAsync()
@@ -192,7 +193,7 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
         var series = await _reads.GetSpanSeriesAsync(query, buckets: 1);
         Assert.Single(series);
         Assert.Equal(5, series[0].Count);
-        Assert.InRange(series[0].P95Nano, 30, 50); // exact quantile_cont over [10..50]
+        Assert.Equal(50, series[0].P95Nano); // nearest-rank over [10..50]: rank ceil(0.95 * 5) = 5
 
         var ops = await _reads.GetOperationSeriesAsync(query, buckets: 1);
         Assert.Equal(2, ops.Count);
