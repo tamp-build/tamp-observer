@@ -303,8 +303,8 @@ entry, Valkey holds the only copy. Two things keep it (TOBS-132):
 
 One evaluator writes to an installation's database at a time (TOBS-136, ADR 0004 section 6). At boot each evaluator
 takes a Postgres advisory lock on the observer database and holds it on a dedicated connection for as long as it runs;
-nothing that writes (draining the raw bucket, retention, alert delivery, the boot-time repairs and backfills) starts
-before it has the lock. The holder logs
+nothing that writes (draining the raw bucket, retention, alert delivery, the Issue short-id backfill) starts before it
+has the lock. The holder logs
 
 ```
 evaluator writer lock acquired; this evaluator is the one writing to the database
@@ -341,9 +341,10 @@ belong to a database, so two installations sharing one Postgres server do not wa
 number); they order versions and are not counts.
 
 Before TOBS-136, two evaluators running at once could store two versions of one Service under the same sequence. A
-database that only ever had one evaluator has none of these, and the evaluator's first boot on this release checks and
-changes nothing. Where there are duplicates, that boot repairs them in one transaction, holding the writer lock, before
-the unique index is built:
+database that only ever had one evaluator has none of these, and the first start on this release checks and changes
+nothing. Where there are duplicates, the startup schema apply (TOBS-152) repairs them in one transaction, under the
+schema-apply lock and before Marten builds the unique index, in whichever process starts first, the API or the
+evaluator:
 
 * versions that share a sequence take consecutive numbers starting at the shared one, ordered by first seen, then id;
   every later sequence of that Service moves up by the number of extra versions below it, so existing order and gaps
@@ -357,9 +358,8 @@ the unique index is built:
 * the Service's counter row is reset, so its next version continues above the new highest.
 
 It logs what it changed: `version sequences: renumbered N version(s) of M service(s) that shared a sequence, and
-rewrote I issue(s) and A recorded alert(s) to match`. Until that boot has run, an API that reads versions on such a
-database may fail those reads (it tries to build the unique index the duplicates refuse); it recovers by itself once
-the evaluator has repaired them, without a restart. Upgrade the evaluator first, or together with the API.
+rewrote I issue(s) and A recorded alert(s) to match`. Stop any evaluator older than this release before upgrading:
+one still running can store a fresh duplicate after the repair, and the next start then repairs it again.
 
 ## Configuration dials (env)
 
@@ -375,6 +375,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
+| `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
@@ -392,6 +393,12 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 | `OBSERVER_PUBLIC_URL` | evaluator | absolute http(s) URL         | (unset)    | Where people open the UI; Issue alerts then link to `/p/<project>/issues/ISS-n`. Helm: `evaluator.publicUrl`. |
+
+The database user in `OBSERVER_DB` needs DDL rights on its database: the API and the evaluator each create every
+Postgres table, index and function they use as they start (TOBS-152), before the API serves a request and before
+either starts its background workers. Replicas starting together take turns under an advisory lock, and on an
+existing schema the step creates nothing, so restarts and rolling upgrades stay quick. The evaluator always does
+this; `OBSERVER_SCHEMA_APPLY=0` turns it off for the API only (a test host with no database).
 
 > `OBSERVER_DB` is an **Npgsql** connection string, not a URL:
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at

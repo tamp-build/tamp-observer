@@ -293,7 +293,7 @@ public static class HealthEventLog
 }
 
 /// <summary>
-/// The single-writer guard for the health watcher (TOBS-33): a <see cref="SessionAdvisoryLock"/> on the key every API
+/// The single-writer guard for the health watcher (TOBS-33): a <see cref="HeldAdvisoryLock"/> on the key every API
 /// replica shares. Each tick the watcher asks <see cref="TryHoldAsync"/>; the replica that holds the lock keeps it for
 /// as long as its connection lives, every other replica gets false and skips the tick. When the holder dies its
 /// connection closes, Postgres releases the lock, and the next replica to try takes over.
@@ -303,12 +303,12 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
     /// <summary>The advisory lock key shared by every API replica ("tobs_hw1").</summary>
     public const long DefaultKey = 0x746F62735F687731;
 
-    private readonly SessionAdvisoryLock _lock = new(connectionString, key);
+    private readonly HeldAdvisoryLock _lock = new(connectionString, key);
 
     /// <summary>True while this instance holds the lock (as of the last <see cref="TryHoldAsync"/>).</summary>
     public bool Held => _lock.Held;
 
-    /// <summary>See <see cref="SessionAdvisoryLock.TryHoldAsync"/>.</summary>
+    /// <summary>See <see cref="HeldAdvisoryLock.TryHoldAsync"/>.</summary>
     public Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct = default) => _lock.TryHoldAsync(ct);
 
     public ValueTask DisposeAsync() => _lock.DisposeAsync();
@@ -318,9 +318,10 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
 /// A session-level Postgres advisory lock held on a dedicated connection: the health watcher's single-writer guard
 /// (TOBS-33) and the evaluator's (TOBS-136). The lock lives exactly as long as the connection, so a holder that dies
 /// releases it with its session, and the next process to try takes over. Advisory locks are per database, so two
-/// installations sharing one Postgres server do not contend.
+/// installations sharing one Postgres server do not contend. It tries and holds, where <see cref="SessionAdvisoryLock"/>
+/// waits for a lock around one piece of DDL.
 /// </summary>
-public sealed class SessionAdvisoryLock(string connectionString, long key) : IAsyncDisposable
+public sealed class HeldAdvisoryLock(string connectionString, long key) : IAsyncDisposable
 {
     private NpgsqlConnection? _conn;
     private bool _held;
@@ -367,9 +368,15 @@ public sealed class SessionAdvisoryLock(string connectionString, long key) : IAs
 
     private async Task ResetAsync()
     {
+        var held = _held;
         _held = false;
         if (_conn is not null)
         {
+            // Unlock before closing (TOBS-152). Closing alone only asks the server to end the session, and the lock
+            // goes when the server process gets round to exiting, so a replica trying straight after a graceful stop
+            // could still be refused. A broken session lost the lock with it; closing covers it either way.
+            if (held && _conn.State == System.Data.ConnectionState.Open)
+                await SessionAdvisoryLock.ReleaseAsync(_conn, key);
             try { await _conn.DisposeAsync(); }
             catch (Exception) { /* already broken */ }
             _conn = null;

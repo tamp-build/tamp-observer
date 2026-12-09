@@ -43,8 +43,8 @@ public static class ObserverStoreConfiguration
         // monotonic Sequence (ADR 0008), which gets its own index for ordered scans. The sequence is unique per Service
         // too (TOBS-136): the counter (VersionSequences) guarantees it, and this index is the backstop that makes a
         // duplicate fail loudly rather than quietly break the order. A database written by concurrent evaluators before
-        // the counter existed may hold duplicates, which would stop this index being built: the evaluator renumbers
-        // them at boot before it first touches this document type (VersionSequences.PrepareAsync).
+        // the counter existed may hold duplicates, which would stop this index being built: the startup schema apply
+        // renumbers them before Marten builds it (ObserverSchema.ApplyAsync, VersionSequences.RenumberDuplicatesAsync).
         options.Schema.For<ServiceVersion>()
             .UniqueIndex(x => x.ServiceId, x => x.VersionString)
             .UniqueIndex(Marten.Schema.UniqueIndexType.Computed, "uq_service_version_sequence", x => x.ServiceId, x => x.Sequence)

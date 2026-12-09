@@ -61,6 +61,7 @@ if (args.Length >= 2 && args[0] == "create-project")
     var key = args[1];
     var name = args.Length >= 3 ? args[2] : key;
     using var store = ObserverStore.For(connectionString);
+    await ObserverSchema.ApplyAsync(store, connectionString);
     await using var admin = store.LightweightSession();
     admin.Store(new Project { Key = key, Name = name, CreatedAtUtc = DateTimeOffset.UtcNow });
     await admin.SaveChangesAsync();
@@ -75,6 +76,7 @@ if (args.Length >= 2 && args[0] == "allow-user")
     var email = args[1];
     var role = args.Length >= 3 && Enum.TryParse<Role>(args[2], ignoreCase: true, out var r) ? r : Role.Viewer;
     using var store = ObserverStore.For(connectionString);
+    await ObserverSchema.ApplyAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
     Console.WriteLine($"allowed '{AllowedIdentity.Normalize(email)}' as {role}");
     return;
@@ -107,6 +109,7 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && Environment.GetEnvironme
 if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
+    await ObserverSchema.ApplyAsync(store, connectionString);
     var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
@@ -139,42 +142,19 @@ if (sinkTier == "clickhouse")
     }
 }
 
-// The evaluator owns the materialized rollup schema (TOBS-25), as it is the writer. Postgres is always the
-// system of record, so ensure the rollup tables exist on every boot, regardless of the telemetry-tier dial.
-await RollupSchema.EnsureAsync(connectionString);
-// The health-event log (TOBS-33) is written by the API's health watcher, but the retention pass here prunes it
-// and records purges in it, so ensure it too (idempotent and serialized against the API's own ensure).
-await HealthEventSchema.EnsureAsync(connectionString);
-// The alert history (TOBS-99): the evaluator records issue alerts in it and its retention pass prunes it. The API's
-// health watcher writes it too and ensures it itself before its first write.
-await AlertHistorySchema.EnsureAsync(connectionString);
-// The alert outbox (TOBS-128): the admit transaction writes new / regressed Issue alerts into it with the Issues, and
-// the delivery worker below sends them.
-await AlertOutboxSchema.EnsureAsync(connectionString);
-
 // One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
 // lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
-// database logs that it is standing by and takes over when the first stops. The boot work that must not race another
-// evaluator runs once the lock is held, before the first drain:
-// * Version sequences (ADR 0008): repair any sequences duplicated by concurrent evaluators before the per-Service
-//   counter existed, then create the unique (ServiceId, Sequence) index and the counter.
-// * Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
-//   The backfill ensures them, then numbers any Issue written before numbering existed: existing Issues take the low
-//   numbers in first-seen order, and new ones continue after them.
+// database logs that it is standing by and takes over when the first stops. Boot work that writes data runs once the
+// lock is held, before the first drain: the Issue short numbers (TOBS-65), which the evaluator assigns as it creates
+// Issues, so it owns the counter and ledger. The backfill numbers any Issue written before numbering existed: existing
+// Issues take the low numbers in first-seen order, and new ones continue after them.
 builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
     connectionString,
     async ct =>
     {
-        var store = sp.GetRequiredService<IDocumentStore>();
-        var log = sp.GetRequiredService<ILogger<EvaluatorWriterLock>>();
-        var repair = await VersionSequences.PrepareAsync(store, ct);
-        if (repair.Versions > 0)
-            log.LogWarning(
-                "version sequences: renumbered {Versions} version(s) of {Services} service(s) that shared a sequence, and rewrote {Issues} issue(s) and {Alerts} recorded alert(s) to match",
-                repair.Versions, repair.Services, repair.Issues, repair.Alerts);
-        var backfilled = await IssueShortIds.BackfillAsync(store, connectionString, ct);
+        var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);
         if (backfilled > 0)
-            log.LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
+            sp.GetRequiredService<ILogger<EvaluatorWriterLock>>().LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
     },
     sp.GetRequiredService<IHostApplicationLifetime>(),
     sp.GetRequiredService<ILogger<EvaluatorWriterLock>>()));
@@ -254,4 +234,15 @@ builder.Services.AddHostedService(sp => new RetentionService(
         TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
 
 var host = builder.Build();
+
+// Every Postgres schema object, applied before anything below or any worker touches the database (TOBS-152): the
+// Marten documents, the rollup (TOBS-25, written on admit), the health-event log (TOBS-33, pruned and written with
+// purges by the retention pass), the alert history (TOBS-99) and outbox (TOBS-128), and the Issue short numbers
+// (TOBS-65). Postgres is always the system of record, so this runs whatever the telemetry-tier dial. Serialized with
+// the API's own apply and any other evaluator's by an advisory lock; on an existing schema it creates nothing.
+// It also repairs version sequences that concurrent evaluators duplicated before TOBS-136, before Marten builds the
+// unique (ServiceId, Sequence) index the duplicates would refuse (whichever process applies the schema first does it).
+ObserverSchemaStartup.LogRepair(host.Services.GetRequiredService<ILogger<ObserverSchemaStartup>>(),
+    await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString));
+
 await host.RunAsync();

@@ -41,7 +41,7 @@ public sealed partial class EvaluatorWriterLock(
     /// <summary>Whether losing the lock sets the process exit code to 1 (off in tests, which share the process).</summary>
     public bool SetExitCodeOnLoss { get; init; } = true;
 
-    private SessionAdvisoryLock? _lock;
+    private HeldAdvisoryLock? _lock;
     private CancellationTokenSource? _watchStop;
     private Task? _watch;
 
@@ -50,7 +50,7 @@ public sealed partial class EvaluatorWriterLock(
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        _lock = new SessionAdvisoryLock(connectionString, Key);
+        _lock = new HeldAdvisoryLock(connectionString, Key);
         try
         {
             var waitingSince = (DateTimeOffset?)null;

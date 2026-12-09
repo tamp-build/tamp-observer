@@ -21,8 +21,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// </para>
 /// <para>
 /// Before that index existed, two evaluators each reading the highest stored sequence and writing it plus one could
-/// store two versions of a Service under one sequence. <see cref="PrepareAsync"/> repairs such a database before the
-/// index is created; see <see cref="RenumberDuplicatesAsync"/>.
+/// store two versions of a Service under one sequence. <see cref="ObserverSchema.ApplyAsync"/> repairs such a database
+/// before Marten creates the index, in whichever process applies the schema first; see
+/// <see cref="RenumberDuplicatesAsync"/>.
 /// </para>
 /// </summary>
 public static class VersionSequences
@@ -84,21 +85,12 @@ RETURNING c.last_sequence";
         return (long)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
-    /// <summary>
-    /// Make the database ready for allocation, in order: repair duplicate sequences left by concurrent evaluators
-    /// before TOBS-136, create the <see cref="ServiceVersion"/> storage (whose unique index on (ServiceId, Sequence)
-    /// could not be built while duplicates existed), then the counter. The evaluator runs this at boot, holding its
-    /// single-writer lock, before it drains anything. Returns what the repair changed.
-    /// </summary>
-    public static async Task<SequenceRepair> PrepareAsync(IDocumentStore store, CancellationToken ct = default)
+    /// <summary>Create the counter table if it does not exist (see <see cref="EnsureAsync(NpgsqlConnection, CancellationToken)"/>).</summary>
+    public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(store);
-        var repair = await RenumberDuplicatesAsync(store, ct);
-        await store.Storage.Database.EnsureStorageExistsAsync(typeof(ServiceVersion), ct);
-        await using var conn = store.Storage.Database.CreateConnection();
+        await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
         await EnsureAsync(conn, ct);
-        return repair;
     }
 
     /// <summary>

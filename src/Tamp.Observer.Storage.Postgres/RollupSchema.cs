@@ -194,11 +194,29 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
         return removed;
     }
 
-    /// <summary>Create the rollup schema objects, backfill twins included, if they do not exist (idempotent).</summary>
+    // Serializes this DDL between processes (TOBS-152): two concurrent CREATE ... IF NOT EXISTS can collide on the
+    // catalog, and two CREATE OR REPLACE FUNCTION on the same function fail with "tuple concurrently updated". A
+    // session lock, since CREATE INDEX CONCURRENTLY cannot run inside a transaction.
+    private const long DdlLockKey = 0x746F62735F727531; // "tobs_ru1"
+
+    /// <summary>Create the rollup schema objects, backfill twins included, if they do not exist (idempotent, safe to
+    /// race).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await SessionAdvisoryLock.OpenUnpooledAsync(connectionString, ct);
+        await SessionAdvisoryLock.AcquireAsync(conn, DdlLockKey, ct);
+        try
+        {
+            await EnsureLockedAsync(conn, ct);
+        }
+        finally
+        {
+            await SessionAdvisoryLock.ReleaseAsync(conn, DdlLockKey);
+        }
+    }
+
+    private static async Task EnsureLockedAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
         var ddls = new[]
         {
             CreateSignal(SignalTable), AddAdmitColumns(SignalTable),

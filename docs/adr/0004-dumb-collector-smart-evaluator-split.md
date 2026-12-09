@@ -119,7 +119,8 @@ makes an air-gapped site you cannot interrogate live still debuggable after the 
 
 Every evaluator of an installation takes the same session-level Postgres advisory lock on the observer database at
 boot and keeps it on a dedicated connection for its whole life. Nothing that writes (the drain, retention, alert
-delivery, the boot-time backfills and repairs) starts until the lock is held. A second evaluator pointed at the same
+delivery, the Issue short-id backfill) starts until the lock is held. (Schema DDL, and the version-sequence repair
+that must run before it, is serialized separately by the startup schema apply, TOBS-152.) A second evaluator pointed at the same
 database logs that it is standing by and waits; when the holder stops, or dies and its session ends, the standby takes
 the lock and carries on. The holder re-checks its session every few seconds, and if the session is gone it stops with
 a failing exit code instead of writing without the lock, so the restart policy brings it back as a standby.

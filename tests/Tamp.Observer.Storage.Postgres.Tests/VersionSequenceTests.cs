@@ -131,10 +131,11 @@ public sealed class VersionSequenceTests(PostgresFixture pg) : IClassFixture<Pos
         var stale = await human.LoadAsync<Issue>(shared.Id);
         var staleVersion = human.VersionFor(stale!)!.Value;
 
-        // Prepare on a fresh store, as the evaluator does at boot: repair, then the backstop index, then the counter.
+        // The startup schema apply on a fresh store, as the API or the evaluator runs it: repair, then the backstop
+        // index, then the counter.
         using (var boot = ObserverStore.For(_conn))
         {
-            var repair = await VersionSequences.PrepareAsync(boot);
+            var repair = await ObserverSchema.ApplyAsync(boot, _conn);
             Assert.Equal(new SequenceRepair(Services: 1, Versions: 4, Issues: 1, Alerts: 2), repair);
         }
 
@@ -172,34 +173,13 @@ public sealed class VersionSequenceTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.True(await IndexExistsAsync("uq_service_version_sequence"));
         Assert.Equal(8, await new VersionSequenceAllocator(_store).NextAsync(s));
         using (var again = ObserverStore.For(_conn))
-            Assert.Equal(SequenceRepair.None, await VersionSequences.PrepareAsync(again));
+            Assert.Equal(SequenceRepair.None, await ObserverSchema.ApplyAsync(again, _conn));
     }
 
     [Fact]
-    public async Task A_reader_that_meets_the_duplicates_before_the_repair_recovers_after_it()
+    public async Task The_schema_apply_on_an_empty_database_creates_the_index_and_the_counter()
     {
-        var s = Guid.NewGuid();
-        await _store.Storage.Database.EnsureStorageExistsAsync(typeof(ServiceVersion));
-        await ExecAsync($"DROP INDEX {Schema}.uq_service_version_sequence");
-        await StoreAsync(_store, Version(s, "a", 1), Version(s, "b", 1));
-
-        // The API is a separate process: its first read of versions tries to build the backstop index, which the
-        // duplicates refuse, until the evaluator has repaired them.
-        using var api = ObserverStore.For(_conn);
-        await using (var q = api.QuerySession())
-            await Assert.ThrowsAnyAsync<Exception>(() => q.Query<ServiceVersion>().Where(v => v.ServiceId == s).ToListAsync());
-
-        using (var boot = ObserverStore.For(_conn))
-            await VersionSequences.PrepareAsync(boot);
-
-        await using (var q = api.QuerySession())
-            Assert.Equal(2, (await q.Query<ServiceVersion>().Where(v => v.ServiceId == s).ToListAsync()).Count);
-    }
-
-    [Fact]
-    public async Task Prepare_on_an_empty_database_creates_the_storage_and_the_counter()
-    {
-        Assert.Equal(SequenceRepair.None, await VersionSequences.PrepareAsync(_store));
+        Assert.Equal(SequenceRepair.None, await ObserverSchema.ApplyAsync(_store, _conn));
         Assert.True(await IndexExistsAsync("uq_service_version_sequence"));
         Assert.Equal(1, await new VersionSequenceAllocator(_store).NextAsync(Guid.NewGuid()));
     }

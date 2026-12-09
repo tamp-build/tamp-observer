@@ -46,8 +46,8 @@ that fails leaves a **gap**: the sequence orders versions, it does not count the
 exists. (A version the evaluator re-projects after an Issue conflict reuses the number it already took.) One
 evaluator writes at a time in any case (ADR 0004 section 6); the counter keeps the sequence correct even without that.
 
-A database written by concurrent evaluators before the counter may hold duplicates. The evaluator repairs them at
-boot, before the unique index is built: versions that share a sequence take consecutive numbers in first-seen, then
+A database written by concurrent evaluators before the counter may hold duplicates. The startup schema apply
+(TOBS-152) repairs them, in whichever process starts first, before Marten builds the unique index: versions that share a sequence take consecutive numbers in first-seen, then
 id, order, every later sequence of that Service moves up past the extras (existing order and gaps are kept), and the
 Issues and recorded alerts that name those sequences are rewritten to match. Details in `docs/deployment.md`, "One
 evaluator at a time".
