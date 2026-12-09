@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using System.Security.Claims;
+using System.Text;
 using System.Text.Encodings.Web;
+using Marten;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -8,7 +11,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
-using IAuthorizationService = Tamp.Observer.Domain.IAuthorizationService;
+using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Api.Tests;
 
@@ -42,75 +45,226 @@ public sealed class TestAuthHandler(
     }
 }
 
-/// <summary>A canned read store so endpoint/authorization behaviour is tested without a database.</summary>
+/// <summary>
+/// A canned read store so endpoint/authorization behaviour is tested without a database. It records the query
+/// each read received, so a test can assert how an endpoint translated its query string (defaults, cursors,
+/// filters) into the read interface, and serves whatever the test seeded.
+/// </summary>
 public sealed class FakeObservabilityStore : IObservabilityStore
 {
     public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99);
 
-    public Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default) =>
-        Task.FromResult(Latency);
+    public SpanQuery? LastSpanQuery { get; private set; }
+    public LogQuery? LastLogQuery { get; private set; }
+    public int? LastBuckets { get; private set; }
+    public int? LastLimit { get; private set; }
+    public string? LastMetricName { get; private set; }
+    public Guid? LastMetricService { get; private set; }
+    public TimeWindow? LastWindow { get; private set; }
 
-    public Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<OperationStat>>([new OperationStat("GET /", 5, 1)]);
+    public Dictionary<string, TraceView> Traces { get; } = new();
+    public Dictionary<string, IssueOccurrence> OccurrencesByFingerprint { get; } = new();
+    public Dictionary<string, IssueOccurrence> OccurrencesBySession { get; } = new();
+    public Dictionary<string, IssueOccurrence> OccurrencesByTrace { get; } = new();
+    public Dictionary<string, ExceptionDetail> Exceptions { get; } = new();
+    public List<IngestedLog> Logs { get; } = [];
+    public List<SeriesBucket> SpanSeries { get; } = [];
+    public List<IssueSeries> IssueSeriesRows { get; } = [];
+    public List<OperationSeries> OperationSeriesRows { get; } = [];
+    public List<MetricLatest> LatestMetrics { get; } = [];
+    public List<MetricBucket> MetricSeries { get; } = [];
+
+    public Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
+    {
+        LastSpanQuery = query;
+        return Task.FromResult(Latency);
+    }
+
+    public Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
+    {
+        LastSpanQuery = query;
+        LastLimit = limit;
+        return Task.FromResult<IReadOnlyList<OperationStat>>([new OperationStat("GET /", 5, 1)]);
+    }
 
     public Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) =>
-        Task.FromResult(new TraceView([], []));
+        Task.FromResult(Traces.TryGetValue(traceId, out var view) ? view : new TraceView([], []));
 
-    public Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<IngestedLog>>([]);
+    public Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default)
+    {
+        LastLogQuery = query;
+        return Task.FromResult<IReadOnlyList<IngestedLog>>(Logs);
+    }
 
     public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
-        Task.FromResult<IssueOccurrence?>(null);
+        Task.FromResult(OccurrencesByFingerprint.GetValueOrDefault(fingerprint));
 
     public Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
-        Task.FromResult<IssueOccurrence?>(null);
+        Task.FromResult(OccurrencesBySession.GetValueOrDefault(sessionId));
 
     public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) =>
-        Task.FromResult<IssueOccurrence?>(null);
+        Task.FromResult(OccurrencesByTrace.GetValueOrDefault(traceId));
 
-    public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<SeriesBucket>>([]);
+    public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
+    {
+        LastSpanQuery = query;
+        LastBuckets = buckets;
+        return Task.FromResult<IReadOnlyList<SeriesBucket>>(SpanSeries);
+    }
 
-    public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<IssueSeries>>([]);
+    public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
+    {
+        LastWindow = window;
+        LastBuckets = buckets;
+        return Task.FromResult<IReadOnlyList<IssueSeries>>(IssueSeriesRows);
+    }
+
+    public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
+    {
+        LastSpanQuery = query;
+        LastBuckets = buckets;
+        LastLimit = limit;
+        return Task.FromResult<IReadOnlyList<OperationSeries>>(OperationSeriesRows);
+    }
+
+    public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        LastWindow = window;
+        return Task.FromResult<IReadOnlyList<MetricLatest>>(LatestMetrics);
+    }
+
+    public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+    {
+        LastMetricName = name;
+        LastMetricService = serviceId;
+        LastWindow = window;
+        LastBuckets = buckets;
+        return Task.FromResult<IReadOnlyList<MetricBucket>>(MetricSeries);
+    }
 
     public Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
-        Task.FromResult<ExceptionDetail?>(null);
+        Task.FromResult(Exceptions.GetValueOrDefault(fingerprint));
 }
 
 /// <summary>A controllable admission list: the role drives the caller's capabilities, so allow/deny and
-/// capability gating map to HTTP status can be asserted directly.</summary>
+/// capability gating map to HTTP status can be asserted directly. Added identities are recorded and listed.</summary>
 public sealed class FakeAllowedIdentityStore(bool allow, Role role = Role.Admin) : IAllowedIdentityStore
 {
+    private readonly List<AllowedIdentity> _added = [];
+
     public Task<AllowedIdentity?> FindAsync(string email, CancellationToken ct = default) =>
         Task.FromResult(allow ? new AllowedIdentity { Email = email, Role = role } : null);
 
-    public Task AddAsync(string email, Role r, CancellationToken ct = default) => Task.CompletedTask;
+    public Task AddAsync(string email, Role r, CancellationToken ct = default)
+    {
+        _added.Add(new AllowedIdentity { Email = AllowedIdentity.Normalize(email), Role = r, CreatedAtUtc = DateTimeOffset.UtcNow });
+        return Task.CompletedTask;
+    }
 
     public Task<IReadOnlyList<AllowedIdentity>> ListAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<AllowedIdentity>>([]);
+        Task.FromResult<IReadOnlyList<AllowedIdentity>>(_added.ToList());
 }
 
-/// <summary>An empty issue store so issue endpoints resolve without a database.</summary>
+/// <summary>An in-memory issue store so issue endpoints resolve without a database. Empty unless seeded.</summary>
 public sealed class FakeIssueStore : IIssueStore
 {
-    public Task<IReadOnlyList<Issue>> ListAsync(Guid projectId, IssueStatus? status = null, Guid? serviceId = null, int limit = 100, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<Issue>>([]);
+    public List<Issue> Issues { get; } = [];
+
+    /// <summary>The filters the last list call received, so query-string parsing can be asserted.</summary>
+    public (IssueStatus? Status, Guid? Service, int Limit)? LastList { get; private set; }
+
+    public Task<IReadOnlyList<Issue>> ListAsync(Guid projectId, IssueStatus? status = null, Guid? serviceId = null, int limit = 100, CancellationToken ct = default)
+    {
+        LastList = (status, serviceId, limit);
+        return Task.FromResult<IReadOnlyList<Issue>>(Issues
+            .Where(i => i.ProjectId == projectId && (status is null || i.Status == status))
+            .Take(limit)
+            .ToList());
+    }
 
     public Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default) =>
-        Task.FromResult<Issue?>(null);
+        Task.FromResult(Issues.FirstOrDefault(i => i.ProjectId == projectId && i.Id == issueId));
 
     public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
-        Task.FromResult<Issue?>(null);
+        Task.FromResult(Issues.FirstOrDefault(i => i.ProjectId == projectId && i.Fingerprint == fingerprint));
 
-    public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default) =>
-        Task.FromResult(false);
+    public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default)
+    {
+        var issue = Issues.FirstOrDefault(i => i.ProjectId == projectId && i.Id == issueId);
+        if (issue is null)
+            return Task.FromResult(false);
+        issue.Status = status;
+        issue.ResolvedInVersionSequence = resolvedInVersionSequence;
+        return Task.FromResult(true);
+    }
+}
+
+/// <summary>In-memory replay session metadata (ADR 0010), keyed by (project, session).</summary>
+public sealed class FakeReplaySessionStore : IReplaySessionStore
+{
+    public ConcurrentDictionary<(Guid, string), ReplaySession> Sessions { get; } = new();
+
+    public Task UpsertAsync(ReplaySession session, CancellationToken ct = default)
+    {
+        Sessions[(session.ProjectId, session.SessionId)] = session;
+        return Task.CompletedTask;
+    }
+
+    public Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
+        Task.FromResult(Sessions.GetValueOrDefault((projectId, sessionId)));
+
+    public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(Sessions.Values
+            .Where(s => s.ProjectId == projectId)
+            .OrderByDescending(s => s.LastEventAtUtc)
+            .Take(limit)
+            .Select(s => new ReplaySessionSummary(s.SessionId, s.StartedAtUtc, s.LastEventAtUtc, s.EventCount, s.PayloadBytes, s.StartUrl, s.UserAgent))
+            .ToList());
+}
+
+/// <summary>In-memory replay blob store (ADR 0010): chunks per (project, session) in arrival order.</summary>
+public sealed class FakeReplayBlobStore : IReplayBlobStore
+{
+    private readonly ConcurrentDictionary<(Guid, string), List<byte[]>> _chunks = new();
+
+    public void Seed(Guid projectId, string sessionId, params string[] jsonChunks) =>
+        _chunks[(projectId, sessionId)] = jsonChunks.Select(Encoding.UTF8.GetBytes).ToList();
+
+    public Task AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
+    {
+        _chunks.GetOrAdd((projectId, sessionId), _ => []).Add(chunk.ToArray());
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<byte[]>> ReadChunksAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<byte[]>>(_chunks.TryGetValue((projectId, sessionId), out var list) ? list.ToList() : []);
 }
 
 /// <summary>Boots the real API pipeline with the external IdP and the stores swapped for test doubles. The
-/// caller's <paramref name="role"/> sets their capabilities (when admitted).</summary>
+/// caller's <paramref name="role"/> sets their capabilities (when admitted). The fakes are exposed so a test can
+/// seed data and inspect what an endpoint asked the store for.</summary>
 public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) : WebApplicationFactory<Program>
 {
+    // A document store aimed at a port nothing listens on. Every endpoint that reads Marten directly would
+    // otherwise fall through to the API's default connection string (a developer's local Postgres), so a fast
+    // lane test that strays onto one fails loudly instead of reading or writing a real database.
+    internal const string UnreachableDb =
+        "Host=127.0.0.1;Port=1;Database=none;Username=none;Password=none;Timeout=2";
+
+    public FakeObservabilityStore Store { get; } = new();
+    public FakeIssueStore Issues { get; } = new();
+    public FakeReplaySessionStore Replays { get; } = new();
+    public FakeReplayBlobStore Blobs { get; } = new();
+    public FakeAllowedIdentityStore Allowlist { get; } = new(allowlisted, role);
+
+    /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
+    public HttpClient CreateAuthedClient(string subject = "user-123")
+    {
+        var client = CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, subject);
+        return client;
+    }
+
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         builder.ConfigureTestServices(services =>
@@ -120,9 +274,12 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) 
             services.AddAuthentication(TestAuthHandler.SchemeName)
                 .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
 
-            services.AddSingleton<IObservabilityStore>(new FakeObservabilityStore());
-            services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(allowlisted, role));
-            services.AddSingleton<IIssueStore>(new FakeIssueStore());
+            services.AddSingleton<IDocumentStore>(_ => ObserverStore.For(UnreachableDb));
+            services.AddSingleton<IObservabilityStore>(Store);
+            services.AddSingleton<IAllowedIdentityStore>(Allowlist);
+            services.AddSingleton<IIssueStore>(Issues);
+            services.AddSingleton<IReplaySessionStore>(Replays);
+            services.AddSingleton<IReplayBlobStore>(Blobs);
         });
     }
 }

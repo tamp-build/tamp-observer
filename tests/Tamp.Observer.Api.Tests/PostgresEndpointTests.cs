@@ -1,0 +1,437 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Logging;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+using Xunit;
+
+namespace Tamp.Observer.Api.Tests;
+
+/// <summary>
+/// The endpoints that read and write Postgres directly (Marten documents), against a real database: the project
+/// reference data the UI resolves ids against, issue counts and triage, the enforcement posture, the channels
+/// admin surface, the admission list, and the replay front door through to the player.
+/// </summary>
+[Trait("Category", "Integration")]
+[Collection(PostgresApiCollection.Name)]
+public sealed class PostgresEndpointTests(PostgresApiFixture fx)
+{
+    [Fact]
+    public async Task An_identity_off_the_admission_list_is_refused()
+    {
+        using var client = fx.As("stranger@int.test");
+
+        var response = await client.GetAsync("/api/projects");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Projects_are_listed_by_name()
+    {
+        var prefix = Guid.NewGuid().ToString("N")[..6];
+        var b = await fx.NewProjectAsync($"{prefix}-b");
+        var a = await fx.NewProjectAsync($"{prefix}-a");
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var projects = await client.GetFromJsonAsync<List<ProjectSummary>>("/api/projects");
+
+        var mine = projects!.Where(p => p.Name.StartsWith(prefix, StringComparison.Ordinal)).ToList();
+        Assert.Equal([new ProjectSummary(a.Id, a.Key, a.Name), new ProjectSummary(b.Id, b.Key, b.Name)], mine);
+    }
+
+    [Fact]
+    public async Task Reference_data_is_scoped_to_the_project()
+    {
+        var project = await fx.NewProjectAsync();
+        var other = await fx.NewProjectAsync();
+        var api = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "api", Namespace = "backend" };
+        var web = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "web" };
+        await fx.StoreAsync(
+            web, api,
+            new Service { Id = Guid.NewGuid(), ProjectId = other.Id, ServiceName = "elsewhere" },
+            new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = project.Id, Name = "staging" },
+            new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = project.Id, Name = "prod" },
+            new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = other.Id, Name = "elsewhere" },
+            new ServiceVersion { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = api.Id, VersionString = "1.0.0", Sequence = 1 },
+            new ServiceVersion { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = api.Id, VersionString = "1.1.0", Sequence = 2 },
+            new ServiceVersion { Id = Guid.NewGuid(), ProjectId = other.Id, ServiceId = Guid.NewGuid(), VersionString = "9", Sequence = 9 });
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var services = await client.GetFromJsonAsync<List<ServiceSummary>>($"/api/projects/{project.Id}/services");
+        var envs = await client.GetFromJsonAsync<List<EnvironmentSummary>>($"/api/projects/{project.Id}/environments");
+        var versions = await client.GetFromJsonAsync<List<VersionSummary>>($"/api/projects/{project.Id}/versions");
+
+        Assert.Equal([new ServiceSummary(api.Id, "api", "backend"), new ServiceSummary(web.Id, "web", null)], services);
+        Assert.Equal(["prod", "staging"], envs!.Select(e => e.Name));
+        Assert.Equal(["1.1.0", "1.0.0"], versions!.Select(v => v.VersionString));
+        Assert.All(versions!, v => Assert.Equal(api.Id, v.ServiceId));
+    }
+
+    [Fact]
+    public async Task Issue_counts_tally_each_status_for_the_project_only()
+    {
+        var project = await fx.NewProjectAsync();
+        var other = await fx.NewProjectAsync();
+        await fx.StoreAsync(
+            NewIssue(project.Id, IssueStatus.Unresolved), NewIssue(project.Id, IssueStatus.Unresolved),
+            NewIssue(project.Id, IssueStatus.Regressed), NewIssue(project.Id, IssueStatus.Resolved),
+            NewIssue(project.Id, IssueStatus.Ignored), NewIssue(other.Id, IssueStatus.Unresolved));
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var counts = await client.GetFromJsonAsync<IssueCounts>($"/api/projects/{project.Id}/issues/counts");
+
+        Assert.Equal(new IssueCounts(2, 1, 1, 1, 5), counts);
+    }
+
+    [Fact]
+    public async Task Triage_persists_the_status_and_defaults_the_resolved_version()
+    {
+        var project = await fx.NewProjectAsync();
+        var issue = NewIssue(project.Id, IssueStatus.Unresolved);
+        issue.LastSeenVersionSequence = 4;
+        await fx.StoreAsync(issue);
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+        using var editor = fx.As(PostgresApiFixture.EditorEmail);
+        var url = $"/api/projects/{project.Id}/issues/{issue.Id}/status";
+
+        var refused = await viewer.PostAsJsonAsync(url, new IssueStatusRequest("resolved", null));
+        var resolved = await editor.PostAsJsonAsync(url, new IssueStatusRequest("resolved", null));
+        var afterResolve = await editor.GetFromJsonAsync<Issue>($"/api/projects/{project.Id}/issues/{issue.Id}");
+        var listed = await editor.GetFromJsonAsync<List<Issue>>($"/api/projects/{project.Id}/issues?status=resolved");
+        var reopened = await editor.PostAsJsonAsync(url, new IssueStatusRequest("unresolved", null));
+        var afterReopen = await editor.GetFromJsonAsync<Issue>($"/api/projects/{project.Id}/issues/{issue.Id}");
+        var wrongProject = await editor.PostAsJsonAsync(
+            $"/api/projects/{Guid.NewGuid()}/issues/{issue.Id}/status", new IssueStatusRequest("ignored", null));
+
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, resolved.StatusCode);
+        Assert.Equal(IssueStatus.Resolved, afterResolve!.Status);
+        Assert.Equal(4, afterResolve.ResolvedInVersionSequence);
+        Assert.Equal(issue.Id, Assert.Single(listed!).Id);
+        Assert.Equal(HttpStatusCode.NoContent, reopened.StatusCode);
+        Assert.Equal(IssueStatus.Unresolved, afterReopen!.Status);
+        Assert.Null(afterReopen.ResolvedInVersionSequence);
+        Assert.Equal(HttpStatusCode.NotFound, wrongProject.StatusCode);
+    }
+
+    [Fact]
+    public async Task Enforcement_reflects_the_stored_posture()
+    {
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+        try
+        {
+            await fx.StoreAsync(new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing, Locked = true });
+            var enforcing = await client.GetFromJsonAsync<EnforcementView>("/api/enforcement");
+
+            Assert.Equal(new EnforcementView("Enforcing", true), enforcing);
+        }
+        finally
+        {
+            await fx.StoreAsync(new InstanceSettings());
+        }
+
+        Assert.Equal(new EnforcementView("Advisory", false), await client.GetFromJsonAsync<EnforcementView>("/api/enforcement"));
+    }
+
+    [Fact]
+    public async Task Channel_config_round_trips_and_never_returns_a_secret()
+    {
+        await ResetChannelsAsync();
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var initial = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
+        var saved = await (await admin.PutAsJsonAsync("/api/channels/config", new ChannelConfigUpdate(
+                new SmtpUpdate(true, " relay.test:25 ", "obs@test", "oncall@test"),
+                new SlackUpdate(true, "https://hooks.example.test/T000/secret"),
+                null)))
+            .Content.ReadFromJsonAsync<ChannelsView>();
+        // A blank secret on a later save keeps the stored one.
+        await admin.PutAsJsonAsync("/api/channels/config", new ChannelConfigUpdate(null, new SlackUpdate(false, ""), null));
+        var reread = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
+        var raw = await admin.GetStringAsync("/api/channels");
+
+        Assert.Equal("Advisory", initial!.Mode);
+        Assert.True(initial.ReachbackAllowed);
+        Assert.Equal(["smtp", "slack", "telegram"], initial.Channels.Select(c => c.Type));
+        Assert.All(initial.Channels, c => Assert.False(c.Configured));
+
+        var smtp = saved!.Channels.Single(c => c.Type == "smtp");
+        Assert.True(smtp.Enabled);
+        Assert.True(smtp.Configured);
+        Assert.Equal("relay.test:25", smtp.Fields.Single(f => f.Key == "host").Value);
+
+        var slack = reread!.Channels.Single(c => c.Type == "slack");
+        Assert.False(slack.Enabled);
+        Assert.True(slack.Configured);
+        var hook = slack.Fields.Single(f => f.Key == "webhookUrl");
+        Assert.True(hook.Secret);
+        Assert.True(hook.Set);
+        Assert.Null(hook.Value);
+        Assert.DoesNotContain("T000/secret", raw);
+    }
+
+    [Fact]
+    public async Task Channel_routing_keeps_only_known_kinds_and_channels()
+    {
+        await ResetChannelsAsync();
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var view = await (await admin.PutAsJsonAsync("/api/channels/routing", new RoutingUpdate(
+            [
+                new RoutingRow("NewIssue", ["smtp", "slack", "smtp", "fax"]),
+                new RoutingRow("NotAKind", ["smtp"]),
+            ])))
+            .Content.ReadFromJsonAsync<ChannelsView>();
+        var reread = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
+
+        foreach (var v in new[] { view!, reread! })
+        {
+            Assert.Equal(["smtp", "slack"], v.Routing.Single(r => r.Kind == "NewIssue").Channels);
+            Assert.Empty(v.Routing.Single(r => r.Kind == "RegressedIssue").Channels);
+            Assert.DoesNotContain(v.Routing, r => r.Kind == "NotAKind");
+        }
+    }
+
+    [Fact]
+    public async Task Channel_test_reports_an_unconfigured_channel_inline()
+    {
+        await ResetChannelsAsync();
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var result = await (await admin.PostAsync("/api/channels/telegram/test", null)).Content.ReadFromJsonAsync<ChannelTestView>();
+
+        Assert.False(result!.Ok);
+        Assert.Equal("Channel is not configured.", result.Error);
+    }
+
+    [Fact]
+    public async Task Channel_test_refuses_a_reachback_channel_outside_advisory_mode()
+    {
+        await ResetChannelsAsync(new ChannelSettings { Slack = { Enabled = true, WebhookUrl = "http://127.0.0.1:1/never" } });
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+        try
+        {
+            await fx.StoreAsync(new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing });
+
+            var result = await (await admin.PostAsync("/api/channels/slack/test", null)).Content.ReadFromJsonAsync<ChannelTestView>();
+            var view = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
+
+            Assert.False(result!.Ok);
+            Assert.Contains("Refused under Enforcing", result.Error);
+            Assert.False(view!.ReachbackAllowed);
+            Assert.False(view.Channels.Single(c => c.Type == "slack").AllowedUnderMode);
+            Assert.True(view.Channels.Single(c => c.Type == "smtp").AllowedUnderMode);
+        }
+        finally
+        {
+            await fx.StoreAsync(new InstanceSettings());
+        }
+    }
+
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(500, false)]
+    public async Task Channel_test_sends_and_records_the_outcome(int status, bool ok)
+    {
+        await using var hook = await StubHttpEndpoint.StartAsync(status);
+        await ResetChannelsAsync(new ChannelSettings { Slack = { Enabled = true, WebhookUrl = hook.Url } });
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var result = await (await admin.PostAsync("/api/channels/slack/test", null)).Content.ReadFromJsonAsync<ChannelTestView>();
+        var view = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
+
+        Assert.Equal(ok, result!.Ok);
+        Assert.Equal(ok, result.Error is null);
+        Assert.Equal(1, hook.Requests);
+        var last = view!.Channels.Single(c => c.Type == "slack").LastTest;
+        Assert.NotNull(last);
+        Assert.Equal(ok, last!.Ok);
+    }
+
+    [Fact]
+    public async Task An_admitted_identity_gets_the_role_it_was_given()
+    {
+        var email = $"new-{Guid.NewGuid():N}@int.test";
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+        using var newcomer = fx.As(email);
+
+        var before = await newcomer.GetAsync("/api/me");
+        var allowed = await admin.PostAsJsonAsync("/api/users/allow", new AllowUserRequest(email.ToUpperInvariant(), "Editor"));
+        var me = await newcomer.GetFromJsonAsync<MeResponse>("/api/me");
+        var users = await admin.GetFromJsonAsync<List<UserView>>("/api/users");
+
+        Assert.Equal(HttpStatusCode.Forbidden, before.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        Assert.Equal("Editor", me!.Role);
+        Assert.Contains("EditCapturePolicy", me.Capabilities);
+        Assert.DoesNotContain("ManageUsers", me.Capabilities);
+        Assert.Contains(users!, u => u.Email == email && u.Role == "Editor");
+    }
+
+    [Fact]
+    public async Task Replay_chunks_land_as_one_session_and_replay_in_order()
+    {
+        var project = await fx.NewProjectAsync();
+        var sessionId = Guid.NewGuid().ToString();
+        using var browser = fx.Anonymous();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", project.Key);
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var first = await browser.PostAsJsonAsync("/ingest/replay", new
+        {
+            sessionId, startUrl = "/start", userAgent = "test-agent", events = new object[] { new { n = 1 }, new { n = 2 } },
+        });
+        var second = await browser.PostAsJsonAsync("/ingest/replay", new
+        {
+            sessionId, startUrl = "/ignored", events = new object[] { new { n = 3 } },
+        });
+        var sessions = await viewer.GetFromJsonAsync<List<ReplaySessionSummary>>($"/api/projects/{project.Id}/sessions");
+        var events = await viewer.GetStringAsync($"/api/projects/{project.Id}/sessions/{sessionId}/events");
+        var correlation = await viewer.GetFromJsonAsync<CorrelationView>($"/api/projects/{project.Id}/sessions/{sessionId}/correlation");
+
+        Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
+        var row = Assert.Single(sessions!);
+        Assert.Equal(sessionId, row.SessionId);
+        Assert.Equal(3, row.EventCount);
+        Assert.Equal("/start", row.StartUrl);
+        Assert.Equal("test-agent", row.UserAgent);
+        Assert.True(row.PayloadBytes > 0);
+        using var doc = JsonDocument.Parse(events);
+        Assert.Equal([1, 2, 3], doc.RootElement.EnumerateArray().Select(e => e.GetProperty("n").GetInt32()));
+        Assert.Equal(new ReplayLink(sessionId, true, 3), correlation!.Replay);
+    }
+
+    [Fact]
+    public async Task Replay_ingest_with_an_unknown_project_key_is_unauthorized()
+    {
+        using var browser = fx.Anonymous();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", "no-such-key");
+
+        var response = await browser.PostAsJsonAsync("/ingest/replay",
+            new { sessionId = Guid.NewGuid().ToString(), events = new object[] { new { n = 1 } } });
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(200, HttpStatusCode.Accepted)]
+    [InlineData(500, HttpStatusCode.BadGateway)]
+    public async Task Client_telemetry_is_relayed_to_the_collector_under_the_project_key(int collectorStatus, HttpStatusCode expected)
+    {
+        var project = await fx.NewProjectAsync();
+        await using var collector = await StubHttpEndpoint.StartAsync(collectorStatus);
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl + "/"));
+        using var browser = relay.CreateClient();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", project.Key);
+
+        var response = await browser.PostAsJsonAsync("/ingest/client",
+            new ClientTelemetryRequest("sess-1", "test-agent", [new ClientEvent("error", "error", "boom", "/x", null, null, 1)]));
+
+        Assert.Equal(expected, response.StatusCode);
+        Assert.Equal(1, collector.Requests);
+        Assert.Equal("/v1/logs", collector.LastPath);
+    }
+
+    [Fact]
+    public async Task Client_telemetry_with_an_unknown_project_key_is_not_relayed()
+    {
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl));
+        using var browser = relay.CreateClient();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", "no-such-key");
+
+        var response = await browser.PostAsJsonAsync("/ingest/client",
+            new ClientTelemetryRequest(null, null, [new ClientEvent(null, null, "boom", null, null, null, null)]));
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(0, collector.Requests);
+    }
+
+    [Fact]
+    public async Task Client_telemetry_to_an_unreachable_collector_is_a_bad_gateway()
+    {
+        var project = await fx.NewProjectAsync();
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", "http://127.0.0.1:1"));
+        using var browser = relay.CreateClient();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", project.Key);
+
+        var response = await browser.PostAsJsonAsync("/ingest/client",
+            new ClientTelemetryRequest(null, null, [new ClientEvent(null, null, "boom", null, null, null, null)]));
+
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Health_overview_reports_a_reachable_postgres()
+    {
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var response = await admin.GetAsync("/api/health/overview");
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
+    }
+
+    private static Issue NewIssue(Guid projectId, IssueStatus status) => new()
+    {
+        Id = Guid.NewGuid(),
+        ProjectId = projectId,
+        ServiceId = Guid.NewGuid(),
+        Fingerprint = Guid.NewGuid().ToString("N"),
+        Title = "Boom",
+        Status = status,
+        FirstSeenAtUtc = DateTimeOffset.UtcNow,
+        LastSeenAtUtc = DateTimeOffset.UtcNow,
+    };
+
+    private Task ResetChannelsAsync(ChannelSettings? settings = null) => fx.StoreAsync(settings ?? new ChannelSettings());
+
+    /// <summary>
+    /// A loopback Kestrel host that answers every request with a fixed status, standing in for a webhook
+    /// receiver so a channel send can be observed without leaving the machine.
+    /// </summary>
+    private sealed class StubHttpEndpoint : IAsyncDisposable
+    {
+        private readonly WebApplication _app;
+        private int _requests;
+
+        private StubHttpEndpoint(int status)
+        {
+            var builder = WebApplication.CreateSlimBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Logging.ClearProviders();
+            _app = builder.Build();
+            _app.Run(async ctx =>
+            {
+                // Drain the body so the reply never races the request.
+                await ctx.Request.Body.CopyToAsync(Stream.Null);
+                LastPath = ctx.Request.Path;
+                Interlocked.Increment(ref _requests);
+                ctx.Response.StatusCode = status;
+            });
+        }
+
+        public static async Task<StubHttpEndpoint> StartAsync(int status)
+        {
+            var stub = new StubHttpEndpoint(status);
+            await stub._app.StartAsync();
+            return stub;
+        }
+
+        public string BaseUrl => _app.Urls.First().TrimEnd('/');
+
+        public string Url => BaseUrl + "/hook";
+
+        public string? LastPath { get; private set; }
+
+        public int Requests => Volatile.Read(ref _requests);
+
+        public async ValueTask DisposeAsync() => await _app.DisposeAsync();
+    }
+}
