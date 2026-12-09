@@ -42,4 +42,24 @@
   .version {
     width: 120px;
   }
+
+  /* Mobile triage (README 7.7, TOBS-31): the environment segmented control leads, full width with 44px
+     targets; the window stays one tap away and the free-text version field yields to the issue query. */
+  @media (max-width: 640px) {
+    .filter-bar {
+      width: 100%;
+    }
+    .seg {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      width: 100%;
+    }
+    .seg button {
+      min-height: 44px;
+    }
+    .version {
+      display: none;
+    }
+  }
 </style>

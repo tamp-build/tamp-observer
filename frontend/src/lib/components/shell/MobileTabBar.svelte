@@ -1,26 +1,26 @@
 <script lang="ts">
-  // Mobile triage bottom tab bar (README 7.7 / TOBS-31). Shown only at phone width; the primary triage surfaces
-  // one tap away with 44px+ targets. Desktop keeps the sidebar.
+  // Mobile triage bottom tab bar (README 7.7 / TOBS-31). Shown only at phone width with the design's tabs:
+  // Issues, Alerts, Overview, Search (44px+ targets). Search opens the Issues list with its server-side query
+  // field focused. Session replay needs a larger screen, so it stays in the menu drawer rather than a tab.
   import { router, link } from "../../router.svelte";
-  import Icon, { type IconName } from "../ui/Icon.svelte";
+  import Icon from "../ui/Icon.svelte";
+  import { mobileTabs } from "../../mobile";
 
   interface Props {
     projectId: string;
   }
   let { projectId }: Props = $props();
 
-  const base = $derived(router.projectHref(projectId));
-  const items = $derived<{ name: string; label: string; icon: IconName; href: string }[]>([
-    { name: "overview", label: "Overview", icon: "activity", href: base },
-    { name: "issues", label: "Issues", icon: "alert", href: `${base}/issues` },
-    { name: "alerts", label: "Alerts", icon: "bell", href: `${base}/alerts` },
-    { name: "replay", label: "Replay", icon: "play", href: `${base}/replay` },
-  ]);
+  // router.route is replaced on every navigation, so reading it here re-derives the tabs (and the URL's search).
+  const items = $derived.by(() => {
+    const route = router.route;
+    return mobileTabs(router.projectHref(projectId), route.name, window.location.search);
+  });
 </script>
 
 <nav class="tabbar" aria-label="Sections">
   {#each items as item (item.name)}
-    <a href={item.href} use:link data-keep-filters="true" class:on={router.route.name === item.name}>
+    <a href={item.href} use:link data-keep-filters="true" class:on={item.on} aria-current={item.on ? "page" : undefined}>
       <Icon name={item.icon} size={18} />
       <span>{item.label}</span>
     </a>
