@@ -5,6 +5,7 @@ using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Trace.V1;
 using OpenTelemetry.Proto.Common.V1;
 using OpenTelemetry.Proto.Metrics.V1;
+using Tamp.Observer.Tests.Shared;
 using Xunit;
 
 namespace Tamp.Observer.Evaluator.Tests;

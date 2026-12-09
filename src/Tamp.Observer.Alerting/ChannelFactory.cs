@@ -35,19 +35,34 @@ public static class ChannelFactory
     /// <summary>Build one channel from settings, or null if that type is not configured.</summary>
     public static INotificationChannel? Build(string type, ChannelSettings s, HttpClient http) => type switch
     {
-        "smtp" when s.Smtp.Configured => new SmtpChannel(new SmtpChannelOptions
+        "smtp" when s.Smtp.Configured => new SmtpChannel(SmtpOptions(s)),
+        "slack" when s.Slack.Configured => new SlackChannel(http, s.Slack.WebhookUrl!),
+        "telegram" when s.Telegram.Configured => new TelegramChannel(http, s.Telegram.BotToken!, s.Telegram.ChatId!),
+        _ => null,
+    };
+
+    /// <summary>
+    /// The SMTP options for saved settings. The relay host is <c>host[:port]</c> (TOBS-148), parsed by the same
+    /// <see cref="SmtpRelayAddress"/> the admin API validates with, so a saved port is the port that is dialled.
+    /// A stored value that does not parse (saved before validation existed) is passed through as the host on the
+    /// default port, which is how it behaved before, so the send fails with the relay's own error.
+    /// </summary>
+    public static SmtpChannelOptions SmtpOptions(ChannelSettings s)
+    {
+        var (host, port) = SmtpRelayAddress.TryParse(s.Smtp.Host, out var relay, out _)
+            ? (relay.Host, relay.Port)
+            : (s.Smtp.Host!.Trim(), SmtpRelayAddress.DefaultPort);
+        return new SmtpChannelOptions
         {
-            Host = s.Smtp.Host!,
+            Host = host,
+            Port = port,
             From = s.Smtp.From!,
             To = s.Smtp.To!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
             // Carried through rather than left to the option default, so the admin-configured
             // choice is the one that takes effect (tamp-observer#15).
             UseSsl = s.Smtp.UseSsl,
-        }),
-        "slack" when s.Slack.Configured => new SlackChannel(http, s.Slack.WebhookUrl!),
-        "telegram" when s.Telegram.Configured => new TelegramChannel(http, s.Telegram.BotToken!, s.Telegram.ChatId!),
-        _ => null,
-    };
+        };
+    }
 
     /// <summary>Build every enabled and configured channel for live dispatch.</summary>
     public static List<INotificationChannel> BuildEnabled(ChannelSettings s, HttpClient http)

@@ -92,7 +92,7 @@ public sealed class HealthWatcherTests
     }
 
     private static HealthView View(string valkeyStatus, int? restarts = null) => new(
-        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"), false,
+        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
         [new ComponentHealth("Valkey", "streams", valkeyStatus, null, null, null, restarts, null)], null,
         new RetentionView("ok", null, null, null, null, null, [], "note"));
 

@@ -219,7 +219,14 @@ api:
     authority: "https://auth.example.com/dex"   # set to your deployment's Dex (or other OIDC) issuer
     audience: "tamp-observer"
     clientId: "tamp-observer"   # the SPA's public PKCE client (the Dex staticClient id), served to the browser
+    # Fetch the IdP's discovery document and signing keys over plain HTTP (OBSERVER_OIDC_ALLOW_HTTP). Development
+    # only: the API refuses to start with it when the instance enforcement mode is enforcing or locked (TOBS-129).
     allowHttp: false
+    # Admission by email requires the IdP to vouch for the email (OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED, TOBS-129).
+    # A token whose email_verified claim is false is always refused; with this true (the default) a token with no
+    # email_verified claim is refused too. Set false only for an IdP that never sends the claim and only issues
+    # addresses it controls. Dex (local users and the GitHub connector) sends it as true. See docs/deployment.md.
+    requireEmailVerified: true
   # CI source-map uploads by IdP machine identity (ADR 0019): OBSERVER_SYMBOL_UPLOAD_CLIENTS. Format:
   # clientId=projectKey[,projectKey...], entries separated by ';' (for example "ci-client=web-frontend,admin;
   # other-ci=mobile"). Each client may upload source maps to the listed projects and do nothing else; there is no

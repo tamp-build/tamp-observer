@@ -289,6 +289,27 @@ function serverRow(e: ServerError, startMs: number): EventRow {
   };
 }
 
+/** rrweb serialized node types this module reads. */
+const NodeType = { Document: 0, Element: 2 } as const;
+
+/**
+ * Why a recording cannot be replayed, or null when it can (TOBS-147). rrweb's player rebuilds the page from the
+ * recording's full snapshot, so there must be one, its root must be a document, and that document must hold an
+ * element to be the page's document element: a document with no children made the player throw "Cannot read
+ * properties of null (reading 'insertBefore')". Checked before the player is built, so a malformed recording shows
+ * this reason instead of an error.
+ */
+export function recordingProblem(events: RrEvent[]): string | null {
+  const snapshot = events.find((e) => e?.type === EventType.FullSnapshot);
+  if (!snapshot) return "it has no full snapshot of the page to rebuild from.";
+  const root = snapshot.data?.node;
+  if (!root || root.type !== NodeType.Document || !Array.isArray(root.childNodes))
+    return "its snapshot does not start with a page document.";
+  if (!root.childNodes.some((c: { type?: unknown } | null) => c?.type === NodeType.Element))
+    return "its snapshot has an empty document, with no page element to rebuild.";
+  return null;
+}
+
 /** The session start (ms): the earliest event timestamp, or 0 for an empty stream. */
 export function sessionStart(events: RrEvent[]): number {
   let min = Infinity;

@@ -44,16 +44,30 @@ public static class TestTokens
     public static string MachineWithoutClientId() =>
         Create(new Dictionary<string, object> { ["sub"] = "opaque-anon", ["aud"] = Audience }, Issuer, false);
 
-    /// <summary>A human login token. <paramref name="azp"/> lets a test give a human the same authorized party
-    /// as a mapped machine client, to prove that an email always selects the human path.</summary>
+    /// <summary>A human login token, its email verified as Dex issues it (<c>email_verified</c> the JSON boolean
+    /// true). <paramref name="azp"/> lets a test give a human the same authorized party as a mapped machine client,
+    /// to prove that an email always selects the human path.</summary>
     public static string Human(string email, string? azp = null)
     {
-        var claims = new Dictionary<string, object> { ["sub"] = $"human-{email}", ["aud"] = Audience, ["email"] = email };
+        var claims = new Dictionary<string, object>
+        {
+            ["sub"] = $"human-{email}", ["aud"] = Audience, ["email"] = email, ["email_verified"] = true,
+        };
         if (azp is not null)
         {
             claims["aud"] = new[] { Audience, azp };
             claims["azp"] = azp;
         }
+        return Create(claims, Issuer, false);
+    }
+
+    /// <summary>A human login token with <c>email_verified</c> exactly as given (TOBS-129): a boolean, a string as
+    /// some IdPs send it, or null to leave the claim out.</summary>
+    public static string HumanWithEmailVerified(string email, object? emailVerified)
+    {
+        var claims = new Dictionary<string, object> { ["sub"] = $"human-{email}", ["aud"] = Audience, ["email"] = email };
+        if (emailVerified is not null)
+            claims["email_verified"] = emailVerified;
         return Create(claims, Issuer, false);
     }
 
@@ -120,6 +134,7 @@ public sealed class RecordingSymbolArtifactStore : ISymbolArtifactStore
 /// <summary>
 /// Boots the real API pipeline with its real JwtBearer scheme (validating <see cref="TestTokens"/>) and the given
 /// machine-identity mapping. The admission list admits any email with <paramref name="humanRole"/>, or nobody.
+/// <paramref name="settings"/> are extra configuration values, applied as the host boots.
 /// </summary>
 public sealed class JwtApiFactory(
     SymbolUploadClients uploadClients,
@@ -127,13 +142,16 @@ public sealed class JwtApiFactory(
     RecordingSymbolArtifactStore artifacts,
     bool humansAllowlisted = true,
     Role humanRole = Role.Editor,
-    int? maxUploadMb = null) : WebApplicationFactory<Program>
+    int? maxUploadMb = null,
+    IReadOnlyDictionary<string, string>? settings = null) : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         // No background database work (TOBS-131): the fast lane must never reach a real Postgres.
         builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
         builder.UseSetting(ObserverSchemaStartup.EnabledKey, "0");
+        foreach (var (key, value) in settings ?? new Dictionary<string, string>())
+            builder.UseSetting(key, value);
         if (maxUploadMb is { } mb)
             builder.UseSetting(SymbolLimits.MaxUploadKey, mb.ToString(System.Globalization.CultureInfo.InvariantCulture));
         builder.ConfigureTestServices(services =>
@@ -160,6 +178,7 @@ public sealed class JwtApiFactory(
             services.AddSingleton<IObservabilityStore>(new FakeObservabilityStore());
             services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(humansAllowlisted, humanRole));
             services.AddSingleton<IIssueStore>(new FakeIssueStore());
+            services.AddSingleton<IProjectDirectory>(new FakeProjectDirectory());
             services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
         });
     }

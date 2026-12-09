@@ -60,7 +60,9 @@ var authority = Environment.GetEnvironmentVariable("OBSERVER_OIDC_AUTHORITY");
 var audience = Environment.GetEnvironmentVariable("OBSERVER_OIDC_AUDIENCE");
 // The SPA's OIDC client id (the IdP's public PKCE client). Distinct from the audience; served to the browser.
 var oidcClientId = Environment.GetEnvironmentVariable("OBSERVER_OIDC_CLIENT_ID") ?? "tamp-observer";
-var requireHttps = Environment.GetEnvironmentVariable("OBSERVER_OIDC_ALLOW_HTTP") != "1";
+// Plain-HTTP IdP metadata is a development convenience, refused at startup on an enforcing or locked instance (TOBS-129).
+var allowHttpMetadata = OidcHttpMetadata.Allowed(Environment.GetEnvironmentVariable(OidcHttpMetadata.AllowHttpKey));
+var requireHttps = !allowHttpMetadata;
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
@@ -83,6 +85,10 @@ builder.Services.AddAuthorizationBuilder()
         policy.AddRequirements(new AllowlistedRequirement());
     });
 builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
+// Admission by email needs the IdP to vouch for the email (TOBS-129): email_verified false is always refused, and an
+// absent claim is refused unless OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false. Read through the configuration so a test
+// host can set it.
+builder.Services.AddSingleton(EmailVerification.From(key => builder.Configuration[key]));
 
 // Machine identities for CI source-map uploads (ADR 0019, TOBS-71): an operator-configured map from an IdP
 // client-credentials client id to the projects it may upload source maps to. Same authority and audience as
@@ -91,6 +97,8 @@ builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
 builder.Services.AddSingleton(SymbolUploadClients.Parse(
     Environment.GetEnvironmentVariable(SymbolUploadClients.EnvVar), oidcClientId));
 builder.Services.AddSingleton<ISymbolUploadTargets, MartenSymbolUploadTargets>();
+// Project-scoped routes 404 an unknown project (TOBS-146); the directory remembers the projects it has seen.
+builder.Services.AddSingleton<IProjectDirectory, MartenProjectDirectory>();
 
 // Replay payload blob store (ADR 0010): the filesystem floor; object storage slots in behind the interface.
 var replayBlobDir = Environment.GetEnvironmentVariable("OBSERVER_REPLAY_BLOB") ?? "./_replay";
@@ -157,6 +165,12 @@ var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName()
 // database. OBSERVER_SCHEMA_APPLY=0 turns it off, for a test host with no database.
 if (ObserverSchemaStartup.IsEnabled(builder.Configuration[ObserverSchemaStartup.EnabledKey]) && !generatingOpenApi)
     builder.Services.AddTampObserverSchemaStartup(connectionString);
+
+// With OBSERVER_OIDC_ALLOW_HTTP=1, stop before serving anything if the stored posture is enforcing or locked
+// (TOBS-129). Registered ahead of the background workers so it runs first; absent unless the setting is on.
+builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();
+if (allowHttpMetadata && !generatingOpenApi)
+    builder.Services.AddHostedService<OidcHttpMetadataGuard>();
 
 if (healthWatch.Enabled && !generatingOpenApi)
 {
@@ -234,6 +248,9 @@ app.Use(async (ctx, next) =>
         System.Diagnostics.Activity.Current?.SetTag("tamp.session.id", sid);
     await next();
 });
+
+// A request under an API prefix that no endpoint matched is a JSON 404 problem (TOBS-146), whatever its method.
+app.Use(UnmatchedPaths.Middleware);
 
 app.UseAuthentication();
 app.UseAuthorization();
@@ -392,7 +409,9 @@ app.MapPost("/ingest/client", async (
     .Produces(StatusCodes.Status502BadGateway)
     .WithName("IngestClient");
 
-var api = app.MapGroup("/api").RequireAuthorization(AllowlistedHandler.PolicyName);
+// Every /api/projects/{projectId}/... route answers 404 for a project that does not exist (TOBS-146), checked
+// after admission so only an admitted caller can tell.
+var api = app.MapGroup("/api").RequireAuthorization(AllowlistedHandler.PolicyName).RequireKnownProject();
 
 // Whoami + access: who you are and what you can do. Drives the UI's capability gating (ADR 0013) so the
 // frontend never shows an action that would 403.
@@ -495,7 +514,9 @@ api.MapGet("/channels", async (HttpContext http, IAllowedIdentityStore allow, ID
     .Produces<ChannelsView>()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Save per-channel config. A blank secret keeps the stored one (ADR 0016).
+// Save per-channel config. A blank secret keeps the stored one (ADR 0016). Every supplied value is validated first
+// and a channel cannot be enabled unless it would be configured; any failure is a 400 ValidationProblem keyed by
+// field (smtp.host, slack.webhookUrl, ...) and nothing is saved (TOBS-148).
 api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
@@ -503,6 +524,9 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
             return denied;
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
+        var errors = ChannelMapper.Validate(settings, body);
+        if (errors.Count > 0)
+            return Results.ValidationProblem(errors, title: "The channel configuration was not saved.");
         ChannelMapper.Apply(settings, body);
         session.Store(settings);
         await session.SaveChangesAsync(ct);
@@ -510,6 +534,7 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
     })
     .WithName("SaveChannelConfig")
     .Produces<ChannelsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Save the routing matrix: the given rows replace the stored matrix (ADR 0016).
@@ -609,17 +634,24 @@ api.MapGet("/health/storage", async (HttpContext http, IAllowedIdentityStore all
 // AdministerInstance only. Poll from the UI while the tab is visible.
 // window = 1h (default) | 6h | 24h picks the history chart window (TOBS-33).
 api.MapGet("/health/overview", async (
-        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, string? window, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, IHealthEventReader log,
+        string? window, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
+        if (!string.IsNullOrWhiteSpace(window) && !HealthLogic.IsWindow(window))
+            return ReadQuery.Check().Error("window", "window must be one of: 1h, 6h, 24h").Problem!;
         // The startup selection, not the environment at request time (TOBS-75, as /health/storage does since TOBS-67).
         var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, window, ct);
-        return Results.Ok(view);
+        // The banner reflects every open warning in the health-event log (TOBS-147), so it never reads healthy above
+        // an ongoing incident.
+        var (status, message) = HealthLogic.WithOpenEvents((view.OverallStatus, view.OverallMessage), await HealthReport.OpenEventsAsync(log, ct));
+        return Results.Ok(view with { OverallStatus = status, OverallMessage = message });
     })
     .WithName("HealthOverview")
     .Produces<HealthView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // The persisted health-event log (TOBS-33, design 7.8): warnings with start and end, and retention purges, newest
@@ -632,6 +664,8 @@ api.MapGet("/health/events", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Positive("hours", hours).Problem is { } invalid)
+            return invalid;
         var h = HealthEventViews.Hours(hours);
         var now = DateTimeOffset.UtcNow;
         var rows = await log.RecentAsync(now.AddHours(-h), HealthEventViews.MaxEvents, ct);
@@ -641,6 +675,7 @@ api.MapGet("/health/events", async (
     })
     .WithName("HealthEvents")
     .Produces<HealthEventsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Send one health event to one channel on demand (the panel's "send to a channel" action). Same rules as the
@@ -698,6 +733,8 @@ api.MapGet("/projects/{projectId:guid}/latency", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+            return invalid;
 
         var result = await store.GetLatencyPercentilesAsync(
             new SpanQuery(projectId, new TimeWindow(start, end), service), ct);
@@ -705,6 +742,7 @@ api.MapGet("/projects/{projectId:guid}/latency", async (
     })
     .WithName("ProjectLatency")
     .Produces<LatencyPercentiles>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -717,12 +755,15 @@ api.MapGet("/projects/{projectId:guid}/series", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Problem is { } invalid)
+            return invalid;
         var series = await store.GetSpanSeriesAsync(
             new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 48, ct);
         return Results.Ok(series);
     })
     .WithName("ProjectSeries")
     .Produces<IReadOnlyList<SeriesBucket>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Per-Issue occurrence series + session counts over the window (TOBS-25). Drives per-issue sparklines and
@@ -734,11 +775,14 @@ api.MapGet("/projects/{projectId:guid}/issues/series", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Problem is { } invalid)
+            return invalid;
         var series = await store.GetIssueSeriesAsync(projectId, new TimeWindow(start, end), buckets ?? 24, ct);
         return Results.Ok(series);
     })
     .WithName("IssueSeries")
     .Produces<IReadOnlyList<IssueSeries>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Distinct sessions that hit any Issue over the window (TOBS-140): the Overview's "sessions hit an error". Not the sum
@@ -751,10 +795,13 @@ api.MapGet("/projects/{projectId:guid}/issues/sessions", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+            return invalid;
         return Results.Ok(new IssueSessionCount(await store.GetIssueSessionCountAsync(projectId, new TimeWindow(start, end), ct)));
     })
     .WithName("IssueSessionCount")
     .Produces<IssueSessionCount>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Top operations by frequency with error counts over the window (read interface, ADR 0006).
@@ -772,13 +819,16 @@ api.MapGet("/projects/{projectId:guid}/operations", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Positive("limit", limit).Problem is { } invalid)
+            return invalid;
 
         var result = await store.GetTopOperationsAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), limit is > 0 ? limit.Value : 10, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service), limit ?? 10, ct);
         return Results.Ok(result);
     })
     .WithName("ProjectOperations")
     .Produces<IReadOnlyList<OperationStat>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -791,12 +841,15 @@ api.MapGet("/projects/{projectId:guid}/operations/series", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Positive("limit", limit).Problem is { } invalid)
+            return invalid;
         var result = await store.GetOperationSeriesAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 24, limit is > 0 ? limit.Value : 10, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 24, limit ?? 10, ct);
         return Results.Ok(result);
     })
     .WithName("ProjectOperationSeries")
     .Produces<IReadOnlyList<OperationSeries>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Latest value per (metric name, service) over the window (TOBS-43). Drives the live gauge value and
@@ -808,11 +861,14 @@ api.MapGet("/projects/{projectId:guid}/metrics", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+            return invalid;
         var latest = await store.GetLatestMetricsAsync(projectId, new TimeWindow(start, end), ct);
         return Results.Ok(latest);
     })
     .WithName("ProjectMetrics")
     .Produces<IReadOnlyList<MetricLatest>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Dense per-bucket last value of a named gauge over the window (TOBS-43). Drives the gauge sparkline.
@@ -823,14 +879,18 @@ api.MapGet("/projects/{projectId:guid}/metrics/series", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Buckets(buckets).Problem is { } invalid)
+            return invalid;
         var series = await store.GetMetricSeriesAsync(projectId, name, new TimeWindow(start, end), buckets ?? 48, service, ct);
         return Results.Ok(series);
     })
     .WithName("ProjectMetricSeries")
     .Produces<IReadOnlyList<MetricBucket>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
-// The correlation walk: all spans and logs sharing a trace id within a project (read interface, ADR 0006).
+// The correlation walk: all spans and logs sharing a trace id within a project (read interface, ADR 0006). A trace
+// with nothing stored under it is a 404 (TOBS-146), not an empty trace the UI would draw as a healthy one.
 api.MapGet("/projects/{projectId:guid}/traces/{traceId}", async (
         Guid projectId,
         string traceId,
@@ -844,6 +904,8 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}", async (
             return denied;
 
         var result = await store.GetTraceAsync(projectId, traceId, ct);
+        if (result.Spans.Count == 0 && result.Logs.Count == 0)
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "trace not found");
         return Results.Ok(result);
     })
     .WithName("ProjectTrace")
@@ -864,11 +926,14 @@ api.MapGet("/projects/{projectId:guid}/sessions", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewReplay, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Positive("limit", limit).Problem is { } invalid)
+            return invalid;
 
         return Results.Ok(await SessionViews.ListAsync(projectId, limit ?? 50, sessions, store, ct));
     })
     .WithName("ListReplaySessions")
     .Produces<IReadOnlyList<SessionListItem>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -897,7 +962,9 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}", async (
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Replay payload: merge the session's stored chunks into one rrweb-events array for the player (ADR 0010).
+// Replay payload: merge the session's stored chunks into one rrweb-events array for the player (ADR 0010). A session
+// id that is not a UUID (the only ids the front door accepts) or one with nothing stored is a 404 (TOBS-146), as the
+// session detail is.
 api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
         Guid projectId,
         string sessionId,
@@ -909,8 +976,12 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewReplay, ct);
         if (denied is not null)
             return denied;
+        if (!Guid.TryParse(sessionId, out _))
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "session not found");
 
         var chunks = await blobs.ReadChunksAsync(projectId, sessionId, ct);
+        if (chunks.Count == 0)
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "session not found");
         using var ms = new MemoryStream();
         await using (var writer = new Utf8JsonWriter(ms))
         {
@@ -926,6 +997,8 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
         return Results.Bytes(ms.ToArray(), "application/json");
     })
     .WithName("ReplaySessionEvents")
+    .Produces(StatusCodes.Status200OK, contentType: "application/json")
+    .ProducesProblem(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -939,20 +1012,23 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
-        IssueStatus? st = Enum.TryParse<IssueStatus>(status, ignoreCase: true, out var parsed) ? parsed : null;
+        var check = ReadQuery.Check().Status(status, out var st).Positive("limit", limit);
         var terms = IssueQueryParser.Parse(q);
         if (!terms.IsValid)
-            return Results.BadRequest(string.Join("; ", terms.Errors));
+            check.Errors("q", terms.Errors);
         if (!IssueQueryParser.TryParseSort(sort, out var order))
-            return Results.BadRequest("sort must be one of: last, first, events");
+            check.Error("sort", "sort must be one of: last, first, events");
+        if (check.Problem is { } invalid)
+            return invalid;
         var (catalogServices, catalogVersions, catalogAreas) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
         var filter = IssueQueryResolver.Resolve(
             projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100, catalogAreas);
-        return Results.Ok(await issues.QueryAsync(filter, ct));
+        // With the version strings (TOBS-147), so the list shows 1.3.0 rather than the version's sequence number.
+        return Results.Ok(await IssueListItems.WithVersionsAsync(projectId, await issues.QueryAsync(filter, ct), docs, ct));
     })
     .WithName("ListIssues")
-    .Produces<IReadOnlyList<Issue>>()
-    .Produces(StatusCodes.Status400BadRequest)
+    .Produces<IReadOnlyList<IssueListItem>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 api.MapOverviewEndpoints();
@@ -988,12 +1064,13 @@ api.MapGet("/projects/{projectId:guid}/issues/by-fingerprint", async (
         if (denied is not null)
             return denied;
         if (string.IsNullOrWhiteSpace(fingerprint))
-            return Results.BadRequest("fingerprint is required");
+            return ReadQuery.Check().Error("fingerprint", "fingerprint is required").Problem!;
         var issue = await issues.GetByFingerprintAsync(projectId, fingerprint, ct);
         return issue is null ? Results.NotFound() : Results.Ok(issue);
     })
     .WithName("GetIssueByFingerprint")
     .Produces<Issue>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -1167,7 +1244,10 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
             return denied;
         var occ = await store.GetLatestOccurrenceByTraceAsync(projectId, traceId, ct);
         var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
+        // With no error occurrence the walk still anchors on the trace, with no error step (TOBS-147).
+        var view = await CorrelationBuilder.BuildAsync(
+            projectId, occ ?? CorrelationBuilder.Anchor(traceId: traceId), issueId, errorType, issueShortId, store, replays, ct,
+            hasError: occ is not null);
         return Results.Ok(view);
     })
     .WithName("TraceCorrelation")
@@ -1185,9 +1265,11 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async 
             return denied;
         var occ = await store.GetLatestOccurrenceBySessionAsync(projectId, sessionId, ct);
         var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
-        // Even with no error occurrence, the walk still anchors on the session so the replay card renders.
-        occ ??= new IssueOccurrence("session", 0, null, null, sessionId, Guid.Empty, null);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
+        // Even with no error occurrence, the walk still anchors on the session so the replay card renders, with no
+        // error step (TOBS-147).
+        var view = await CorrelationBuilder.BuildAsync(
+            projectId, occ ?? CorrelationBuilder.Anchor(sessionId: sessionId), issueId, errorType, issueShortId, store, replays, ct,
+            hasError: occ is not null);
         return Results.Ok(view);
     })
     .WithName("SessionCorrelation")
@@ -1238,6 +1320,8 @@ api.MapGet("/projects/{projectId:guid}/logs", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewLogs, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Window(start, end).Positive("limit", limit).Severity(minSeverity).Problem is { } invalid)
+            return invalid;
         var logs = await store.GetLogsAsync(
             new LogQuery(projectId, new TimeWindow(start, end), service, minSeverity, limit ?? 200,
                 Category: category, Search: q, EnvironmentId: environment, VersionId: version,
@@ -1246,6 +1330,7 @@ api.MapGet("/projects/{projectId:guid}/logs", async (
     })
     .WithName("ProjectLogs")
     .Produces<IReadOnlyList<IngestedLog>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Live tail (TOBS-38). ViewLogs. Pull-based: the client polls with `after` = the newest TimeUnixNano it has
@@ -1260,6 +1345,8 @@ api.MapGet("/projects/{projectId:guid}/logs/tail", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewLogs, ct);
         if (denied is not null)
             return denied;
+        if (ReadQuery.Check().Positive("limit", limit).Severity(minSeverity).Problem is { } invalid)
+            return invalid;
         // Window lower bound = cursor, upper bound open; AfterUnixNano makes the bound strict so the cursor row
         // is never re-sent. Ascending so the client can append in order.
         var logs = await store.GetLogsAsync(
@@ -1269,6 +1356,7 @@ api.MapGet("/projects/{projectId:guid}/logs/tail", async (
     })
     .WithName("ProjectLogsTail")
     .Produces<IReadOnlyList<IngestedLog>>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Alerts (ADR 0016). ViewErrors. Built-in rules fire on new/regressed issues today; spike/threshold/heartbeat rules
@@ -1282,8 +1370,11 @@ api.MapGet("/projects/{projectId:guid}/alerts", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
+        var check = ReadQuery.Check().Positive("limit", limit);
         if (!AlertHistoryViews.ValidCursor(cursor))
-            return Results.BadRequest("cursor is not one this endpoint returned");
+            check.Error("cursor", "cursor is not one this endpoint returned");
+        if (check.Problem is { } invalid)
+            return invalid;
         var rules = new[]
         {
             new AlertRuleView("new-issue", "New issue", true),
@@ -1294,7 +1385,7 @@ api.MapGet("/projects/{projectId:guid}/alerts", async (
     })
     .WithName("ProjectAlerts")
     .Produces<AlertsView>()
-    .Produces(StatusCodes.Status400BadRequest)
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // The latest alert recorded for one Issue (TOBS-99), for the issue detail's "Last alert". ViewErrors. Latest is null
@@ -1314,8 +1405,22 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/last-alert", async 
 // Issue triage (assign, Area tags) and the issue-detail side reads (TOBS-26).
 api.MapIssueTriage();
 
-// Client-side routes (deep links into the SPA) fall back to index.html. API/health/openapi routes are
-// already matched above, so this only catches unmatched GETs; it is a no-op when wwwroot is absent.
+// An unmatched API, ingest or OpenAPI GET is a JSON 404 problem (TOBS-146), never the SPA's index.html with a 200: a
+// client calling a route that does not exist (or an id that fails a route constraint) must see that it does not. These
+// outrank the SPA fallback below by their literal prefix. GET and HEAD only, like the SPA fallback, so a real endpoint
+// refusing the method or content type still answers 405 or 415; other unmatched methods are answered by
+// UnmatchedPaths' middleware above. Anonymous on purpose and identical for every path: an unauthenticated caller
+// learns nothing but 404.
+foreach (var prefix in UnmatchedPaths.Prefixes)
+{
+    app.MapFallback(prefix + "/{**path}", UnmatchedPaths.NotFound)
+        .WithMetadata(new HttpMethodMetadata([HttpMethods.Get, HttpMethods.Head]))
+        .AllowAnonymous()
+        .ExcludeFromDescription();
+}
+
+// Client-side routes (deep links into the SPA) fall back to index.html. API/ingest/openapi paths are answered
+// above, so this only catches the SPA's own paths; it is a no-op when wwwroot is absent.
 app.MapFallbackToFile("index.html");
 
 await app.RunAsync();

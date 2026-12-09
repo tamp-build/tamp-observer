@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Net.Mail;
+using System.Text.RegularExpressions;
 using Tamp.Observer.Alerting;
 using Tamp.Observer.Domain;
 
@@ -130,6 +133,51 @@ public static class ChannelMapper
         _ => [],
     };
 
+    /// <summary>
+    /// Validate a config write against the stored settings before anything is applied (TOBS-148). Every non-blank
+    /// value supplied must be well formed, and a channel may only be enabled when it would be configured after the
+    /// save (a blank secret counts as the stored one). Returns field errors keyed <c>type.field</c>, matching the
+    /// view's field keys (<c>smtp.host</c>, <c>slack.webhookUrl</c>, ...) plus <c>type.enabled</c>; empty when the
+    /// write is valid. Messages never echo the submitted value, since some fields are secrets.
+    /// </summary>
+    public static Dictionary<string, string[]> Validate(ChannelSettings current, ChannelConfigUpdate u)
+    {
+        var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        void Fail(string key, string message) => errors[key] = [message];
+
+        if (u.Smtp is { } smtp)
+        {
+            if (!string.IsNullOrWhiteSpace(smtp.Host) && !SmtpRelayAddress.TryParse(smtp.Host, out _, out var hostError))
+                Fail("smtp.host", hostError!);
+            if (!string.IsNullOrWhiteSpace(smtp.From) && !ChannelValues.IsMailbox(smtp.From.Trim()))
+                Fail("smtp.from", "Enter one email address, e.g. observer@example.internal.");
+            if (!string.IsNullOrWhiteSpace(smtp.To) && ChannelValues.RecipientError(smtp.To) is { } toError)
+                Fail("smtp.to", toError);
+            var configured = !string.IsNullOrWhiteSpace(smtp.Host) && !string.IsNullOrWhiteSpace(smtp.From) && !string.IsNullOrWhiteSpace(smtp.To);
+            if (smtp.Enabled && !configured)
+                Fail("smtp.enabled", "Fill in the relay host, From and To before enabling email.");
+        }
+        if (u.Slack is { } slack)
+        {
+            if (!string.IsNullOrWhiteSpace(slack.WebhookUrl) && !ChannelValues.IsWebhookUrl(slack.WebhookUrl.Trim()))
+                Fail("slack.webhookUrl", "Enter an absolute http or https URL.");
+            var configured = !string.IsNullOrWhiteSpace(slack.WebhookUrl) || current.Slack.Configured;
+            if (slack.Enabled && !configured)
+                Fail("slack.enabled", "Enter a webhook URL before enabling Slack.");
+        }
+        if (u.Telegram is { } tg)
+        {
+            if (!string.IsNullOrWhiteSpace(tg.BotToken) && !ChannelValues.IsBotToken(tg.BotToken.Trim()))
+                Fail("telegram.botToken", "A bot token looks like 123456:ABC-def_ghi.");
+            if (!string.IsNullOrWhiteSpace(tg.ChatId) && !ChannelValues.IsChatId(tg.ChatId.Trim()))
+                Fail("telegram.chatId", "Enter a numeric chat id (may be negative) or @channelusername.");
+            var token = !string.IsNullOrWhiteSpace(tg.BotToken) || !string.IsNullOrWhiteSpace(current.Telegram.BotToken);
+            if (tg.Enabled && !(token && !string.IsNullOrWhiteSpace(tg.ChatId)))
+                Fail("telegram.enabled", "Enter a bot token and chat id before enabling Telegram.");
+        }
+        return errors;
+    }
+
     /// <summary>Apply a config write in place. Secrets are preserved when the incoming value is blank.</summary>
     public static void Apply(ChannelSettings s, ChannelConfigUpdate u)
     {
@@ -171,4 +219,60 @@ public static class ChannelMapper
     }
 
     private static string? Trim(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+}
+
+/// <summary>Shape checks for channel config values (TOBS-148). Each takes a trimmed, non-blank value.</summary>
+public static partial class ChannelValues
+{
+    // A bare address: no display name, angle brackets, quoting, comments, whitespace or second address. Anything
+    // MailAddress would accept beyond this (a display name, a quoted local part, a domain literal) is refused
+    // because it lets one field smuggle a different recipient or header text past a reader of the form.
+    [GeneratedRegex(@"^[^\s<>""(),;:\\\[\]@]+@[^\s<>""(),;:\\\[\]@]+$")]
+    private static partial Regex BareAddress();
+
+    [GeneratedRegex(@"^[0-9]+:[A-Za-z0-9_-]+$")]
+    private static partial Regex BotToken();
+
+    [GeneratedRegex(@"^-?[0-9]{1,19}$")]
+    private static partial Regex NumericChatId();
+
+    // A public channel or group username: 5 to 32 characters, a letter first, then letters, digits or underscores.
+    [GeneratedRegex(@"^@[A-Za-z][A-Za-z0-9_]{3,31}$")]
+    private static partial Regex ChannelUsername();
+
+    /// <summary>True when <paramref name="value"/> is exactly one plain email address.</summary>
+    public static bool IsMailbox(string value)
+    {
+        if (!BareAddress().IsMatch(value))
+            return false;
+        return MailAddress.TryCreate(value, out var address)
+            && address.DisplayName.Length == 0
+            && string.Equals(address.Address, value, StringComparison.Ordinal);
+    }
+
+    /// <summary>Null when <paramref name="value"/> is a comma-separated list of one or more plain addresses
+    /// (empty entries from a stray comma are ignored); otherwise why not.</summary>
+    public static string? RecipientError(string value)
+    {
+        var entries = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (entries.Length == 0)
+            return "Enter at least one email address.";
+        return entries.All(IsMailbox)
+            ? null
+            : "Enter email addresses separated by commas, e.g. oncall@example.internal, ops@example.internal.";
+    }
+
+    /// <summary>True for an absolute http or https URL with a host.</summary>
+    public static bool IsWebhookUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
+        && !string.IsNullOrEmpty(uri.Host);
+
+    /// <summary>True for a Telegram bot token, <c>digits:token</c>.</summary>
+    public static bool IsBotToken(string value) => BotToken().IsMatch(value);
+
+    /// <summary>True for a numeric chat id (a 64-bit integer, may be negative) or <c>@channelusername</c>.</summary>
+    public static bool IsChatId(string value) =>
+        ChannelUsername().IsMatch(value)
+        || (NumericChatId().IsMatch(value) && long.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _));
 }

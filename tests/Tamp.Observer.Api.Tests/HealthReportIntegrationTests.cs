@@ -116,7 +116,8 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         Assert.Null(view.History);
         Assert.Equal("off", view.Retention.Status);
         Assert.All(view.Retention.Types, t => Assert.Null(t.KeepDays));
-        Assert.True(view.Duck.Enabled);
+        Assert.True(view.Tiers.DuckDb);
+        Assert.Equal(new StorageTiers(Valkey: false, ReadStore: "duckdb", DuckDb: true, ClickHouse: true), view.Tiers);
         Assert.Equal("ok", view.Pipeline.Single(p => p.Name == "ClickHouse").Status);
     }
 }

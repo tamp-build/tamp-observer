@@ -189,6 +189,7 @@ public sealed class IssueTriageApiTests
                 services.AddSingleton<IAllowedIdentityStore>(new Admitted(Role));
                 services.AddSingleton<IIssueStore>(new OneIssueStore());
                 services.AddSingleton<IIssueTriageStore>(new InMemoryTriageStore());
+                services.AddSingleton<IProjectDirectory>(new FakeProjectDirectory());
             });
         }
     }
