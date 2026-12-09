@@ -818,7 +818,7 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
     .Produces(StatusCodes.Status403Forbidden);
 
 // Issues: the error-grouping surface (ADR 0015). ViewErrors. `q` is the list's query grammar (TOBS-32:
-// is:/service:/version:/area: + free text, see IssueQueryParser; area: matches triage tags, falling back to the
+// is:/service:/version:/area:/id: + ISS-n + free text, see IssueQueryParser; area: matches triage tags, falling back to the
 // service namespace for untagged issues, TOBS-72), evaluated in the store so it reaches every issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
 api.MapGet("/projects/{projectId:guid}/issues", async (
         Guid projectId, string? status, Guid? service, int? limit, string? q, string? sort,
@@ -845,14 +845,19 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
 
 api.MapOverviewEndpoints();
 
-api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}", async (
-        Guid projectId, Guid issueId,
+// One Issue, addressed by its id or by its short number in the project (TOBS-65): /issues/ISS-1042 resolves within
+// the project in the path, so a pasted short link works. Anything that is neither is a 404, never a 400, as an
+// unknown id would be.
+api.MapGet("/projects/{projectId:guid}/issues/{issueId}", async (
+        Guid projectId, string issueId,
         HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
-        var issue = await issues.GetAsync(projectId, issueId, ct);
+        var issue = Guid.TryParse(issueId, out var id) ? await issues.GetAsync(projectId, id, ct)
+            : IssueShortId.TryParse(issueId, out var shortId) ? await issues.GetByShortIdAsync(projectId, shortId, ct)
+            : null;
         return issue is null ? Results.NotFound() : Results.Ok(issue);
     })
     .WithName("GetIssue")

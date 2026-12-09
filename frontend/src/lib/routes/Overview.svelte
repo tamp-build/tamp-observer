@@ -19,6 +19,7 @@
   import Icon from "../components/ui/Icon.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
+  import { issuePath } from "../issueKey";
   import { requestFailed, topIssueCell } from "../overview";
   import ErrorState from "../components/ui/ErrorState.svelte";
 
@@ -179,7 +180,7 @@
           <div class="att th"><span>Issue</span><span>24h</span><span class="num">Events</span><span class="num">Sessions</span></div>
           {#each issues as issue (issue.id)}
             {@const lbl = issueStatusLabel(issue.status)}
-            <a class="att row" href={router.projectHref(projectId, `/issues/${issue.id}`)} use:link data-keep-filters="true">
+            <a class="att row" href={router.projectHref(projectId, issuePath(issue))} use:link data-keep-filters="true">
               <span class="att-issue">
                 <span class="att-line"><StatusPill status={lbl} /><strong>{issue.errorType ?? "Error"}</strong><span class="muted msg">{issue.title}</span></span>
                 <span class="mono muted att-meta">{services.name(projectId, issue.serviceId)} · since v{int64(issue.firstSeenVersionSequence)}</span>

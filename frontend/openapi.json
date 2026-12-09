@@ -1539,8 +1539,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string",
-              "format": "uuid"
+              "type": "string"
             }
           }
         ],
@@ -4066,6 +4065,15 @@
             "type": "string",
             "format": "uuid"
           },
+          "shortId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
           "fingerprint": {
             "type": "string"
           },
@@ -5389,6 +5397,15 @@
               "null",
               "string"
             ]
+          },
+          "issueShortId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
           }
         }
       },

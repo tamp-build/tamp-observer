@@ -22,6 +22,8 @@ describe("route matching", () => {
     ["/p/proj", "overview", { projectId: "proj" }],
     ["/p/proj/issues", "issues", { projectId: "proj" }],
     ["/p/proj/issues/42", "issue-detail", { projectId: "proj", issueId: "42" }],
+    // An Issue's short id addresses its page too (TOBS-65); the page resolves it through the API.
+    ["/p/proj/issues/ISS-1042", "issue-detail", { projectId: "proj", issueId: "ISS-1042" }],
     ["/p/proj/traces/abc", "trace", { projectId: "proj", traceId: "abc" }],
     ["/p/proj/replay", "replay", { projectId: "proj" }],
     ["/p/proj/replay/s1", "replay-session", { projectId: "proj", sessionId: "s1" }],

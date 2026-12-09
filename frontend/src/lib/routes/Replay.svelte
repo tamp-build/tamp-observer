@@ -16,7 +16,8 @@
   import { int64, timeAgo } from "../format";
   import { guard, timeout } from "../net";
   import { loadSessionDetail } from "../replay/detail";
-  import { fmtOffset, serverErrorOffset, sessionStart, traceLink, type RrEvent, type ServerError } from "../replay/events";
+  import { fmtOffset, serverErrorIssuePath, serverErrorOffset, sessionStart, traceLink, type RrEvent, type ServerError } from "../replay/events";
+  import { issueKey } from "../issueKey";
   import {
     fmtClock,
     filterSessions,
@@ -166,8 +167,8 @@
       <span class="pill mask" class:unknown={!masking.known} title={masking.title}><Icon name="lock" size={11} />Masking: {masking.value}</span>
       <span class="pill mask" class:unknown={!identity.known} title={identity.title}>Identity: {identity.value}{#if user} · {user}{/if}</span>
       {#if primaryIssue?.issueId}
-        <a class="btn" href={router.projectHref(projectId, `/issues/${primaryIssue.issueId}`)} use:link data-keep-filters="true">
-          <span class="pill regr tight">{primaryIssue.errorType ?? "Issue"}</span>{#if offsetOf(primaryIssue)}at {offsetOf(primaryIssue)}{/if}
+        <a class="btn" href={router.projectHref(projectId, serverErrorIssuePath(primaryIssue)!)} use:link data-keep-filters="true" title={primaryIssue.errorType ?? undefined}>
+          <span class="pill regr tight">{issueKey(primaryIssue.issueShortId) ?? primaryIssue.errorType ?? "Issue"}</span>{#if offsetOf(primaryIssue)}at {offsetOf(primaryIssue)}{/if}
         </a>
       {/if}
       {#if primaryTrace}

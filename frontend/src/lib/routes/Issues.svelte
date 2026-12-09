@@ -2,7 +2,8 @@
   // Issues list (README 7.1), matched to the design: regression callout, status tabs with counts, query +
   // Service/Area/Sort controls, bulk actions, and the dense issue table. The query field speaks the server's
   // grammar (TOBS-32: is:/service:/version:/area: + free text), so filtering and sorting run in the store over
-  // every issue, not over a loaded page. The Service and Area menus edit that same query string; the Area menu offers
+  // every issue, not over a loaded page; an ISS-1042 or id:1042 term finds one Issue by its short id (TOBS-65), which
+  // each row also shows and links by. The Service and Area menus edit that same query string; the Area menu offers
   // the project's Area vocabulary and its service namespaces, since area: matches either (TOBS-72). The bulk bar
   // (BulkActions) resolves, assigns, tags and mutes the selection through the per-issue endpoints. At phone width
   // (README 7.7, TOBS-31) rows are triage cards: tapping one opens the card detail sheet (Resolve / Mute / Assign)
@@ -24,6 +25,8 @@
   import Icon from "../components/ui/Icon.svelte";
   import IssueSheet from "../components/IssueSheet.svelte";
   import BulkActions from "../components/issue/BulkActions.svelte";
+  import IssueKey from "../components/issue/IssueKey.svelte";
+  import { issuePath } from "../issueKey";
   import { filters } from "../stores/filters.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { areasFrom, nextSort, setTerm, tabFor, termValues, type IssueSortKey, type QueryKey } from "../issueQuery";
@@ -75,14 +78,14 @@
   const activeArea = $derived(termValues(applied, "area")[0] ?? null);
   const hasMore = $derived(issues.length >= limit);
   const regrRelease = $derived(regressionRelease(releases));
-  const SEARCH_HINTS = ["is:regressed", "is:open", "service:", "area:", "version:"];
+  const SEARCH_HINTS = ["is:regressed", "is:open", "service:", "area:", "version:", "id:"];
 
   // A tap on a card at phone width opens the detail sheet; elsewhere (and with modifier keys) the row is a link.
   function openRow(e: MouseEvent, issue: Issue) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     if (window.matchMedia(PHONE_QUERY).matches) sheet = issue;
-    else router.navigate(router.projectHref(projectId, `/issues/${issue.id}`), { preserveQuery: true });
+    else router.navigate(router.projectHref(projectId, issuePath(issue)), { preserveQuery: true });
   }
 
   function hint(term: string) {
@@ -274,7 +277,7 @@
     {/each}
   </div>
   <div class="tools">
-    <form class="field q" class:bad={!!queryError} onsubmit={applyQuery}><Icon name="search" size={14} /><input class="mono" bind:this={queryInput} bind:value={query} placeholder="service:api area:billing version:1.8.2 text" aria-label="Filter issues" aria-invalid={!!queryError} /></form>
+    <form class="field q" class:bad={!!queryError} onsubmit={applyQuery}><Icon name="search" size={14} /><input class="mono" bind:this={queryInput} bind:value={query} placeholder="ISS-1042 service:api area:billing version:1.8.2 text" aria-label="Filter issues" aria-invalid={!!queryError} /></form>
     <div class="menu-wrap">
       <button class="btn" class:set={!!activeService} aria-haspopup="menu" aria-expanded={menu === "service"} onclick={() => (menu = menu === "service" ? null : "service")}>
         Service{activeService ? `: ${activeService}` : ""}<Icon name="chevron-down" size={12} />
@@ -334,7 +337,7 @@
       </div>
       {#each issues as issue (issue.id)}
         {@const label = issueStatusLabel(issue.status)}
-        <a class="tr row" href={router.projectHref(projectId, `/issues/${issue.id}`)} onclick={(e) => openRow(e, issue)}>
+        <a class="tr row" href={router.projectHref(projectId, issuePath(issue))} onclick={(e) => openRow(e, issue)}>
           <input class="mob-hide" type="checkbox" aria-label="Select issue" checked={!!issue.id && selected.has(issue.id)} disabled={!canEdit} onclick={(e) => { e.preventDefault(); e.stopPropagation(); toggle(issue.id); }} />
           <div class="issue">
             <div class="issue-line">
@@ -344,7 +347,7 @@
               <span class="muted msg">{issue.title}</span>
             </div>
             <div class="issue-meta">
-              <span class="mono muted">#{issue.id?.slice(0, 8)}</span>
+              <IssueKey id={issue.id} shortId={issue.shortId} class="muted" />
               <span class="mono svc">{services.name(projectId, issue.serviceId)}</span>
               {#if label === "Regressed"}<span class="n-regr">regressed in v{int64(issue.lastSeenVersionSequence)}</span>{/if}
               {#if label === "Resolved" && issue.resolvedInVersionSequence != null}<span class="n-res">resolved in v{int64(issue.resolvedInVersionSequence)}</span>{/if}
