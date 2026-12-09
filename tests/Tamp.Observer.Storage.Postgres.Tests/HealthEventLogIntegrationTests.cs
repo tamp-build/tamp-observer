@@ -172,19 +172,28 @@ public sealed class HealthEventLogIntegrationTests(PostgresFixture pg) : IClassF
     [Fact]
     public async Task The_lock_is_lost_with_its_session_and_retaken()
     {
-        await using var a = new HealthWatcherLock(_conn);
+        // The holder's session carries a name of its own, so the test cuts only that backend (TOBS-164), never another
+        // session holding an advisory lock on the shared server.
+        var appName = "holder-" + Guid.NewGuid().ToString("N")[..12];
+        await using var a = new HealthWatcherLock(new NpgsqlConnectionStringBuilder(_conn) { ApplicationName = appName }.ConnectionString);
         await using var b = new HealthWatcherLock(_conn);
         Assert.True((await a.TryHoldAsync()).Held);
 
-        // Kill every other backend holding the lock: the holder's session is gone, so is the lock. The timeout form
-        // waits for each backend to exit (and release the lock); the plain form only signals it, so the retake below
-        // could race the old session's exit.
+        // Kill the backend holding the lock: the holder's session is gone, so is the lock. The timeout form waits for
+        // the backend to exit (and release the lock); the plain form only signals it, so the retake below could race
+        // the old session's exit. Exactly one backend, the holder's, is cut and has exited.
         await using (var admin = new NpgsqlConnection(_conn))
         {
             await admin.OpenAsync();
             await using var kill = new NpgsqlCommand(
-                "SELECT pg_terminate_backend(pid, 10000) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()", admin);
-            await kill.ExecuteNonQueryAsync();
+                "SELECT count(*) FILTER (WHERE terminated) FROM ("
+                + "SELECT pg_terminate_backend(a.pid, 10000) AS terminated FROM pg_stat_activity a "
+                + "JOIN pg_locks l ON l.pid = a.pid AND l.locktype = 'advisory' AND l.granted "
+                + "AND l.classid = (@key >> 32)::oid AND l.objid = (@key & 4294967295)::oid AND l.objsubid = 1 "
+                + "WHERE a.application_name = @app) t", admin);
+            kill.Parameters.AddWithValue("key", HealthWatcherLock.DefaultKey);
+            kill.Parameters.AddWithValue("app", appName);
+            Assert.Equal(1L, await kill.ExecuteScalarAsync());
         }
 
         Assert.Equal((false, false), await a.TryHoldAsync()); // notices its session died
