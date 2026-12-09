@@ -29,8 +29,9 @@ public sealed record ServiceSummary(Guid Id, string ServiceName, string? Namespa
 public sealed record EnvironmentSummary(Guid Id, string Name);
 
 /// <summary>A discovered Service version for the trace/header version tag (TOBS-28). Sequence is the server
-/// ordering key (ADR 0008); VersionString is the display label.</summary>
-public sealed record VersionSummary(Guid Id, Guid ServiceId, string VersionString, long Sequence);
+/// ordering key (ADR 0008); VersionString is the display label. FirstSeenAtUtc is when the collector first saw the
+/// version, which the issue detail draws as the deploy marker on its occurrences chart (TOBS-26).</summary>
+public sealed record VersionSummary(Guid Id, Guid ServiceId, string VersionString, long Sequence, DateTimeOffset FirstSeenAtUtc);
 
 public sealed record IssueCounts(int Unresolved, int Regressed, int Resolved, int Muted, int Total);
 

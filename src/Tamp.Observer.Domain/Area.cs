@@ -15,4 +15,28 @@ public class Area
 
     /// <summary>The tag name (unique within the Project's managed vocabulary).</summary>
     public required string Name { get; set; }
+
+    /// <summary>Longest accepted Area name.</summary>
+    public const int MaxNameLength = 64;
+
+    /// <summary>
+    /// Normalize a proposed Area name for the managed vocabulary: trimmed and lowercased, so "Billing" and
+    /// "billing " are one tag. Returns null when the name is unusable: empty, longer than
+    /// <see cref="MaxNameLength"/>, or containing anything beyond letters, digits and <c>. _ - /</c>. No spaces,
+    /// so an Area always reads as one token in a query like <c>area:billing</c>.
+    /// </summary>
+    public static string? NormalizeName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        var n = name.Trim().ToLowerInvariant();
+        if (n.Length > MaxNameLength)
+            return null;
+        foreach (var c in n)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '/'))
+                return null;
+        }
+        return n;
+    }
 }

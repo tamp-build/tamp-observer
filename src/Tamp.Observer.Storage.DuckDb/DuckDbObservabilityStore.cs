@@ -620,6 +620,45 @@ GROUP BY fp, svc, sid";
         return span.Value.At >= log.Value.At ? span.Value.Detail : log.Value.Detail;
     }
 
+    public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
+        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
+    {
+        var sql = $@"
+SELECT env, count(*) AS c FROM (
+    SELECT json_extract_string(data,'$.EnvironmentId') AS env FROM {_spans}
+    WHERE json_extract_string(data,'$.ProjectId') = $projectId
+      AND json_extract_string(data,'$.Fingerprint') = $fingerprint
+      AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) >= $start
+      AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) < $end
+    UNION ALL
+    SELECT json_extract_string(data,'$.EnvironmentId') AS env FROM {_logs}
+    WHERE json_extract_string(data,'$.ProjectId') = $projectId
+      AND json_extract_string(data,'$.Fingerprint') = $fingerprint
+      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
+      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end
+) GROUP BY env";
+        await using var lease = await OpenAsync(ct);
+        await using var cmd = Command(lease.Conn, sql,
+        [
+            ("projectId", projectId.ToString()), ("fingerprint", fingerprint),
+            ("start", window.StartUnixNano), ("end", window.EndUnixNano),
+        ]);
+        var result = new List<EnvironmentCount>();
+        long unassigned = 0;
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            var n = Convert.ToInt64(r["c"]);
+            if (r["env"] is string s && Guid.TryParse(s, out var env))
+                result.Add(new EnvironmentCount(env, n));
+            else
+                unassigned += n;
+        }
+        if (unassigned > 0)
+            result.Add(new EnvironmentCount(null, unassigned));
+        return result.OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId).ToList();
+    }
+
     private async Task<(ExceptionDetail Detail, long At)?> LatestException(
         DuckDBConnection conn, string table, string timeField, Guid projectId, string fingerprint, CancellationToken ct)
     {
