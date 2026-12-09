@@ -234,6 +234,52 @@ public sealed class PoisonAndPerResourceEvaluationTests(PostgresFixture pg) : IC
         Assert.Equal(garbage.Payload, (await QuarantinePayloads.ReadAsync(_conn, record.Id))!.Payload);
     }
 
+    /// <summary>
+    /// TOBS-181: a quarantined payload is kept with its credential-bearing attributes gated, as admitted telemetry's
+    /// are: a rejected resource and a whole item the bucket gave up on alike. The keys stay, the values never reach
+    /// the stored bytes, and everything else is kept for replay.
+    /// </summary>
+    [Fact]
+    public async Task A_quarantined_payload_is_stored_with_its_sensitive_attributes_gated()
+    {
+        const string secret = "Bearer quarantined-secret-value";
+        LogsData ItemWithSecret(string projectKey)
+        {
+            var record = LogRecordOf("rejected with a secret");
+            record.Attributes.Add(Attr("http.request.header.authorization", secret));
+            record.Attributes.Add(Attr("http.route", "/login"));
+            return new LogsData
+            {
+                ResourceLogs = { new ResourceLogs { Resource = Resource(projectKey, "api"), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+            };
+        }
+
+        // One resource rejected for its unknown project, and one whole item the bucket gave up on.
+        var rejected = new RawBucketItem(
+            new RawEnvelope { ReceiptId = "rejected-resource", ReceivedAt = DateTimeOffset.UtcNow, Signal = "logs" },
+            ItemWithSecret("ghost").ToByteArray(), "h1");
+        var givenUp = new RawBucketItem(
+            new RawEnvelope { ReceiptId = "given-up", ReceivedAt = DateTimeOffset.UtcNow, Signal = "logs" },
+            ItemWithSecret("acme").ToByteArray(), "h2", QuarantineReason: "failed 3 times without being consumed");
+
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 2), await Evaluator(new ListBucket(rejected, givenUp)).DrainAsync());
+
+        await using var q = _store.QuerySession();
+        foreach (var id in new[] { QuarantineIds.For("rejected-resource", 0), QuarantineIds.For("given-up", null) })
+        {
+            var record = await q.LoadAsync<QuarantinedEvent>(id);
+            Assert.NotNull(record);
+            var kept = await QuarantinePayloads.ReadAsync(_conn, id);
+            Assert.NotNull(kept);
+            Assert.Equal(kept.Payload.Length, record.PayloadBytes);
+            Assert.DoesNotContain(secret, System.Text.Encoding.UTF8.GetString(kept.Payload));
+            var log = LogsData.Parser.ParseFrom(kept.Payload).ResourceLogs.Single().ScopeLogs.Single().LogRecords.Single();
+            Assert.Equal(AttributeRedaction.NotCaptured, log.Attributes.Single(a => a.Key == "http.request.header.authorization").Value.StringValue);
+            Assert.Equal("/login", log.Attributes.Single(a => a.Key == "http.route").Value.StringValue);
+            Assert.Equal("rejected with a secret", log.Body.StringValue);
+        }
+    }
+
     private IngestEvaluator Evaluator(IRawBucketReader bucket, IEventSink? sink = null) =>
         new(_store, bucket, sink ?? new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
 

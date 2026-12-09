@@ -338,7 +338,8 @@ public sealed partial class IngestEvaluator(
             var res = resources[index];
             var key = res.Attributes.Get(ResourceKeys.ProjectKey);
             var serviceName = res.Attributes.Get(ResourceKeys.ServiceName);
-            if (string.IsNullOrEmpty(key))
+            // A blank key names no project, exactly like a missing one (TOBS-182).
+            if (string.IsNullOrWhiteSpace(key))
             {
                 rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ProjectKey}", null, serviceName, quarantinedAt));
                 continue;
@@ -407,6 +408,9 @@ public sealed partial class IngestEvaluator(
                 // no duration: it is stored, and charted, when it was received, with no duration and no source delay,
                 // rather than at Unix time 0 where no trace read would ever find it (TOBS-175).
                 var (start, end) = s.StartUnixNano > 0 ? (s.StartUnixNano, s.EndUnixNano) : (receivedAtNano, receivedAtNano);
+                // A span with a start but no end time, or one that ends before it starts, lasted 0, never a negative
+                // duration (TOBS-189).
+                var duration = s.StartUnixNano > 0 ? s.DurationNano : 0;
 
                 spans.Add(new IngestedSpan
                 {
@@ -421,7 +425,7 @@ public sealed partial class IngestEvaluator(
                     Kind = s.Kind,
                     StartUnixNano = start,
                     EndUnixNano = end,
-                    DurationNano = end - start,
+                    DurationNano = duration,
                     StatusCode = s.StatusCode,
                     StatusMessage = s.StatusMessage,
                     InstanceId = instanceId,
@@ -431,7 +435,7 @@ public sealed partial class IngestEvaluator(
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
-                rollup.AddSpan(project.Id, service.Id, s.Name, s.StartUnixNano, end - start,
+                rollup.AddSpan(project.Id, service.Id, s.Name, s.StartUnixNano, duration,
                     s.StatusCode == 2, fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
             }
 
@@ -554,12 +558,15 @@ public sealed partial class IngestEvaluator(
         return copy;
     }
 
-    // One rejected resource of an item, with its bytes as a standalone payload of the item's signal (TOBS-133).
+    // One rejected resource of an item, with its bytes as a standalone payload of the item's signal (TOBS-133), its
+    // sensitive attributes gated as admitted telemetry's are (TOBS-181).
     private static QuarantinedResource RejectResource(
         RawBucketItem item, ParsedResource res, int index, string reason, string? claimedProjectKey, string? claimedService,
         DateTimeOffset quarantinedAt)
     {
-        var payload = OtlpParser.Standalone(item.Envelope.Signal, res);
+        var payload = OtlpParser.Standalone(item.Envelope.Signal, res) is { } standalone
+            ? OtlpRedaction.RedactPayload(item.Envelope.Signal, standalone)
+            : null;
         return new QuarantinedResource(
             Record(item, reason, claimedProjectKey, claimedService, index, res.RecordCount, payload?.Length ?? 0, quarantinedAt),
             payload);
@@ -598,15 +605,17 @@ public sealed partial class IngestEvaluator(
         }
     }
 
-    /// <summary>Quarantine a whole raw item, keeping its bytes for replay (TOBS-133). Written straight to the system of
-    /// record, never through the sink: the sink may be what keeps failing on it. Idempotent by receipt.</summary>
+    /// <summary>Quarantine a whole raw item, keeping its bytes for replay (TOBS-133) with their sensitive attributes
+    /// gated (TOBS-181); bytes that do not parse are kept as they landed. Written straight to the system of record,
+    /// never through the sink: the sink may be what keeps failing on it. Idempotent by receipt.</summary>
     private async Task QuarantineItemAsync(RawBucketItem item, string reason, int recordCount, CancellationToken ct)
     {
         await EnsureQuarantineAsync(ct);
         await using var session = _store.LightweightSession();
+        var payload = OtlpRedaction.RedactPayload(item.Envelope.Signal, item.Payload);
         var record = Record(item, reason, claimedProjectKey: null, claimedService: null, index: null, recordCount,
-            item.Payload.Length, DateTimeOffset.UtcNow);
-        QuarantinePayloads.Enqueue(session, [new QuarantinedResource(record, item.Payload)]);
+            payload.Length, DateTimeOffset.UtcNow);
+        QuarantinePayloads.Enqueue(session, [new QuarantinedResource(record, payload)]);
         await session.SaveChangesAsync(ct);
         LogQuarantined(item.Envelope.ReceiptId, record.Reason);
     }
