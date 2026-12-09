@@ -58,14 +58,28 @@ public sealed record ParsedSpan(
     long StartUnixNano, long EndUnixNano, int StatusCode, string? StatusMessage,
     IReadOnlyDictionary<string, string> Attributes,
     IReadOnlyList<IReadOnlyDictionary<string, string>>? ExceptionEvents = null,
-    int SanitizedChars = 0);
+    int SanitizedChars = 0)
+{
+    /// <summary>How long the span lasted, never negative (TOBS-189): a span with no end time (0) or one that ends
+    /// before it starts lasted 0, which is how the rollup already counted it, rather than a negative duration.</summary>
+    public long DurationNano => Math.Max(0, EndUnixNano - StartUnixNano);
+}
 
 /// <summary>A log record extracted from a logs payload. <paramref name="SanitizedChars"/> as on
-/// <see cref="ParsedSpan"/>.</summary>
+/// <see cref="ParsedSpan"/>. <paramref name="TimeUnixNano"/> and <paramref name="ObservedTimeUnixNano"/> are the
+/// record's two OTLP timestamps as sent, 0 when unset; <see cref="EventTimeUnixNano"/> is the one it happened at.</summary>
 public sealed record ParsedLog(
     long TimeUnixNano, int SeverityNumber, string? SeverityText, string? Body,
     string? TraceId, string? SpanId, IReadOnlyDictionary<string, string> Attributes,
-    int SanitizedChars = 0);
+    int SanitizedChars = 0, long ObservedTimeUnixNano = 0)
+{
+    /// <summary>
+    /// The record's event time as OTLP defines it (TOBS-175): <c>time_unix_nano</c> when set, otherwise
+    /// <c>observed_time_unix_nano</c>, which a log collected from a file or a stream often carries alone. 0 when the
+    /// record carries neither, so its time is unknown and the admit path stores it at its received time.
+    /// </summary>
+    public long EventTimeUnixNano => TimeUnixNano > 0 ? TimeUnixNano : Math.Max(0, ObservedTimeUnixNano);
+}
 
 /// <summary>A gauge/sum number data point extracted from a metrics payload (TOBS-43). <paramref name="Kind"/> is
 /// <see cref="MetricKinds.Gauge"/> or <see cref="MetricKinds.Sum"/> (TOBS-155). <paramref name="SanitizedChars"/> as on
@@ -151,7 +165,8 @@ public static class OtlpParser
                     var attrs = StringAttrs(lr.Attributes, ref replaced);
                     logs.Add(new ParsedLog(
                         (long)lr.TimeUnixNano, lr.SeverityNumber, severityText,
-                        body, NullableHex(lr.TraceId), NullableHex(lr.SpanId), attrs, replaced));
+                        body, NullableHex(lr.TraceId), NullableHex(lr.SpanId), attrs, replaced,
+                        (long)lr.ObservedTimeUnixNano));
                 }
             var resourceReplaced = 0;
             result.Add(new ParsedResource(Attrs(rl.Resource, ref resourceReplaced), [], logs, [], resourceReplaced, rl));

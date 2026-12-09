@@ -113,6 +113,50 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Contains(ResourceKeys.ProjectKey, quarantined.Reason);
     }
 
+    /// <summary>TOBS-182: a blank tamp.project.key names no project, exactly like a missing one: the resource is
+    /// quarantined as missing the key, not as an unknown project with a blank name.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\t\n")]
+    public async Task A_blank_project_key_is_quarantined_as_missing(string projectKey)
+    {
+        LandTraces(projectKey, service: "svc", version: "1.0", environment: "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var quarantined = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.Equal(($"missing {ResourceKeys.ProjectKey}", (string?)null, "svc"),
+            (quarantined.Reason, quarantined.ClaimedProjectKey, quarantined.ClaimedServiceName));
+    }
+
+    /// <summary>TOBS-189: a span with a start time and no end time, or one that ends before it starts, is stored with
+    /// a duration of 0, as the rollup counts it, never a negative one.</summary>
+    [Theory]
+    [InlineData(0UL)]
+    [InlineData(4_000UL)]
+    public async Task A_span_without_a_valid_end_is_stored_with_zero_duration(ulong end)
+    {
+        await SeedProjectAsync("acme");
+        LandSpan("acme", "api", "v1", new Span
+        {
+            TraceId = ByteString.CopyFrom(new byte[16]),
+            SpanId = ByteString.CopyFrom(new byte[8]),
+            Name = "unfinished",
+            StartTimeUnixNano = 5_000,
+            EndTimeUnixNano = end,
+        });
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var span = await q.Query<IngestedSpan>().SingleAsync();
+        Assert.Equal((5_000L, (long)end, 0L), (span.StartUnixNano, span.EndUnixNano, span.DurationNano));
+    }
+
     /// <summary>A blank service.name names no service, exactly like a missing one: the resource is quarantined
     /// with the same reason, as docs/deployment.md promises, rather than admitted under a blank Service.</summary>
     [Theory]
@@ -404,6 +448,43 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         }
 
         await SdkMetricIngest.AssertInstanceReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
+    }
+
+    /// <summary>
+    /// TOBS-175: a log carrying only its observed time was stored at Unix time 0 (the trimmed schema dropped the
+    /// field) and charted at its received time, so a chart bucket counted error logs a search over it never found. Now
+    /// a log is stored at its observed time when it has no time, and a log, span or point with no time at all at its
+    /// received time, where the rollup charts it; the rollup leaves an unknown time out of freshness.
+    /// </summary>
+    [Fact]
+    public async Task Events_without_their_own_time_are_stored_where_they_are_charted()
+    {
+        var admitted = await LogEventTimeIngest.AdmitAsync(_store, new MartenEventSink(_store), "acme-logtime");
+
+        await LogEventTimeIngest.AssertFindableAsync(new MartenObservabilityStore(_store, _conn), admitted);
+
+        await using (var q = _store.QuerySession())
+        {
+            var span = await q.Query<IngestedSpan>().SingleAsync(s => s.ProjectId == admitted.ProjectId);
+            Assert.InRange(span.StartUnixNano, admitted.ReceivedFrom, admitted.ReceivedTo);
+            Assert.Equal((span.StartUnixNano, 0L), (span.EndUnixNano, span.DurationNano));
+            var point = await q.Query<IngestedMetric>().SingleAsync(m => m.ProjectId == admitted.ProjectId);
+            Assert.InRange(point.TimeUnixNano, admitted.ReceivedFrom, admitted.ReceivedTo);
+        }
+
+        // Freshness: only the two logs with a time of their own are measured, the observed-only one five minutes old.
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(
+            $"SELECT signal, fresh_hist FROM observer.{RollupSchema.SignalTable} WHERE project_id = @p", conn);
+        cmd.Parameters.AddWithValue("p", admitted.ProjectId);
+        var fresh = new Dictionary<string, long>();
+        await using (var r = await cmd.ExecuteReaderAsync())
+            while (await r.ReadAsync())
+                fresh[r.GetString(0)] = fresh.GetValueOrDefault(r.GetString(0)) + ((long[])r.GetValue(1)).Sum();
+        Assert.Equal(2, fresh["log"]);
+        Assert.Equal(0, fresh["span"]);
+        Assert.Equal(0, fresh["metric"]);
     }
 
     private static string ValueJson(string? document)

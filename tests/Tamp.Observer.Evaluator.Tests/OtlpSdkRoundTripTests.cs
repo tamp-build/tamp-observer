@@ -114,12 +114,12 @@ public sealed class OtlpSdkRoundTripTests
         var official = ExportLogsServiceRequest.Parser.ParseFrom(payload);
         var expected = official.ResourceLogs.SelectMany(rl => rl.ScopeLogs).SelectMany(sl => sl.LogRecords)
             .Select(l => string.Join('|',
-                l.TimeUnixNano, (int)l.SeverityNumber, l.SeverityText,
+                l.TimeUnixNano, l.ObservedTimeUnixNano, (int)l.SeverityNumber, l.SeverityText,
                 l.Body?.ValueCase == AnyValue.ValueOneofCase.StringValue ? l.Body.StringValue : "",
                 Convert.ToHexStringLower(l.TraceId.Span), Convert.ToHexStringLower(l.SpanId.Span),
                 Flatten(Strings(l.Attributes))));
         var actual = resource.Logs.Select(l => string.Join('|',
-            l.TimeUnixNano, l.SeverityNumber, l.SeverityText ?? "", l.Body ?? "", l.TraceId ?? "", l.SpanId ?? "",
+            l.TimeUnixNano, l.ObservedTimeUnixNano, l.SeverityNumber, l.SeverityText ?? "", l.Body ?? "", l.TraceId ?? "", l.SpanId ?? "",
             Flatten(l.Attributes)));
         Assert.Equal(expected, actual);
     }

@@ -13,6 +13,11 @@ namespace Tamp.Observer.Evaluator;
 /// <see cref="ClockSkewTolerance"/>): its own time when that is within the tolerance of when the collector received
 /// it, otherwise the received time, so an agent whose clock is far off charts when its data arrived. The source delay
 /// (freshness) is still measured from the event's own time, which is how the skew shows up.</para>
+/// <para>An event time that is not positive is unknown (TOBS-175): a log with neither a time nor an observed time,
+/// or a span or metric point sent without one. The admit path stores such an event at its received time, so it is
+/// charted there too, and it is left out of freshness, which has no source time to measure from (measured from 0 it
+/// read as a delay of about 56 years). The backfill folds stored rows, whose unknown time was already replaced by the
+/// received time, so it records such an event's delay as 0; a row stored at 0 before that is left out, as on admit.</para>
 /// </summary>
 public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.DefaultBucketNanos, ClockSkewTolerance? clockSkew = null)
 {
@@ -44,10 +49,21 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
 
     private long BucketOf(long eventNano) => eventNano - (eventNano % _bucket);
 
+    // The time an event is charted at: its chart time when it has a time of its own, else when it was received.
+    private long ChartTime(long eventNano, long receivedAtNano) =>
+        eventNano > 0 ? _skew.ChartTime(eventNano, receivedAtNano) : receivedAtNano;
+
+    // The source delay (freshness) of an event, skipped when its own time is unknown: there is nothing to measure from.
+    private static void ObserveFresh(SignalAgg sig, long eventNano, long receivedAtNano)
+    {
+        if (eventNano <= 0) return;
+        LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - eventNano));
+    }
+
     public void AddSpan(Guid projectId, Guid serviceId, string name, long startUnixNano, long durationNano,
         bool isError, string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
     {
-        var at = _skew.ChartTime(startUnixNano, receivedAtNano);
+        var at = ChartTime(startUnixNano, receivedAtNano);
         var start = BucketOf(at);
         var sig = Signal(projectId, serviceId, "span", start);
         sig.Event++;
@@ -56,7 +72,7 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         LatencyHistogram.Observe(sig.Lat, duration);
         // The slowest span in the histogram (TOBS-143): bounds the percentile read back from it.
         sig.LatMax = Math.Max(sig.LatMax, duration);
-        LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - startUnixNano));
+        ObserveFresh(sig, startUnixNano, receivedAtNano);
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
         var opKey = (projectId, serviceId, name, start);
@@ -72,12 +88,12 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
     public void AddLog(Guid projectId, Guid serviceId, long timeUnixNano, bool isError,
         string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
     {
-        var at = _skew.ChartTime(timeUnixNano, receivedAtNano);
+        var at = ChartTime(timeUnixNano, receivedAtNano);
         var start = BucketOf(at);
         var sig = Signal(projectId, serviceId, "log", start);
         sig.Event++;
         if (isError) sig.Error++;
-        LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - timeUnixNano));
+        ObserveFresh(sig, timeUnixNano, receivedAtNano);
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
         Occurrence(projectId, serviceId, fingerprint, start, sessionId, at);
@@ -102,9 +118,9 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
     /// points carry no latency and never open Issues, so only the count, source delay and raw-bucket wait move.</summary>
     public void AddMetric(Guid projectId, Guid serviceId, long timeUnixNano, long receivedAtNano, long admittedAtNano = 0)
     {
-        var sig = Signal(projectId, serviceId, "metric", BucketOf(_skew.ChartTime(timeUnixNano, receivedAtNano)));
+        var sig = Signal(projectId, serviceId, "metric", BucketOf(ChartTime(timeUnixNano, receivedAtNano)));
         sig.Event++;
-        LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - timeUnixNano));
+        ObserveFresh(sig, timeUnixNano, receivedAtNano);
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
     }
 

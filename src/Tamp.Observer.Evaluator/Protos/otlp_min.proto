@@ -100,6 +100,9 @@ message LogRecord {
   repeated KeyValue attributes = 6;
   bytes trace_id = 9;
   bytes span_id = 10;
+  // When the collection pipeline first saw the record. A log read from a file or a stream often carries only this
+  // (time_unix_nano unset); per OTLP the record's time is then this one (TOBS-175).
+  fixed64 observed_time_unix_nano = 11;
 }
 
 // ---- metrics (gauge + sum number data points; TOBS-43) ----

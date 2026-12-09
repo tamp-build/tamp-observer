@@ -10,10 +10,10 @@ using Xunit;
 namespace Tamp.Observer.Storage.DuckDb.Tests;
 
 /// <summary>
-/// One Postgres container shared by every read-path test in a class, with the Marten schema applied up front
-/// (and the Postgres provider's rollup tables, for parity checks) so all telemetry tables exist before DuckDB
-/// first attaches. Tests isolate themselves by using a fresh project id each, so they never see each
-/// other's rows.
+/// One Postgres container shared by every read-path test in a class, with the Marten schema applied up front (with the
+/// telemetry indexes built beside it, and the Postgres provider's rollup tables, for parity checks) so all telemetry
+/// tables exist before DuckDB first attaches. Tests isolate themselves by using a fresh project id each, so they never
+/// see each other's rows.
 /// </summary>
 public sealed class DuckDbPostgresFixture : IAsyncLifetime
 {
@@ -33,6 +33,9 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         await _postgres.StartAsync();
         Store = ObserverStore.For(ConnectionString);
         await Store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+        // The indexes production builds beside Marten's (TOBS-167, TOBS-188), so the reads pushed into Postgres plan as
+        // they do there.
+        await TelemetryIndexes.EnsureAsync(ConnectionString);
         await RollupSchema.EnsureAsync(ConnectionString);
         Reads = new DuckDbObservabilityStore(ConnectionString) { RollupBucketNanos = 1 };
     }

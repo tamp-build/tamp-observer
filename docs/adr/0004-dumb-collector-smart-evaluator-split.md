@@ -196,8 +196,9 @@ sink commits the Postgres part first and the retry re-projected it.
 So admission is made idempotent by receipt, with a processed-receipt ledger in the system of record:
 
 * **The ledger is written in the admission's own transaction.** `observer.observer_admitted_receipt` holds one row
-  per raw item admitted, keyed by the envelope's receipt id (the landing exporter gives every item its own random
-  128-bit id, the same on every delivery of that item). The system-of-record sink queues the row into the same
+  per raw item admitted, keyed by the envelope's receipt id (the landing exporter gives every collector batch its own
+  random 128-bit id, the same on every delivery of that item and on every landing attempt of that batch, see below).
+  The system-of-record sink queues the row into the same
   Postgres transaction as the entities, the Issues, the rollup, the alerts and the item's quarantined resources, so
   the ledger holds a receipt exactly when its projection committed. An item's resources are admitted or quarantined
   in that one write (section 7), so one row per item is enough; nothing commits per resource.
@@ -223,7 +224,22 @@ So admission is made idempotent by receipt, with a processed-receipt ledger in t
   flag) and there is one per raw item, not per span, so the window can be raised where a fault may go unattended for
   longer.
 
-Rejected alternatives: deduplicating spans and logs by their content or by OTLP span id (a span id is the sender's
+**The landing side is at least once too, under the same receipt (TOBS-190).** The landing exporters retry a failed
+landing (the collector's standard `retry_on_failure`, bounded by default to about a minute) from a bounded in-memory
+`sending_queue`, instead of dropping the batch on the first error. The receipt id is minted once per batch, in front of
+the queue and the retry stage, and travels with the batch, so every attempt lands it under that one id. An attempt
+whose write took effect but whose reply was lost (a Valkey `XADD` that timed out) and the retry after it therefore leave
+two entries with the same receipt, and the ledger admits it once; on the file spool the retry writes the same two file
+names and overwrites the first attempt. A persistent queue and queue-side batching are refused by the exporters'
+config validation, because a request restored from storage or merged from several would lose its id. A landing that
+still fails at the retry bound, or finds the queue full, is dropped and logged by the collector, as before. The id
+identifies a batch, not its content: two batches with identical bytes are two receipts and are both admitted, and a
+sender that resends a request it already delivered gets its data re-batched under a new receipt, which this ledger does
+not catch (see the rejected alternatives).
+
+Rejected alternatives: deriving the receipt id from a hash of the payload, so that a retried landing would match itself
+(it would also merge two genuinely identical batches into one admission, and it catches nothing the id minted ahead of
+the retry stage does not); deduplicating spans and logs by their content or by OTLP span id (a span id is the sender's
 and is not unique across senders or retries, logs have no id at all, and neither covers the Issue counts or the
 rollup, which are the real damage); making every write an upsert (it would still re-increment counters, the rollup
 and Issue counts are sums by design); and acknowledging before committing (it turns a crash into a lost item).

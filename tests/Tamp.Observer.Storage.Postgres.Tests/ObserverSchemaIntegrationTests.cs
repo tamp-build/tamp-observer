@@ -129,6 +129,9 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         // find it rather than send its CREATE INDEX CONCURRENTLY, which takes SHARE UPDATE EXCLUSIVE even when it exists.
         Assert.Contains(TelemetryIndexes.MetricTable, tables);
         Assert.True(await TableExistsAsync(TelemetryIndexes.MetricProjectTimeIndex));
+        // So is the log table's (project, received) index (TOBS-188).
+        Assert.Contains(TelemetryIndexes.LogTable, tables);
+        Assert.True(await TableExistsAsync(TelemetryIndexes.LogProjectReceivedIndex));
         foreach (var table in tables)
         {
             await using var lockCmd = new NpgsqlCommand(
@@ -162,7 +165,8 @@ ALTER TABLE observer.{RollupSchema.SignalTable} DROP COLUMN admit_hist, DROP COL
 ALTER TABLE observer.{RollupSchema.Backfill(RollupSchema.OperationTable)} DROP COLUMN lat_max;
 ALTER TABLE observer.{AlertHistorySchema.Table} DROP COLUMN sent_by;
 CREATE OR REPLACE FUNCTION observer.observer_hist_add(a bigint[], b bigint[]) RETURNS bigint[] AS $$ SELECT a; $$ LANGUAGE sql IMMUTABLE;
-DROP INDEX observer.{TelemetryIndexes.MetricProjectTimeIndex};");
+DROP INDEX observer.{TelemetryIndexes.MetricProjectTimeIndex};
+DROP INDEX observer.{TelemetryIndexes.LogProjectReceivedIndex};");
 
         using (var restarted = ObserverStore.For(_conn))
             await ObserverSchema.ApplyAsync(restarted, _conn);
@@ -178,8 +182,9 @@ WHERE table_schema = 'observer' AND (table_name, column_name) IN
         await using var fn = new NpgsqlCommand(
             "SELECT (observer.observer_hist_add(array_fill(1::bigint, ARRAY[32]), array_fill(2::bigint, ARRAY[32])))[32]", conn);
         Assert.Equal(3L, (long)(await fn.ExecuteScalarAsync())!);
-        // An install from before the metric index (TOBS-167) gets it on its next start.
+        // An install from before the metric index (TOBS-167) or the log index (TOBS-188) gets it on its next start.
         Assert.True(await TableExistsAsync(TelemetryIndexes.MetricProjectTimeIndex));
+        Assert.True(await TableExistsAsync(TelemetryIndexes.LogProjectReceivedIndex));
     }
 
     [Fact]
