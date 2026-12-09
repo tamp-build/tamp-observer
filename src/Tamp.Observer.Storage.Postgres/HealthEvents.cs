@@ -1,4 +1,5 @@
 using Npgsql;
+using Tamp.Observer.Alerting;
 
 namespace Tamp.Observer.Storage.Postgres;
 
@@ -82,8 +83,9 @@ CREATE INDEX IF NOT EXISTS {Table}_started ON {Schema}.{Table} (started_at);";
 }
 
 /// <summary>
-/// Reads and writes of the health-event log (TOBS-33). Every write is a single statement, so a crash between
-/// ticks leaves the log consistent: an event is either open (reloaded on restart) or closed.
+/// Reads and writes of the health-event log (TOBS-33). Every write is atomic (one statement, or one transaction with
+/// the event's alert, TOBS-128), so a crash between ticks leaves the log consistent: an event is either open
+/// (reloaded on restart) or closed.
 /// </summary>
 public static class HealthEventLog
 {
@@ -93,18 +95,20 @@ public static class HealthEventLog
 
     /// <summary>Open an event. Returns the new row (Created true), or the already open row for the same
     /// (component, rule) when one exists (Created false: the partial unique index makes a second open event
-    /// impossible).</summary>
+    /// impossible). With <paramref name="alertSource"/>, a new event's Health alert is written to the alert outbox in
+    /// the same transaction (TOBS-128), so the event and its alert commit together or not at all.</summary>
     public static async Task<(HealthEventRow Row, bool Created)> OpenAsync(
         string connectionString, string component, string rule, string severity, string message,
-        DateTimeOffset startedAt, CancellationToken ct = default)
+        DateTimeOffset startedAt, string? alertSource = null, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
         await using (var cmd = new NpgsqlCommand(
             $@"INSERT INTO {T} (component, rule, severity, message, started_at)
                VALUES (@c, @r, @s, @m, @at)
                ON CONFLICT (component, rule) WHERE ended_at IS NULL DO NOTHING
-               RETURNING {Columns}", conn))
+               RETURNING {Columns}", conn, tx))
         {
             cmd.Parameters.AddWithValue("c", component);
             cmd.Parameters.AddWithValue("r", rule);
@@ -113,13 +117,20 @@ public static class HealthEventLog
             cmd.Parameters.AddWithValue("at", startedAt.ToUniversalTime());
             var inserted = await ReadAsync(cmd, ct);
             if (inserted.Count == 1)
+            {
+                if (alertSource is not null)
+                    await EnqueueAlertAsync(conn, tx, inserted[0], alertSource, ct);
+                await tx.CommitAsync(ct);
                 return (inserted[0], true);
+            }
         }
         await using var existing = new NpgsqlCommand(
-            $"SELECT {Columns} FROM {T} WHERE component = @c AND rule = @r AND ended_at IS NULL", conn);
+            $"SELECT {Columns} FROM {T} WHERE component = @c AND rule = @r AND ended_at IS NULL", conn, tx);
         existing.Parameters.AddWithValue("c", component);
         existing.Parameters.AddWithValue("r", rule);
-        return ((await ReadAsync(existing, ct)).Single(), false);
+        var row = (await ReadAsync(existing, ct)).Single();
+        await tx.CommitAsync(ct);
+        return (row, false);
     }
 
     /// <summary>Update the severity and message of an open event (an escalation, or a fresher description).</summary>
@@ -137,19 +148,36 @@ public static class HealthEventLog
     }
 
     /// <summary>Close an open event at <paramref name="endedAt"/>. Returns the closed row, or null when it was
-    /// already closed (or no longer exists).</summary>
+    /// already closed (or no longer exists). With <paramref name="alertSource"/>, the resolved event's Health alert is
+    /// written to the alert outbox in the same transaction (TOBS-128).</summary>
     public static async Task<HealthEventRow?> CloseAsync(
-        string connectionString, long id, DateTimeOffset endedAt, CancellationToken ct = default)
+        string connectionString, long id, DateTimeOffset endedAt, string? alertSource = null, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
         await using var cmd = new NpgsqlCommand(
-            $"UPDATE {T} SET ended_at = GREATEST(started_at, @at) WHERE id = @id AND ended_at IS NULL RETURNING {Columns}", conn);
+            $"UPDATE {T} SET ended_at = GREATEST(started_at, @at) WHERE id = @id AND ended_at IS NULL RETURNING {Columns}", conn, tx);
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("at", endedAt.ToUniversalTime());
         var rows = await ReadAsync(cmd, ct);
+        if (rows.Count == 1 && alertSource is not null)
+            await EnqueueAlertAsync(conn, tx, rows[0], alertSource, ct);
+        await tx.CommitAsync(ct);
         return rows.Count == 1 ? rows[0] : null;
     }
+
+    /// <summary>The Health alert payload for a logged event (TOBS-33). It carries the event's id, so the alert history
+    /// records which event raised it and the event log can show its delivery outcomes (TOBS-101).</summary>
+    public static HealthAlert Alert(HealthEventRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        return new(row.Component, row.Rule, row.Severity, row.Message, row.StartedAt, row.EndedAt, row.Id);
+    }
+
+    private static Task EnqueueAlertAsync(NpgsqlConnection conn, NpgsqlTransaction tx, HealthEventRow row, string source, CancellationToken ct) =>
+        AlertOutbox.EnqueueAsync(conn, tx, AlertIntentIds.ForHealth(row.Id, resolved: row.EndedAt is not null), source,
+            AlertEvent.ForHealth(Alert(row)), ct);
 
     /// <summary>Record an informational event (instant: it ends when it starts). Idempotent on
     /// (component, rule, started_at), so recording the same purge twice keeps one row.</summary>

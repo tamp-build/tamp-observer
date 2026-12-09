@@ -1,6 +1,5 @@
 using Marten;
 using Microsoft.Extensions.Logging;
-using Tamp.Observer.Alerting;
 using Tamp.Observer.Domain;
 using Tamp.Observer.RawBucket.Abstractions;
 using Tamp.Observer.Storage.Abstractions;
@@ -23,8 +22,7 @@ public sealed partial class IngestEvaluator(
     IDocumentStore store,
     IRawBucketReader bucket,
     IEventSink sink,
-    ILogger<IngestEvaluator> logger,
-    IAlertDispatcher? alerts = null)
+    ILogger<IngestEvaluator> logger)
 {
     private const int BatchSize = 500;
 
@@ -36,7 +34,6 @@ public sealed partial class IngestEvaluator(
     private readonly IRawBucketReader _bucket = bucket;
     private readonly IEventSink _sink = sink;
     private readonly ILogger<IngestEvaluator> _log = logger;
-    private readonly IAlertDispatcher? _alerts = alerts;
 
     // The raw-bucket fault last written to the store (TOBS-116, TOBS-118); written again only when it changes.
     private bool _faultReported;
@@ -73,6 +70,10 @@ public sealed partial class IngestEvaluator(
                 else
                     quarantined++;
 
+                // Acknowledge as soon as the item is committed (TOBS-128). The admit write is the last thing
+                // ProcessAsync does (its alerts are in the outbox, committed with the Issues), so nothing slow sits
+                // between commit and acknowledgement. Admission is still not idempotent by receipt: a crash, or a
+                // failed acknowledgement, in that short gap admits the item again on the next drain.
                 await _bucket.AcknowledgeAsync(item, ct);
             }
 
@@ -336,19 +337,15 @@ public sealed partial class IngestEvaluator(
         }
 
         rollup.AttributeBytes(item.Payload.Length);
+        // New / regressed Issue alerts ride in the batch and are written to the alert outbox in the Issues' own
+        // transaction (TOBS-128); the delivery worker sends them. Nothing slow sits between this write and the
+        // acknowledgement that follows it: no channel, no settings read.
         var batch = new AdmittedBatch(
             resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
             issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions,
-            BatchId: item.Envelope.ReceiptId);
+            BatchId: item.Envelope.ReceiptId,
+            Alerts: issueProjector.AlertIntents(item.Envelope.ReceiptId));
         await _sink.WriteAsync(batch, ct);
-
-        // Fan out alerts (new / regressed Issues) after the write succeeds, off the critical path. Built only now, so a
-        // new Issue's alert carries the short number the write just gave it (TOBS-98).
-        if (_alerts is not null && issueProjector.Alerts is { Count: > 0 } raised)
-        {
-            var instance = await read.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings();
-            await _alerts.DispatchAsync(raised, EnforcementGate.Resolve(instance, null), ct);
-        }
 
         LogAdmitted(item.Envelope.ReceiptId, item.Envelope.Signal);
         return true;

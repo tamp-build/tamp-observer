@@ -184,6 +184,16 @@ public static class AlertHistory
         _ => outcome.ToString().ToLowerInvariant(),
     };
 
+    /// <summary>The outcome a stored name stands for (<see cref="OutcomeName"/> reversed); an unknown name reads as
+    /// failed, so it is retried rather than taken for delivered.</summary>
+    public static DeliveryOutcome ParseOutcome(string? name) => name switch
+    {
+        "sent" => DeliveryOutcome.Sent,
+        "skipped" => DeliveryOutcome.Skipped,
+        "not-routed" => DeliveryOutcome.NotRouted,
+        _ => DeliveryOutcome.Failed,
+    };
+
     /// <summary>Append dispatched alerts, in one round trip. The table must exist (<see cref="AlertHistorySchema.EnsureAsync"/>).</summary>
     public static async Task AppendAsync(string connectionString, IReadOnlyList<DispatchedAlert> alerts, CancellationToken ct = default)
     {
@@ -191,7 +201,17 @@ public static class AlertHistory
             return;
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        await using var batch = new NpgsqlBatch(conn);
+        await AppendAsync(conn, null, alerts, ct);
+    }
+
+    /// <summary>Append dispatched alerts on an open connection, inside <paramref name="tx"/> when given (the outbox
+    /// records an alert in the same transaction that completes it, TOBS-128).</summary>
+    internal static async Task AppendAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, IReadOnlyList<DispatchedAlert> alerts, CancellationToken ct)
+    {
+        if (alerts.Count == 0)
+            return;
+        await using var batch = new NpgsqlBatch(conn, tx);
         foreach (var d in alerts)
         {
             var a = d.Alert;

@@ -136,7 +136,8 @@ var valkeyConn = Environment.GetEnvironmentVariable("OBSERVER_VALKEY");
 
 // Health watcher (TOBS-33, design 7.8): evaluates the Storage & health rules every 30 s (configurable) and keeps
 // the persisted health-event log, one writer across replicas via a Postgres advisory lock. Opening and resolving
-// an event sends a Health alert through the saved channel routing (ADR 0016). OBSERVER_HEALTH_WATCH_ENABLED=0
+// an event writes a Health alert to the alert outbox with it (TOBS-128), sent through the saved channel routing
+// (ADR 0016) by the delivery worker registered alongside. OBSERVER_HEALTH_WATCH_ENABLED=0
 // turns it off; the log stays readable. Read through the configuration (environment variables included) so a test
 // host can turn it off with a setting: the fast lane must never touch a real database.
 var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
@@ -156,16 +157,20 @@ if (healthWatch.Enabled && !generatingOpenApi)
                 await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, "1h", ct),
                 await HealthReport.RetentionStatusAsync(docs, ct),
                 await HealthReport.RawBucketStatusAsync(docs, ct)),
-            async ct =>
-            {
-                await using var session = docs.QuerySession();
-                return EnforcementGate.Resolve(
-                    await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings(), null);
-            },
-            new ChannelSettingsAlertDispatcher(docs, new HttpClient { Timeout = TimeSpan.FromSeconds(15) },
-                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>(), sp.GetRequiredService<IAlertRecorder>()),
             sp.GetRequiredService<ILogger<HealthWatcher>>());
     });
+
+    // The API's alert delivery worker (TOBS-128): sends the Health alerts the watcher writes to the outbox with their
+    // events, through the saved channel settings and routing (no environment fallback channels: those are the
+    // evaluator's), each channel bounded by OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC and retried with a capped backoff, and
+    // records each alert once in the alert history (TOBS-99). Every replica runs one; claims never overlap.
+    var alertHttp = new HttpClient();
+    builder.Services.AddSingleton(sp => new AlertDelivery(
+        new PostgresAlertOutbox(connectionString, AlertSources.Api),
+        AlertChannels.Resolver(sp.GetRequiredService<IDocumentStore>(), alertHttp, []),
+        AlertDeliveryOptions.From(key => builder.Configuration[key]),
+        sp.GetRequiredService<ILogger<AlertDelivery>>()));
+    builder.Services.AddHostedService<AlertDeliveryWorker>();
 }
 
 // The alert history (TOBS-99): the evaluator records issue alerts and the health watcher health alerts, in Postgres
