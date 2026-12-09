@@ -74,7 +74,8 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {{limit:UInt32}}";
         {
             cmd.CommandText = $@"
 SELECT project_id, service_id, environment_id, version_id, trace_id, span_id, parent_span_id, name, kind,
-       start_unix_nano, end_unix_nano, duration_nano, status_code, status_message, instance_id, receipt_id, received_at
+       start_unix_nano, end_unix_nano, duration_nano, status_code, status_message, instance_id, attributes, fingerprint,
+       receipt_id, received_at
 FROM {ClickHouseSchema.SpansTable} WHERE project_id = {{projectId:UUID}} AND trace_id = {{traceId:String}}";
             cmd.AddParameter("projectId", "UUID", projectId);
             cmd.AddParameter("traceId", "String", traceId);
@@ -88,7 +89,7 @@ FROM {ClickHouseSchema.SpansTable} WHERE project_id = {{projectId:UUID}} AND tra
         {
             cmd.CommandText = $@"
 SELECT project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
-       trace_id, span_id, instance_id, receipt_id, received_at
+       trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at
 FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND trace_id = {{traceId:String}}";
             cmd.AddParameter("projectId", "UUID", projectId);
             cmd.AddParameter("traceId", "String", traceId);
@@ -131,7 +132,7 @@ FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND trac
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
 SELECT project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
-       trace_id, span_id, instance_id, attributes, receipt_id, received_at
+       trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at
 FROM {ClickHouseSchema.LogsTable} WHERE {where}
 ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         // Bound rather than interpolated. The value was already safe -- an int from a
@@ -163,33 +164,169 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
             cmd.AddParameter("after", "Int64", query.AfterUnixNano.Value);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-        {
-            var log = MapLog(reader);
-            log.Attributes = ParseAttributes(NullableString(reader, "attributes"));
-            logs.Add(log);
-        }
+            logs.Add(MapLog(reader));
         return logs;
     }
 
+    // The Issue correlation walk (ADR 0014) over the fingerprint column (TOBS-35). Each lookup takes the newest
+    // matching span and the newest matching log in one round trip and keeps the later of the two; on a tie the
+    // span wins ('span' sorts after 'log'), matching the Postgres and DuckDB providers.
+
     public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
-        // The ClickHouse tier does not yet carry the Issue fingerprint column (that tier is disabled in the
-        // current deployment); the correlation-walk occurrence lookup is unavailable here until it is added.
-        Task.FromResult<IssueOccurrence?>(null);
+        LatestOccurrenceAsync(projectId, "fingerprint = {match:String}", fingerprint, ct);
 
     public Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
-        Task.FromResult<IssueOccurrence?>(null);
+        LatestOccurrenceAsync(projectId, $"fingerprint IS NOT NULL AND {SessionExpr} = {{match:String}}", sessionId, ct);
 
     public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) =>
-        Task.FromResult<IssueOccurrence?>(null);
+        LatestOccurrenceAsync(projectId, "fingerprint IS NOT NULL AND trace_id = {match:String}", traceId, ct);
 
     public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<SeriesBucket>>([]);
 
-    public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<IssueSeries>>([]);
+    /// <summary>
+    /// Per-Issue occurrence series over the window (TOBS-25 intent, made possible on this tier by the TOBS-35
+    /// fingerprint column): spans and logs carrying a fingerprint are bucketed natively, and the distinct-session
+    /// count follows the Postgres floor's semantics, i.e. a session counts when the LATEST time it hit the Issue
+    /// (per service) falls inside the window.
+    /// </summary>
+    public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
+    {
+        buckets = Math.Clamp(buckets, 1, 500);
+        var width = BucketWidth(window, buckets);
+        var byFp = new Dictionary<string, long[]>(StringComparer.Ordinal);
+        var sessions = new Dictionary<string, int>(StringComparer.Ordinal);
 
-    public Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
-        Task.FromResult<ExceptionDetail?>(null);
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+
+        await using (var cmd = (ClickHouseCommand)conn.CreateCommand())
+        {
+            cmd.CommandText = $@"
+SELECT fp, intDiv(t - {{start:Int64}}, {{width:Int64}}) AS b, count() AS c
+FROM (
+    SELECT fingerprint AS fp, start_unix_nano AS t FROM {ClickHouseSchema.SpansTable}
+    WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL
+      AND start_unix_nano >= {{start:Int64}} AND start_unix_nano < {{end:Int64}}
+    UNION ALL
+    SELECT fingerprint AS fp, time_unix_nano AS t FROM {ClickHouseSchema.LogsTable}
+    WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL
+      AND time_unix_nano >= {{start:Int64}} AND time_unix_nano < {{end:Int64}}
+)
+GROUP BY fp, b";
+            BindWindow(cmd, projectId, window);
+            cmd.AddParameter("width", "Int64", width);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var fp = (string)reader["fp"];
+                if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
+                arr[ClampBucket(Convert.ToInt64(reader["b"]), buckets)] += Convert.ToInt64(reader["c"]);
+            }
+        }
+
+        await using (var cmd = (ClickHouseCommand)conn.CreateCommand())
+        {
+            cmd.CommandText = $@"
+SELECT fp, uniqExact(sid) AS n
+FROM (
+    SELECT service_id, fp, sid, max(t) AS last_seen
+    FROM (
+        SELECT service_id, fingerprint AS fp, {SessionExpr} AS sid, start_unix_nano AS t FROM {ClickHouseSchema.SpansTable}
+        WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL AND {SessionExpr} != ''
+        UNION ALL
+        SELECT service_id, fingerprint AS fp, {SessionExpr} AS sid, time_unix_nano AS t FROM {ClickHouseSchema.LogsTable}
+        WHERE project_id = {{projectId:UUID}} AND fingerprint IS NOT NULL AND {SessionExpr} != ''
+    )
+    GROUP BY service_id, fp, sid
+    HAVING last_seen >= {{start:Int64}} AND last_seen < {{end:Int64}}
+)
+GROUP BY fp";
+            BindWindow(cmd, projectId, window);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                sessions[(string)reader["fp"]] = Convert.ToInt32(reader["n"]);
+        }
+
+        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+    }
+
+    /// <summary>The exception.* attributes of the Issue's latest occurrence (TOBS-27), span or log, or null when
+    /// the fingerprint has no stored occurrence. Attributes the occurrence does not carry come back null.</summary>
+    public async Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT src, at_nano, attributes FROM (
+    (SELECT 'span' AS src, start_unix_nano AS at_nano, attributes FROM {ClickHouseSchema.SpansTable}
+     WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
+     ORDER BY at_nano DESC LIMIT 1)
+    UNION ALL
+    (SELECT 'log' AS src, time_unix_nano AS at_nano, attributes FROM {ClickHouseSchema.LogsTable}
+     WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
+     ORDER BY at_nano DESC LIMIT 1)
+)
+ORDER BY at_nano DESC, src DESC LIMIT 1";
+        cmd.AddParameter("projectId", "UUID", projectId);
+        cmd.AddParameter("fingerprint", "String", fingerprint);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;
+        var attrs = ParseAttributes(NullableString(reader, "attributes"));
+        return new ExceptionDetail(
+            attrs.GetValueOrDefault("exception.type"),
+            attrs.GetValueOrDefault("exception.message"),
+            attrs.GetValueOrDefault("exception.stacktrace"));
+    }
+
+    // The browser-minted session correlation key inside the attributes JSON ('' when absent).
+    private const string SessionExpr = "JSONExtractString(attributes, 'tamp.session.id')";
+
+    private async Task<IssueOccurrence?> LatestOccurrenceAsync(Guid projectId, string match, string value, CancellationToken ct)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT src, at_nano, trace_id, span_id, attributes, service_id, fingerprint FROM (
+    (SELECT 'span' AS src, start_unix_nano AS at_nano, CAST(trace_id AS Nullable(String)) AS trace_id,
+            CAST(span_id AS Nullable(String)) AS span_id, attributes, service_id, fingerprint
+     FROM {ClickHouseSchema.SpansTable} WHERE project_id = {{projectId:UUID}} AND {match}
+     ORDER BY at_nano DESC LIMIT 1)
+    UNION ALL
+    (SELECT 'log' AS src, time_unix_nano AS at_nano, trace_id, span_id, attributes, service_id, fingerprint
+     FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND {match}
+     ORDER BY at_nano DESC LIMIT 1)
+)
+ORDER BY at_nano DESC, src DESC LIMIT 1";
+        cmd.AddParameter("projectId", "UUID", projectId);
+        cmd.AddParameter("match", "String", value);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;
+        var attrs = ParseAttributes(NullableString(reader, "attributes"));
+        return new IssueOccurrence(
+            (string)reader["src"],
+            Convert.ToInt64(reader["at_nano"]),
+            NullableString(reader, "trace_id"),
+            NullableString(reader, "span_id"),
+            attrs.GetValueOrDefault("tamp.session.id"),
+            (Guid)reader["service_id"],
+            NullableString(reader, "fingerprint"));
+    }
+
+    private static void BindWindow(ClickHouseCommand cmd, Guid projectId, TimeWindow window)
+    {
+        cmd.AddParameter("projectId", "UUID", projectId);
+        cmd.AddParameter("start", "Int64", window.StartUnixNano);
+        cmd.AddParameter("end", "Int64", window.EndUnixNano);
+    }
+
+    internal static long BucketWidth(TimeWindow w, int buckets) => Math.Max(1, (w.EndUnixNano - w.StartUnixNano) / buckets);
+
+    internal static int ClampBucket(long index, int buckets) => (int)Math.Clamp(index, 0, buckets - 1);
 
     private static string SpanWhere(SpanQuery query, out bool hasService)
     {
@@ -224,6 +361,8 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         StatusCode = Convert.ToInt32(r["status_code"]),
         StatusMessage = NullableString(r, "status_message"),
         InstanceId = (string)r["instance_id"],
+        Attributes = ParseAttributes(NullableString(r, "attributes")),
+        Fingerprint = NullableString(r, "fingerprint"),
         ReceiptId = (string)r["receipt_id"],
         ReceivedAt = new DateTimeOffset(DateTime.SpecifyKind(Convert.ToDateTime(r["received_at"]), DateTimeKind.Utc)),
     };
@@ -241,6 +380,8 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         TraceId = NullableString(r, "trace_id"),
         SpanId = NullableString(r, "span_id"),
         InstanceId = (string)r["instance_id"],
+        Attributes = ParseAttributes(NullableString(r, "attributes")),
+        Fingerprint = NullableString(r, "fingerprint"),
         ReceiptId = (string)r["receipt_id"],
         ReceivedAt = new DateTimeOffset(DateTime.SpecifyKind(Convert.ToDateTime(r["received_at"]), DateTimeKind.Utc)),
     };
@@ -261,7 +402,7 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
 
     /// <summary>Parse the stored attributes JSON object (string values) back into a dictionary; tolerant of
     /// null/blank/non-object input and non-string values, so a malformed row never fails the read.</summary>
-    private static Dictionary<string, string> ParseAttributes(string? json)
+    internal static Dictionary<string, string> ParseAttributes(string? json)
     {
         var dict = new Dictionary<string, string>(StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(json)) return dict;
