@@ -15,6 +15,7 @@
   import CorrelationWalk from "../components/CorrelationWalk.svelte";
   import IssueKey from "../components/issue/IssueKey.svelte";
   import { issueKey, issuePath, type IssueRef } from "../issueKey";
+  import { canonicalExceptionType } from "../exceptionType";
   import { int64, nanosToTime, severityLabel, severityClass } from "../format";
 
   interface Props {
@@ -170,7 +171,7 @@
       {#if selected.attributes?.["exception.type"] || selected.attributes?.["exception.message"]}
         <div class="exc">
           <div class="exc-head">
-            <span class="exc-type mono">{selected.attributes?.["exception.type"] ?? "Exception"}</span>
+            <span class="exc-type mono">{canonicalExceptionType(selected.attributes?.["exception.type"], selected.attributes?.["exception.stacktrace"]) ?? "Exception"}</span>
             {#if selectedIssue}
               <a class="exc-issue" href={router.projectHref(projectId, issuePath(selectedIssue))} use:link data-keep-filters="true">{#if issueKey(selectedIssue.shortId)}<IssueKey id={selectedIssue.id} shortId={selectedIssue.shortId} />{" · "}{/if}View issue</a>
             {/if}
