@@ -1,0 +1,130 @@
+name: Release
+
+# Publishes the .NET connector (Tamp.Observer.Connector.AspNetCore, ADR 0018) to nuget.org, built and pushed
+# by the dogfooded tamp build (build/Build.cs: Ci, Pack, Push). Same pattern as the other tamp-build repos.
+#
+#   tag v*              -> waits for CI on the tagged commit, packs at the tag's version, pushes.
+#   workflow_dispatch   -> packs at the Directory.Build.props version; pushes only when dry_run is false.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'If true, pack but do NOT push to nuget.org'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+jobs:
+  publish:
+    name: pack + push to nuget.org via tamp
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      actions: read    # gh run list, for the wait-for-CI gate
+      id-token: write  # OIDC token for nuget.org trusted publishing (NuGet/login). This job only.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # SourceLink wants the full history
+
+      # Refuse to release a tag whose commit's CI has not passed. Skipped on workflow_dispatch: that path is the
+      # manual override for out-of-band publishes (and defaults to a dry run).
+      - name: Wait for CI to pass on this commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -e
+          SHA="${{ github.sha }}"
+          echo "Waiting for CI workflow run on commit $SHA"
+          for i in $(seq 1 60); do
+            result=$(gh run list --workflow CI --commit "$SHA" --json status,conclusion --jq '.[0] // empty')
+            if [ -z "$result" ]; then
+              echo "  (no CI run for this commit yet, attempt $i/60, sleeping 10s)"
+              sleep 10
+              continue
+            fi
+            status=$(echo "$result" | jq -r '.status')
+            conclusion=$(echo "$result" | jq -r '.conclusion // ""')
+            echo "  CI status=$status conclusion=$conclusion (attempt $i/60)"
+            if [ "$status" != "completed" ]; then
+              echo "  (CI still running, sleeping 10s)"
+              sleep 10
+              continue
+            fi
+            if [ "$conclusion" = "success" ]; then
+              echo "CI passed on $SHA, proceeding with release"
+              exit 0
+            fi
+            echo "::error::CI conclusion is '$conclusion' on commit $SHA. Refusing to release."
+            exit 1
+          done
+          echo "::error::Timed out waiting for CI to complete on commit $SHA after 10 minutes."
+          exit 1
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # The tag is the source of truth for shipped versions: v0.2.0 -> 0.2.0. Directory.Build.props maps
+      # PACKAGE_VERSION onto <Version>, so the assembly and the package carry the same version.
+      - name: Resolve version from tag
+        if: github.event_name == 'push'
+        run: echo "PACKAGE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      # Info + unit tests, then Pack, through the dogfooded tamp build's own target graph.
+      - name: tamp Ci Pack
+        run: dotnet run --project build -- Ci Pack
+
+      - name: List packages
+        run: ls -la ./artifacts/packages/
+
+      # nuget.org trusted publishing (OIDC): NuGet/login exchanges this job's short-lived id-token for a
+      # temporary API key, so there is no long-lived secret to rotate or leak. Pinned to a commit hash rather
+      # than the mutable v1 tag: this is the step that receives the id-token, and a moved tag would hand a third
+      # party the credential that mints a nuget.org key (Sonar githubactions:S7637).
+      - name: NuGet login (OIDC -> temp API key)
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: nuget-login
+        with:
+          user: BrewingCoder
+
+      # Push depends on Pack, so this re-runs Compile and Pack (a few seconds) to keep the target graph honest.
+      - name: tamp Push
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: dotnet run --project build -- Push
+
+      - name: Dry-run summary
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
+        run: |
+          echo "DRY RUN: would have pushed:"
+          ls -la ./artifacts/packages/*.nupkg
+          echo ""
+          echo "Re-run with dry_run=false to actually publish."
+
+      - name: Upload packages as artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nupkgs
+          path: ./artifacts/packages/*.nupkg
+          if-no-files-found: error

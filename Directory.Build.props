@@ -22,10 +22,17 @@
     <RepositoryUrl>https://github.com/tamp-build/tamp-observer</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/tamp-build/tamp-observer</PackageProjectUrl>
+    <!-- SourceLink (built into the .NET SDK for GitHub remotes): stamp the repository commit into the nuspec and
+         map the embedded PDB to the exact sources, plus embed generated sources that are not in git. -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
   </PropertyGroup>
 
   <PropertyGroup Label="Central version (single source of truth; bump before tagging a release)">
     <Version>0.1.0-alpha</Version>
+    <!-- Release builds: the tag-derived PACKAGE_VERSION (release.yml) wins, for Compile and Pack alike. -->
+    <Version Condition="'$(PACKAGE_VERSION)' != ''">$(PACKAGE_VERSION)</Version>
   </PropertyGroup>
 
 </Project>
