@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
@@ -68,6 +69,12 @@ public sealed class ClockSkewParityTests(DuckDbPostgresFixture db) : IClassFixtu
         Assert.Equal(spans.Count(s => s.ServiceId == services[1]),
             (await duck.GetSpanSeriesAsync(new SpanQuery(project, all, services[1]), 1))[0].Count);
         Assert.True(await duck.GetIssueSessionCountAsync(project, all) > 0);
+        // The Overview's requests and error-rate tiles total the chart, skewed agents included, the same on both tiers
+        // (TOBS-166). Read on the production grid, as the API reads.
+        using (var production = new DuckDbObservabilityStore(db.ConnectionString))
+            Assert.Equal(
+                await OverviewTiles.AssertTheyMatchTheChartAsync(floor, project, t0, Minutes, batches, services[0]),
+                await OverviewTiles.AssertTheyMatchTheChartAsync(production, project, t0, Minutes, batches, services[0]));
         foreach (var offset in AgentClockOffsets.Where(o => o != 0))
         {
             var own = new TimeWindow(t0 + offset - Bucket, t0 + offset + (Minutes + 1) * Bucket);
