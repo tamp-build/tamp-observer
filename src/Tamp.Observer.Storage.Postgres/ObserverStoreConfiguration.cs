@@ -70,6 +70,8 @@ public static class ObserverStoreConfiguration
             .Index(x => x.StartUnixNano)
             .Index(x => x.ReceivedAt);
 
+        // Logs are also read in received order: live tail follows ReceivedAt (TOBS-150), so a row carrying an old
+        // event time still shows when it arrives, and each poll is a range over this index.
         options.Schema.For<IngestedLog>()
             .Index(x => x.ServiceId)
             .Index(x => x.VersionId)
