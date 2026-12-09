@@ -87,15 +87,10 @@ public sealed class ReadQuery
         ? null
         : Results.ValidationProblem(_errors.ToDictionary(e => e.Key, e => e.Value.ToArray(), StringComparer.Ordinal));
 
-    private static readonly string[] IssueStatusNames =
-        Enum.GetNames<IssueStatus>().Select(n => n.ToLowerInvariant()).ToArray();
+    private static readonly IReadOnlyList<string> IssueStatusNames = EnumNames.Lower<IssueStatus>();
 
     /// <summary>An issue status by name, case-insensitively. A number is not a name: Enum.TryParse would accept
-    /// "7" as a status no issue can have.</summary>
-    public static bool TryParseIssueStatus(string raw, out IssueStatus status)
-    {
-        var name = Enum.GetNames<IssueStatus>().FirstOrDefault(n => string.Equals(n, raw.Trim(), StringComparison.OrdinalIgnoreCase));
-        status = name is null ? default : Enum.Parse<IssueStatus>(name);
-        return name is not null;
-    }
+    /// "7" as a status no issue can have. The status write (<c>POST .../issues/{id}/status</c>) parses with the same
+    /// rule (TOBS-130), so a status the list can filter on is exactly a status that can be set.</summary>
+    public static bool TryParseIssueStatus(string? raw, out IssueStatus status) => EnumNames.TryParse(raw, out status);
 }
