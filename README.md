@@ -50,6 +50,20 @@ dotnet run --project build -- Test             # everything (unit + integration)
 dotnet run --project build -- Ci               # info + clean + unit tests (the PR lane)
 ```
 
+`UnitTest`, `IntegrationTest` and `Test` take two optional parameters to narrow a run while iterating
+on one suite. Both default to unset, which runs exactly what CI runs.
+
+- `--test-project <name|path>`: one test project, by its name in the solution or by path.
+- `--test-filter <expr>`: an extra `dotnet test --filter` expression. It is ANDed with the target's own
+  Category filter rather than replacing it, so `UnitTest` still never runs integration tests.
+
+```
+dotnet run --project build -- IntegrationTest --test-project Tamp.Observer.Storage.Postgres.Tests
+dotnet run --project build -- UnitTest --test-project Tamp.Observer.Api.Tests --test-filter "FullyQualifiedName~K8sMetrics"
+```
+
+Like every tamp parameter they can also come from the environment (`TEST_PROJECT`, `TEST_FILTER`).
+
 CI mirrors this split: **`ci.yml`** runs build + unit tests on every push and PR (no Docker);
 **`nightly.yml`** runs the integration suites plus the SonarCloud scan with C#/Go coverage on a
 nightly schedule. Integration tests are tagged `[Trait("Category", "Integration")]`.
