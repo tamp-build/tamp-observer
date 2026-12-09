@@ -51,7 +51,8 @@ switch (storeTier)
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
 // using rather than whatever the environment says at request time (TOBS-67).
-var clickHouseConfigured = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
+var clickHouseConn = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE");
+var clickHouseConfigured = !string.IsNullOrWhiteSpace(clickHouseConn);
 
 // AuthN: always external OIDC (ADR 0013). A configurable authority serves both the GitHub-OIDC MVP
 // (connected/dev) and the definable in-enclave IdP (Keycloak/AD) that air-gapped installs require. When no
@@ -187,7 +188,7 @@ if (healthWatch.Enabled && !generatingOpenApi)
             new PostgresHealthEventStore(connectionString),
             new PostgresSingleWriterLock(connectionString),
             async ct => new HealthObservation(
-                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, "1h", ct),
+                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConn, docs, store, "1h", ct),
                 await HealthReport.RetentionStatusAsync(docs, ct),
                 await HealthReport.RawBucketStatusAsync(docs, ct)),
             sp.GetRequiredService<ILogger<HealthWatcher>>());
@@ -679,7 +680,7 @@ api.MapGet("/health/overview", async (
         if (!string.IsNullOrWhiteSpace(window) && !HealthLogic.IsWindow(window))
             return ReadQuery.Check().Error("window", "window must be one of: 1h, 6h, 24h").Problem!;
         // The startup selection, not the environment at request time (TOBS-75, as /health/storage does since TOBS-67).
-        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, window, ct);
+        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConn, docs, store, window, ct);
         // The banner reflects every open warning in the health-event log (TOBS-147), so it never reads healthy above
         // an ongoing incident.
         var (status, message) = HealthLogic.WithOpenEvents((view.OverallStatus, view.OverallMessage), await HealthReport.OpenEventsAsync(log, ct));

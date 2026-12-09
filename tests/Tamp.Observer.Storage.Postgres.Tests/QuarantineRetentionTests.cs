@@ -152,24 +152,35 @@ public sealed class QuarantineRetentionTests(PostgresFixture pg) : IClassFixture
     }
 
     [Fact]
-    public async Task The_inventory_row_holds_both_tables_and_the_oldest_record()
+    public async Task The_records_and_the_kept_bytes_are_inventory_rows_of_their_own()
     {
+        // TOBS-173: the kept bytes have their own window and size cap, so they are a row of their own, not folded into
+        // the records' row.
         await ObserverSchema.ApplyAsync(_store, _conn);
-        var empty = (await RetentionInventory.ReadAsync(_conn)).Single(r => r.Type == RetentionInventory.Quarantine);
-        Assert.Null(empty.OldestUnixNano);
-        Assert.NotNull(empty.SizeBytes);
+        var before = await RetentionInventory.ReadAsync(_conn);
+        Assert.All(before.Where(r => r.Type is RetentionInventory.Quarantine or RetentionInventory.QuarantinePayloads),
+            r => Assert.Equal(((long?)null, RetentionInventory.PostgresStore), (r.OldestUnixNano, r.Store)));
+        Assert.NotNull(before.Single(r => r.Type == RetentionInventory.QuarantinePayloads).SizeBytes);
 
         var oldest = Now.AddDays(-12);
-        await WriteAsync(Quarantined(oldest, new byte[4096]), Quarantined(Now.AddHours(-1)));
+        var oldestKept = Now.AddDays(-5);
+        await WriteAsync(Quarantined(oldest), Quarantined(oldestKept, new byte[4096]), Quarantined(Now.AddHours(-1), new byte[16]));
 
-        var row = (await RetentionInventory.ReadAsync(_conn)).Single(r => r.Type == RetentionInventory.Quarantine);
-        Assert.Equal(oldest.ToUnixTimeMilliseconds() * 1_000_000L, row.OldestUnixNano);
+        var rows = await RetentionInventory.ReadAsync(_conn);
+        var records = rows.Single(r => r.Type == RetentionInventory.Quarantine);
+        var kept = rows.Single(r => r.Type == RetentionInventory.QuarantinePayloads);
+        Assert.Equal(oldest.ToUnixTimeMilliseconds() * 1_000_000L, records.OldestUnixNano);
+        Assert.Equal(oldestKept.ToUnixTimeMilliseconds() * 1_000_000L, kept.OldestUnixNano);
+        Assert.Equal(await RelationSizeAsync(QuarantineRetention.Table), records.SizeBytes);
+        Assert.Equal(await RelationSizeAsync(QuarantinePayloadSchema.Table), kept.SizeBytes);
+    }
+
+    private async Task<long> RelationSizeAsync(string table)
+    {
         await using var conn = new NpgsqlConnection(_conn);
         await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand(
-            $"SELECT pg_total_relation_size('observer.{QuarantineRetention.Table}') + pg_total_relation_size('observer.{QuarantinePayloadSchema.Table}')",
-            conn);
-        Assert.Equal((long)(await cmd.ExecuteScalarAsync())!, row.SizeBytes);
+        await using var cmd = new NpgsqlCommand($"SELECT pg_total_relation_size('observer.{table}')", conn);
+        return (long)(await cmd.ExecuteScalarAsync())!;
     }
 
     [Fact]

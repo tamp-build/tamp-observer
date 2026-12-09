@@ -16,7 +16,7 @@
   import DeliveryList from "../../components/alerts/DeliveryList.svelte";
   import { healthAlertLabel, healthAlertTitle } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, bannerLink, clickHouseCard, componentLabel, duckDbCard, eventDuration, eventStatus, eventTime, keep, kpiTiles, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, until } from "../../health";
+  import { age, bannerLink, clickHouseCard, componentLabel, duckDbCard, eventDuration, eventStatus, eventTime, keep, kpiTiles, mixedStores, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, storeName, until } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
   type HealthEvents = components["schemas"]["HealthEventsView"];
@@ -321,6 +321,7 @@
   <div class="two-col">
     {#if data.retention}
     {@const r = data.retention}
+    {@const tagStores = mixedStores(r.types)}
     <section class="panel retention">
       <div class="pad ret-head">
         <h2 class="h">Retention &amp; disk</h2>
@@ -335,10 +336,10 @@
       </div>
       <div class="scroll-x"><div class="ret-wrap">
         <div class="ret th"><span>Data</span><span class="num">Keep</span><span class="num">Size</span><span class="num">Oldest</span><span>Status</span></div>
-        {#each r.types as t (t.type)}
+        {#each r.types as t (`${storeName(t.store)}:${t.type}`)}
           <div class="ret" class:warnrow={t.status === "warn"}>
-            <span>{t.label}</span>
-            <span class="num mono">{keep(t.keepDays)}</span>
+            <span>{t.label}{#if tagStores}<span class="store-tag muted small">{storeName(t.store)}</span>{/if}</span>
+            <span class="num mono">{keep(t.keepDays)}{#if t.capBytes != null}<span class="cap muted small">max {bytes(t.capBytes)}</span>{/if}</span>
             <span class="num mono">{t.sizeBytes != null ? bytes(t.sizeBytes) : "n/a"}</span>
             <span class="num mono">{t.oldest ? age(t.oldest, Date.now()) : "none"}</span>
             <span title={t.note ?? ""}><span class="pill {pill(t.status)}">{t.status === "ok" ? "OK" : t.status === "warn" ? "Overdue" : "Unknown"}</span></span>
@@ -516,6 +517,8 @@
   .ret-sched { display: flex; flex-direction: column; gap: 2px; padding-top: var(--gap-2); }
   .ret-wrap { min-width: 520px; }
   .ret { display: grid; grid-template-columns: minmax(150px, 1.4fr) 100px 84px 84px 90px; gap: var(--gap-3); align-items: center; padding: 9px 14px; border-top: 1px solid var(--divider); }
+  .ret .store-tag { margin-left: 6px; }
+  .ret .cap { display: block; }
   .ret.th { padding: 8px 14px; font-size: var(--fs-label); color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
 
   .two-col { display: flex; flex-wrap: wrap; gap: var(--gap-3); align-items: flex-start; }
