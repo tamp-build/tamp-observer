@@ -59,6 +59,18 @@ describe("toPayload passthrough", () => {
     expect(p.stack).toBe("at foo");
   });
 
+  it("scrubs the url before it leaves: no query string or fragment, same-origin as a path (TOBS-110)", () => {
+    const same = toPayload(error("client", { url: `${location.origin}/api/issues?q=jane%40example.com#top` }));
+    const relative = toPayload(error("client", { url: "/callback?code=abc&state=xyz" }));
+    const cross = toPayload(error("network", { url: "https://idp.example/token?client_secret=s" }));
+    const none = toPayload(error("script"));
+
+    expect(same.url).toBe("/api/issues");
+    expect(relative.url).toBe("/callback");
+    expect(cross.url).toBe("https://idp.example/token");
+    expect(none.url).toBeUndefined();
+  });
+
   it("never sends an exceptionType, so the UI's own errors keep grouping by message (TOBS-104)", () => {
     for (const kind of ["render", "script", "unhandled", "server"] as ErrorKind[]) {
       expect(toPayload(error(kind, { stack: "TypeError: x\n    at f" })), kind).not.toHaveProperty("exceptionType");
