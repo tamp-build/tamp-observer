@@ -19,6 +19,7 @@ builder.AddTampObserver(o =>
     o.ServiceName = "orders-api";
     o.ServiceVersion = "1.4.2";
     o.DeploymentEnvironment = "production";
+    o.ServiceInstanceId = Environment.GetEnvironmentVariable("POD_NAME"); // see "Service instance id" below
     o.Authorization = new ConnectorSecret(builder.Configuration["Observer:Token"]!);
 });
 
@@ -37,6 +38,9 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>
 OTEL_SERVICE_NAME=orders-api
 OTEL_RESOURCE_ATTRIBUTES=tamp.project.key=my-project,service.version=1.4.2,deployment.environment=production
 ```
+
+Note the `%20` in the `Authorization` header: header values in `OTEL_EXPORTER_OTLP_HEADERS` are percent-decoded,
+so a bearer token must be written `Authorization=Bearer%20<token>` there (see "Headers and secrets" below).
 
 ### Off when unconfigured
 
@@ -66,17 +70,64 @@ Every option is optional in code; the environment fills what is unset, and a val
 | `ServiceName` | OTel `service.name`. | `OTEL_SERVICE_NAME`, then `service.name` in `OTEL_RESOURCE_ATTRIBUTES` | `unknown-service` |
 | `ServiceNamespace` | OTel `service.namespace` (the area or component). | `service.namespace` in `OTEL_RESOURCE_ATTRIBUTES` | none |
 | `ServiceVersion` | OTel `service.version`. | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | none |
+| `ServiceInstanceId` | OTel `service.instance.id`: which running instance sent the telemetry (see below). | `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES` | a random id per process |
 | `DeploymentEnvironment` | OTel `deployment.environment`. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none |
 | `CaptureUnhandledExceptions` | Record unhandled exceptions (see below). | none | `true` |
+| `IncludeFormattedMessage` | Export the rendered log message as the log body (see "Log privacy"). | none | `false` |
+| `IncludeScopes` | Export logger scopes as log attributes (see "Log privacy"). | none | `false` |
 
-Builder hooks, applied after the connector's own defaults:
+Builder hooks, applied after the connector's instrumentation and before its exporters:
 
 ```csharp
 builder.AddTampObserver(o => o
-    .ConfigureTracing(t => t.AddSource("MyCompany.Orders"))
+    .ConfigureTracing(t => t.AddSource("MyCompany.Orders").AddProcessor(new MySpanScrubber()))
     .ConfigureMetrics(m => m.AddMeter("MyCompany.Orders"))
-    .ConfigureLogging(l => l.AddProcessor(new MyLogProcessor())));
+    .ConfigureLogging(l => l.AddProcessor(new MyLogScrubber())));
 ```
+
+The connector adds its OTLP exporters last, after running these hooks. OpenTelemetry .NET runs trace and log
+processors in the order they were added, and an exporter is itself a processor, so a processor added in
+`ConfigureTracing` or `ConfigureLogging` sees every span and log record before it is exported. That makes the hooks
+the place to scrub, drop or enrich telemetry before it leaves the process:
+
+```csharp
+sealed class MySpanScrubber : BaseProcessor<Activity>
+{
+    public override void OnEnd(Activity span)
+    {
+        if (span.GetTagItem("user.email") is not null)
+            span.SetTag("user.email", "[redacted]");
+    }
+}
+```
+
+### Service instance id
+
+`service.instance.id` tells instances of the same service apart. Unset, the OpenTelemetry SDK picks a random id
+per process, so every restart looks like a brand new instance and nothing ties it to the one that went away. Set
+it to something stable that names the instance, such as the pod name. In Kubernetes, expose the pod name through
+the downward API:
+
+```yaml
+env:
+  - name: POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+  # Either let the connector read it from the standard resource attributes...
+  - name: OTEL_RESOURCE_ATTRIBUTES
+    value: tamp.project.key=my-project,service.instance.id=$(POD_NAME)
+```
+
+...or set it in code:
+
+```csharp
+builder.AddTampObserver(o => o.ServiceInstanceId = Environment.GetEnvironmentVariable("POD_NAME"));
+```
+
+A pod name changes when a Deployment replaces the pod but survives a container restart inside it, so restarts
+(including crash loops) stay attributable to one instance. For a StatefulSet the name is stable across
+replacement too.
 
 ### Endpoints and protocols
 
@@ -91,10 +142,25 @@ builder.AddTampObserver(o => o
 
 Header values are `ConnectorSecret`s: `ToString()` always returns `[redacted]`, so a value that ends up in a log
 line, an exception message or string interpolation does not leak. Headers apply to the trace, metric and log
-exporters alike. Values from `OTEL_EXPORTER_OTLP_HEADERS` are percent-decoded, as the OpenTelemetry
-specification requires (write a space as `%20`). Names and values cannot contain a comma: the OTLP exporter's
-header format has no way to carry one, so the connector refuses such a header at startup rather than sending a
-broken one.
+exporters alike. Names and values cannot contain a comma: the OTLP exporter's header format has no way to carry
+one, so the connector refuses such a header at startup rather than sending a broken one.
+
+**A bearer token needs `%20` in the environment, and a plain space in code.** The OpenTelemetry specification
+defines `OTEL_EXPORTER_OTLP_HEADERS` values as percent-encoded, and the connector percent-decodes them, so the
+space after `Bearer` is written `%20`:
+
+```sh
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>
+```
+
+That is the portable form every OpenTelemetry SDK and the Collector accept. Because the value is decoded, a `%`
+that belongs to the token itself must be written `%25`, or it is read as the start of an escape. The
+`Authorization` and `Headers` options are different: they take the value as-is, because the connector encodes it
+for the exporter itself, so there the space is a plain space (a `%20` would be sent literally):
+
+```csharp
+o.Authorization = new ConnectorSecret("Bearer " + token);    // not "Bearer%20..."
+```
 
 ## What it collects
 
@@ -102,9 +168,40 @@ broken one.
   `ConfigureTracing`.
 - **Metrics**: ASP.NET Core, HttpClient and .NET runtime metrics, plus the `Tamp.Build` meter and anything added
   with `ConfigureMetrics`.
-- **Logs**: everything written through `ILogger`, with the formatted message as the body and scopes included.
-- **Resource**: `service.name`, `service.namespace`, `service.version`, `deployment.environment` and
-  `tamp.project.key`.
+- **Logs**: everything written through `ILogger`, with the message template as the body and no scopes by default
+  (see "Log privacy").
+- **Resource**: `service.name`, `service.namespace`, `service.version`, `service.instance.id`,
+  `deployment.environment` and `tamp.project.key`.
+
+## Log privacy
+
+By default the connector exports as little free text from logs as it can:
+
+- **`IncludeFormattedMessage = false`**: the log body is the message template, e.g. `Order {OrderId} placed`, not the
+  rendered `Order 4711 placed`. Template arguments are still exported as structured attributes (`OrderId = 4711`),
+  which is how OpenTelemetry carries structured logging; they are individually named, so a `ConfigureLogging`
+  processor can drop or rewrite the sensitive ones.
+- **`IncludeScopes = false`**: logger scopes are not exported. In ASP.NET Core the request scope carries the
+  request path (and the request and connection ids), and a path such as `/customers/9001/orders` can carry
+  identifiers. Any scope the application opens itself (`logger.BeginScope(...)`) is dropped as well.
+
+The trade-off: with both off, a log line in the backend shows the template rather than readable text, and the
+request path is not on log records (it is still on the request span as `url.path`, where the span scrubbing hook
+applies). Turn either back on when the data is known to be safe:
+
+```csharp
+builder.AddTampObserver(o =>
+{
+    o.IncludeFormattedMessage = true;   // rendered message as the body
+    o.IncludeScopes = true;             // scopes, including the ASP.NET Core request scope
+});
+```
+
+The connector reads these only from code, not from the environment; there is no standard OpenTelemetry variable
+for them. To drive them from configuration, bind them yourself, e.g.
+`o.IncludeScopes = builder.Configuration.GetValue<bool>("Observer:IncludeScopes")`.
+
+Versions before this change exported both by default; upgrading drops them unless re-enabled as above.
 
 ## Unhandled exceptions
 

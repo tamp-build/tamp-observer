@@ -34,6 +34,7 @@ internal sealed class ConnectorSettings
     public string ServiceName { get; private init; } = DefaultServiceName;
     public string? ServiceNamespace { get; private init; }
     public string? ServiceVersion { get; private init; }
+    public string? ServiceInstanceId { get; private init; }
     public string? DeploymentEnvironment { get; private init; }
     public string? DisabledReason { get; private init; }
 
@@ -74,6 +75,7 @@ internal sealed class ConnectorSettings
                 ?? DefaultServiceName,
             ServiceNamespace = FirstNonBlank(options.ServiceNamespace, Get(resource, "service.namespace")),
             ServiceVersion = FirstNonBlank(options.ServiceVersion, Get(resource, "service.version")),
+            ServiceInstanceId = FirstNonBlank(options.ServiceInstanceId, Get(resource, "service.instance.id")),
             DeploymentEnvironment = FirstNonBlank(
                 options.DeploymentEnvironment,
                 Get(resource, "deployment.environment"),

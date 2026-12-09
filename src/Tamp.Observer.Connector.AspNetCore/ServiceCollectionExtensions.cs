@@ -63,6 +63,13 @@ public static class ServiceCollectionExtensions
             return services;
         }
 
+        // Ordering: each signal adds the connector's instrumentation, then runs the adopter's hooks, then adds the
+        // OTLP exporter LAST. The OpenTelemetry .NET SDK runs trace and log processors in the order they were
+        // registered on the builder (the provider stable-sorts them by an internal pipeline weight that
+        // AddOtlpExporter leaves at its default), and the exporter is itself a processor. So a processor added in
+        // ConfigureTracing / ConfigureLogging (a scrubber, a filter, an enricher) sees every item before it is
+        // queued for export. Metric readers have no such ordering (views apply to every reader), but the same
+        // shape is kept for symmetry.
         services.AddOpenTelemetry()
             .ConfigureResource(r => ConfigureResource(r, settings))
             .WithTracing(t =>
@@ -70,10 +77,10 @@ public static class ServiceCollectionExtensions
                 t.AddAspNetCoreInstrumentation()
                     .AddHttpClientInstrumentation()
                     // tamp ADR 0018: subscribe to the build ActivitySources so a tamp build in-process is observed.
-                    .AddSource("Tamp.Build*")
-                    .AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Traces));
+                    .AddSource("Tamp.Build*");
                 foreach (var c in options.TracingConfigurators)
                     c(t);
+                t.AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Traces));
             })
             .WithMetrics(m =>
             {
@@ -81,24 +88,27 @@ public static class ServiceCollectionExtensions
                     .AddHttpClientInstrumentation()
                     .AddRuntimeInstrumentation()
                     // tamp ADR 0018: the single build Meter.
-                    .AddMeter("Tamp.Build")
-                    .AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Metrics));
+                    .AddMeter("Tamp.Build");
                 foreach (var c in options.MetricsConfigurators)
                     c(m);
+                m.AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Metrics));
             })
-            // IncludeFormattedMessage renders the message template into the log body (otherwise the body is the
-            // raw template, e.g. "Request finished {Method} {Path}"); scopes carry request context.
             .WithLogging(
                 l =>
                 {
-                    l.AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Logs));
                     foreach (var c in options.LoggingConfigurators)
                         c(l);
+                    l.AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Logs));
                 },
                 o =>
                 {
-                    o.IncludeFormattedMessage = true;
-                    o.IncludeScopes = true;
+                    // Privacy defaults (both off): the log body is the message template, e.g.
+                    // "Request finished {Method} {Path}", not the rendered text, and logger scopes (which in
+                    // ASP.NET Core carry the request path and other request context) are not exported. The
+                    // template's arguments still travel as structured attributes, as OpenTelemetry always sends
+                    // them; a ConfigureLogging processor is the place to scrub those.
+                    o.IncludeFormattedMessage = options.IncludeFormattedMessage;
+                    o.IncludeScopes = options.IncludeScopes;
                 });
 
         if (options.CaptureUnhandledExceptions)
@@ -115,7 +125,12 @@ public static class ServiceCollectionExtensions
         r.AddService(
             serviceName: settings.ServiceName,
             serviceNamespace: settings.ServiceNamespace,
-            serviceVersion: settings.ServiceVersion);
+            serviceVersion: settings.ServiceVersion,
+            // A stable id (e.g. the pod name) makes a restart traceable; without one the SDK generates a random id
+            // per process. Passed here because AddService would otherwise overwrite a service.instance.id that
+            // the SDK's own environment detector read from OTEL_RESOURCE_ATTRIBUTES.
+            autoGenerateServiceInstanceId: settings.ServiceInstanceId is null,
+            serviceInstanceId: settings.ServiceInstanceId);
 
         var attributes = new List<KeyValuePair<string, object>>
         {

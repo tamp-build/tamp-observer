@@ -48,6 +48,14 @@ public sealed class TampObserverConnectorOptions
     public string? ServiceVersion { get; set; }
 
     /// <summary>
+    /// The service instance (OTel <c>service.instance.id</c>), e.g. the pod name from the Kubernetes downward
+    /// API. Set it so that a restart is traceable to the instance that restarted. Falls back to
+    /// <c>service.instance.id</c> in <c>OTEL_RESOURCE_ATTRIBUTES</c>; with neither, the OpenTelemetry SDK
+    /// generates a random id per process.
+    /// </summary>
+    public string? ServiceInstanceId { get; set; }
+
+    /// <summary>
     /// Deployment environment (OTel <c>deployment.environment</c>); the capture-policy scope (ADR 0007). Falls
     /// back to <c>deployment.environment</c> (or <c>deployment.environment.name</c>) in
     /// <c>OTEL_RESOURCE_ATTRIBUTES</c>.
@@ -90,7 +98,23 @@ public sealed class TampObserverConnectorOptions
     /// </summary>
     public bool CaptureUnhandledExceptions { get; set; } = true;
 
-    /// <summary>Extra tracing configuration (e.g. <c>AddSource</c>), applied after the connector's defaults.</summary>
+    /// <summary>
+    /// Export the rendered log message (template arguments substituted) as the log body. Off by default: the body
+    /// is the message template, e.g. <c>Order {OrderId} placed</c>, so values are not baked into free text. The
+    /// template arguments are still exported as structured attributes either way.
+    /// </summary>
+    public bool IncludeFormattedMessage { get; set; }
+
+    /// <summary>
+    /// Export logger scopes as log attributes. Off by default: in ASP.NET Core the request scope carries the
+    /// request path, trace ids and connection id, and a path can carry identifiers.
+    /// </summary>
+    public bool IncludeScopes { get; set; }
+
+    /// <summary>
+    /// Extra tracing configuration (e.g. <c>AddSource</c>, <c>AddProcessor</c>), applied after the connector's
+    /// instrumentation and before its exporter: a processor added here sees every span before it is exported.
+    /// </summary>
     public TampObserverConnectorOptions ConfigureTracing(Action<TracerProviderBuilder> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
@@ -98,7 +122,10 @@ public sealed class TampObserverConnectorOptions
         return this;
     }
 
-    /// <summary>Extra metrics configuration (e.g. <c>AddMeter</c>), applied after the connector's defaults.</summary>
+    /// <summary>
+    /// Extra metrics configuration (e.g. <c>AddMeter</c>, <c>AddView</c>), applied after the connector's
+    /// instrumentation and before its exporter.
+    /// </summary>
     public TampObserverConnectorOptions ConfigureMetrics(Action<MeterProviderBuilder> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
@@ -106,7 +133,10 @@ public sealed class TampObserverConnectorOptions
         return this;
     }
 
-    /// <summary>Extra logging configuration (e.g. a processor), applied after the connector's defaults.</summary>
+    /// <summary>
+    /// Extra logging configuration (e.g. <c>AddProcessor</c>), applied before the connector's exporter: a processor
+    /// added here sees every log record before it is exported.
+    /// </summary>
     public TampObserverConnectorOptions ConfigureLogging(Action<LoggerProviderBuilder> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
