@@ -1,37 +1,55 @@
 using Google.Protobuf;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Metrics.V1;
+using OpenTelemetry.Proto.Resource.V1;
 using Tamp.Observer.Evaluator;
-using Tamp.Observer.Evaluator.Otlp;
 using Xunit;
 
 namespace Tamp.Observer.Evaluator.Tests;
 
-/// <summary>Unit tests for OTLP metric gauge/sum data-point parsing (TOBS-43). Fast lane.</summary>
+/// <summary>
+/// Unit tests for OTLP metric gauge/sum data-point parsing (TOBS-43). Payloads are built with the official OTLP types
+/// (vendored opentelemetry-proto), with the instrumentation scope filled in as every SDK does, so a field our trimmed
+/// schema numbers wrongly cannot round-trip through its own mistake (TOBS-138). Fast lane.
+/// </summary>
 public sealed class OtlpMetricsParseTests
 {
-    private static byte[] Metrics(params (string Name, double? AsDouble, long? AsInt, ulong Time)[] points)
+    private static readonly InstrumentationScope Scope = new()
     {
-        var data = new MetricsData();
+        Name = "Sample.Meter",
+        Version = "1.2.3",
+        Attributes = { new KeyValue { Key = "scope.attr", Value = new AnyValue { StringValue = "x" } } },
+    };
+
+    private static byte[] Payload(params Metric[] metrics)
+    {
         var rm = new ResourceMetrics { Resource = new Resource() };
         rm.Resource.Attributes.Add(new KeyValue { Key = "tamp.project.key", Value = new AnyValue { StringValue = "p" } });
-        var sm = new ScopeMetrics();
-        foreach (var (name, asDouble, asInt, time) in points)
-        {
-            var dp = new NumberDataPoint { TimeUnixNano = time };
-            if (asInt is long i) dp.AsInt = i; else dp.AsDouble = asDouble ?? 0;
-            var metric = new Metric { Name = name, Gauge = new Gauge() };
-            metric.Gauge.DataPoints.Add(dp);
-            sm.Metrics.Add(metric);
-        }
+        var sm = new ScopeMetrics { Scope = Scope, SchemaUrl = "https://opentelemetry.io/schemas/1.26.0" };
+        sm.Metrics.AddRange(metrics);
         rm.ScopeMetrics.Add(sm);
-        data.ResourceMetrics.Add(rm);
-        return data.ToByteArray();
+        return new MetricsData { ResourceMetrics = { rm } }.ToByteArray();
+    }
+
+    private static Metric GaugeMetric(string name, params NumberDataPoint[] points)
+    {
+        var m = new Metric { Name = name, Description = "d", Unit = "1", Gauge = new Gauge() };
+        m.Gauge.DataPoints.AddRange(points);
+        return m;
+    }
+
+    private static NumberDataPoint Point(ulong time, double? asDouble = null, long? asInt = null)
+    {
+        var dp = new NumberDataPoint { StartTimeUnixNano = time - 1, TimeUnixNano = time };
+        if (asInt is long i) dp.AsInt = i; else dp.AsDouble = asDouble ?? 0;
+        return dp;
     }
 
     [Fact]
     public void Parses_gauge_double_and_int_points()
     {
         var parsed = OtlpParser.Parse("metrics",
-            Metrics(("sample.active_count", 42.0, null, 1000), ("up", null, 1, 2000)));
+            Payload(GaugeMetric("sample.active_count", Point(1000, asDouble: 42.0)), GaugeMetric("up", Point(2000, asInt: 1))));
 
         Assert.Single(parsed);
         var pts = parsed[0].Metrics;
@@ -49,25 +67,96 @@ public sealed class OtlpMetricsParseTests
     [Fact]
     public void Resource_attributes_still_parse_for_admit()
     {
-        var parsed = OtlpParser.Parse("metrics", Metrics(("m", 1.0, null, 1)));
+        var parsed = OtlpParser.Parse("metrics", Payload(GaugeMetric("m", Point(1, asDouble: 1.0))));
         Assert.Equal("p", parsed[0].Attributes.Get("tamp.project.key"));
+    }
+
+    [Fact]
+    public void The_instrumentation_scope_is_not_read_as_a_metric()
+    {
+        // TOBS-138: ScopeMetrics.scope is field 1 and metrics field 2. Read the other way round, the scope parsed as a
+        // metric named after it with no data, and the real metrics were never seen.
+        var parsed = OtlpParser.Parse("metrics", Payload(GaugeMetric("queue.depth", Point(5, asDouble: 3.0))));
+
+        var only = Assert.Single(parsed[0].Metrics);
+        Assert.Equal("queue.depth", only.Name);
+        Assert.DoesNotContain(parsed[0].Metrics, p => p.Name == Scope.Name);
     }
 
     [Fact]
     public void Sum_data_points_are_parsed()
     {
-        var data = new MetricsData();
-        var rm = new ResourceMetrics { Resource = new Resource() };
-        var sm = new ScopeMetrics();
-        var m = new Metric { Name = "requests", Sum = new Sum() };
-        m.Sum.DataPoints.Add(new NumberDataPoint { TimeUnixNano = 5, AsInt = 7 });
-        sm.Metrics.Add(m);
-        rm.ScopeMetrics.Add(sm);
-        data.ResourceMetrics.Add(rm);
+        var m = new Metric
+        {
+            Name = "requests",
+            Sum = new Sum { AggregationTemporality = AggregationTemporality.Cumulative, IsMonotonic = true },
+        };
+        m.Sum.DataPoints.Add(Point(5, asInt: 7));
+        m.Sum.DataPoints.Add(Point(6, asDouble: 7.5));
+        m.Sum.DataPoints[1].Attributes.Add(new KeyValue { Key = "route", Value = new AnyValue { StringValue = "/x" } });
 
-        var parsed = OtlpParser.Parse("metrics", data.ToByteArray());
-        var pt = Assert.Single(parsed[0].Metrics);
-        Assert.Equal("requests", pt.Name);
-        Assert.Equal(7.0, pt.Value);
+        var parsed = OtlpParser.Parse("metrics", Payload(m));
+
+        Assert.Equal([("requests", 5L, 7.0), ("requests", 6L, 7.5)], parsed[0].Metrics.Select(p => (p.Name, p.TimeUnixNano, p.Value)));
+        Assert.Equal("/x", parsed[0].Metrics[1].Attributes["route"]);
+    }
+
+    [Fact]
+    public void Histograms_and_summaries_are_dropped_without_disturbing_their_neighbours()
+    {
+        // Histogram (9), ExponentialHistogram (10) and Summary (11) are deferred (TOBS-43): the trimmed schema does not
+        // declare them, so they parse with no data case and yield nothing, while the gauge beside them is unaffected.
+        var histogram = new Metric
+        {
+            Name = "latency",
+            Histogram = new Histogram
+            {
+                AggregationTemporality = AggregationTemporality.Delta,
+                DataPoints =
+                {
+                    new HistogramDataPoint
+                    {
+                        TimeUnixNano = 10, Count = 2, Sum = 30, BucketCounts = { 1, 1 }, ExplicitBounds = { 10 },
+                        Min = 5, Max = 25,
+                    },
+                },
+            },
+        };
+        var exponential = new Metric
+        {
+            Name = "latency.exp",
+            ExponentialHistogram = new ExponentialHistogram
+            {
+                DataPoints =
+                {
+                    new ExponentialHistogramDataPoint
+                    {
+                        TimeUnixNano = 11, Count = 1, Scale = 3,
+                        Positive = new ExponentialHistogramDataPoint.Types.Buckets { Offset = 2, BucketCounts = { 1 } },
+                    },
+                },
+            },
+        };
+        var summary = new Metric
+        {
+            Name = "latency.summary",
+            Summary = new Summary
+            {
+                DataPoints =
+                {
+                    new SummaryDataPoint
+                    {
+                        TimeUnixNano = 12, Count = 2, Sum = 30,
+                        QuantileValues = { new SummaryDataPoint.Types.ValueAtQuantile { Quantile = 0.5, Value = 15 } },
+                    },
+                },
+            },
+        };
+
+        var parsed = OtlpParser.Parse("metrics",
+            Payload(histogram, GaugeMetric("up", Point(20, asInt: 1)), exponential, summary));
+
+        var only = Assert.Single(parsed[0].Metrics);
+        Assert.Equal(("up", 20L, 1.0), (only.Name, only.TimeUnixNano, only.Value));
     }
 }
