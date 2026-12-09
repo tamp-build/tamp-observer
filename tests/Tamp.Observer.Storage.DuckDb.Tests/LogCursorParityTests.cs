@@ -10,7 +10,7 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// TOBS-150 on the DuckDB tier, held to the same <see cref="LogCursorCases"/> as the Postgres floor: "load older" over
 /// (time, id) and live tail in received order, with ties at every page boundary and a late arrival. The whole tail poll
 /// (cursor, filters, order and limit) runs inside Postgres, where the floor's index serves it, so a poll copies at most a
-/// page into DuckDB however old its cursor (TOBS-174).
+/// page into DuckDB however old its cursor (TOBS-174), and walks only its own project's rows (TOBS-188).
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -53,32 +53,54 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
     }
 
     [Fact]
-    public async Task The_tail_poll_pushed_to_Postgres_is_a_limited_walk_over_the_received_time_index()
+    public async Task The_tail_poll_pushed_to_Postgres_is_a_limited_walk_over_the_project_and_received_index()
     {
-        await using (var s = db.Store.LightweightSession())
-        {
-            // Marten creates the table (and its indexes) on first write.
-            s.Store(LogCursorCases.Seed(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())[0]);
-            await s.SaveChangesAsync();
-        }
-        // Every filter set, caller text included, so the plan is the one a fully narrowed poll gets.
-        var sql = db.Reads.TailRemoteSql(new LogTailQuery(Guid.NewGuid(), LogReceipt.StartingAt(LogCursorCases.Received),
-            ServiceId: Guid.NewGuid(), MinSeverityNumber: 9, Limit: 50, Category: "c'at", Search: "it's 100%",
-            EnvironmentId: Guid.NewGuid(), VersionId: Guid.NewGuid()));
-
+        // TOBS-188: a quiet project beside busy ones. Its rows were received first and theirs after, so a walk along the
+        // ReceivedAt index every project shares passes every busy row before it finds the end of the quiet project's.
+        var (service, version) = (Guid.NewGuid(), Guid.NewGuid());
+        var quiet = LogCursorCases.Seed(Guid.NewGuid(), service, version).Take(3).ToList();
+        var rows = new List<IngestedLog>(quiet);
+        var busy = Enumerable.Range(0, 30).Select(_ => Guid.NewGuid()).ToArray();
+        for (var i = 0; i < 60; i++)
+            foreach (var project in busy)
+            {
+                var log = LogCursorCases.Seed(project, service, version)[0];
+                log.ReceivedAt = LogCursorCases.Received.AddMinutes(1).AddMilliseconds(rows.Count);
+                rows.Add(log);
+            }
+        await db.Store.BulkInsertAsync(rows);
         await using var conn = new NpgsqlConnection(db.ConnectionString);
         await conn.OpenAsync();
+        await using (var analyze = new NpgsqlCommand("ANALYZE observer.mt_doc_ingestedlog", conn))
+            await analyze.ExecuteNonQueryAsync();
         await using (var off = new NpgsqlCommand("SET enable_seqscan = off", conn))
             await off.ExecuteNonQueryAsync();
-        await using var explain = new NpgsqlCommand("EXPLAIN " + sql, conn);
-        var lines = new List<string>();
-        await using var reader = await explain.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-            lines.Add(reader.GetString(0));
-        var plan = string.Join("\n", lines);
 
-        Assert.Contains("mt_doc_ingestedlog_idx_received_at", plan, StringComparison.Ordinal);
-        Assert.StartsWith("Limit", lines[0], StringComparison.Ordinal);
+        var from = LogReceipt.StartingAt(LogCursorCases.Received.AddMinutes(-1));
+        // Every filter set, caller text included, so the plan is the one a fully narrowed poll gets; and none.
+        foreach (var query in new[]
+                 {
+                     new LogTailQuery(quiet[0].ProjectId, from, Limit: 50),
+                     new LogTailQuery(quiet[0].ProjectId, from, ServiceId: Guid.NewGuid(), MinSeverityNumber: 9, Limit: 50,
+                         Category: "c'at", Search: "it's 100%", EnvironmentId: Guid.NewGuid(), VersionId: Guid.NewGuid()),
+                 })
+        {
+            await using var explain = new NpgsqlCommand("EXPLAIN " + db.Reads.TailRemoteSql(query), conn);
+            var lines = new List<string>();
+            await using (var reader = await explain.ExecuteReaderAsync())
+                while (await reader.ReadAsync())
+                    lines.Add(reader.GetString(0));
+            var plan = string.Join("\n", lines);
+
+            Assert.Contains(Postgres.TelemetryIndexes.LogProjectReceivedIndex, plan, StringComparison.Ordinal);
+            Assert.StartsWith("Limit", lines[0], StringComparison.Ordinal);
+        }
+
+        // The quiet project's poll serves its own rows, as the floor's does.
+        var floor = new Postgres.MartenObservabilityStore(db.Store, db.ConnectionString);
+        var expected = (await floor.TailLogsAsync(new LogTailQuery(quiet[0].ProjectId, from))).Logs.Select(l => l.Id).ToList();
+        Assert.Equal(quiet.Select(l => l.Id).Order(), expected.Order());
+        Assert.Equal(expected, (await db.Reads.TailLogsAsync(new LogTailQuery(quiet[0].ProjectId, from))).Logs.Select(l => l.Id));
     }
 
     [Fact]

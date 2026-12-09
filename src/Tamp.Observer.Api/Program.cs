@@ -125,9 +125,9 @@ var selfProject = Environment.GetEnvironmentVariable("OBSERVER_SELF_PROJECT") ??
 var selfEnv = Environment.GetEnvironmentVariable("OBSERVER_SELF_ENV") ?? "dev";
 // OTLP/HTTP endpoint for relaying browser telemetry (ADR 0018): browsers cannot carry the Access-gated OTLP
 // endpoint, so the API relays client events to the collector's HTTP receiver. Default: the gRPC collector host
-// on the HTTP port (collectors expose both), overridable explicitly.
-var selfOtlpHttp = Environment.GetEnvironmentVariable("OBSERVER_SELF_OTLP_HTTP")
-    ?? (!string.IsNullOrWhiteSpace(selfOtlp) ? selfOtlp.Replace(":4317", ":4318") : null);
+// on the HTTP port (collectors expose both), overridable explicitly. Empty counts as unset (TOBS-183).
+var selfOtlpHttp = ClientTelemetryRelay.ResolveEndpoint(
+    Environment.GetEnvironmentVariable("OBSERVER_SELF_OTLP_HTTP"), selfOtlp);
 // OTLP ingest auth (ADR 0020, TOBS-92): the API's own sends to the collector (self-telemetry and the browser relay)
 // carry the same bearer token the collector requires, read from the collector's own variable. Unset = no header.
 var ingestToken = CollectorIngestToken.FromEnvironment();

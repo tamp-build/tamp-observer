@@ -239,6 +239,20 @@ public sealed class ClientTelemetryRelay(string? endpoint, CollectorIngestToken 
     /// <summary>True when a collector OTLP/HTTP endpoint is configured.</summary>
     public bool Enabled => _endpoint is not null;
 
+    /// <summary>
+    /// The relay's collector endpoint from the API's settings: <paramref name="relayEndpoint"/>
+    /// (<c>OBSERVER_SELF_OTLP_HTTP</c>) when it has a value, otherwise the self-telemetry gRPC endpoint
+    /// <paramref name="selfOtlp"/> (<c>OBSERVER_SELF_OTLP</c>) moved to the OTLP/HTTP port, otherwise null (off).
+    /// An empty or whitespace value counts as unset (TOBS-183): compose passes a declared but unset variable as an
+    /// empty string, and that must fall back to the default rather than turn the relay off.
+    /// </summary>
+    public static string? ResolveEndpoint(string? relayEndpoint, string? selfOtlp)
+    {
+        if (!string.IsNullOrWhiteSpace(relayEndpoint))
+            return relayEndpoint.Trim();
+        return string.IsNullOrWhiteSpace(selfOtlp) ? null : selfOtlp.Trim().Replace(":4317", ":4318");
+    }
+
     /// <summary>POSTs <paramref name="otlpJson"/> to <c>{endpoint}/v1/logs</c>. True on a 2xx reply. Throws on a
     /// transport failure, as <see cref="HttpClient"/> does.</summary>
     public async Task<bool> SendLogsAsync(HttpClient client, string otlpJson, CancellationToken ct)
