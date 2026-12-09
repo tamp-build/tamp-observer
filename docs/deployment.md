@@ -64,6 +64,13 @@ dotnet run --project build -- ComposeSmoke
 log shows `rawfile: land payload: ... permission denied`, the spool is not writable: check that `spool-init` exited 0
 (`docker compose ps -a`).
 
+The evaluator keeps the spool clean of orphans: an envelope whose payload is gone, a payload no envelope refers to,
+and a `.tmp` file the collector abandoned mid-write. Each is removed once its last write is older than the grace
+period, `OBSERVER_SPOOL_ORPHAN_GRACE_SEC` on the evaluator (default 600, at least 60). The collector writes a pair
+within moments, so nothing still being written is ever old enough. Removed orphans are counted on the Evaluator stage
+of the Storage and health page. An orphan the evaluator cannot remove, or a spool file it cannot read, degrades the
+page and raises a `raw-bucket-fault` health event; the rest of the spool keeps draining either way.
+
 #### Replay masking and enforcement
 
 Masking is client-side, at record time, before any chunk ships (ADR 0010 section 5). The recorder has three

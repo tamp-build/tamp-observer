@@ -38,7 +38,7 @@ public sealed partial class IngestEvaluator(
     private readonly ILogger<IngestEvaluator> _log = logger;
     private readonly IAlertDispatcher? _alerts = alerts;
 
-    // The raw-bucket removal fault last written to the store (TOBS-116); written again only when it changes.
+    // The raw-bucket fault last written to the store (TOBS-116, TOBS-118); written again only when it changes.
     private bool _faultReported;
     private RawBucketFault? _reportedFault;
 
@@ -85,8 +85,9 @@ public sealed partial class IngestEvaluator(
     }
 
     /// <summary>
-    /// Record the raw bucket's removal fault (TOBS-116) for the Storage and health page: consumed events the reader
-    /// could not remove. Written on the first drain (which also clears a fault a previous process left behind) and
+    /// Record the raw bucket's fault for the Storage and health page: consumed events the reader could not remove
+    /// (TOBS-116), files it could not read and orphans it could not remove, with a count of orphans it did remove
+    /// (TOBS-118). Written on the first drain (which also clears a fault a previous process left behind) and
     /// then only when the fault changes. A failed write is logged and retried on the next drain; it never fails the
     /// drain, whose events are already admitted.
     /// </summary>
@@ -105,8 +106,12 @@ public sealed partial class IngestEvaluator(
             {
                 HeldItems = fault?.HeldItems ?? 0,
                 FaultSince = fault?.Since,
-                LastError = fault?.LastError,
+                LastError = string.IsNullOrEmpty(fault?.LastError) ? null : fault.LastError,
                 AdmissionPaused = fault?.AdmissionPaused ?? false,
+                UnreadableItems = fault?.UnreadableItems ?? 0,
+                UndeletableOrphans = fault?.UndeletableOrphans ?? 0,
+                OrphansRemoved = fault?.OrphansRemoved ?? 0,
+                LastOrphanRemovedAt = fault?.LastOrphanRemovedAt,
                 ReportedAt = DateTimeOffset.UtcNow,
             });
             await session.SaveChangesAsync(ct);

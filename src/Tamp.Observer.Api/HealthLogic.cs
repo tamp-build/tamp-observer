@@ -65,21 +65,59 @@ public static class HealthLogic
     }
 
     /// <summary>
-    /// The raw-bucket removal fault (TOBS-116) in one sentence, or null when there is none: consumed events the
-    /// evaluator could not remove from the raw bucket (a spool file it can read but not delete). They are held and
-    /// never admitted twice, so nothing is duplicated, but the bucket does not drain; at the reader's cap, admission
-    /// pauses.
+    /// The raw-bucket fault in a sentence or two, or null when there is none. Consumed events the evaluator could not
+    /// remove from the raw bucket (a spool file it can read but not delete, TOBS-116) are held and never admitted
+    /// twice, so nothing is duplicated, but the bucket does not drain; at the reader's cap, admission pauses. Orphaned
+    /// spool files it could not remove and spool files it could not read are faults too (TOBS-118). Orphans it did
+    /// remove are not a fault and are not mentioned here.
     /// </summary>
     public static string? RawBucketFaultMessage(RawBucketStatus? status)
     {
         if (status is not { IsFaulted: true })
             return null;
         var since = status.FaultSince is { } at ? $" since {at.UtcDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)} UTC" : "";
-        var effect = status.AdmissionPaused
-            ? "Admission is paused until they can be removed."
-            : "They are held as consumed and not admitted again; check the evaluator's write access to the spool.";
+        var parts = new List<string>();
+        string Since()
+        {
+            // Stated once, on the first sentence.
+            var s = since;
+            since = "";
+            return s;
+        }
+
+        if (status.HeldItems > 0)
+        {
+            var effect = status.AdmissionPaused
+                ? "Admission is paused until they can be removed."
+                : "They are held as consumed and not admitted again; check the evaluator's write access to the spool.";
+            parts.Add($"The evaluator could not remove {status.HeldItems:N0} consumed event(s) from the raw bucket{Since()}. {effect}");
+        }
+        if (status.UndeletableOrphans > 0)
+            parts.Add($"The evaluator could not remove {status.UndeletableOrphans:N0} orphaned spool file(s){Since()}: "
+                + "files whose pair is gone, which are never admitted; check the evaluator's write access to the spool.");
+        if (status.UnreadableItems > 0)
+            parts.Add($"The evaluator could not read {status.UnreadableItems:N0} spool file(s){Since()}; "
+                + "their events are skipped until they can be read.");
+
         var error = string.IsNullOrWhiteSpace(status.LastError) ? "" : $" Last error: {status.LastError}";
-        return $"The evaluator could not remove {status.HeldItems:N0} consumed event(s) from the raw bucket{since}. {effect}{error}";
+        return string.Join(" ", parts) + error;
+    }
+
+    // The Evaluator stage's raw-bucket facts (TOBS-116, TOBS-118).
+    private static IEnumerable<string> RawBucketFacts(RawBucketStatus? rawBucket)
+    {
+        if (rawBucket is null)
+            yield break;
+        if (rawBucket.HeldItems > 0)
+            yield return rawBucket.AdmissionPaused
+                ? $"{rawBucket.HeldItems:N0} consumed not removable · admission paused"
+                : $"{rawBucket.HeldItems:N0} consumed not removable from the raw bucket";
+        if (rawBucket.UndeletableOrphans > 0)
+            yield return $"{rawBucket.UndeletableOrphans:N0} orphaned spool file(s) not removable";
+        if (rawBucket.UnreadableItems > 0)
+            yield return $"{rawBucket.UnreadableItems:N0} spool file(s) unreadable";
+        if (rawBucket.OrphansRemoved > 0)
+            yield return $"{rawBucket.OrphansRemoved:N0} orphaned spool file(s) removed";
     }
 
     /// <summary>
@@ -105,15 +143,10 @@ public static class HealthLogic
                         ? ["unreachable"]
                         : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
                 null),
-            // A raw-bucket removal fault (TOBS-116) is the evaluator's: it consumed events it could not remove.
-            rawBucket is { IsFaulted: true } fault
-                ? new("Evaluator", "warn",
-                    [".NET workers", $"{quarantineTotal} quarantined",
-                        fault.AdmissionPaused
-                            ? $"{fault.HeldItems:N0} consumed not removable · admission paused"
-                            : $"{fault.HeldItems:N0} consumed not removable from the raw bucket"],
-                    null)
-                : new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
+            // A raw-bucket fault (TOBS-116, TOBS-118) is the evaluator's: it consumed events it could not remove, or
+            // found spool files it could not read or orphans it could not remove. Removed orphans are only counted.
+            new("Evaluator", rawBucket is { IsFaulted: true } ? "warn" : "ok",
+                [".NET workers", $"{quarantineTotal} quarantined", .. RawBucketFacts(rawBucket)], null),
             new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write"),
             new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read"),
             new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),

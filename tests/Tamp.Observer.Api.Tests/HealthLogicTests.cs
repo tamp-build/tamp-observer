@@ -150,7 +150,47 @@ public sealed class HealthLogicTests
         var condition = Assert.Single(HealthRules.Evaluate(
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
         Assert.Equal(("Raw bucket", HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Component, condition.Rule, condition.Severity, condition.Message));
-        Assert.Equal("Raw bucket cannot remove consumed events", HealthRuleKeys.Label(HealthRuleKeys.RawBucketFault));
+        Assert.Equal("Raw bucket cannot read or remove events", HealthRuleKeys.Label(HealthRuleKeys.RawBucketFault));
+    }
+
+    [Fact]
+    public void Unreadable_files_and_undeletable_orphans_are_a_fault_and_removed_orphans_are_only_counted()
+    {
+        var since = new DateTimeOffset(2026, 12, 9, 11, 30, 0, TimeSpan.Zero);
+        var report = new RawBucketStatus
+        {
+            UnreadableItems = 2, UndeletableOrphans = 1, OrphansRemoved = 4, FaultSince = since,
+            LastError = "Access to the path is denied.", ReportedAt = Now,
+        };
+
+        var (status, msg) = HealthLogic.Overall(null, false, true, report);
+        Assert.Equal("degraded", status);
+        Assert.Equal(
+            "The evaluator could not remove 1 orphaned spool file(s) since 2026-12-09 11:30 UTC: files whose pair is gone, "
+            + "which are never admitted; check the evaluator's write access to the spool. "
+            + "The evaluator could not read 2 spool file(s); their events are skipped until they can be read. "
+            + "Last error: Access to the path is denied.", msg);
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal("warn", stage.Status);
+        Assert.Equal(
+            [".NET workers", "0 quarantined", "1 orphaned spool file(s) not removable", "2 spool file(s) unreadable",
+                "4 orphaned spool file(s) removed"],
+            stage.Facts);
+        var view = new HealthView(
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        Assert.Equal((HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Rule, condition.Severity, condition.Message));
+
+        // Removed orphans alone: healthy, shown on the Evaluator stage only.
+        var cleaned = new RawBucketStatus { OrphansRemoved = 4, LastOrphanRemovedAt = since, ReportedAt = Now };
+        Assert.Null(HealthLogic.RawBucketFaultMessage(cleaned));
+        Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(null, false, true, cleaned));
+        stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, cleaned).Single(p => p.Name == "Evaluator");
+        Assert.Equal("ok", stage.Status);
+        Assert.Contains("4 orphaned spool file(s) removed", stage.Facts);
+        Assert.Empty(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, cleaned));
     }
 
     [Fact]

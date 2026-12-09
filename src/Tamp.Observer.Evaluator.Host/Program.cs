@@ -23,6 +23,13 @@ var spoolDirectory = Environment.GetEnvironmentVariable("OBSERVER_SPOOL")
 // Raw-bucket tier dial (ADR 0004 section 2): "file" (floor) or "valkey" (high).
 var rawBucketTier = Environment.GetEnvironmentVariable("OBSERVER_RAWBUCKET") ?? "file";
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
+// File spool only (TOBS-118): an unpaired spool file (an envelope whose payload is gone, a payload with no envelope, an
+// abandoned .tmp) is removed once its last write is older than this many seconds. Default 600; at least 60, far above
+// the collector's write window, so a pair still being written is never taken for an orphan.
+var spoolOrphanGrace = TimeSpan.FromSeconds(
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_ORPHAN_GRACE_SEC"), out var og) && og > 0
+        ? Math.Max(og, 60)
+        : (int)FileSpoolRawBucketReader.DefaultOrphanGrace.TotalSeconds);
 // Retention windows (TOBS-24 raw telemetry + TOBS-25 rollup). Raw spans/logs/metrics default to 30 days; the
 // rollup is kept longer (default 90) so aggregates outlive the raw events. Used by both the ClickHouse TTL and
 // the Postgres prune service below.
@@ -131,8 +138,12 @@ await AlertHistorySchema.EnsureAsync(connectionString);
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
     "valkey" => new ValkeyRawBucketReader(valkeyConnection),
-    // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116).
-    _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>()),
+    // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116); orphans
+    // past the grace period are removed and unreadable files skipped (TOBS-118).
+    _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
+    {
+        OrphanGrace = spoolOrphanGrace,
+    },
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
 // admin UI and read by the dispatcher on each dispatch so changes take effect without restarting the evaluator.

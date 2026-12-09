@@ -37,7 +37,7 @@ public static class HealthRuleKeys
         Status => "Component status",
         Freshness => "Freshness p95 over target",
         RawBucketLag => "Raw-bucket lag over threshold",
-        RawBucketFault => "Raw bucket cannot remove consumed events",
+        RawBucketFault => "Raw bucket cannot read or remove events",
         Restarts => "Restarts",
         RetentionFailed => "Retention pass failed",
         RetentionMissed => "Retention pass missed",
@@ -185,8 +185,8 @@ public static class HealthRules
                     $"Raw-bucket wait reached {Sec(wait)}, over the {Sec(thresholds.LagThresholdSec)} lag threshold."));
         }
 
-        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116): critical once admission has
-        // paused, a warning while they are only held.
+        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116), or spool files it could not
+        // read or orphans it could not remove (TOBS-118): critical once admission has paused, otherwise a warning.
         if (HealthLogic.RawBucketFaultMessage(rawBucket) is { } fault)
             conditions.Add(new HealthCondition("Raw bucket", HealthRuleKeys.RawBucketFault,
                 rawBucket!.AdmissionPaused ? "crit" : "warn", fault));
