@@ -67,13 +67,14 @@ public static class ClickHouseRollupBackfill
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
 SELECT DISTINCT d FROM (
-    SELECT intDiv(start_unix_nano, {DayNanos}) AS d FROM {ClickHouseSchema.SpansTable}
+    SELECT intDiv(start_unix_nano, {{day:Int64}}) AS d FROM {ClickHouseSchema.SpansTable}
     WHERE rolled_up = 0 AND start_unix_nano >= {{cutoff:Int64}}
     UNION ALL
-    SELECT intDiv(time_unix_nano, {DayNanos}) AS d FROM {ClickHouseSchema.LogsTable}
+    SELECT intDiv(time_unix_nano, {{day:Int64}}) AS d FROM {ClickHouseSchema.LogsTable}
     WHERE rolled_up = 0 AND time_unix_nano >= {{cutoff:Int64}}
 ) ORDER BY d";
         cmd.AddParameter("cutoff", "Int64", cutoff);
+        cmd.AddParameter("day", "Int64", DayNanos);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
             days.Add(Convert.ToInt64(reader["d"]));
