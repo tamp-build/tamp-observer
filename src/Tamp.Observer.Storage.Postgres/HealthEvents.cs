@@ -30,8 +30,7 @@ public static class HealthEventSchema
     // the DDL, since two concurrent CREATE TABLE IF NOT EXISTS can still collide on the catalog.
     private const long DdlLockKey = 0x746F62735F686531; // "tobs_he1"
 
-    private static readonly string Create = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateTable = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     id         bigserial   PRIMARY KEY,
     component  text        NOT NULL,
@@ -40,24 +39,26 @@ CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     message    text        NOT NULL,
     started_at timestamptz NOT NULL,
     ended_at   timestamptz NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS {Table}_open ON {Schema}.{Table} (component, rule) WHERE ended_at IS NULL;
-CREATE INDEX IF NOT EXISTS {Table}_started ON {Schema}.{Table} (started_at);";
+);";
 
-    /// <summary>Create the table and its indexes if they do not exist (idempotent, safe to race).</summary>
+    private static readonly (string Name, string Sql)[] Indexes =
+    [
+        ($"{Table}_open", $"CREATE UNIQUE INDEX IF NOT EXISTS {Table}_open ON {Schema}.{Table} (component, rule) WHERE ended_at IS NULL;"),
+        ($"{Table}_started", $"CREATE INDEX IF NOT EXISTS {Table}_started ON {Schema}.{Table} (started_at);"),
+    ];
+
+    /// <summary>Create the table and its indexes where they do not exist (idempotent, safe to race). On an
+    /// up-to-date database it only reads the catalog (TOBS-157).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
+        await SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
         {
-            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
-            await lockCmd.ExecuteNonQueryAsync(ct);
-        }
-        await using (var cmd = new NpgsqlCommand(Create, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+            plan.EnsureSchema().Table(Table, CreateTable);
+            foreach (var (name, sql) in Indexes)
+                plan.Index(name, sql);
+        }, ct);
     }
 
     /// <summary>Delete closed events that ended before <paramref name="cutoff"/>. Open events are never pruned,

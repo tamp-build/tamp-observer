@@ -58,14 +58,14 @@ public static class AlertHistorySchema
     /// <summary>The table name, unqualified (it lives in the <c>observer</c> schema).</summary>
     public const string Table = "observer_alert";
 
-    // The evaluator ensures the table at startup and both writers ensure it before their first write. A
-    // transaction-scoped advisory lock serializes the DDL, since concurrent CREATE ... IF NOT EXISTS can collide.
-    // The health event id (TOBS-101) and the manual-send columns (TOBS-102) came after the table did, so a table made
-    // before them gains them here.
+    // Every process creates the table at startup (ObserverSchema, TOBS-152) and both writers ensure it before their
+    // first write. A transaction-scoped advisory lock serializes the DDL, since concurrent CREATE ... IF NOT EXISTS
+    // can collide. The health event id (TOBS-101) and the manual-send columns (TOBS-102) came after the table did, so
+    // a table made before them gains them here; only when one is missing, since even ADD COLUMN IF NOT EXISTS takes
+    // an ACCESS EXCLUSIVE lock on the table (TOBS-157).
     private const long DdlLockKey = 0x746F62735F616C31; // "tobs_al1"
 
-    private static readonly string Create = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateTable = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     id               bigserial   PRIMARY KEY,
     fired_at         timestamptz NOT NULL,
@@ -86,29 +86,38 @@ CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     health_event_id  bigint      NULL,
     manual           boolean     NOT NULL DEFAULT false,
     sent_by          text        NULL
-);
-ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS health_event_id bigint NULL;
-ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS manual boolean NOT NULL DEFAULT false;
-ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS sent_by text NULL;
-CREATE INDEX IF NOT EXISTS {Table}_project ON {Schema}.{Table} (project_id, fired_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS {Table}_issue ON {Schema}.{Table} (issue_id, fired_at DESC, id DESC) WHERE issue_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);
-CREATE INDEX IF NOT EXISTS {Table}_health_event ON {Schema}.{Table} (health_event_id, fired_at DESC, id DESC) WHERE health_event_id IS NOT NULL;";
+);";
 
-    /// <summary>Create the table and its indexes if they do not exist (idempotent, safe to race).</summary>
+    // The columns added after the table first shipped, each with the statement that adds it.
+    private static readonly (string Column, string Sql)[] LaterColumns =
+    [
+        ("health_event_id", $"ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS health_event_id bigint NULL;"),
+        ("manual", $"ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS manual boolean NOT NULL DEFAULT false;"),
+        ("sent_by", $"ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS sent_by text NULL;"),
+    ];
+
+    private static readonly (string Name, string Sql)[] Indexes =
+    [
+        ($"{Table}_project", $"CREATE INDEX IF NOT EXISTS {Table}_project ON {Schema}.{Table} (project_id, fired_at DESC, id DESC);"),
+        ($"{Table}_issue", $"CREATE INDEX IF NOT EXISTS {Table}_issue ON {Schema}.{Table} (issue_id, fired_at DESC, id DESC) WHERE issue_id IS NOT NULL;"),
+        ($"{Table}_fired", $"CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);"),
+        ($"{Table}_health_event", $"CREATE INDEX IF NOT EXISTS {Table}_health_event ON {Schema}.{Table} (health_event_id, fired_at DESC, id DESC) WHERE health_event_id IS NOT NULL;"),
+    ];
+
+    /// <summary>Create the table, its later columns and its indexes where they do not exist (idempotent, safe to
+    /// race). On an up-to-date database it only reads the catalog.</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
+        await SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
         {
-            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
-            await lockCmd.ExecuteNonQueryAsync(ct);
-        }
-        await using (var cmd = new NpgsqlCommand(Create, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+            plan.EnsureSchema().Table(Table, CreateTable);
+            foreach (var (column, sql) in LaterColumns)
+                plan.Column(Table, column, sql);
+            foreach (var (name, sql) in Indexes)
+                plan.Index(name, sql);
+        }, ct);
     }
 
     /// <summary>Delete alerts fired before <paramref name="cutoff"/>. Returns the rows removed; 0 when the table does

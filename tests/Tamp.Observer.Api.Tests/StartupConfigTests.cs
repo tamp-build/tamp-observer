@@ -333,7 +333,9 @@ public sealed class StartupConfigTests
     }
 }
 
-/// <summary>Sets environment variables for one test and restores their previous values afterwards.</summary>
+/// <summary>Sets environment variables for one test and restores their previous values afterwards. A variable
+/// listed more than once ends with its last value and is restored to the value it had before the scope, not to one
+/// the scope itself set (TOBS-157): restores run in reverse order, so the first-seen original is written last.</summary>
 public sealed class EnvScope : IDisposable
 {
     private readonly List<(string Name, string? Previous)> _saved = [];
@@ -349,8 +351,8 @@ public sealed class EnvScope : IDisposable
 
     public void Dispose()
     {
-        foreach (var (name, previous) in _saved)
-            Environment.SetEnvironmentVariable(name, previous);
+        for (var i = _saved.Count - 1; i >= 0; i--)
+            Environment.SetEnvironmentVariable(_saved[i].Name, _saved[i].Previous);
     }
 }
 
