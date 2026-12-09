@@ -7,7 +7,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// stored event in a span of buckets; the live rows are what admission already counted for the same keys, from the
 /// same snapshot. Admission folds each event into the live rollup in the same transaction that stores it, through
 /// the same accumulator, so for every key the live row is exactly the fold of the events it counted, and the
-/// difference is exactly the fold of the events it never saw.
+/// difference is exactly the fold of the events it never saw. (An accumulator from before TOBS-156 bucketed a skewed
+/// agent's events at their own time; the backfill moves those counts to where the events chart today before it
+/// subtracts, <see cref="OwnTimeLiveRows"/>.)
 /// <list type="bullet">
 /// <item>Counts and histogram cells subtract and floor at zero. A live cell can only exceed the fold where the
 /// events behind it are gone (raw telemetry is pruned before the rollup) or the payload bytes, which only
@@ -17,7 +19,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// one still yields the bucket's true maximum.</item>
 /// <item>Rows with nothing left are dropped, so a fully live bucket writes nothing.</item>
 /// <item>Sessions pass through unchanged: the session set is a dedup keyed on (fingerprint, session) that keeps the
-/// latest time seen, so re-stating a pair the live set already holds never changes a read.</item>
+/// latest time seen, so re-stating a pair the live set already holds never changes a read. (Except a sighting the live
+/// set holds at an earlier event time than the restatement, as an evaluator from before TOBS-156 recorded a skewed
+/// agent's: the backfill leaves those out, <see cref="OwnTimeLiveRows.Uncounted"/>.)</item>
 /// </list>
 /// </summary>
 internal static class RollupResidual

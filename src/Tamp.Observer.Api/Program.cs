@@ -968,7 +968,8 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}", async (
 
 // Session list: the metadata index that answers "which session is worth replaying?" (ADR 0010). ViewReplay. The
 // filter bar's environment and version (TOBS-141) keep the sessions whose capture stamped that environment name and
-// version string (a session carries the labels, not the entities).
+// version string (a session carries the labels, not the entities). A limit above the most one read returns
+// (TOBS-176) is refused, not silently served at the cap.
 api.MapGet("/projects/{projectId:guid}/sessions", async (
         Guid projectId,
         int? limit,
@@ -984,7 +985,7 @@ api.MapGet("/projects/{projectId:guid}/sessions", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewReplay, ct);
         if (denied is not null)
             return denied;
-        var check = ReadQuery.Check().Positive("limit", limit);
+        var check = ReadQuery.Check().Between("limit", limit, 1, IReplaySessionStore.MaxListLimit);
         var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
         if (check.Problem is { } invalid)
             return invalid;
@@ -1432,8 +1433,9 @@ api.MapGet("/projects/{projectId:guid}/logs", async (
 // (none on the first) and gets the logs RECEIVED since, oldest received first, plus the next cursor. Received order,
 // not event time, so a row that arrives late with an old timestamp still shows. The cursor trails "now" by a short
 // settle window (LogTail), so a row that becomes readable a moment late is served too; the client drops repeats by
-// id. No persistent connection (SSE/WebSocket) -- a plain polled GET survives the air-gap / CF-Access front door and
-// reconnects for free. The same narrowing filters as /logs apply so a tail can follow one service/category/search, and
+// id. A cursor more than LogTail.MaxBehind (15 minutes) old resumes at that bound instead (TOBS-174): a tail is live,
+// and the rows received before it are the explorer's to page through. No persistent connection (SSE/WebSocket) -- a
+// plain polled GET survives the air-gap / CF-Access front door and reconnects for free. The same narrowing filters as /logs apply so a tail can follow one service/category/search, and
 // the filter bar's environment and version (TOBS-141).
 api.MapGet("/projects/{projectId:guid}/logs/tail", async (
         Guid projectId, string? cursor, Guid? service, int? minSeverity, int? limit,
@@ -1449,7 +1451,7 @@ api.MapGet("/projects/{projectId:guid}/logs/tail", async (
         if (check.Problem is { } invalid)
             return invalid;
         var now = clock.GetUtcNow();
-        var from = after ?? LogTail.Start(now);
+        var from = LogTail.Resume(after, now);
         var size = Math.Min(limit ?? 200, LogCursors.MaxPage);
         var page = await store.TailLogsAsync(
             new LogTailQuery(projectId, from, service, minSeverity, size, Category: category, Search: q,

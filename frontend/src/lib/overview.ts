@@ -16,9 +16,10 @@ export function requestFailed(res: { data?: unknown; error?: unknown; response?:
 
 type Int64 = number | string;
 
-/** The requests and error-rate tiles' numbers (TOBS-140). Both come from the one latency read over ALL traffic in
- *  the window: summing the operations table (the top 10 operations only) undercounted the failures beside a
- *  request count that covered everything ("168 failed of 541" next to "564 requests"). */
+/** The requests and error-rate tiles' numbers (TOBS-140). Both come from one read over ALL traffic in the window:
+ *  summing the operations table (the top 10 operations only) undercounted the failures beside a request count that
+ *  covered everything ("168 failed of 541" next to "564 requests"). The read is the span series the charts draw
+ *  (overviewTotals), or the latency read when the Overview is scoped. */
 export function requestTotals(latency: { count?: Int64; errorCount?: Int64 } | null | undefined): {
   requests: number;
   errors: number;
@@ -27,6 +28,30 @@ export function requestTotals(latency: { count?: Int64; errorCount?: Int64 } | n
   const requests = Number(latency?.count ?? 0) || 0;
   const errors = Number(latency?.errorCount ?? 0) || 0;
   return { requests, errors, ratePct: requests > 0 ? (errors / requests) * 100 : 0 };
+}
+
+/** The span series summed over its buckets: every span and failure the chart drew. */
+export function seriesTotals(buckets: readonly { count?: Int64; errorCount?: Int64 }[]): { count: number; errorCount: number } {
+  let count = 0;
+  let errorCount = 0;
+  for (const b of buckets) {
+    count += Number(b.count ?? 0) || 0;
+    errorCount += Number(b.errorCount ?? 0) || 0;
+  }
+  return { count, errorCount };
+}
+
+/** Which read the requests and error-rate tiles show (TOBS-166). Unscoped, the span series the sparklines and the
+ *  error-rate chart draw, summed: the rollup, on the same grid and at the same chart time as the charts, so the tiles
+ *  equal the chart totals even for an agent whose clock is off (an event the rollup charts at its receipt is not where
+ *  a raw read over the window looks for it). The rollup has no environment or version, so a scoped Overview, and one
+ *  whose series read failed, takes the raw latency read, which honours the scope. */
+export function overviewTotals(
+  scoped: boolean,
+  latency: { count?: Int64; errorCount?: Int64 } | null | undefined,
+  series: readonly { count?: Int64; errorCount?: Int64 }[] | null,
+): ReturnType<typeof requestTotals> {
+  return requestTotals(scoped || series === null ? latency : seriesTotals(series));
 }
 
 /** The open-issues tile's footnote (TOBS-140): distinct sessions that hit any Issue, which the API counts once per

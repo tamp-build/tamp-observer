@@ -51,6 +51,17 @@ public sealed class SessionViewsTests
     }
 
     [Fact]
+    public async Task List_never_asks_the_store_for_more_than_the_cap()
+    {
+        // TOBS-176: an in-process caller past the endpoint's check is bounded too.
+        var replays = new ReplayStoreDouble();
+
+        await SessionViews.ListAsync(Project, int.MaxValue, replays, new SessionStoreDouble(), default);
+
+        Assert.Equal(IReplaySessionStore.MaxListLimit, replays.AskedLimit);
+    }
+
+    [Fact]
     public async Task Detail_is_null_for_an_unknown_session()
     {
         var view = await SessionViews.DetailAsync(
@@ -156,8 +167,12 @@ public sealed class SessionViewsTests
                 }
                 : null);
 
-        public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(empty
+        public int? AskedLimit { get; private set; }
+
+        public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default)
+        {
+            AskedLimit = limit;
+            return Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(empty
                 ? []
                 :
                 [
@@ -165,6 +180,7 @@ public sealed class SessionViewsTests
                         new Dictionary<string, string> { ["tamp.masking.level"] = "strict" }),
                     new ReplaySessionSummary(SessionB, T0, T0.AddMinutes(1), 10, 512, null, null),
                 ]);
+        }
     }
 
     private sealed class SessionStoreDouble : IObservabilityStore
