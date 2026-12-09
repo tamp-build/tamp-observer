@@ -15,23 +15,28 @@ public static class K8sMetrics
 {
     private const string SaDir = "/var/run/secrets/kubernetes.io/serviceaccount";
 
-    public static async Task<IReadOnlyList<PodMetrics>> TryReadAsync(CancellationToken ct)
+    public static Task<IReadOnlyList<PodMetrics>> TryReadAsync(CancellationToken ct) =>
+        TryReadAsync(SaDir, Environment.GetEnvironmentVariable, ct);
+
+    // The service-account directory and environment lookup are parameters so tests can stand in for a cluster.
+    internal static async Task<IReadOnlyList<PodMetrics>> TryReadAsync(
+        string saDir, Func<string, string?> env, CancellationToken ct)
     {
         try
         {
-            if (!File.Exists($"{SaDir}/token"))
+            if (!File.Exists($"{saDir}/token"))
                 return []; // not running in a cluster: skip without a slow timeout.
 
-            var token = (await File.ReadAllTextAsync($"{SaDir}/token", ct)).Trim();
-            var ca = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync($"{SaDir}/ca.crt", ct));
-            var ns = Environment.GetEnvironmentVariable("OBSERVER_POD_NAMESPACE");
-            if (string.IsNullOrWhiteSpace(ns) && File.Exists($"{SaDir}/namespace"))
-                ns = (await File.ReadAllTextAsync($"{SaDir}/namespace", ct)).Trim();
+            var token = (await File.ReadAllTextAsync($"{saDir}/token", ct)).Trim();
+            var ca = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync($"{saDir}/ca.crt", ct));
+            var ns = env("OBSERVER_POD_NAMESPACE");
+            if (string.IsNullOrWhiteSpace(ns) && File.Exists($"{saDir}/namespace"))
+                ns = (await File.ReadAllTextAsync($"{saDir}/namespace", ct)).Trim();
             if (string.IsNullOrWhiteSpace(ns))
                 return [];
 
-            var host = Environment.GetEnvironmentVariable("KUBERNETES_SERVICE_HOST") ?? "kubernetes.default.svc";
-            var port = Environment.GetEnvironmentVariable("KUBERNETES_SERVICE_PORT") ?? "443";
+            var host = env("KUBERNETES_SERVICE_HOST") ?? "kubernetes.default.svc";
+            var port = env("KUBERNETES_SERVICE_PORT") ?? "443";
 
             using var handler = new HttpClientHandler
             {
@@ -61,7 +66,7 @@ public static class K8sMetrics
         }
     }
 
-    private static IReadOnlyList<PodMetrics> Merge(string podsJson, string? metricsJson)
+    internal static IReadOnlyList<PodMetrics> Merge(string podsJson, string? metricsJson)
     {
         // CPU (millicores) and memory (bytes) per pod, summed across containers.
         var cpu = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -126,7 +131,7 @@ public static class K8sMetrics
             : [];
 
     // Kubernetes CPU quantity -> millicores. e.g. "3m" = 3, "123456n" = 0.123, "1" = 1000.
-    private static double Millicores(string? q)
+    internal static double Millicores(string? q)
     {
         if (string.IsNullOrWhiteSpace(q)) return 0;
         if (q.EndsWith('n')) return Num(q) / 1_000_000.0;
@@ -136,7 +141,7 @@ public static class K8sMetrics
     }
 
     // Kubernetes memory quantity -> bytes. Binary (Ki/Mi/Gi/Ti) and decimal (K/M/G/T) suffixes, or plain bytes.
-    private static long MemoryBytes(string? q)
+    internal static long MemoryBytes(string? q)
     {
         if (string.IsNullOrWhiteSpace(q)) return 0;
         (string suffix, double mult)[] units =
