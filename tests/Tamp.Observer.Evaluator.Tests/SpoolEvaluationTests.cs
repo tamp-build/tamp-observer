@@ -165,6 +165,39 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal("INFO", log.SeverityText);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task A_blank_instance_id_lands_in_the_unknown_instance_bucket(string? instance)
+    {
+        // TOBS-137: an empty service.instance.id was stored as an empty instance of its own, beside the
+        // unknown-instance bucket that an absent one joined.
+        await SeedProjectAsync("acme");
+        LandTraces("acme", "api", "v1", "prod", instance);
+        LandLogs("acme", "api", "v1", "prod", body: "no instance", instance);
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(2, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        Assert.Equal(Synthetic.UnknownInstance, (await q.Query<IngestedSpan>().SingleAsync()).InstanceId);
+        Assert.Equal(Synthetic.UnknownInstance, (await q.Query<IngestedLog>().SingleAsync()).InstanceId);
+    }
+
+    [Fact]
+    public async Task A_named_instance_id_is_stamped_as_sent()
+    {
+        await SeedProjectAsync("acme");
+        LandTraces("acme", "api", "v1", "prod", "pod-7f9c");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        await evaluator.DrainAsync();
+
+        await using var q = _store.QuerySession();
+        Assert.Equal("pod-7f9c", (await q.Query<IngestedSpan>().SingleAsync()).InstanceId);
+    }
+
     /// <summary>
     /// TOBS-138: a gauge and a sum exported by the real OpenTelemetry .NET SDK land as metric rows stamped with the
     /// resolved entities, and the metric reads the Overview panel uses (latest value per name and the per-name series)
@@ -835,6 +868,8 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(IssueStatus.Regressed, issue!.Status);
         Assert.Equal(1L, issue.ResolvedInVersionSequence);
         Assert.Equal(2, issue.Count);
+        // v2 was first seen on the refused attempt; the re-projection reused the sequence it took then (TOBS-136).
+        Assert.Equal(2, (await q.Query<ServiceVersion>().SingleAsync(v => v.VersionString == "v2")).Sequence);
         Assert.Equal(
             [Tamp.Observer.Alerting.AlertKind.NewIssue, Tamp.Observer.Alerting.AlertKind.RegressedIssue],
             (await OutboxAlertsAsync()).Select(a => a.Kind));
@@ -1125,9 +1160,9 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         await s.SaveChangesAsync();
     }
 
-    private void LandTraces(string? projectKey, string service, string version, string environment)
+    private void LandTraces(string? projectKey, string service, string version, string environment, string? instance = null)
     {
-        var resource = BuildResource(projectKey, service, version, environment);
+        var resource = BuildResource(projectKey, service, version, environment, instance);
         var span = new Span
         {
             TraceId = ByteString.CopyFrom(new byte[16]),
@@ -1145,9 +1180,9 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Land("traces", data.ToByteArray());
     }
 
-    private void LandLogs(string projectKey, string service, string version, string environment, string body)
+    private void LandLogs(string projectKey, string service, string version, string environment, string body, string? instance = null)
     {
-        var resource = BuildResource(projectKey, service, version, environment);
+        var resource = BuildResource(projectKey, service, version, environment, instance);
         var record = new LogRecord
         {
             TimeUnixNano = 2000,
@@ -1214,7 +1249,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Land("logs", data.ToByteArray());
     }
 
-    private static Resource BuildResource(string? projectKey, string service, string version, string environment)
+    private static Resource BuildResource(string? projectKey, string service, string version, string environment, string? instance = null)
     {
         var resource = new Resource();
         if (projectKey is not null)
@@ -1222,6 +1257,8 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         resource.Attributes.Add(Attr(ResourceKeys.ServiceName, service));
         resource.Attributes.Add(Attr(ResourceKeys.ServiceVersion, version));
         resource.Attributes.Add(Attr(ResourceKeys.DeploymentEnvironment, environment));
+        if (instance is not null)
+            resource.Attributes.Add(Attr(ResourceKeys.ServiceInstanceId, instance));
         return resource;
     }
 

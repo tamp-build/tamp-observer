@@ -299,6 +299,68 @@ entry, Valkey holds the only copy. Two things keep it (TOBS-132):
   and a quarantined event keeps its metadata, not its payload. Raise it if your store's outages run longer. An entry
   that is malformed (no envelope, or one that is not JSON) is quarantined on its first delivery.
 
+## One evaluator at a time
+
+One evaluator writes to an installation's database at a time (TOBS-136, ADR 0004 section 6). At boot each evaluator
+takes a Postgres advisory lock on the observer database and holds it on a dedicated connection for as long as it runs;
+nothing that writes (draining the raw bucket, retention, alert delivery, the Issue short-id backfill) starts before it
+has the lock. The holder logs
+
+```
+evaluator writer lock acquired; this evaluator is the one writing to the database
+```
+
+and a second evaluator on the same database logs, and then waits:
+
+```
+another evaluator holds the writer lock on this database; standing by until it stops (one evaluator writes at a time, TOBS-136)
+```
+
+repeating `still standing by for the evaluator writer lock` every five minutes. When the holder stops, it releases the
+lock last, after its workers have finished, and the standby takes over within about five seconds (`evaluator writer
+lock acquired after standing by for ...; taking over`). A holder that is killed releases it when Postgres notices its
+connection is gone: at once for a killed process or deleted pod, but for a host that vanished without closing its
+connections only after Postgres's TCP keepalive gives up (`tcp_keepalives_idle` and friends; the operating system
+default is two hours). Lower those on the Postgres server if a standby must take over from a lost node quickly.
+
+The holder confirms its session every five seconds. If the session is gone (Postgres restarted, the connection was cut)
+the lock went with it, so the evaluator logs `lost the evaluator writer lock` at critical level and exits with code 1
+rather than write without it; compose (`restart: unless-stopped`) and Kubernetes restart it, and it comes back as a
+standby or the holder.
+
+So a second evaluator is a hot standby, not extra throughput. Running several at once is not supported: the file spool
+has no claim (two evaluators would admit the same event twice), and version ordering, entity creation and the
+retention pass all assume one writer. The Helm chart keeps `replicas: 1` with the `Recreate` strategy; the lock is what
+makes a mistake there, or a stray `docker compose run evaluator`, safe. Admin one-shots (`create-project`,
+`allow-user`, `rollup-backfill`) do not take the lock and run beside a running evaluator as before. Advisory locks
+belong to a database, so two installations sharing one Postgres server do not wait on each other.
+
+**Version sequences.** A new version's sequence (ADR 0008) comes from a per-Service counter,
+`observer.observer_version_counter`, taken in one atomic statement, and a unique index on (ServiceId, Sequence)
+(`uq_service_version_sequence`) refuses a duplicate. Sequences can have gaps (a batch that failed after taking its
+number); they order versions and are not counts.
+
+Before TOBS-136, two evaluators running at once could store two versions of one Service under the same sequence. A
+database that only ever had one evaluator has none of these, and the first start on this release checks and changes
+nothing. Where there are duplicates, the startup schema apply (TOBS-152) repairs them in one transaction, under the
+schema-apply lock and before Marten builds the unique index, in whichever process starts first, the API or the
+evaluator:
+
+* versions that share a sequence take consecutive numbers starting at the shared one, ordered by first seen, then id;
+  every later sequence of that Service moves up by the number of extra versions below it, so existing order and gaps
+  are kept, and Services without a duplicate are not touched;
+* Issues naming a shared sequence take the reading that changes no verdict: first seen becomes the earliest of the
+  versions that shared it, last seen and resolved-in the latest (a recurrence in any of them still does not regress an
+  Issue resolved in one of them, exactly as before), and the affected list names all of them; a rewritten Issue gets
+  a new concurrency version, so a status change that read it before the repair is retried rather than lost;
+* recorded alerts (`observer.observer_alert`) take the earliest; alerts still waiting in the outbox keep the old number
+  in their text;
+* the Service's counter row is reset, so its next version continues above the new highest.
+
+It logs what it changed: `version sequences: renumbered N version(s) of M service(s) that shared a sequence, and
+rewrote I issue(s) and A recorded alert(s) to match`. Stop any evaluator older than this release before upgrading:
+one still running can store a fresh duplicate after the repair, and the next start then repairs it again.
+
 ## Configuration dials (env)
 
 The overlays set these; you can also set them directly.
@@ -306,7 +368,7 @@ The overlays set these; you can also set them directly.
 | Variable            | Host      | Values                          | Default    | Meaning                                              |
 |---------------------|-----------|---------------------------------|------------|------------------------------------------------------|
 | `OBSERVER_RAWBUCKET`| evaluator | `file` \| `valkey`              | `file`     | Raw-bucket tier the evaluator drains (ADR 0004).     |
-| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts, distinct per concurrently running evaluator. |
+| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts. A standby evaluator can share it: it reads only once it holds the writer lock (see "One evaluator at a time"). |
 | `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
 | `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
@@ -342,8 +404,10 @@ this; `OBSERVER_SCHEMA_APPLY=0` turns it off for the API only (a test host with 
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at
 > startup with an opaque parse error.
 
-Absent env selects the Postgres floor. Unknown values, or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail
-loud at startup rather than silently falling back.
+Absent (or blank) env selects the floor: Postgres for `OBSERVER_SINK` and `OBSERVER_STORE`, the file spool for
+`OBSERVER_RAWBUCKET`. The three tier dials match case-insensitively (`ClickHouse` is `clickhouse`). Unknown values,
+or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail loud at startup with the valid values rather than silently
+falling back, on the evaluator as on the API.
 
 The two health thresholds are the exception: they only position the dashed target and threshold lines on the
 Storage & health charts, so a missing, non-numeric, zero or negative value falls back to the default instead of
