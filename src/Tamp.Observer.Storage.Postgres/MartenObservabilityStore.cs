@@ -43,7 +43,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
         // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): sum calls/errors per
-        // operation over the window.
+        // operation over the window. The rollup has no environment or version dimension (TOBS-141).
+        query.RequireUnscoped(nameof(GetTopOperationsAsync));
         var result = new List<OperationStat>();
         await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
@@ -63,6 +64,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetOperationSeriesAsync));
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
         limit = limit <= 0 ? 10 : limit;
@@ -136,6 +138,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
             + "AND data ->> 'ProjectId' = @p "
             + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
+            + (query.EnvironmentId is not null ? "AND data ->> 'EnvironmentId' = @env " : "")
+            + (query.VersionId is not null ? "AND data ->> 'VersionId' = @ver " : "")
             + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
             + "AND data ->> 'Name' IS NOT NULL "
             + "GROUP BY 1, 2";
@@ -148,6 +152,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
             cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
             if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
+            if (query.EnvironmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
+            if (query.VersionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
@@ -157,6 +163,37 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             // No span documents written yet: nothing to group.
         }
         return OperationIssue.TopPerOperation(rows);
+    }
+
+    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
+    {
+        if (environmentIds.Count == 0)
+            return [];
+        // Distinct in the database over both signals' error occurrences, so only the fingerprint set comes back. An
+        // empty fingerprint belongs to no Issue (TOBS-76/77).
+        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
+        await using var conn = await OpenAsync(ct);
+        foreach (var table in new[] { "mt_doc_ingestedspan", "mt_doc_ingestedlog" })
+        {
+            var sql = $"SELECT DISTINCT data ->> 'Fingerprint' FROM {ObserverStoreConfiguration.SchemaName}.{table} "
+                + "WHERE data ->> 'ProjectId' = @p AND data ->> 'EnvironmentId' = ANY(@envs) "
+                + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> ''";
+            try
+            {
+                await using var cmd = new NpgsqlCommand(sql, conn);
+                cmd.Parameters.AddWithValue("p", projectId.ToString());
+                cmd.Parameters.AddWithValue("envs", environmentIds.Select(e => e.ToString()).ToArray());
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                    fingerprints.Add(reader.GetString(0));
+            }
+            catch (PostgresException ex) when (ex.SqlState == "42P01")
+            {
+                // No documents of this kind written yet.
+            }
+        }
+        return fingerprints.ToList();
     }
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
@@ -359,6 +396,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetSpanSeriesAsync));
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
         var counts = new long[buckets];
@@ -603,12 +641,28 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     // and attribute sets combine the same here as on DuckDB. The database hands over only the rows the reduction uses
     // (TOBS-163): each series' newest points, per bucket for the series read, every point tied at that instant kept
     // (rank, not DISTINCT ON, so a redelivery still averages). The series read starts the staleness interval early, so a
-    // series live at the window start counts in the first buckets.
-    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
-        MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, ct));
+    // series live at the window start counts in the first buckets. The filter bar's Environment and Version (TOBS-141)
+    // narrow the rows before they are ranked, so the newest point is the newest one in scope.
+    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, environmentId, versionId, ct));
 
-    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) =>
-        MetricReadings.Series(await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, ct), window, buckets);
+    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        MetricReadings.Series(
+            await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct), window, buckets);
+
+    // The Environment and Version narrowing of a metric read (TOBS-141), as text compared with the stored ids.
+    private static string MetricScopeSql(Guid? environmentId, Guid? versionId) =>
+        (environmentId is null ? "" : " AND data ->> 'EnvironmentId' = @env")
+        + (versionId is null ? "" : " AND data ->> 'VersionId' = @ver");
+
+    private static void BindMetricScope(NpgsqlCommand cmd, Guid? environmentId, Guid? versionId)
+    {
+        if (environmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
+        if (versionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
+    }
 
     // The metric table, and the time and series of a row as Marten's computed indexes write them.
     private const string MetricTable = ObserverStoreConfiguration.SchemaName + ".mt_doc_ingestedmetric";
@@ -617,12 +671,13 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     /// <summary>The rows <see cref="GetLatestMetricsAsync"/> reduces: per metric name and series, the points at its newest
     /// instant in the window, so at most one row per series unless an export was stored twice.</summary>
-    internal Task<List<StoredMetricPoint>> LatestMetricPointsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
+    internal Task<List<StoredMetricPoint>> LatestMetricPointsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
         ReadMetricPointsAsync($"""
             SELECT data FROM (
                 SELECT data, rank() OVER (PARTITION BY data ->> 'Name', {MetricSeries} ORDER BY {MetricTime} DESC) AS r
                 FROM {MetricTable}
-                WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND {MetricTime} >= @s AND {MetricTime} < @e
+                WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND {MetricTime} >= @s AND {MetricTime} < @e{MetricScopeSql(environmentId, versionId)}
             ) latest WHERE r = 1
             """,
             cmd =>
@@ -630,6 +685,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 cmd.Parameters.AddWithValue("p", projectId);
                 cmd.Parameters.AddWithValue("s", window.StartUnixNano);
                 cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+                BindMetricScope(cmd, environmentId, versionId);
             }, ct);
 
     /// <summary>The rows <see cref="GetMetricSeriesAsync"/> reduces: per series, the finite points at its newest finite
@@ -637,7 +693,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     /// (buckets + 1) rows unless an export was stored twice. A non-finite value is stored as a JSON string (TOBS-149),
     /// every finite one as a number, and a series skips non-finite points, so they are left out before ranking.</summary>
     internal Task<List<StoredMetricPoint>> MetricSeriesPointsAsync(
-        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         var (count, width) = MetricReadings.Bucketing(window, buckets);
         var bucket = $"CASE WHEN {MetricTime} < @s THEN -1 ELSE LEAST(({MetricTime} - @s) / @w, @last) END";
@@ -647,7 +704,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 FROM {MetricTable}
                 WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND data ->> 'Name' = @name
                   AND {MetricTime} >= @from AND {MetricTime} < @e AND jsonb_typeof(data -> 'Value') = 'number'
-                  {(serviceId is null ? "" : "AND CAST(data ->> 'ServiceId' as uuid) = @svc")}
+                  {(serviceId is null ? "" : "AND CAST(data ->> 'ServiceId' as uuid) = @svc")}{MetricScopeSql(environmentId, versionId)}
             ) latest WHERE r = 1
             """,
             cmd =>
@@ -660,6 +717,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 cmd.Parameters.AddWithValue("w", width);
                 cmd.Parameters.AddWithValue("last", (long)count - 1);
                 if (serviceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc);
+                BindMetricScope(cmd, environmentId, versionId);
             }, ct);
     }
 
@@ -761,6 +819,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 && s.StartUnixNano < query.Window.EndUnixNano);
         if (query.ServiceId is Guid serviceId)
             q = q.Where(s => s.ServiceId == serviceId);
+        if (query.EnvironmentId is Guid envId)
+            q = q.Where(s => s.EnvironmentId == envId);
+        if (query.VersionId is Guid verId)
+            q = q.Where(s => s.VersionId == verId);
         return q;
     }
 

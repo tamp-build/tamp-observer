@@ -43,13 +43,29 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
             return [];
 
         await using var s = _store.QuerySession();
-        var projectId = filter.ProjectId;
-        var q = s.Query<Issue>().Where(i => i.ProjectId == projectId);
+        var q = await ConstrainedAsync(s, filter, ct);
         if (filter.Statuses is { Count: > 0 } statuses)
         {
             var st = statuses.Distinct().ToArray();
             q = q.Where(i => st.Contains(i.Status));
         }
+
+        var limit = filter.Limit <= 0 ? 100 : filter.Limit;
+        var ordered = filter.Sort switch
+        {
+            IssueSort.FirstSeen => q.OrderByDescending(i => i.FirstSeenAtUtc),
+            IssueSort.Events => q.OrderByDescending(i => i.Count).ThenByDescending(i => i.LastSeenAtUtc),
+            _ => q.OrderByDescending(i => i.LastSeenAtUtc),
+        };
+        return await ordered.Take(limit).ToListAsync(ct);
+    }
+
+    // Every constraint of the filter except its statuses, sort and limit: shared by the list and the counts, so a
+    // scoped count always counts exactly the Issues the scoped list would show.
+    private static async Task<IQueryable<Issue>> ConstrainedAsync(IQuerySession s, IssueFilter filter, CancellationToken ct)
+    {
+        var projectId = filter.ProjectId;
+        var q = s.Query<Issue>().Where(i => i.ProjectId == projectId);
         if (filter.ServiceIds is { Count: > 0 } serviceIds)
         {
             var ids = serviceIds.Distinct().ToArray();
@@ -67,6 +83,8 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         }
         if (filter.Versions is { Count: > 0 } versions)
             q = q.Where(AnyOf(versions.Distinct().Select(VersionMatch)));
+        if (filter.AffectedBy is { } affectedBy)
+            q = q.Where(VersionMatch(affectedBy));
         if (filter.Areas is { } areas)
             q = q.Where(await AreaMatchAsync(s, projectId, areas, ct));
         foreach (var term in filter.Text ?? [])
@@ -74,15 +92,7 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
             if (!string.IsNullOrWhiteSpace(term))
                 q = q.Where(TextMatch(term.Trim().ToLowerInvariant()));
         }
-
-        var limit = filter.Limit <= 0 ? 100 : filter.Limit;
-        var ordered = filter.Sort switch
-        {
-            IssueSort.FirstSeen => q.OrderByDescending(i => i.FirstSeenAtUtc),
-            IssueSort.Events => q.OrderByDescending(i => i.Count).ThenByDescending(i => i.LastSeenAtUtc),
-            _ => q.OrderByDescending(i => i.LastSeenAtUtc),
-        };
-        return await ordered.Take(limit).ToListAsync(ct);
+        return q;
     }
 
     // An issue is affected by a version when it is on that version's Service and lists its sequence (ADR 0008:
@@ -176,6 +186,22 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         var counts = new Dictionary<IssueStatus, int>();
         foreach (var status in Enum.GetValues<IssueStatus>())
             counts[status] = await s.Query<Issue>().CountAsync(i => i.ProjectId == projectId && i.Status == status, ct);
+        return counts;
+    }
+
+    public async Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(IssueFilter filter, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        var counts = Enum.GetValues<IssueStatus>().ToDictionary(st => st, _ => 0);
+        if ((filter with { Statuses = null }).MatchesNothing)
+            return counts;
+        // One COUNT per status over the constrained query, executed by Postgres, as the unscoped counts are.
+        await using var s = _store.QuerySession();
+        foreach (var status in Enum.GetValues<IssueStatus>())
+        {
+            var st = status;
+            counts[status] = await (await ConstrainedAsync(s, filter, ct)).CountAsync(i => i.Status == st, ct);
+        }
         return counts;
     }
 

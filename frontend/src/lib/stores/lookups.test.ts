@@ -116,6 +116,23 @@ describe("entities store", () => {
     expect(entities.versionName("other", "v1")).toBeNull();
   });
 
+  it("lists the discovered environments and versions in the API's order, for the filter bar (TOBS-141)", async () => {
+    backend({
+      "/api/projects/{projectId}/environments": { data: [{ id: "e2", name: "prod" }, { id: "e1", name: "staging" }] },
+      "/api/projects/{projectId}/versions": { data: [{ id: "v2", versionString: "2.0.0" }, { id: "v1", versionString: "1.0.0" }] },
+    });
+    const entities = await load();
+    expect(entities.loaded("p1")).toBe(false);
+    expect(entities.environments("p1")).toEqual([]);
+
+    await entities.loadFor("p1");
+
+    expect(entities.loaded("p1")).toBe(true);
+    expect(entities.environments("p1").map((e) => e.name)).toEqual(["prod", "staging"]);
+    expect(entities.versions("p1").map((v) => v.id)).toEqual(["v2", "v1"]);
+    expect(entities.environments("other")).toEqual([]);
+  });
+
   it("caches only once both maps have loaded", async () => {
     backend(both);
     const entities = await load();
