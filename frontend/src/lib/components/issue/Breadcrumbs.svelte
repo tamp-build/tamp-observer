@@ -5,7 +5,7 @@
   // SDK, so they cannot appear here and the panel says so rather than implying a complete trail.
   import { api } from "../../api/client";
   import { buildBreadcrumbs, crumbOffset, type Breadcrumb } from "../../issueDetail";
-  import { int64 } from "../../format";
+  import { addMs, nanos } from "../../nanos";
   import Panel from "../ui/Panel.svelte";
 
   interface Props {
@@ -21,15 +21,15 @@
   let loading = $state(true);
   let anchored = $state(false);
 
-  const origin = $derived(crumbs.length > 0 ? crumbs[0].atNanos : 0);
+  const origin = $derived(crumbs.length > 0 ? crumbs[0].atNanos : 0n);
 
   async function load() {
     loading = true;
     const { data: corr } = await api.GET("/api/projects/{projectId}/issues/{issueId}/correlation", {
       params: { path: { projectId, issueId } },
     });
-    const at = int64(corr?.atUnixNano);
-    anchored = !!corr && at > 0 && !!(corr.traceId || corr.sessionId);
+    const at = nanos(corr?.atUnixNano);
+    anchored = !!corr && at > 0n && !!(corr.traceId || corr.sessionId);
     if (!corr || !anchored) {
       crumbs = [];
       loading = false;
@@ -44,7 +44,7 @@
         ? api.GET("/api/projects/{projectId}/logs", {
             params: {
               path: { projectId },
-              query: { start: at - LOOKBACK_MS * 1_000_000, end: at + 60_000 * 1_000_000, sessionId: corr.sessionId, limit: 200 },
+              query: { start: addMs(at, -LOOKBACK_MS), end: addMs(at, 60_000), sessionId: corr.sessionId, limit: 200 },
             },
           })
         : Promise.resolve(null),

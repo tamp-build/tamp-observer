@@ -215,4 +215,141 @@ public sealed class ChannelMapperTests
         Assert.Equal(ChannelMapper.AlertKinds.Count, view.Routing.Count);
         Assert.All(view.Routing, r => Assert.Empty(r.Channels));
     }
+
+    // ---- 4. validation on save (TOBS-148) ----
+
+    private static ChannelConfigUpdate SmtpOnly(string? host = "relay.internal:587", string? from = "o@x.internal", string? to = "ops@x.internal", bool enabled = true) =>
+        new(new SmtpUpdate(enabled, host, from, to), null, null);
+
+    [Fact]
+    public void A_well_formed_write_has_no_errors()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            new SmtpUpdate(true, "[::1]:2525", "observer@example.internal", "a@example.internal, b@example.internal,"),
+            new SlackUpdate(true, "https://hooks.example.test/services/T/B/x"),
+            new TelegramUpdate(true, "123456:ABC-def_ghi", "-1001234567890")));
+
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData("not a url")]
+    [InlineData("relay.internal:0")]
+    [InlineData("relay.internal:70000")]
+    [InlineData("::1")]
+    public void A_bad_relay_host_is_keyed_smtp_host(string host) =>
+        Assert.Equal(["smtp.host"], ChannelMapper.Validate(new ChannelSettings(), SmtpOnly(host: host)).Keys);
+
+    [Theory]
+    [InlineData("not-an-email")]
+    [InlineData("Ops <ops@x.internal>")]
+    [InlineData("\"ops\"@x.internal")]
+    [InlineData("a@x.internal, b@x.internal")]
+    [InlineData("a@x.internal; b@x.internal")]
+    [InlineData("a@[10.0.0.1]")]
+    [InlineData("a@x.internal\r\nBcc: c@x.internal")]
+    public void From_must_be_exactly_one_plain_address(string from) =>
+        Assert.Equal(["smtp.from"], ChannelMapper.Validate(new ChannelSettings(), SmtpOnly(from: from)).Keys);
+
+    [Theory]
+    [InlineData("not-an-email")]
+    [InlineData("ops@x.internal; dev@x.internal")]
+    [InlineData("ops@x.internal, Dev <dev@x.internal>")]
+    [InlineData("ops@x.internal, nobody")]
+    [InlineData(" , ")]
+    public void To_must_be_a_comma_separated_list_of_plain_addresses(string to) =>
+        Assert.Equal(["smtp.to"], ChannelMapper.Validate(new ChannelSettings(), SmtpOnly(to: to)).Keys);
+
+    [Theory]
+    [InlineData("not a url")]
+    [InlineData("hooks.example.test/services/x")]
+    [InlineData("ftp://hooks.example.test/x")]
+    [InlineData("file:///etc/passwd")]
+    [InlineData("/services/x")]
+    public void A_bad_webhook_is_keyed_slack_webhookUrl(string url) =>
+        Assert.Equal(["slack.webhookUrl"], ChannelMapper.Validate(new ChannelSettings(),
+            new ChannelConfigUpdate(null, new SlackUpdate(true, url), null)).Keys);
+
+    [Theory]
+    [InlineData("ABC:123")]
+    [InlineData("123456")]
+    [InlineData("123456:")]
+    [InlineData("123456:abc def")]
+    [InlineData("123456:abc/def")]
+    public void A_bad_bot_token_is_keyed_telegram_botToken(string token) =>
+        Assert.Equal(["telegram.botToken"], ChannelMapper.Validate(new ChannelSettings(),
+            new ChannelConfigUpdate(null, null, new TelegramUpdate(true, token, "-100123"))).Keys);
+
+    [Theory]
+    [InlineData("12ab")]
+    [InlineData("--100")]
+    [InlineData("1.5")]
+    [InlineData("@abc")]
+    [InlineData("@1channel")]
+    [InlineData("channel")]
+    [InlineData("99999999999999999999")]
+    public void A_bad_chat_id_is_keyed_telegram_chatId(string chat) =>
+        Assert.Equal(["telegram.chatId"], ChannelMapper.Validate(new ChannelSettings(),
+            new ChannelConfigUpdate(null, null, new TelegramUpdate(true, "123:abc", chat))).Keys);
+
+    [Theory]
+    [InlineData("123456789")]
+    [InlineData("-1001234567890")]
+    [InlineData("@my_channel")]
+    public void Numeric_and_username_chat_ids_are_accepted(string chat) =>
+        Assert.Empty(ChannelMapper.Validate(new ChannelSettings(),
+            new ChannelConfigUpdate(null, null, new TelegramUpdate(true, "123:abc", chat))));
+
+    [Fact]
+    public void Several_bad_fields_are_all_reported()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            new SmtpUpdate(true, "relay.internal:", "not-an-email", "not-an-email"),
+            new SlackUpdate(true, "not a url"),
+            null));
+
+        Assert.Equal(["slack.webhookUrl", "smtp.from", "smtp.host", "smtp.to"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.All(errors.Values, v => Assert.False(string.IsNullOrWhiteSpace(Assert.Single(v))));
+    }
+
+    [Fact]
+    public void Error_messages_never_echo_a_submitted_secret()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            null, new SlackUpdate(true, "SECRET-not-a-url"), new TelegramUpdate(true, "SECRET:bad token", "-1")));
+
+        Assert.DoesNotContain(errors.Values.SelectMany(v => v), m => m.Contains("SECRET", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Blank_values_are_allowed_when_the_channel_stays_disabled()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            new SmtpUpdate(false, "", null, "  "),
+            new SlackUpdate(false, null),
+            new TelegramUpdate(false, "", "")));
+
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Enabling_a_channel_that_would_not_be_configured_is_refused()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            new SmtpUpdate(true, "relay.internal", "o@x.internal", ""),
+            new SlackUpdate(true, null),
+            new TelegramUpdate(true, "123:abc", "")));
+
+        Assert.Equal(["slack.enabled", "smtp.enabled", "telegram.enabled"], errors.Keys.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void A_blank_secret_counts_as_the_stored_one_when_enabling()
+    {
+        // The form never receives a stored secret, so it posts blank; the channel is still configured.
+        var errors = ChannelMapper.Validate(Configured(), new ChannelConfigUpdate(
+            null, new SlackUpdate(true, ""), new TelegramUpdate(true, null, "-100123")));
+
+        Assert.Empty(errors);
+    }
 }

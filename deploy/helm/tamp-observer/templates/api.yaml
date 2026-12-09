@@ -101,6 +101,9 @@ spec:
               value: {{ .Values.api.oidc.clientId | quote }}
             - name: OBSERVER_OIDC_ALLOW_HTTP
               value: {{ ternary "1" "0" .Values.api.oidc.allowHttp | quote }}
+            # Admission by email needs email_verified (TOBS-129); false only for an IdP that never sends it.
+            - name: OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED
+              value: {{ ternary "true" "false" .Values.api.oidc.requireEmailVerified | quote }}
             {{- with .Values.api.symbolUploadClients }}
             # CI source-map uploads by IdP machine identity (ADR 0019). Unset means no machine is admitted.
             - name: OBSERVER_SYMBOL_UPLOAD_CLIENTS

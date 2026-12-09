@@ -388,6 +388,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{projectId}/issues/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["IssueSessionCount"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{projectId}/operations": {
         parameters: {
             query?: never;
@@ -1163,6 +1179,17 @@ export interface components {
             history: null | components["schemas"]["HealthHistory"];
             retention: components["schemas"]["RetentionView"];
         };
+        HttpValidationProblemDetails: {
+            type?: null | string;
+            title?: null | string;
+            /** Format: int32 */
+            status?: null | number | string;
+            detail?: null | string;
+            instance?: null | string;
+            errors?: {
+                [key: string]: string[];
+            };
+        };
         IngestedLog: {
             /** Format: uuid */
             id?: string;
@@ -1306,6 +1333,10 @@ export interface components {
             /** Format: int32 */
             sessions: number | string;
         };
+        IssueSessionCount: {
+            /** Format: int64 */
+            sessions: null | number | string;
+        };
         IssueStatus: number;
         IssueStatusRequest: {
             status: string;
@@ -1331,6 +1362,11 @@ export interface components {
             p95: number | string;
             /** Format: double */
             p99: number | string;
+            /**
+             * Format: int64
+             * @default 0
+             */
+            errorCount: number | string;
         };
         LogsOnTrace: {
             /** Format: int32 */
@@ -2128,6 +2164,15 @@ export interface operations {
                     "application/json": components["schemas"]["ChannelsView"];
                 };
             };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                };
+            };
             /** @description Forbidden */
             403: {
                 headers: {
@@ -2473,6 +2518,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IssueSeries"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    IssueSessionCount: {
+        parameters: {
+            query: {
+                start: number | string;
+                end: number | string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueSessionCount"];
                 };
             };
             /** @description Forbidden */

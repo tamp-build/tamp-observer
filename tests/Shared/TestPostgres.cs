@@ -19,4 +19,16 @@ internal static class TestPostgres
     public static PostgreSqlBuilder Builder() =>
         new PostgreSqlBuilder(Image)
             .WithWaitStrategy(Wait.ForUnixContainer().UntilDatabaseIsAvailable(NpgsqlFactory.Instance));
+
+    /// <summary>
+    /// The container's connection string with test timeouts (TOBS-151). Npgsql's defaults (15 s to open, 30 s per
+    /// command) are tuned for a production server, not a container sharing a loaded developer machine with other
+    /// suites: there, a fixture's first open or a burst of parallel tests timed out on different tests each run.
+    /// </summary>
+    public static string ConnectionString(PostgreSqlContainer container) =>
+        new NpgsqlConnectionStringBuilder(container.GetConnectionString())
+        {
+            Timeout = 60,
+            CommandTimeout = 120,
+        }.ConnectionString;
 }

@@ -262,6 +262,8 @@ describe("upcoming server error", () => {
   it("computes offsets from nanos given as number or string", () => {
     expect(serverErrorOffset({ atUnixNano: (T0 + 1500) * 1_000_000 }, start)).toBe(1500);
     expect(serverErrorOffset(serverErrors[0], start)).toBe(2900);
+    // The API's exact decimal string (TOBS-139).
+    expect(serverErrorOffset({ atUnixNano: `${T0 + 1500}000000` }, start)).toBe(1500);
   });
   it("shows within the window ahead and briefly after", () => {
     expect(upcomingServerError(serverErrors, start, 0)).not.toBeNull(); // 2.9 s ahead: inside the 5 s window

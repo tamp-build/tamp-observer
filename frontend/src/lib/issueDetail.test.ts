@@ -234,6 +234,21 @@ describe("buildBreadcrumbs", () => {
   it("is empty with nothing captured", () => {
     expect(buildBreadcrumbs({ occurrenceNanos: occ })).toEqual([]);
   });
+
+  it("orders and cuts exactly above 2^53, where 100 ns apart is one Number (TOBS-139)", () => {
+    const at = "1796822528155327100";
+    const crumbs = buildBreadcrumbs({
+      occurrenceNanos: at,
+      afterMs: 0,
+      traceLogs: [
+        { timeUnixNano: "1796822528155327101", severityNumber: 9, body: "1 ns after: cut" },
+        { timeUnixNano: "1796822528155327100", severityNumber: 9, body: "at" },
+        { timeUnixNano: "1796822528155327000", severityNumber: 9, body: "100 ns before" },
+      ],
+    });
+    expect(crumbs.map((c) => c.message)).toEqual(["100 ns before", "at"]);
+    expect(crumbs[1].atNanos - crumbs[0].atNanos).toBe(100n);
+  });
 });
 
 describe("crumbOffset", () => {
@@ -241,5 +256,6 @@ describe("crumbOffset", () => {
     expect(crumbOffset(43_200 * MS, 0)).toBe("00:43.2");
     expect(crumbOffset(125_060 * MS, 0)).toBe("02:05.1");
     expect(crumbOffset(0, 1500 * MS)).toBe("-00:01.5");
+    expect(crumbOffset("1796822571355327100", "1796822528155327100")).toBe("00:43.2");
   });
 });

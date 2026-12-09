@@ -36,6 +36,10 @@ public sealed record VersionSummary(Guid Id, Guid ServiceId, string VersionStrin
 
 public sealed record IssueCounts(int Unresolved, int Regressed, int Resolved, int Muted, int Total);
 
+/// <summary>How many distinct sessions hit any Issue over a window (TOBS-140). Null when the storage tier cannot
+/// answer, so the UI says nothing rather than "0 sessions".</summary>
+public sealed record IssueSessionCount(long? Sessions);
+
 // Correlation walk (ADR 0014): the thread linking an error occurrence to its trace, logs and session. Resolvable
 // from any anchor (issue, trace or session), so the same view drives the walk on every surface. Fields are
 // nullable because any leg of the thread may be absent (a client error has no server trace; a worker job has no
