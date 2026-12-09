@@ -407,7 +407,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
     }
 
     /// <summary>
-    /// TOBS-LOGTIME: a log carrying only its observed time was stored at Unix time 0 (the trimmed schema dropped the
+    /// TOBS-175: a log carrying only its observed time was stored at Unix time 0 (the trimmed schema dropped the
     /// field) and charted at its received time, so a chart bucket counted error logs a search over it never found. Now
     /// a log is stored at its observed time when it has no time, and a log, span or point with no time at all at its
     /// received time, where the rollup charts it; the rollup leaves an unknown time out of freshness.

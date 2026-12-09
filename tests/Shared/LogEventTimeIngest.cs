@@ -14,7 +14,7 @@ using Xunit;
 namespace Tamp.Observer.Tests.Shared;
 
 /// <summary>
-/// TOBS-LOGTIME: telemetry that does not carry its own time, admitted through the real evaluator so every tier is held
+/// TOBS-175: telemetry that does not carry its own time, admitted through the real evaluator so every tier is held
 /// to what the admit path actually stored. A log read from a file or a stream often sets only
 /// <c>observed_time_unix_nano</c>, which the evaluator's trimmed schema used to drop, so the record was stored at Unix
 /// time 0: the rollup charted it at its received time while every log read filters on the stored time, and a chart

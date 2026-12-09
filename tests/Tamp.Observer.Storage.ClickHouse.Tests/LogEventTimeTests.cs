@@ -7,7 +7,7 @@ using Xunit;
 namespace Tamp.Observer.Storage.ClickHouse.Tests;
 
 /// <summary>
-/// TOBS-LOGTIME on the ClickHouse tier: a log carrying only its observed time, one carrying neither time, a span with
+/// TOBS-175 on the ClickHouse tier: a log carrying only its observed time, one carrying neither time, a span with
 /// no start time and a metric point with no time, admitted through the real evaluator writing to the tiered sink a
 /// ClickHouse deployment runs, and read back from the ClickHouse store under the expectation the Postgres floor is
 /// held to: whatever a chart bucket counts, a read over that bucket's window returns.

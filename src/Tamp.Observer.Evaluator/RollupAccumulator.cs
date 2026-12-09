@@ -13,7 +13,7 @@ namespace Tamp.Observer.Evaluator;
 /// <see cref="ClockSkewTolerance"/>): its own time when that is within the tolerance of when the collector received
 /// it, otherwise the received time, so an agent whose clock is far off charts when its data arrived. The source delay
 /// (freshness) is still measured from the event's own time, which is how the skew shows up.</para>
-/// <para>An event time that is not positive is unknown (TOBS-LOGTIME): a log with neither a time nor an observed time,
+/// <para>An event time that is not positive is unknown (TOBS-175): a log with neither a time nor an observed time,
 /// or a span or metric point sent without one. The admit path stores such an event at its received time, so it is
 /// charted there too, and it is left out of freshness, which has no source time to measure from (measured from 0 it
 /// read as a delay of about 56 years). The backfill folds stored rows, whose unknown time was already replaced by the

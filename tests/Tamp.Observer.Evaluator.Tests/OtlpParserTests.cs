@@ -48,7 +48,7 @@ public sealed class OtlpParserTests
         Assert.Empty(resources[0].Logs);
     }
 
-    /// <summary>TOBS-LOGTIME: a log record's time is <c>time_unix_nano</c> when set, otherwise
+    /// <summary>TOBS-175: a log record's time is <c>time_unix_nano</c> when set, otherwise
     /// <c>observed_time_unix_nano</c> (OTLP), which the trimmed schema used to drop, so a record carrying only its
     /// observed time parsed as Unix time 0. A record with neither has no time (0), for the admit path to fill.</summary>
     [Theory]

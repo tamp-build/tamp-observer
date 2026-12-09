@@ -5,7 +5,7 @@ using Xunit;
 namespace Tamp.Observer.Storage.DuckDb.Tests;
 
 /// <summary>
-/// TOBS-LOGTIME tier parity: a log carrying only its observed time, one carrying neither time, a span with no start
+/// TOBS-175 tier parity: a log carrying only its observed time, one carrying neither time, a span with no start
 /// time and a metric point with no time, admitted through the real evaluator and read from the DuckDB tier (over the
 /// Postgres-written rows) exactly as from the Postgres floor. DuckDB answers the chart reads from raw events, so a
 /// chart bucket and the log search over it must agree on DuckDB as well.

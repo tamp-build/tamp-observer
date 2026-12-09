@@ -140,7 +140,7 @@ public sealed class RollupAccumulatorTests
         Assert.Equal(happened, Assert.Single(delta.Sessions).LastSeenNano);
     }
 
-    /// <summary>TOBS-LOGTIME: an event whose own time is unknown (0) charts at its received time, as the admit path
+    /// <summary>TOBS-175: an event whose own time is unknown (0) charts at its received time, as the admit path
     /// stores it, in every rollup and the session set, and is left out of freshness rather than counted as a delay of
     /// some 56 years. It is still counted, and a span's duration still feeds latency.</summary>
     [Fact]

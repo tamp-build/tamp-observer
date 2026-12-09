@@ -17,7 +17,7 @@ public class IngestedLog
 
     // Log record fields.
     /// <summary>The record's event time: its <c>time_unix_nano</c>, else its <c>observed_time_unix_nano</c> (OTLP),
-    /// else the time it was received, so it is never 0 for a record admitted since TOBS-LOGTIME.</summary>
+    /// else the time it was received, so it is never 0 for a record admitted since TOBS-175.</summary>
     public long TimeUnixNano { get; set; }
     public int SeverityNumber { get; set; }
     public string? SeverityText { get; set; }

@@ -405,7 +405,7 @@ public sealed partial class IngestEvaluator(
                 var fingerprint = s.StatusCode == 2 ? IssueGrouping.ForSpan(s).Fingerprint(service.Id) : null;
                 // A span with no start time (OTLP requires one, so the sender is broken) has no time of its own and
                 // no duration: it is stored, and charted, when it was received, with no duration and no source delay,
-                // rather than at Unix time 0 where no trace read would ever find it (TOBS-LOGTIME).
+                // rather than at Unix time 0 where no trace read would ever find it (TOBS-175).
                 var (start, end) = s.StartUnixNano > 0 ? (s.StartUnixNano, s.EndUnixNano) : (receivedAtNano, receivedAtNano);
 
                 spans.Add(new IngestedSpan
@@ -440,7 +440,7 @@ public sealed partial class IngestEvaluator(
                 var fingerprint = l.SeverityNumber >= 17 // OTLP SEVERITY_NUMBER_ERROR
                     ? IssueGrouping.ForLog(l).Fingerprint(service.Id)
                     : null;
-                // The record's own time, or its observed time when it has none (OTLP; TOBS-LOGTIME). A record with
+                // The record's own time, or its observed time when it has none (OTLP; TOBS-175). A record with
                 // neither is stored when it was received, the time the rollup charts it at, so a log search over the
                 // bucket that counts it finds it; stored at 0 it was charted but never findable.
                 var eventTime = l.EventTimeUnixNano;
@@ -470,7 +470,7 @@ public sealed partial class IngestEvaluator(
             foreach (var mp in res.Metrics)
             {
                 // OTLP requires a data point's time; one sent without it is stored when it was received, where the
-                // rollup charts it, not at Unix time 0 (TOBS-LOGTIME).
+                // rollup charts it, not at Unix time 0 (TOBS-175).
                 metrics.Add(new IngestedMetric
                 {
                     ProjectId = project.Id,

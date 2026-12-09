@@ -69,7 +69,7 @@ public sealed record ParsedLog(
     int SanitizedChars = 0, long ObservedTimeUnixNano = 0)
 {
     /// <summary>
-    /// The record's event time as OTLP defines it (TOBS-LOGTIME): <c>time_unix_nano</c> when set, otherwise
+    /// The record's event time as OTLP defines it (TOBS-175): <c>time_unix_nano</c> when set, otherwise
     /// <c>observed_time_unix_nano</c>, which a log collected from a file or a stream often carries alone. 0 when the
     /// record carries neither, so its time is unknown and the admit path stores it at its received time.
     /// </summary>

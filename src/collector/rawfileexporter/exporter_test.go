@@ -95,7 +95,7 @@ func TestDefaultConfig(t *testing.T) {
 	}
 }
 
-// TOBS-LOGTIME: a log read from a file or a stream often carries only its observed time. The evaluator takes the
+// TOBS-175: a log read from a file or a stream often carries only its observed time. The evaluator takes the
 // record's time from it then, so the landed payload has to keep it (OTLP LogRecord field 11) exactly as received.
 func TestPushLogsKeepsObservedTime(t *testing.T) {
 	dir := t.TempDir()
