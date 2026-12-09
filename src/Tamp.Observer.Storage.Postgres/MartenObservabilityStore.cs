@@ -119,9 +119,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
     {
         // Error occurrences only: the evaluator stamps a fingerprint on exactly the spans it projected into an Issue.
+        // An empty fingerprint belongs to no Issue (TOBS-76/77), so "has a fingerprint" means non-empty everywhere.
         await using var session = _store.QuerySession();
         var pairs = await WindowedSpans(session, query)
-            .Where(s => s.Fingerprint != null)
+            .Where(s => s.Fingerprint != null && s.Fingerprint != "")
             .Select(s => new OperationFingerprint { Name = s.Name, Fingerprint = s.Fingerprint })
             .ToListAsync(ct);
         return OperationIssue.TopPerOperation(pairs.Select(p => (p.Name, p.Fingerprint!, 1L)));
@@ -204,11 +205,11 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     {
         await using var session = _store.QuerySession();
         var span = await session.Query<IngestedSpan>()
-            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.Attributes["tamp.session.id"] == sessionId)
+            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.Fingerprint != "" && s.Attributes["tamp.session.id"] == sessionId)
             .OrderByDescending(s => s.StartUnixNano)
             .FirstOrDefaultAsync(ct);
         var log = await session.Query<IngestedLog>()
-            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.Attributes["tamp.session.id"] == sessionId)
+            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.Fingerprint != "" && l.Attributes["tamp.session.id"] == sessionId)
             .OrderByDescending(l => l.TimeUnixNano)
             .FirstOrDefaultAsync(ct);
 
@@ -227,12 +228,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         var take = limit <= 0 ? 100 : Math.Min(limit, 1000);
         await using var session = _store.QuerySession();
         var spans = await session.Query<IngestedSpan>()
-            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.Attributes["tamp.session.id"] == sessionId)
+            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.Fingerprint != "" && s.Attributes["tamp.session.id"] == sessionId)
             .OrderBy(s => s.StartUnixNano)
             .Take(take)
             .ToListAsync(ct);
         var logs = await session.Query<IngestedLog>()
-            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.Attributes["tamp.session.id"] == sessionId)
+            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.Fingerprint != "" && l.Attributes["tamp.session.id"] == sessionId)
             .OrderBy(l => l.TimeUnixNano)
             .Take(take)
             .ToListAsync(ct);
@@ -539,11 +540,11 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     {
         await using var session = _store.QuerySession();
         var span = await session.Query<IngestedSpan>()
-            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.TraceId == traceId)
+            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.Fingerprint != "" && s.TraceId == traceId)
             .OrderByDescending(s => s.StartUnixNano)
             .FirstOrDefaultAsync(ct);
         var log = await session.Query<IngestedLog>()
-            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.TraceId == traceId)
+            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.Fingerprint != "" && l.TraceId == traceId)
             .OrderByDescending(l => l.TimeUnixNano)
             .FirstOrDefaultAsync(ct);
 
