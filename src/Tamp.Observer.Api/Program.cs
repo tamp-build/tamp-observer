@@ -872,19 +872,15 @@ api.MapGet("/projects/{projectId:guid}/issues/by-fingerprint", async (
 
 // Issue counts by status (the Issues tab badges + Overview open-issue tile). ViewErrors.
 api.MapGet("/projects/{projectId:guid}/issues/counts", async (
-        Guid projectId, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
+        Guid projectId, HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
-        await using var s = docs.QuerySession();
-        var statuses = await s.Query<Issue>().Where(i => i.ProjectId == projectId).Select(i => i.Status).ToListAsync(ct);
+        var c = await issues.CountByStatusAsync(projectId, ct);
+        int N(IssueStatus s) => c.GetValueOrDefault(s);
         return Results.Ok(new IssueCounts(
-            statuses.Count(x => x == IssueStatus.Unresolved),
-            statuses.Count(x => x == IssueStatus.Regressed),
-            statuses.Count(x => x == IssueStatus.Resolved),
-            statuses.Count(x => x == IssueStatus.Ignored),
-            statuses.Count));
+            N(IssueStatus.Unresolved), N(IssueStatus.Regressed), N(IssueStatus.Resolved), N(IssueStatus.Ignored), c.Values.Sum()));
     })
     .WithName("IssueCounts")
     .Produces<IssueCounts>()
@@ -1082,12 +1078,16 @@ api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
         if (denied is not null)
             return denied;
         if (!Enum.TryParse<IssueStatus>(body.Status, ignoreCase: true, out var st))
-            return Results.BadRequest("status must be one of: unresolved, resolved, ignored, regressed");
+            return Results.BadRequest("status must be one of: unresolved, resolved, ignored");
+        // Regressed is derived: only the evaluator sets it, when a resolved Issue recurs in a later version.
+        if (st == IssueStatus.Regressed)
+            return Results.BadRequest("status 'regressed' is set by the evaluator and cannot be set directly");
         var ok = await issues.SetStatusAsync(projectId, issueId, st, body.ResolvedInVersionSequence, ct);
         return ok ? Results.NoContent() : Results.NotFound();
     })
     .WithName("SetIssueStatus")
     .Produces(StatusCodes.Status204NoContent)
+    .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 

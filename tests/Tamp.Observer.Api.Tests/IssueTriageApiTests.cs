@@ -228,6 +228,7 @@ public sealed class IssueTriageApiTests
             Task.FromResult(projectId == Project && issueId == KnownIssue ? Known : null);
         public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
             Task.FromResult<Issue?>(null);
+        public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default) =>
             Task.FromResult(false);
     }
