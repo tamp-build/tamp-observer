@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Microsoft.Extensions.Logging.Abstractions;
 using Tamp.Observer.Alerting;
 using Tamp.Observer.Api;
@@ -17,7 +18,7 @@ namespace Tamp.Observer.Api.Tests;
 public sealed class HealthWatcherIntegrationTests : IAsyncLifetime
 {
     private static readonly DateTimeOffset T0 = new(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private string _conn = null!;
 
     public async Task InitializeAsync()

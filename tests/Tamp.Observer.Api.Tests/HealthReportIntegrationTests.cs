@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Marten;
 using StackExchange.Redis;
 using Tamp.Observer.Domain;
@@ -18,7 +19,7 @@ namespace Tamp.Observer.Api.Tests;
 [Trait("Category", "Integration")]
 public sealed class HealthReportIntegrationTests : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private readonly RedisContainer _valkey = new RedisBuilder("valkey/valkey:8-alpine").Build();
     private IDocumentStore _docs = null!;
     private string _conn = null!;

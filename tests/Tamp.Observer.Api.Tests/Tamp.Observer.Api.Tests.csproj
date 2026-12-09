@@ -28,4 +28,8 @@
     <None Include="..\Tamp.Observer.Symbolication.Tests\Fixtures\**\*" LinkBase="Fixtures" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
+  </ItemGroup>
+
 </Project>

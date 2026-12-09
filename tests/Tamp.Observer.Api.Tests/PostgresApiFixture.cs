@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using Marten;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -22,7 +23,7 @@ public sealed class PostgresApiFixture : IAsyncLifetime
     public const string EditorEmail = "editor@int.test";
     public const string ViewerEmail = "viewer@int.test";
 
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private readonly string _blobDir = Path.Combine(Path.GetTempPath(), "tobs-api-it-" + Guid.NewGuid().ToString("N"));
     private WebApplicationFactory<Program> _factory = null!;
 

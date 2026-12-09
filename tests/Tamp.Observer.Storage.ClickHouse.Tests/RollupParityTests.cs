@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using ClickHouse.Client.ADO;
 using Marten;
 using Tamp.Observer.Domain;
@@ -20,7 +21,7 @@ namespace Tamp.Observer.Storage.ClickHouse.Tests;
 [Collection(ClickHouseCollection.Name)]
 public sealed class RollupParityTests(ClickHouseFixture fx) : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private MartenEventSink _pgSink = null!;
     private MartenObservabilityStore _pg = null!;
