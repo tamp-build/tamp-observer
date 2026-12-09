@@ -345,8 +345,10 @@ number); they order versions and are not counts.
 Before TOBS-136, two evaluators running at once could store two versions of one Service under the same sequence. A
 database that only ever had one evaluator has none of these, and the first start on this release checks and changes
 nothing. Where there are duplicates, the startup schema apply (TOBS-152) repairs them in one transaction, under the
-schema-apply lock and before Marten builds the unique index, in whichever process starts first, the API or the
-evaluator:
+schema-apply lock and before Marten builds the unique index, in whichever process starts first: the API, the
+evaluator, or one of the evaluator's admin one-shots (`create-project`, `allow-user`, `rollup-backfill`), which apply
+the schema too. The check reads the versions without locking them, so a start with nothing to repair never holds up
+a version write:
 
 * versions that share a sequence take consecutive numbers starting at the shared one, ordered by first seen, then id;
   every later sequence of that Service moves up by the number of extra versions below it, so existing order and gaps
@@ -359,7 +361,7 @@ evaluator:
   in their text;
 * the Service's counter row is reset, so its next version continues above the new highest.
 
-It logs what it changed: `version sequences: renumbered N version(s) of M service(s) that shared a sequence, and
+Whichever process did it logs what it changed, the one-shots included: `version sequences: renumbered N version(s) of M service(s) that shared a sequence, and
 rewrote I issue(s) and A recorded alert(s) to match`. Stop any evaluator older than this release before upgrading:
 one still running can store a fresh duplicate after the repair, and the next start then repairs it again.
 

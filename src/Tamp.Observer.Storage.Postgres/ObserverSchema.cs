@@ -132,12 +132,24 @@ public sealed class ObserverSchemaStartup(IDocumentStore store, string connectio
     /// <summary>Whether a raw <see cref="EnabledKey"/> value leaves the apply on.</summary>
     public static bool IsEnabled(string? raw) => raw?.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "no");
 
-    public async Task StartingAsync(CancellationToken cancellationToken)
+    public Task StartingAsync(CancellationToken cancellationToken) =>
+        ApplyAndLogAsync(store, connectionString, log, cancellationToken);
+
+    /// <summary>
+    /// Apply the schema (<see cref="ObserverSchema.ApplyAsync"/>) and log how long it took and what the version
+    /// sequence repair changed, if anything. Every process that applies the schema logs through this, the API and
+    /// evaluator hosts and the evaluator's admin one-shots alike (TOBS-157): whichever process starts first after an
+    /// upgrade is the one that repairs, so each of them has to say so.
+    /// </summary>
+    public static async Task<SequenceRepair> ApplyAndLogAsync(
+        IDocumentStore store, string connectionString, ILogger log, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(log);
         var started = System.Diagnostics.Stopwatch.StartNew();
-        var repair = await ObserverSchema.ApplyAsync(store, connectionString, cancellationToken);
+        var repair = await ObserverSchema.ApplyAsync(store, connectionString, ct);
         log.LogInformation("Database schema applied in {ElapsedMs} ms", started.ElapsedMilliseconds);
         LogRepair(log, repair);
+        return repair;
     }
 
     /// <summary>Log what the version sequence repair changed, if anything (TOBS-136).</summary>
