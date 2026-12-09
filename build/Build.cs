@@ -477,7 +477,7 @@ partial class Build : TampBuild
     Target HelmLint => _ => _
         .DependsOn(nameof(HelmRender))
         .Description("Lint and render the Helm chart per mode, then check the api gets the ingest token exactly when "
-            + "auth is on (TOBS-92), an nginx ingress's body-size limit follows the upload cap (TOBS-97), the raw bucket "
+            + "auth is on (TOBS-92), an nginx ingress's body-size limit follows the larger of the upload and replay chunk caps (TOBS-97, TOBS-125), the raw bucket "
             + "is Valkey on every component, every pod with a writable PVC sets fsGroup, and an unsupported or "
             + "contradictory raw-bucket choice fails the render with its reason (TOBS-115), every pod but the listed "
             + "root ones sets runAsNonRoot and the non-root components run hardened containers, and a leftover "
@@ -806,6 +806,18 @@ partial class Build : TampBuild
             ["ingress.className"] = "",
             [@"ingress.annotations.kubernetes\.io/ingress\.class"] = "nginx",
             ["api.symbols.maxUploadMb"] = "999",
+        }),
+        // TOBS-125: a replay chunk cap above the source-map cap raises the body limit to it, and an out-of-range one
+        // counts as the API's own 16 MB fallback (below the source-map default, so 20m stays).
+        ("ingress-nginx-replay-cap", false, "48m", new()
+        {
+            ["ingress.enabled"] = "true",
+            ["api.ingest.replayMaxChunkMb"] = "48",
+        }),
+        ("ingress-nginx-replay-cap-invalid", false, "20m", new()
+        {
+            ["ingress.enabled"] = "true",
+            ["api.ingest.replayMaxChunkMb"] = "999",
         }),
         // Another ingress controller: the chart leaves its body limit alone.
         ("ingress-other-class", false, "", new()

@@ -119,10 +119,12 @@ public static class ObserverStoreConfiguration
             .UniqueIndex(x => x.Email);
 
         // Replay session metadata (ADR 0010): one per (Project, client SessionId); listed by recency. The
-        // payload firehose is NOT here; it lives in the blob store.
+        // payload firehose is NOT here; it lives in the blob store. Optimistic concurrency so concurrent chunks of one
+        // session retry rather than lose each other's counts (TOBS-125).
         options.Schema.For<ReplaySession>()
             .UniqueIndex(x => x.ProjectId, x => x.SessionId)
-            .Index(x => x.LastEventAtUtc);
+            .Index(x => x.LastEventAtUtc)
+            .UseOptimisticConcurrency(true);
 
         // Symbol artifacts (ADR 0017): one per (Project, Service, Version, generated file). Explicit index
         // name because the auto-generated one exceeds Postgres's 63-char identifier limit.

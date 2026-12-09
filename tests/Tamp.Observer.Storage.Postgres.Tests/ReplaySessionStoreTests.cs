@@ -66,4 +66,46 @@ public sealed class ReplaySessionStoreTests(PostgresFixture pg) : IClassFixture<
         Assert.Equal(2, list[0].ChunkCount);
         Assert.Equal("off", list[0].Attributes!["tamp.identity.mode"]);
     }
+
+    [Fact]
+    public async Task Concurrent_advances_converge_on_one_session_and_lose_no_count()
+    {
+        // TOBS-125: chunks of one session arriving together, the first of them racing to create it.
+        var project = Guid.NewGuid();
+        var sessionId = Guid.NewGuid().ToString();
+        const int chunks = 12;
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var advances = Enumerable.Range(1, chunks).Select(n => Task.Run(async () =>
+        {
+            await start.Task;
+            return await _sessions.AdvanceAsync(project, sessionId, current =>
+            {
+                var s = current ?? new ReplaySession { Id = Guid.NewGuid(), SessionId = sessionId, ProjectId = project };
+                s.ChunkCount += 1;
+                s.EventCount += n;
+                return s;
+            });
+        })).ToArray();
+        start.SetResult();
+        await Task.WhenAll(advances);
+
+        var stored = await _sessions.FindAsync(project, sessionId);
+        Assert.NotNull(stored);
+        Assert.Equal(chunks, stored!.ChunkCount);
+        Assert.Equal(Enumerable.Range(1, chunks).Sum(), stored.EventCount);
+        Assert.Single(await _sessions.ListAsync(project));
+    }
+
+    [Fact]
+    public async Task An_advance_that_keeps_failing_for_another_reason_is_not_retried()
+    {
+        var calls = 0;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _sessions.AdvanceAsync(Guid.NewGuid(), Guid.NewGuid().ToString(), _ =>
+        {
+            calls += 1;
+            throw new InvalidOperationException("not a race");
+        }));
+        Assert.Equal(1, calls);
+    }
 }

@@ -211,6 +211,17 @@ api:
   symbols:
     maxUploadMb: 20
     cacheMb: 128
+  # Browser front-door caps (TOBS-125). replayMaxChunkMb is the largest replay chunk /ingest/replay accepts
+  # (OBSERVER_REPLAY_MAX_CHUNK_MB, 1 to 256); a larger one is refused with 413, and with ingress.className nginx the
+  # chart's proxy-body-size follows the larger of this and symbols.maxUploadMb. clientMaxBatchKb (1 to 65536) and
+  # clientMaxEvents (1 to 10000) cap a browser-telemetry batch on /ingest/client by size and by event count (over
+  # either is refused with 413); clientMaxFieldChars (256 to 1048576) is the longest string kept in a batch, longer
+  # is cut. A missing or invalid value falls back to the default shown here.
+  ingest:
+    replayMaxChunkMb: 16
+    clientMaxBatchKb: 1024
+    clientMaxEvents: 100
+    clientMaxFieldChars: 16384
   selfTelemetry:
     enabled: false
     otlp: ""              # e.g. http://<release>-collector:4317
@@ -277,8 +288,9 @@ dex:
 # ---- Ingress (optional) ----
 # Off by default: some installs reach the Services another way (a tunnel or an existing proxy). Enable it on a
 # normal cluster. gRPC (4317) needs backend-protocol GRPC on the collector host. With className nginx the chart adds
-# nginx.ingress.kubernetes.io/proxy-body-size from api.symbols.maxUploadMb (ingress-nginx's own default of 1m would
-# refuse larger source-map uploads); an annotation of the same name in annotations below overrides it.
+# nginx.ingress.kubernetes.io/proxy-body-size from the larger of api.symbols.maxUploadMb and api.ingest.replayMaxChunkMb
+# (ingress-nginx's own default of 1m would refuse larger source-map uploads and replay chunks); an annotation of the
+# same name in annotations below overrides it.
 ingress:
   enabled: false
   className: nginx
