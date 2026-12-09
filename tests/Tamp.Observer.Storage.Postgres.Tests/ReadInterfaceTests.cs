@@ -422,7 +422,7 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
         await using (var s = _store.LightweightSession())
         {
             foreach (var (fp, sid) in new[] { ("fp-a", "s1"), ("fp-b", "s1"), ("fp-a", "s2"), ("fp-a", "s3") })
-                s.QueueSqlCommand(RollupSchema.UpsertSessionSql, project, service, fp, sid, 1000L);
+                s.QueueSqlCommand(RollupSchema.UpsertSessionSql, project, service, fp, sid, 1000L, Guid.Empty, Guid.Empty);
             await s.SaveChangesAsync();
         }
 
