@@ -354,7 +354,7 @@ public sealed partial class IngestEvaluator(
             }
 
             // A blank service.name names no service, as a blank instance id or version names none (TOBS-137, TOBS-156).
-            // Whitespace service.name follow-up (ticket id pending).
+            // A whitespace-only service.name is rejected the same way (TOBS-177).
             if (string.IsNullOrWhiteSpace(serviceName))
             {
                 rejected.Add(RejectResource(item, res, index, $"missing {ResourceKeys.ServiceName}", project.Key, null, quarantinedAt));
@@ -659,7 +659,9 @@ public sealed partial class IngestEvaluator(
             if (recorded.Contains(ids[index]))
                 continue;
             var res = resources[index];
-            kept.Add(RejectResource(item, res, index, reason, res.Attributes.Get(ResourceKeys.ProjectKey),
+            // The key as the admit path read it (TOBS-192, TOBS-195): trimmed, so the record names the project the
+            // resource was admitted to.
+            kept.Add(RejectResource(item, res, index, reason, Project.NormalizeKey(res.Attributes.Get(ResourceKeys.ProjectKey)),
                 res.Attributes.Get(ResourceKeys.ServiceName), at));
         }
         if (kept.Count == 0)

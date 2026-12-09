@@ -17,8 +17,9 @@ namespace Tamp.Observer.Evaluator;
 /// scope, span, span event, span link and log record attributes; number, histogram, exponential histogram and
 /// summary data point attributes, exemplar filtered attributes and metric metadata. A key nested in a key-value list
 /// value, at any depth and inside arrays, is judged like a top-level one, so a sensitive key under a non-sensitive
-/// one is gated too. A log record's body is not an attribute list and is kept as sent, as are the bytes of a payload
-/// that does not parse as its signal.
+/// one is gated too. A log record's body is judged the same way (TOBS-195): a body that is a key-value list, or an
+/// array holding them, has its sensitive keys gated at any depth, while a body of any other type (a string message)
+/// names no key and is kept as sent, as are the bytes of a payload that does not parse as its signal.
 /// </remarks>
 public static class OtlpRedaction
 {
@@ -52,7 +53,7 @@ public static class OtlpRedaction
         MetricsData d => Any(d.ResourceMetrics, Redact),
         ResourceSpans rs => Redact(rs.Resource) | Any(rs.ScopeSpans, ss => Redact(ss.Scope) | Any(ss.Spans, Redact)),
         ResourceLogs rl => Redact(rl.Resource)
-            | Any(rl.ScopeLogs, sl => Redact(sl.Scope) | Any(sl.LogRecords, lr => Redact(lr.Attributes))),
+            | Any(rl.ScopeLogs, sl => Redact(sl.Scope) | Any(sl.LogRecords, Redact)),
         ResourceMetrics rm => Redact(rm.Resource) | Any(rm.ScopeMetrics, sm => Redact(sm.Scope) | Any(sm.Metrics, Redact)),
         _ => false,
     };
@@ -63,6 +64,9 @@ public static class OtlpRedaction
 
     private static bool Redact(Span span) =>
         Redact(span.Attributes) | Any(span.Events, e => Redact(e.Attributes)) | Any(span.Links, l => Redact(l.Attributes));
+
+    // The body is an AnyValue, not an attribute list, but a structured one is a key-value list like any attribute value.
+    private static bool Redact(LogRecord record) => Redact(record.Attributes) | Redact(record.Body);
 
     private static bool Redact(Metric metric) => Redact(metric.Metadata) | metric.DataCase switch
     {

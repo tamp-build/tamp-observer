@@ -161,6 +161,28 @@ public sealed class OtlpParserTests
     public void An_otlp_time_maps_to_signed_nanoseconds_or_unset(ulong sent, long expected) =>
         Assert.Equal(expected, OtlpParser.UnixNano(sent));
 
+    /// <summary>TOBS-195: the admit path keeps a log body only when it is a string, and attributes only with string
+    /// values. A structured body, and a key-value list attribute, are not carried into what is admitted, so a
+    /// sensitive key nested in either never reaches stored telemetry; only the quarantine payload keeps them, and
+    /// that is gated (<see cref="OtlpRedaction"/>).</summary>
+    [Fact]
+    public void A_structured_log_body_and_a_key_value_list_attribute_are_not_admitted()
+    {
+        var nested = new KeyValueList { Values = { Attr("authorization", "Bearer secret"), Attr("accept", "json") } };
+        var record = new LogRecord { TimeUnixNano = 1, Body = new AnyValue { KvlistValue = nested } };
+        record.Attributes.Add(new KeyValue { Key = "http.request", Value = new AnyValue { KvlistValue = nested } });
+        record.Attributes.Add(Attr("user.tier", "gold"));
+        var data = new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { Resource = new Resource(), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        };
+
+        var log = Assert.Single(Assert.Single(OtlpParser.Parse("logs", data.ToByteArray())).Logs);
+
+        Assert.Null(log.Body);
+        Assert.Equal(new Dictionary<string, string> { ["user.tier"] = "gold" }, log.Attributes);
+    }
+
     [Fact]
     public void Unknown_signal_returns_empty()
     {
