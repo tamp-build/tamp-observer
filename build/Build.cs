@@ -426,8 +426,8 @@ class Build : TampBuild
 
     Target HelmLint => _ => _
         .DependsOn(nameof(HelmRender))
-        .Description("Lint and render the Helm chart per ingest-auth mode, then check the api gets the ingest token "
-            + "exactly when auth is on (TOBS-92).")
+        .Description("Lint and render the Helm chart per mode, then check the api gets the ingest token exactly when "
+            + "auth is on (TOBS-92) and an nginx ingress's body-size limit follows the upload cap (TOBS-97).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -443,16 +443,34 @@ class Build : TampBuild
                         ? $"HelmLint: {mode.Name} turns ingest auth on, but the api has no OBSERVER_OTLP_TOKEN env."
                         : $"HelmLint: {mode.Name} leaves ingest auth off, but the api has an OBSERVER_OTLP_TOKEN env.");
                 Console.WriteLine($"  {mode.Name}: api OBSERVER_OTLP_TOKEN {(sendsToken ? "wired" : "absent")}, as expected");
+
+                if (mode.IngressBodySize is not { } expected)
+                    continue;
+                var ingress = Artifacts / "helm" / mode.Name / "tamp-observer" / "templates" / "ingress.yaml";
+                if (!System.IO.File.Exists(ingress.Value))
+                    throw new InvalidOperationException($"HelmLint: {mode.Name} enables the ingress, but rendered no manifest at {ingress}.");
+                var bodySize = System.Text.RegularExpressions.Regex.Match(System.IO.File.ReadAllText(ingress.Value),
+                    @"^\s+nginx\.ingress\.kubernetes\.io/proxy-body-size:\s*[""']?([^""'\s]+)[""']?\s*$",
+                    System.Text.RegularExpressions.RegexOptions.Multiline);
+                var actual = bodySize.Success ? bodySize.Groups[1].Value : "";
+                if (actual != expected)
+                    throw new InvalidOperationException(
+                        $"HelmLint: {mode.Name} expects the ingress proxy-body-size annotation to be "
+                        + $"{(expected.Length == 0 ? "absent" : $"'{expected}'")}, but it is "
+                        + $"{(actual.Length == 0 ? "absent" : $"'{actual}'")}.");
+                Console.WriteLine($"  {mode.Name}: ingress proxy-body-size {(actual.Length == 0 ? "absent" : actual)}, as expected");
             }
         });
 
-    static readonly (string Name, bool ApiToken, Dictionary<string, string> Values)[] HelmModes =
+    // Name, whether the api must get the ingest token, the expected ingress proxy-body-size annotation (null: the
+    // mode renders no ingress, empty: the ingress must not carry it), and the --set values.
+    static readonly (string Name, bool ApiToken, string? IngressBodySize, Dictionary<string, string> Values)[] HelmModes =
     [
         // Defaults: ingest auth off, the floor. The api gets no token.
-        ("ingest-auth-off", false, []),
+        ("ingest-auth-off", false, null, []),
         // Ingest auth on with a chart-created dev Secret (both tokens), plus the log-agent and the api's
         // self-telemetry, which must send the token.
-        ("ingest-auth-chart-secret", true, new()
+        ("ingest-auth-chart-secret", true, null, new()
         {
             ["collector.ingestAuth.enabled"] = "true",
             ["collector.ingestAuth.token"] = "lint-current",
@@ -462,7 +480,7 @@ class Build : TampBuild
         }),
         // Ingest auth on, token from an existing Secret (no chart-created Secret, no checksum annotation). The api
         // gets the token even with self-telemetry off: the browser-telemetry relay may still be configured.
-        ("ingest-auth-existing-secret", true, new()
+        ("ingest-auth-existing-secret", true, null, new()
         {
             ["collector.ingestAuth.enabled"] = "true",
             ["collector.ingestAuth.existingSecret"] = "observer-ingest-auth",
@@ -471,9 +489,38 @@ class Build : TampBuild
         // CI source-map upload clients (ADR 0019): the value is rendered into the API container env. Commas
         // would need escaping for helm --set, so use a single client with a single project here. Ingest auth
         // stays off, so the api gets no token.
-        ("symbol-upload-clients", false, new()
+        ("symbol-upload-clients", false, null, new()
         {
             ["api.symbolUploadClients"] = "lint-ci=lint-project",
+        }),
+        // TOBS-97: an nginx ingress (the chart's default class) gets proxy-body-size from the source-map upload cap,
+        // so ingress-nginx's 1m default does not refuse an upload the API would accept.
+        ("ingress-nginx-upload-cap", false, "64m", new()
+        {
+            ["ingress.enabled"] = "true",
+            ["api.symbols.maxUploadMb"] = "64",
+        }),
+        // A proxy-body-size the user sets in ingress.annotations wins over the cap, even a smaller one.
+        ("ingress-nginx-user-body-size", false, "8m", new()
+        {
+            ["ingress.enabled"] = "true",
+            ["api.symbols.maxUploadMb"] = "64",
+            [@"ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-body-size"] = "8m",
+        }),
+        // The legacy class annotation counts as nginx when no class name is set, and an out-of-range cap renders the
+        // API's own fallback of 20 MB rather than a limit the API would not enforce.
+        ("ingress-nginx-legacy-class", false, "20m", new()
+        {
+            ["ingress.enabled"] = "true",
+            ["ingress.className"] = "",
+            [@"ingress.annotations.kubernetes\.io/ingress\.class"] = "nginx",
+            ["api.symbols.maxUploadMb"] = "999",
+        }),
+        // Another ingress controller: the chart leaves its body limit alone.
+        ("ingress-other-class", false, "", new()
+        {
+            ["ingress.enabled"] = "true",
+            ["ingress.className"] = "traefik",
         }),
     ];
 }
