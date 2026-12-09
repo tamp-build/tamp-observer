@@ -13,10 +13,16 @@ public static class SessionViews
     /// <summary>Upper bound on correlated errors returned for one session; a replay timeline cannot use more.</summary>
     public const int MaxServerErrors = 200;
 
+    public static Task<IReadOnlyList<SessionListItem>> ListAsync(
+        Guid projectId, int limit, IReplaySessionStore sessions, IObservabilityStore store, CancellationToken ct) =>
+        ListAsync(projectId, limit, sessions, store, null, ct);
+
+    /// <summary>The session list narrowed to the filter bar's scope (TOBS-141): see <see cref="FilterFor"/>.</summary>
     public static async Task<IReadOnlyList<SessionListItem>> ListAsync(
-        Guid projectId, int limit, IReplaySessionStore sessions, IObservabilityStore store, CancellationToken ct)
+        Guid projectId, int limit, IReplaySessionStore sessions, IObservabilityStore store, ReplaySessionFilter? filter,
+        CancellationToken ct)
     {
-        var rows = await sessions.ListAsync(projectId, limit, ct);
+        var rows = await sessions.ListAsync(projectId, limit, filter, ct);
         if (rows.Count == 0)
             return [];
 
@@ -25,6 +31,17 @@ public static class SessionViews
             r.SessionId, r.StartedAtUtc, r.LastEventAtUtc, r.EventCount, r.PayloadBytes, r.StartUrl, r.UserAgent,
             r.Attributes ?? new Dictionary<string, string>(),
             counts is null ? null : counts.GetValueOrDefault(r.SessionId))).ToList();
+    }
+
+    /// <summary>The session filter for the filter bar's scope (TOBS-141), or null for no scope. A session holds the
+    /// labels its capture stamped, not entity ids, so the Environment matches by name and the Version by its version
+    /// string (a session does not say which Service it ran, so any Service's version with that string matches).</summary>
+    public static ReplaySessionFilter? FilterFor(ReadScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.Environment is null && scope.Version is null
+            ? null
+            : new ReplaySessionFilter(scope.Environment?.Name, scope.Version?.VersionString);
     }
 
     /// <summary>One session's metadata plus its correlated server errors, or null when no metadata exists.</summary>

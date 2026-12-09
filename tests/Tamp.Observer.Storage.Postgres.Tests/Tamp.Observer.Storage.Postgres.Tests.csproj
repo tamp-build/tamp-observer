@@ -29,6 +29,7 @@
     <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
     <Compile Include="..\Shared\SeededTelemetry.cs" Link="Shared\SeededTelemetry.cs" />
     <Compile Include="..\Shared\LogCursorCases.cs" Link="Shared\LogCursorCases.cs" />
+    <Compile Include="..\Shared\MetricReadVolume.cs" Link="Shared\MetricReadVolume.cs" />
   </ItemGroup>
 
   <ItemGroup>

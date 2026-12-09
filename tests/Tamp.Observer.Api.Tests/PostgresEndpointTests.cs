@@ -821,6 +821,61 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         }
     }
 
+    [Fact]
+    public async Task The_issue_list_and_counts_follow_the_environment_and_version_scope()
+    {
+        // TOBS-141: an Issue is in an Environment when one of its occurrences is, and affected by a version it lists.
+        var project = await fx.NewProjectAsync();
+        var other = await fx.NewProjectAsync();
+        var svc = Guid.NewGuid();
+        var staging = new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = project.Id, Name = "staging" };
+        var prod = new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = project.Id, Name = "prod" };
+        var elsewhere = new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = other.Id, Name = "staging" };
+        var v2 = new ServiceVersion { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = svc, VersionString = "2.0.0", Sequence = 2 };
+        Issue Issue(string fp, IssueStatus status, params long[] versions)
+        {
+            var i = NewIssue(project.Id, status);
+            i.ServiceId = svc;
+            i.Fingerprint = fp;
+            i.AffectedVersionSequences = [.. versions];
+            return i;
+        }
+        IngestedSpan Occurrence(string fp, Guid env) => new()
+        {
+            Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = svc, EnvironmentId = env, VersionId = v2.Id,
+            TraceId = "t", SpanId = Guid.NewGuid().ToString("N")[..16], Name = "op", StartUnixNano = 1, EndUnixNano = 2,
+            StatusCode = 2, Fingerprint = fp, ReceiptId = Guid.NewGuid().ToString("N"), ReceivedAt = DateTimeOffset.UtcNow,
+        };
+        var fpStaging = "st-" + Guid.NewGuid().ToString("N");
+        var fpProd = "pr-" + Guid.NewGuid().ToString("N");
+        var fpBoth = "bo-" + Guid.NewGuid().ToString("N");
+        await fx.StoreAsync(
+            staging, prod, elsewhere, v2,
+            Issue(fpStaging, IssueStatus.Unresolved, 1, 2), Issue(fpProd, IssueStatus.Unresolved, 2), Issue(fpBoth, IssueStatus.Regressed, 1),
+            Occurrence(fpStaging, staging.Id), Occurrence(fpProd, prod.Id), Occurrence(fpBoth, staging.Id), Occurrence(fpBoth, prod.Id));
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+        async Task<string> List(string query) => string.Join(",", (await client.GetFromJsonAsync<List<IssueListItem>>(
+            $"/api/projects/{project.Id}/issues?{query}"))!.Select(i => i.Fingerprint[..2]).Order());
+
+        Assert.Equal("bo,pr,st", await List(""));
+        Assert.Equal("bo,st", await List($"environment={staging.Id}"));
+        Assert.Equal("bo,st", await List("q=env:Staging"));                          // the query syntax agrees
+        Assert.Equal("bo,pr,st", await List("q=env:staging,prod"));
+        Assert.Equal("bo", await List($"environment={staging.Id}&q=env:prod"));      // the bar ANDs with the terms
+        Assert.Equal("", await List("q=env:nowhere"));
+        Assert.Equal("pr,st", await List($"version={v2.Id}"));
+        Assert.Equal("st", await List($"environment={staging.Id}&version={v2.Id}"));
+
+        var counts = await client.GetFromJsonAsync<IssueCounts>($"/api/projects/{project.Id}/issues/counts?environment={staging.Id}");
+        Assert.Equal(new IssueCounts(1, 1, 0, 0, 2), counts);
+
+        // Another project's environment means nothing here: a 400 naming the parameter.
+        var refused = await client.GetAsync($"/api/projects/{project.Id}/issues?environment={elsewhere.Id}");
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        using var problem = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());
+        Assert.True(problem.RootElement.GetProperty("errors").TryGetProperty("environment", out _));
+    }
+
     private static Issue NewIssue(Guid projectId, IssueStatus status) => new()
     {
         Id = Guid.NewGuid(),

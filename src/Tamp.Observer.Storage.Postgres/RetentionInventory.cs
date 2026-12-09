@@ -35,10 +35,17 @@ public static class RetentionInventory
         // Session replay (TOBS-126), pruned by when each session's last chunk arrived. Its size adds the payload the
         // sessions record in the blob store to the metadata table, since the blobs are most of it.
         (Replay, ["mt_doc_replaysession"], $"min({ReplayRetention.LastEventUnixNanoExpr})"),
+        // Quarantine (TOBS-154), pruned by when each record was quarantined. Its size adds the bytes kept for the
+        // records (TOBS-133), which have their own shorter window and go with their record at the latest.
+        (Quarantine, [QuarantineRetention.Table, QuarantinePayloadSchema.Table],
+            $"(extract(epoch from min({QuarantineRetention.QuarantinedAtExpr})) * 1000000000)::bigint"),
     ];
 
     /// <summary>The replay row's type.</summary>
     public const string Replay = "replay";
+
+    /// <summary>The quarantine row's type.</summary>
+    public const string Quarantine = "quarantine";
 
     // min() over the indexed expression itself, converted afterwards, so the planner reads it off the ReceivedAt index.
     private static string OldestReceived =>

@@ -96,8 +96,9 @@ internal static class LogCursorCases
     /// <summary>
     /// Runs every case against <paramref name="store"/>; <paramref name="write"/> stores a batch on the tier. Covers:
     /// "load older" at each page size returns every row once in explorer order; the tail from <see cref="Received"/>
-    /// returns every row received from then on once in received order; and a row that arrives after the tail caught
-    /// up, carrying an event time older than every row already served, is the next poll's answer.
+    /// returns every row received from then on once in received order; a row that arrives after the tail caught
+    /// up, carrying an event time older than every row already served, is the next poll's answer; and the tail's
+    /// filters, Environment and Version included, narrow it.
     /// </summary>
     public static async Task AssertAllAsync(IObservabilityStore store, Func<IReadOnlyList<IngestedLog>, Task> write)
     {
@@ -138,6 +139,27 @@ internal static class LogCursorCases
         Assert.Empty((await store.TailLogsAsync(new LogTailQuery(project, end, ServiceId: Guid.NewGuid()))).Logs);
         Assert.Single((await store.TailLogsAsync(new LogTailQuery(project, end, Search: "LATE"))).Logs);
         Assert.Empty((await store.TailLogsAsync(new LogTailQuery(project, end, MinSeverityNumber: 17))).Logs);
+
+        // So do the filter bar's Environment and Version (TOBS-141).
+        var (staging, v2) = (Guid.NewGuid(), Guid.NewGuid());
+        var inStaging = Seed(project, service, v2)[1];
+        inStaging.Body = "staging v2";
+        inStaging.EnvironmentId = staging;
+        inStaging.ReceivedAt = Received.AddSeconds(6);
+        var elsewhere = Seed(project, service, version)[2];
+        elsewhere.Body = "another environment";
+        elsewhere.EnvironmentId = Guid.NewGuid();
+        elsewhere.ReceivedAt = Received.AddSeconds(6);
+        await write([inStaging, elsewhere]);
+        var from = next.Last!.Value;
+        async Task<IReadOnlyList<IngestedLog>> Tail(Guid? env, Guid? ver) =>
+            (await store.TailLogsAsync(new LogTailQuery(project, from, EnvironmentId: env, VersionId: ver))).Logs;
+        Assert.Equal(2, (await Tail(null, null)).Count);
+        Assert.Equal(inStaging.Id, Assert.Single(await Tail(staging, null)).Id);
+        Assert.Equal(inStaging.Id, Assert.Single(await Tail(null, v2)).Id);
+        Assert.Equal(inStaging.Id, Assert.Single(await Tail(staging, v2)).Id);
+        Assert.Empty(await Tail(staging, version));
+        Assert.Empty(await Tail(Guid.NewGuid(), null));
     }
 
     /// <summary>

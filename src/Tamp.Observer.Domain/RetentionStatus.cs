@@ -27,6 +27,11 @@ public class RetentionStatus
     /// wrote this report predates the alert history, which the page shows as "not reported".</summary>
     public int AlertRetentionDays { get; set; }
 
+    /// <summary>Quarantine records (TOBS-154) quarantined more than this many days ago are purged, with any bytes still
+    /// kept for them. 0 when the evaluator that wrote this report kept quarantine records forever, which the page shows
+    /// as "not reported".</summary>
+    public int QuarantineRetentionDays { get; set; }
+
     /// <summary>How often the scheduler runs, in minutes.</summary>
     public int IntervalMinutes { get; set; }
 
@@ -44,6 +49,9 @@ public class RetentionStatus
 
     /// <summary>Alert history rows the last pass removed.</summary>
     public long LastAlertsRemoved { get; set; }
+
+    /// <summary>Quarantine records the last pass removed (TOBS-154).</summary>
+    public long LastQuarantineRemoved { get; set; }
 
     /// <summary>Why the last pass failed, or null when it succeeded.</summary>
     public string? LastError { get; set; }
@@ -68,4 +76,7 @@ public class RetentionStatus
 
     /// <summary>Alert history rows removed on <see cref="PurgeDay"/>.</summary>
     public long PurgeDayAlertsRemoved { get; set; }
+
+    /// <summary>Quarantine records removed on <see cref="PurgeDay"/> (TOBS-154).</summary>
+    public long PurgeDayQuarantineRemoved { get; set; }
 }

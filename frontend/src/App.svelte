@@ -8,6 +8,7 @@
   import { startRecording, type Recording } from "./lib/replay/recorder";
   import { session } from "./lib/stores/session.svelte";
   import { instance } from "./lib/stores/instance.svelte";
+  import { filters } from "./lib/stores/filters.svelte";
   import { router } from "./lib/router.svelte";
   import { loadConfig, environmentFromServer } from "./lib/config";
 
@@ -111,6 +112,12 @@
   $effect(() => {
     const routed = route.params.projectId;
     if (!booting && session.me && routed) void instance.checkProject(routed);
+  });
+
+  // An environment or version id belongs to one project: reaching another project by any route (the switcher, a link,
+  // the address bar) clears them (TOBS-141).
+  $effect(() => {
+    filters.forProject(route.params.projectId);
   });
 
   // Home with projects resolved: send to the first project's issues.

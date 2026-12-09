@@ -770,6 +770,29 @@ public sealed class HealthLogicTests
         Assert.Equal(((int?)null, "off"), (old.KeepDays, old.Status));
     }
 
+    [Fact]
+    public void Retention_shows_quarantine_with_its_own_keep_window()
+    {
+        // TOBS-154: the quarantine records' window, longer than the telemetry one, judges the row.
+        RetentionInventoryRow[] inventory = [new(RetentionInventory.Quarantine, 8192, DaysAgo(60))];
+        var status = Status(Now.AddMinutes(-10));
+        status.QuarantineRetentionDays = 90;
+        status.LastQuarantineRemoved = 5;
+
+        var r = HealthLogic.Retention(inventory, status, Now);
+        var row = Assert.Single(r.Types);
+        Assert.Equal(("Quarantine (records + kept bytes)", 90, 8192L, "ok"), (row.Label, row.KeepDays!.Value, row.SizeBytes!.Value, row.Status));
+        Assert.Equal(15, r.LastPurgeRemoved); // 7 telemetry + 3 rollup + 5 quarantine records
+
+        status.QuarantineRetentionDays = 30;
+        Assert.Equal("warn", Assert.Single(HealthLogic.Retention(inventory, status, Now).Types).Status); // 60 days old > 30
+
+        // An evaluator that kept quarantine records forever reports 0: not reported, not "keep 0 days".
+        status.QuarantineRetentionDays = 0;
+        var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Equal(((int?)null, "off"), (old.KeepDays, old.Status));
+    }
+
     // ----- replay retention (TOBS-126) -----
 
     private static ReplayRetentionStatus ReplayStatus(DateTimeOffset? lastRun, string? error = null) => new()

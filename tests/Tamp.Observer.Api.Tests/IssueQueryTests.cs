@@ -370,4 +370,83 @@ public sealed class IssueQueryTests
         // Without a number, the tab stays in force and no id constraint is set.
         Assert.Null(Resolve("timeout", status: IssueStatus.Unresolved).ShortIds);
     }
+
+    // ----- env: and the filter bar's scope (TOBS-141) -----
+
+    private static readonly DeploymentEnvironment Staging = new() { Id = Guid.NewGuid(), ProjectId = Project, Name = "staging" };
+    private static readonly DeploymentEnvironment Prod = new() { Id = Guid.NewGuid(), ProjectId = Project, Name = "prod" };
+    private static readonly DeploymentEnvironment[] Environments = [Staging, Prod];
+
+    [Fact]
+    public void Env_terms_parse_as_environment_names_and_need_the_catalog()
+    {
+        var t = IssueQueryParser.Parse("env:staging,QA ENV:staging timeout");
+
+        Assert.True(t.IsValid);
+        Assert.Equal(["staging", "QA"], t.Environments);
+        Assert.Equal(["timeout"], t.Text);
+        Assert.True(IssueQueryResolver.NeedsCatalog(t));
+        Assert.False(IssueQueryParser.Parse("env:").IsValid);
+    }
+
+    [Fact]
+    public void Env_names_resolve_case_insensitively_and_an_unknown_name_resolves_to_nothing()
+    {
+        Assert.Null(IssueQueryResolver.EnvironmentIds(IssueQueryParser.Parse("timeout"), Environments));
+        Assert.Equal([Staging.Id], IssueQueryResolver.EnvironmentIds(IssueQueryParser.Parse("env:STAGING"), Environments));
+        Assert.Equal([Staging.Id, Prod.Id], IssueQueryResolver.EnvironmentIds(IssueQueryParser.Parse("env:staging,prod"), Environments));
+        Assert.Empty(IssueQueryResolver.EnvironmentIds(IssueQueryParser.Parse("env:nowhere"), Environments)!);
+    }
+
+    private static FakeObservabilityStore Occurrences()
+    {
+        var store = new FakeObservabilityStore();
+        store.EnvironmentFingerprints[Staging.Id] = ["fp-a", "fp-b"];
+        store.EnvironmentFingerprints[Prod.Id] = ["fp-b", "fp-c"];
+        return store;
+    }
+
+    [Fact]
+    public async Task Env_terms_or_together_and_the_filter_bar_environment_ands_with_them()
+    {
+        var store = Occurrences();
+        var base_ = Resolve("");
+
+        var terms = await IssueQueryResolver.ScopeAsync(base_, [Staging.Id, Prod.Id], ReadScope.All, store, default);
+        Assert.Equal(["fp-a", "fp-b", "fp-c"], terms.Fingerprints);
+
+        var both = await IssueQueryResolver.ScopeAsync(base_, [Prod.Id], new ReadScope(Staging, null), store, default);
+        Assert.Equal(["fp-b"], both.Fingerprints);
+
+        var barOnly = await IssueQueryResolver.ScopeAsync(base_, null, new ReadScope(Prod, null), store, default);
+        Assert.Equal(["fp-b", "fp-c"], barOnly.Fingerprints);
+    }
+
+    [Fact]
+    public async Task An_env_term_that_matched_nothing_keeps_the_list_empty()
+    {
+        var scoped = await IssueQueryResolver.ScopeAsync(Resolve(""), [], new ReadScope(Staging, null), Occurrences(), default);
+
+        Assert.Empty(scoped.Fingerprints!);
+        Assert.True(scoped.MatchesNothing);
+    }
+
+    [Fact]
+    public async Task No_scope_leaves_the_filter_as_resolved()
+    {
+        var f = Resolve("is:open version:1.8.2");
+
+        Assert.Equal(f, await IssueQueryResolver.ScopeAsync(f, null, ReadScope.All, Occurrences(), default));
+    }
+
+    [Fact]
+    public async Task The_filter_bar_version_must_affect_the_issue_on_top_of_any_version_terms()
+    {
+        var v = Versions[2]; // api 1.8.1
+        var scoped = await IssueQueryResolver.ScopeAsync(Resolve("version:1.8.2"), null, new ReadScope(null, v), Occurrences(), default);
+
+        Assert.Equal(new IssueVersionRef(Api.Id, 3), scoped.AffectedBy);
+        Assert.Equal(2, scoped.Versions!.Count); // the version: term still ORs across both services' 1.8.2
+        Assert.Null(scoped.Fingerprints);
+    }
 }

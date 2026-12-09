@@ -153,14 +153,22 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         return Task.FromResult<IReadOnlyList<OperationSeries>>(OperationSeriesRows);
     }
 
-    public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    /// <summary>The (environment, version) the last metric read was narrowed by (TOBS-141).</summary>
+    public (Guid? Environment, Guid? Version)? LastMetricScope { get; private set; }
+
+    public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         LastWindow = window;
+        LastMetricScope = (environmentId, versionId);
         return Task.FromResult<IReadOnlyList<MetricLatest>>(LatestMetrics);
     }
 
-    public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+    public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
+        LastMetricScope = (environmentId, versionId);
         LastMetricName = name;
         LastMetricService = serviceId;
         LastWindow = window;
@@ -184,6 +192,12 @@ public sealed class FakeObservabilityStore : IObservabilityStore
     }
 
     public List<OperationIssue> OperationIssueRows { get; } = [];
+
+    /// <summary>The fingerprints with an occurrence in each Environment, for GetEnvironmentFingerprintsAsync.</summary>
+    public Dictionary<Guid, List<string>> EnvironmentFingerprints { get; } = new();
+
+    /// <summary>The query the last GetOperationIssuesAsync call received.</summary>
+    public SpanQuery? LastOperationIssuesQuery { get; private set; }
     public List<EnvironmentCount> EnvironmentCounts { get; } = [];
     public List<IssueOccurrence> SessionOccurrences { get; } = [];
 
@@ -196,8 +210,19 @@ public sealed class FakeObservabilityStore : IObservabilityStore
     // These do not touch the Last* recorders: the endpoints that call them read other members too, and a test asserting
     // what one of those received must not see it overwritten.
 
-    public Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<OperationIssue>>(OperationIssueRows);
+    public Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
+    {
+        LastOperationIssuesQuery = query;
+        return Task.FromResult<IReadOnlyList<OperationIssue>>(OperationIssueRows);
+    }
+
+    public Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<string>>(environmentIds
+            .SelectMany(e => EnvironmentFingerprints.GetValueOrDefault(e) ?? [])
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToList());
 
     public Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
         Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default) =>
@@ -304,6 +329,19 @@ public sealed class FakeIssueStore : IIssueStore
             .GroupBy(i => i.Status)
             .ToDictionary(g => g.Key, g => g.Count()));
 
+    /// <summary>The filter the last scoped count received (TOBS-141).</summary>
+    public IssueFilter? LastCountFilter { get; private set; }
+
+    /// <summary>Counts the Issues whose fingerprint the filter allows, by status.</summary>
+    public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(IssueFilter filter, CancellationToken ct = default)
+    {
+        LastCountFilter = filter;
+        return Task.FromResult<IReadOnlyDictionary<IssueStatus, int>>(Issues
+            .Where(i => i.ProjectId == filter.ProjectId && (filter.Fingerprints is null || filter.Fingerprints.Contains(i.Fingerprint)))
+            .GroupBy(i => i.Status)
+            .ToDictionary(g => g.Key, g => g.Count()));
+    }
+
     public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default)
     {
         var issue = Issues.FirstOrDefault(i => i.ProjectId == projectId && i.Id == issueId);
@@ -323,6 +361,39 @@ public sealed class FakeProjectDirectory : IProjectDirectory
 
     public Task<bool> ExistsAsync(Guid projectId, CancellationToken ct = default) =>
         Task.FromResult(!Missing.Contains(projectId));
+}
+
+/// <summary>A project catalog of Environments and Versions (TOBS-141) without a database: holds what a test seeded,
+/// and nothing else is the project's.</summary>
+public sealed class FakeScopeCatalog : IScopeCatalog
+{
+    public List<DeploymentEnvironment> Environments { get; } = [];
+    public List<ServiceVersion> Versions { get; } = [];
+
+    /// <summary>Seed an Environment of the project and return it.</summary>
+    public DeploymentEnvironment AddEnvironment(Guid projectId, string name, Guid? id = null)
+    {
+        var env = new DeploymentEnvironment { Id = id ?? Guid.NewGuid(), ProjectId = projectId, Name = name };
+        Environments.Add(env);
+        return env;
+    }
+
+    /// <summary>Seed a Service version of the project and return it.</summary>
+    public ServiceVersion AddVersion(Guid projectId, Guid serviceId, string version, long sequence, Guid? id = null)
+    {
+        var ver = new ServiceVersion
+        {
+            Id = id ?? Guid.NewGuid(), ProjectId = projectId, ServiceId = serviceId, VersionString = version, Sequence = sequence,
+        };
+        Versions.Add(ver);
+        return ver;
+    }
+
+    public Task<DeploymentEnvironment?> FindEnvironmentAsync(Guid projectId, Guid environmentId, CancellationToken ct = default) =>
+        Task.FromResult(Environments.FirstOrDefault(e => e.ProjectId == projectId && e.Id == environmentId));
+
+    public Task<ServiceVersion?> FindVersionAsync(Guid projectId, Guid versionId, CancellationToken ct = default) =>
+        Task.FromResult(Versions.FirstOrDefault(v => v.ProjectId == projectId && v.Id == versionId));
 }
 
 /// <summary>In-memory replay session metadata (ADR 0010), keyed by (project, session).</summary>
@@ -346,13 +417,19 @@ public sealed class FakeReplaySessionStore : IReplaySessionStore
             return Task.FromResult(Sessions[(projectId, sessionId)] = advance(Sessions.GetValueOrDefault((projectId, sessionId))));
     }
 
-    public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(Sessions.Values
-            .Where(s => s.ProjectId == projectId)
+    public ReplaySessionFilter? LastListFilter { get; private set; }
+
+    public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(
+        Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default)
+    {
+        LastListFilter = filter;
+        return Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(Sessions.Values
+            .Where(s => s.ProjectId == projectId && (filter is null || filter.Matches(s.Attributes)))
             .OrderByDescending(s => s.LastEventAtUtc)
             .Take(limit)
             .Select(s => new ReplaySessionSummary(s.SessionId, s.StartedAtUtc, s.LastEventAtUtc, s.EventCount, s.PayloadBytes, s.StartUrl, s.UserAgent))
             .ToList());
+    }
 }
 
 /// <summary>In-memory replay blob store (ADR 0010): chunks per (project, session) in arrival order.</summary>
@@ -422,6 +499,7 @@ public sealed class ApiFactory(
     public FakeHealthEventReader HealthEvents { get; } = new();
     public FakeAlertRecorder Recorded { get; } = new();
     public FakeProjectDirectory Projects { get; } = new();
+    public FakeScopeCatalog Catalog { get; } = new();
     /// <summary>The clock the live tail's settle window reads.</summary>
     internal HealthWatcherTests.FakeTimeProvider Clock { get; } = new(DateTimeOffset.Parse("2026-12-09T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
 
@@ -457,6 +535,7 @@ public sealed class ApiFactory(
             services.AddSingleton<IHealthEventReader>(HealthEvents);
             services.AddSingleton<IAlertRecorder>(Recorded);
             services.AddSingleton<IProjectDirectory>(Projects);
+            services.AddSingleton<IScopeCatalog>(Catalog);
             services.AddSingleton<TimeProvider>(Clock);
         });
     }

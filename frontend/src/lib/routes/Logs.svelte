@@ -2,7 +2,7 @@
   // Logs explorer (TOBS-38): server-side filtering (service / category / free-text search / errors-only),
   // keyset "load older" paging, and a pull-based live tail. Wired to GET /api/projects/{id}/logs and
   // .../logs/tail over the global time window. Correlation keys (trace / session) link out to the trace and
-  // replay surfaces.
+  // replay surfaces. The filter bar's environment and version narrow every read here on the server (TOBS-141).
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { filters } from "../stores/filters.svelte";
@@ -62,6 +62,7 @@
       minSeverity: errorsOnly ? 17 : undefined,
       category: categoryFilter ?? undefined,
       q: search.trim() ? search.trim() : undefined,
+      ...filters.scope,
     };
   }
 
@@ -134,6 +135,8 @@
   $effect(() => {
     void projectId;
     void filters.window;
+    void filters.env;
+    void filters.version;
     void errorsOnly;
     void serviceFilter;
     void categoryFilter;
@@ -158,7 +161,7 @@
 
 <header class="surface-head">
   <h1>Logs</h1>
-  <FilterBar />
+  <FilterBar {projectId} />
 </header>
 
 <div class="toolbar">

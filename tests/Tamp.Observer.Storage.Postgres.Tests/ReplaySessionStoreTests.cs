@@ -1,5 +1,6 @@
 using Tamp.Observer.Tests.Shared;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
@@ -107,5 +108,30 @@ public sealed class ReplaySessionStoreTests(PostgresFixture pg) : IClassFixture<
             throw new InvalidOperationException("not a race");
         }));
         Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task The_list_keeps_only_the_sessions_stamped_with_the_filters_labels()
+    {
+        // TOBS-141: the filter bar's environment and version, as the labels the capture stamped.
+        var project = Guid.NewGuid();
+        var t = DateTimeOffset.UtcNow;
+        async Task Save(string id, Dictionary<string, string> attrs, int minutes) => await _sessions.UpsertAsync(new ReplaySession
+        {
+            Id = Guid.NewGuid(), SessionId = id, ProjectId = project, StartedAtUtc = t, LastEventAtUtc = t.AddMinutes(minutes),
+            Attributes = attrs,
+        });
+        await Save("staging-5", new() { ["deployment.environment"] = "staging", ["service.version"] = "5.0.1" }, 3);
+        await Save("staging-4", new() { ["deployment.environment"] = "staging", ["service.version"] = "4.9.0" }, 2);
+        await Save("prod-5", new() { ["deployment.environment"] = "prod", ["service.version"] = "5.0.1" }, 1);
+        await Save("unlabelled", [], 0);
+
+        async Task<string> Ids(ReplaySessionFilter? f) => string.Join(",", (await _sessions.ListAsync(project, 50, f)).Select(r => r.SessionId));
+        Assert.Equal("staging-5,staging-4,prod-5,unlabelled", await Ids(null));
+        Assert.Equal("staging-5,staging-4", await Ids(new ReplaySessionFilter("staging")));
+        Assert.Equal("staging-5,prod-5", await Ids(new ReplaySessionFilter(Version: "5.0.1")));
+        Assert.Equal("staging-5", await Ids(new ReplaySessionFilter("staging", "5.0.1")));
+        Assert.Equal("", await Ids(new ReplaySessionFilter("Staging")));  // labels match exactly, as stamped
+        Assert.Equal("", await Ids(new ReplaySessionFilter("qa")));
     }
 }
