@@ -12,7 +12,7 @@
   import Icon from "../../components/ui/Icon.svelte";
   import HealthChart from "../../components/ui/HealthChart.svelte";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, until } from "../../health";
+  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, until, valkeyConfigured } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
   type HealthEvents = components["schemas"]["HealthEventsView"];
@@ -258,7 +258,11 @@
         </div>
       </div>
     {:else}
-      <div class="panel pad"><p class="muted">Valkey is unreachable from the API.</p></div>
+      {#if valkeyConfigured(data.components)}
+        <div class="panel pad"><p class="muted">Valkey is unreachable from the API.</p></div>
+      {:else}
+        <div class="panel pad"><p class="muted">Valkey is not configured: the raw bucket is the file spool (floor tier). Valkey is optional.</p></div>
+      {/if}
     {/if}
   </section>
 
@@ -343,7 +347,7 @@
           <div class="cmp">
             <span class="cname"><span>{c.name}</span><span class="mono muted tiny">{c.subtitle}</span></span>
             <span class="num mono">{c.runningDesired ?? "n/a"}</span>
-            <span><span class="pill {pill(c.status)}">{c.status === "ok" ? "Healthy" : c.status === "warn" ? "Degraded" : "Down"}</span></span>
+            <span><span class="pill {pill(c.status)}">{componentLabel(c.status)}</span></span>
             <span class="num mono">{c.cpuMillicores != null ? `${Math.round(Number(c.cpuMillicores))}m` : "n/a"}</span>
             <span class="num mono">{c.memoryBytes ? bytes(c.memoryBytes) : "n/a"}</span>
             <span class="num mono">{c.restarts != null ? c.restarts : "n/a"}</span>

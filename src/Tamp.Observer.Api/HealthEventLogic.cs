@@ -72,15 +72,22 @@ public sealed record HealthWatchSettings(
             Seconds(closeAfterSec, DefaultCloseAfter, allowZero: true), thresholds);
     }
 
+    /// <summary>The setting that turns the watcher off (0/false/off/no).</summary>
+    public const string EnabledKey = "OBSERVER_HEALTH_WATCH_ENABLED";
+
     /// <summary>Read the settings from the process environment.</summary>
-    public static HealthWatchSettings FromEnvironment() => From(
-        Environment.GetEnvironmentVariable("OBSERVER_HEALTH_WATCH_ENABLED"),
-        Environment.GetEnvironmentVariable("OBSERVER_HEALTH_WATCH_INTERVAL_SEC"),
-        Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC"),
-        Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC"),
+    public static HealthWatchSettings FromEnvironment() => From(Environment.GetEnvironmentVariable);
+
+    /// <summary>Read the settings through <paramref name="read"/> (the API passes its configuration, which carries
+    /// the environment variables unprefixed and also lets a test host turn the watcher off).</summary>
+    public static HealthWatchSettings From(Func<string, string?> read) => From(
+        read(EnabledKey),
+        read("OBSERVER_HEALTH_WATCH_INTERVAL_SEC"),
+        read("OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC"),
+        read("OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC"),
         HealthLogic.Thresholds(
-            Environment.GetEnvironmentVariable("OBSERVER_HEALTH_FRESHNESS_TARGET_SEC"),
-            Environment.GetEnvironmentVariable("OBSERVER_HEALTH_LAG_THRESHOLD_SEC")));
+            read("OBSERVER_HEALTH_FRESHNESS_TARGET_SEC"),
+            read("OBSERVER_HEALTH_LAG_THRESHOLD_SEC")));
 
     private static TimeSpan Seconds(string? raw, TimeSpan fallback, bool allowZero = false) =>
         double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v)
@@ -92,8 +99,9 @@ public sealed record HealthWatchSettings(
 /// <summary>
 /// Remembers each component's restart counter between observations, so a cumulative counter becomes a condition
 /// ("restarted recently"). The first observation of a component is its baseline, never a restart, and a counter
-/// that goes down (pods replaced) re-baselines. After an API restart the baseline is taken afresh, so restarts
-/// that happened while no watcher was running are not reported.
+/// that goes down (pods replaced) re-baselines. The watcher starts a new tracker whenever it (re)acquires the
+/// writer lock (an API restart or a hand-over between replicas), so restarts that happened while this replica
+/// was not the writer are not reported as recent.
 /// </summary>
 public sealed class RestartTracker(TimeSpan window)
 {

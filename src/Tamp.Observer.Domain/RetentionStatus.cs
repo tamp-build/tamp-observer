@@ -40,4 +40,22 @@ public class RetentionStatus
 
     /// <summary>Why the last pass failed, or null when it succeeded.</summary>
     public string? LastError { get; set; }
+
+    // The day's running totals (TOBS-33): the health-event log keeps one retention row per UTC day, rewritten
+    // after each pass that removed something, instead of one row per pass.
+
+    /// <summary>The UTC day (midnight) the <c>PurgeDay*</c> totals cover; null before the first pass.</summary>
+    public DateTimeOffset? PurgeDay { get; set; }
+
+    /// <summary>Passes on <see cref="PurgeDay"/> that removed anything.</summary>
+    public int PurgeDayPasses { get; set; }
+
+    /// <summary>Raw telemetry rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayTelemetryRemoved { get; set; }
+
+    /// <summary>Rollup rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayRollupRemoved { get; set; }
+
+    /// <summary>Health-event log rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayHealthEventsRemoved { get; set; }
 }

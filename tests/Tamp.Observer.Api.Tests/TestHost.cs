@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Tamp.Observer.Api;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using IAuthorizationService = Tamp.Observer.Domain.IAuthorizationService;
@@ -108,11 +109,14 @@ public sealed class FakeIssueStore : IIssueStore
 }
 
 /// <summary>Boots the real API pipeline with the external IdP and the stores swapped for test doubles. The
-/// caller's <paramref name="role"/> sets their capabilities (when admitted).</summary>
+/// caller's <paramref name="role"/> sets their capabilities (when admitted). The health watcher is off: it would
+/// otherwise create its table and take the advisory lock on whatever Postgres the default connection string
+/// reaches (a developer's local database), and the fast lane must never touch a real database.</summary>
 public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
+        builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
         builder.ConfigureTestServices(services =>
         {
             // Swap the external IdP for a header-driven test scheme, and make it the default so the

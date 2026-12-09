@@ -113,7 +113,44 @@ public sealed class HealthEventLogIntegrationTests : IAsyncLifetime
 
         var recent = await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10);
         Assert.Equal(["recent", "still open"], recent.Select(r => r.Message));
-        Assert.Single(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 1));
+        // The cap applies to closed and informational rows only: the open event always comes back.
+        Assert.Equal(["recent", "still open"], (await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 1)).Select(r => r.Message));
+    }
+
+    [Fact]
+    public async Task The_cap_never_hides_a_long_running_open_event()
+    {
+        await HealthEventSchema.EnsureAsync(_conn);
+        // Open for 29 days, then more than the cap of newer closed events in the 30-day window.
+        var (open, _) = await HealthEventLog.OpenAsync(_conn, "Postgres", "status", "crit", "open for weeks", T0.AddDays(-29));
+        for (var i = 0; i < 8; i++)
+        {
+            var (e, _) = await HealthEventLog.OpenAsync(_conn, "API", "restarts", "warn", $"blip {i}", T0.AddHours(-i - 1));
+            await HealthEventLog.CloseAsync(_conn, e.Id, T0.AddHours(-i - 1).AddMinutes(2));
+        }
+
+        var recent = await HealthEventLog.RecentAsync(_conn, T0.AddDays(-30), 5);
+        Assert.Equal(6, recent.Count);                       // 5 closed (the cap) + the open one
+        Assert.Contains(recent, r => r.Id == open.Id);
+        Assert.Equal(open.Id, recent[^1].Id);                // still newest first: the oldest start is last
+        Assert.Equal("blip 0", recent[0].Message);
+    }
+
+    [Fact]
+    public async Task Daily_info_keeps_one_row_per_utc_day()
+    {
+        await HealthEventSchema.EnsureAsync(_conn);
+        await HealthEventLog.DailyInfoAsync(_conn, "Retention", "purge", "1 pass", T0);
+        await HealthEventLog.DailyInfoAsync(_conn, "Retention", "purge", "2 passes", T0.AddHours(1));
+        await HealthEventLog.DailyInfoAsync(_conn, "Retention", "purge", "3 passes", T0.AddHours(2));
+        await HealthEventLog.DailyInfoAsync(_conn, "Retention", "purge", "next day", T0.AddDays(1));
+
+        var rows = await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(("next day", T0.AddDays(1), T0.AddDays(1)), (rows[0].Message, rows[0].StartedAt, rows[0].EndedAt!.Value));
+        // The day's row starts at its first run and ends at its latest, with the latest message.
+        Assert.Equal(("3 passes", "info", T0, T0.AddHours(2)), (rows[1].Message, rows[1].Severity, rows[1].StartedAt, rows[1].EndedAt!.Value));
+        Assert.Empty(await HealthEventLog.OpenEventsAsync(_conn));
     }
 
     [Fact]
@@ -179,16 +216,40 @@ public sealed class HealthEventLogIntegrationTests : IAsyncLifetime
         Assert.NotNull(await HealthEventLog.GetAsync(_conn, recent.Id));
 
         var purge = Assert.Single(await HealthEventLog.RecentAsync(_conn, now.AddMinutes(-1), 10), r => r.Rule == "purge");
-        Assert.Equal(("Retention", "info", "Retention purge removed 1 health events."), (purge.Component, purge.Severity, purge.Message));
+        Assert.Equal(("Retention", "info"), (purge.Component, purge.Severity));
+        Assert.Contains("removed 1 health events in 1 pass.", purge.Message);
 
         await using (var s = docs.QuerySession())
             Assert.Equal(30, (await s.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId))!.HealthEventRetentionDays);
 
         // Without a keep window the log is left alone and nothing is logged for an empty pass.
         var none = await RetentionRunner.RunOnceAsync(_conn, docs,
-            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), now.AddHours(1));
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), now.AddMinutes(1));
         Assert.Equal((0, 0L), (none.HealthEventRetentionDays, none.LastHealthEventsRemoved));
         Assert.Single(await HealthEventLog.RecentAsync(_conn, now.AddMinutes(-1), 10), r => r.Rule == "purge");
+    }
+
+    [Fact]
+    public async Task Hourly_passes_that_remove_rows_leave_one_retention_row_per_day()
+    {
+        await RollupSchema.EnsureAsync(_conn);
+        await HealthEventSchema.EnsureAsync(_conn);
+        using var docs = ObserverStore.For(_conn);
+        var policy = new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1), TimeSpan.FromDays(30));
+        var day = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero).AddDays(-1);
+
+        // Three passes on one day, each with one expired closed event to remove.
+        for (var i = 0; i < 3; i++)
+        {
+            var at = day.AddHours(1 + i);
+            var (old, _) = await HealthEventLog.OpenAsync(_conn, "API", $"status-{i}", "warn", "old", at.AddDays(-40));
+            await HealthEventLog.CloseAsync(_conn, old.Id, at.AddDays(-39));
+            await RetentionRunner.RunOnceAsync(_conn, docs, policy, at);
+        }
+
+        var purge = Assert.Single(await HealthEventLog.RecentAsync(_conn, day.AddDays(-1), 50), r => r.Rule == "purge");
+        Assert.Equal($"Retention purges on {day:yyyy-MM-dd} (UTC) removed 3 health events in 3 passes.", purge.Message);
+        Assert.Equal((day.AddHours(1), day.AddHours(3)), (purge.StartedAt, purge.EndedAt!.Value));
     }
 
     [Fact]

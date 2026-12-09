@@ -120,11 +120,16 @@ The API runs a health watcher (TOBS-33) that evaluates the Storage & health rule
 persisted log of health warnings and their resolutions in Postgres (`observer.observer_health_event`), whatever the
 telemetry tier. The rules are the ones the Storage & health page shows: a component degraded or down, freshness
 p95 over its target, raw-bucket wait over the lag threshold, a component restart, and a retention pass that
-failed or was missed. One API replica writes at a time (a Postgres advisory lock; the others skip their tick). A
+failed or was missed. An optional component that is not configured (Valkey on the floor tier, the DuckDB or
+ClickHouse read tiers) reads as "not configured", never as down, so it never opens an event. One API replica writes at a time (a Postgres advisory lock; the others skip their tick). A
 warning opens only after it has held for the open delay and closes only after it has been clear for the close
 delay, one event per component and rule, and open events survive an API restart. Opening and resolving an event
-sends a "Health warning" alert through the notification channels' routing matrix. Retention purges that removed
-rows are logged as informational events.
+sends a "Health warning" alert through the notification channels' routing matrix. A gracefully stopped replica
+releases the lock at once, and a replica that takes the lock starts its restart counts afresh, so restarts from
+before it became the writer are not reported. Retention activity is logged as one informational event per UTC
+day, rewritten after each pass that removed rows with the day's totals and pass count (an hourly schedule would
+otherwise add ~24 routine rows a day); a failed or missed pass is a warning, as above. The log panel always shows
+every open event, whatever the window and the row cap.
 
 | Variable                                | Host      | Values           | Default | Meaning                                                  |
 |-----------------------------------------|-----------|------------------|---------|----------------------------------------------------------|

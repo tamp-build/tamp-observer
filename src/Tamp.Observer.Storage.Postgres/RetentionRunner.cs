@@ -25,6 +25,7 @@ public static class RetentionRunner
             IntervalMinutes = (int)policy.Interval.TotalMinutes,
             HealthEventRetentionDays = policy.HealthEvents is { } he ? (int)he.TotalDays : 0,
         };
+        var previous = await PreviousAsync(store, ct);
         var errors = new List<string>();
         try
         {
@@ -55,6 +56,7 @@ public static class RetentionRunner
         }
         status.LastRunAt = now;
         status.LastError = errors.Count == 0 ? null : string.Join("; ", errors);
+        Accumulate(previous, status, now);
 
         try
         {
@@ -67,14 +69,17 @@ public static class RetentionRunner
             // The status is a report, not the purge itself; the next pass writes it again.
         }
 
-        // A pass that removed rows goes in the health-event log as an informational event (TOBS-33). Empty passes
-        // are not logged, so an hourly schedule does not bury the warnings; a failed pass surfaces as a warning
-        // through the API's health watcher instead.
-        if (PurgeMessage(status) is { } message)
+        // Retention activity goes in the health-event log as ONE informational row per UTC day, rewritten with the
+        // day's running totals after each pass that removed something (TOBS-33). A steady install purges every
+        // hour, so a row per pass would add ~24 routine rows a day and bury the warnings; the daily row keeps the
+        // trace (what retention removed, and how many passes did) at a fixed cost of one row a day. An empty pass
+        // changes nothing. Failed and missed passes are not logged here: the API's health watcher raises those as
+        // warnings with a start and an end.
+        if (Removed(status) > 0 && PurgeMessage(status) is { } message)
         {
             try
             {
-                await HealthEventLog.InfoAsync(connectionString, PurgeComponent, PurgeRule, message, now, ct);
+                await HealthEventLog.DailyInfoAsync(connectionString, PurgeComponent, PurgeRule, message, now, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -88,17 +93,57 @@ public static class RetentionRunner
     public const string PurgeComponent = "Retention";
     public const string PurgeRule = "purge";
 
-    /// <summary>The health-event log line for a pass, or null when it removed nothing.</summary>
+    /// <summary>Rows the last pass removed, across every type.</summary>
+    public static long Removed(RetentionStatus s) => s.LastTelemetryRemoved + s.LastRollupRemoved + s.LastHealthEventsRemoved;
+
+    /// <summary>Carry the day's running totals from <paramref name="previous"/> into <paramref name="status"/> and add
+    /// this pass: totals restart on a new UTC day (or with no readable previous report).</summary>
+    public static void Accumulate(RetentionStatus? previous, RetentionStatus status, DateTimeOffset now)
+    {
+        var utc = now.ToUniversalTime();
+        var day = new DateTimeOffset(utc.Year, utc.Month, utc.Day, 0, 0, 0, TimeSpan.Zero);
+        status.PurgeDay = day;
+        if (previous?.PurgeDay == day)
+        {
+            status.PurgeDayPasses = previous.PurgeDayPasses;
+            status.PurgeDayTelemetryRemoved = previous.PurgeDayTelemetryRemoved;
+            status.PurgeDayRollupRemoved = previous.PurgeDayRollupRemoved;
+            status.PurgeDayHealthEventsRemoved = previous.PurgeDayHealthEventsRemoved;
+        }
+        if (Removed(status) <= 0)
+            return;
+        status.PurgeDayPasses++;
+        status.PurgeDayTelemetryRemoved += status.LastTelemetryRemoved;
+        status.PurgeDayRollupRemoved += status.LastRollupRemoved;
+        status.PurgeDayHealthEventsRemoved += status.LastHealthEventsRemoved;
+    }
+
+    /// <summary>The day's health-event log line from the running totals, or null when nothing was removed that
+    /// day.</summary>
     public static string? PurgeMessage(RetentionStatus s)
     {
-        var total = s.LastTelemetryRemoved + s.LastRollupRemoved + s.LastHealthEventsRemoved;
-        if (total <= 0)
+        var total = s.PurgeDayTelemetryRemoved + s.PurgeDayRollupRemoved + s.PurgeDayHealthEventsRemoved;
+        if (total <= 0 || s.PurgeDay is not { } day)
             return null;
         var parts = new List<string>();
-        if (s.LastTelemetryRemoved > 0) parts.Add($"{N(s.LastTelemetryRemoved)} telemetry rows");
-        if (s.LastRollupRemoved > 0) parts.Add($"{N(s.LastRollupRemoved)} rollup rows");
-        if (s.LastHealthEventsRemoved > 0) parts.Add($"{N(s.LastHealthEventsRemoved)} health events");
-        return $"Retention purge removed {string.Join(", ", parts)}.";
+        if (s.PurgeDayTelemetryRemoved > 0) parts.Add($"{N(s.PurgeDayTelemetryRemoved)} telemetry rows");
+        if (s.PurgeDayRollupRemoved > 0) parts.Add($"{N(s.PurgeDayRollupRemoved)} rollup rows");
+        if (s.PurgeDayHealthEventsRemoved > 0) parts.Add($"{N(s.PurgeDayHealthEventsRemoved)} health events");
+        var passes = s.PurgeDayPasses == 1 ? "1 pass" : $"{s.PurgeDayPasses} passes";
+        return $"Retention purges on {day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)} (UTC) removed {string.Join(", ", parts)} in {passes}.";
+    }
+
+    private static async Task<RetentionStatus?> PreviousAsync(IDocumentStore store, CancellationToken ct)
+    {
+        try
+        {
+            await using var session = store.QuerySession();
+            return await session.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null; // the day's totals restart from this pass
+        }
     }
 
     private static string N(long v) => v.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);

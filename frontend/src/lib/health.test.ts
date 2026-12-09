@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, bucketAt, bucketStartMs, chartMax, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, thresholdY, until } from "./health";
+import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, thresholdY, until, valkeyConfigured } from "./health";
 
 // The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
 // sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
@@ -154,5 +154,24 @@ describe("health-event log", () => {
     const c = (type: string, enabled: boolean, configured: boolean, allowedUnderMode: boolean) => ({ type, label: type.toUpperCase(), enabled, configured, allowedUnderMode });
     expect(sendableChannels([c("smtp", true, true, true), c("slack", true, true, false), c("telegram", false, true, true), c("x", true, false, true)])).toEqual([{ type: "smtp", label: "SMTP" }]);
     expect(sendableChannels(null)).toEqual([]);
+  });
+});
+
+describe("componentLabel", () => {
+  it("reads an unconfigured optional component as not configured, never as down", () => {
+    expect(componentLabel("ok")).toBe("Healthy");
+    expect(componentLabel("warn")).toBe("Degraded");
+    expect(componentLabel("off")).toBe("Not configured");
+    expect(componentLabel("crit")).toBe("Down");
+  });
+});
+
+describe("valkeyConfigured", () => {
+  it("is false only when the Valkey row reads off", () => {
+    expect(valkeyConfigured([{ name: "Valkey", status: "off" }])).toBe(false);
+    expect(valkeyConfigured([{ name: "Valkey", status: "crit" }])).toBe(true);
+    expect(valkeyConfigured([{ name: "Valkey", status: "ok" }])).toBe(true);
+    expect(valkeyConfigured([])).toBe(true);
+    expect(valkeyConfigured(null)).toBe(true);
   });
 });

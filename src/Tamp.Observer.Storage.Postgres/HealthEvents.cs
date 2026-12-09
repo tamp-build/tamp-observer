@@ -169,6 +169,38 @@ public static class HealthEventLog
         return await cmd.ExecuteNonQueryAsync(ct) == 1;
     }
 
+    /// <summary>
+    /// Record or refresh the informational event of one UTC day: the first call on a day inserts an instant at
+    /// <paramref name="at"/>; later calls that day rewrite its message and move its end to <paramref name="at"/>,
+    /// so a recurring activity (the hourly retention pass) leaves one row a day instead of one per run. One
+    /// statement, so a crash leaves either the old or the new row.
+    /// </summary>
+    public static async Task DailyInfoAsync(
+        string connectionString, string component, string rule, string message, DateTimeOffset at, CancellationToken ct = default)
+    {
+        var utc = at.ToUniversalTime();
+        var day = new DateTimeOffset(utc.Year, utc.Month, utc.Day, 0, 0, 0, TimeSpan.Zero);
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            $@"WITH today AS (
+                   SELECT id FROM {T}
+                   WHERE component = @c AND rule = @r AND severity = 'info' AND started_at >= @day AND started_at < @next
+                   ORDER BY started_at DESC, id DESC LIMIT 1),
+               upd AS (
+                   UPDATE {T} SET message = @m, ended_at = GREATEST(ended_at, @at)
+                   WHERE id IN (SELECT id FROM today) RETURNING id)
+               INSERT INTO {T} (component, rule, severity, message, started_at, ended_at)
+               SELECT @c, @r, 'info', @m, @at, @at WHERE NOT EXISTS (SELECT 1 FROM upd)", conn);
+        cmd.Parameters.AddWithValue("c", component);
+        cmd.Parameters.AddWithValue("r", rule);
+        cmd.Parameters.AddWithValue("m", message);
+        cmd.Parameters.AddWithValue("at", utc);
+        cmd.Parameters.AddWithValue("day", day);
+        cmd.Parameters.AddWithValue("next", day.AddDays(1));
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     /// <summary>Every open event, for the watcher to resume from after a restart or a lock hand-over.</summary>
     public static async Task<IReadOnlyList<HealthEventRow>> OpenEventsAsync(string connectionString, CancellationToken ct = default)
     {
@@ -179,7 +211,8 @@ public static class HealthEventLog
     }
 
     /// <summary>Events touching the window since <paramref name="since"/> (started, ended or still open in it),
-    /// newest first, at most <paramref name="limit"/>.</summary>
+    /// newest first: every open event, however old and however many, plus at most <paramref name="limit"/> of the
+    /// closed and informational ones. The cap never hides an ongoing incident.</summary>
     public static async Task<IReadOnlyList<HealthEventRow>> RecentAsync(
         string connectionString, DateTimeOffset since, int limit, CancellationToken ct = default)
     {
@@ -188,9 +221,14 @@ public static class HealthEventLog
         if (!await HealthEventSchema.ExistsAsync(conn, ct))
             return [];
         await using var cmd = new NpgsqlCommand(
-            $@"SELECT {Columns} FROM {T}
-               WHERE ended_at IS NULL OR ended_at >= @since OR started_at >= @since
-               ORDER BY started_at DESC, id DESC LIMIT @limit", conn);
+            $@"SELECT {Columns} FROM (
+                   SELECT {Columns} FROM {T} WHERE ended_at IS NULL
+                   UNION ALL
+                   (SELECT {Columns} FROM {T}
+                    WHERE ended_at IS NOT NULL AND (ended_at >= @since OR started_at >= @since)
+                    ORDER BY started_at DESC, id DESC LIMIT @limit)
+               ) e
+               ORDER BY started_at DESC, id DESC", conn);
         cmd.Parameters.AddWithValue("since", since.ToUniversalTime());
         cmd.Parameters.AddWithValue("limit", limit);
         return await ReadAsync(cmd, ct);

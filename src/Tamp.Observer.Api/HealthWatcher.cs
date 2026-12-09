@@ -21,8 +21,9 @@ public interface IHealthEventStore
     Task<HealthEventRow?> CloseAsync(CloseHealthEvent close, CancellationToken ct);
 }
 
-/// <summary>The single-writer guard: only the replica holding it runs a tick (TOBS-33).</summary>
-public interface ISingleWriterLock
+/// <summary>The single-writer guard: only the replica holding it runs a tick (TOBS-33). Disposing it releases the
+/// lock, so another replica can take over at once instead of when the process exits.</summary>
+public interface ISingleWriterLock : IAsyncDisposable
 {
     /// <summary>(held, acquiredNow): acquiredNow is true on the tick the lock was (re)taken.</summary>
     Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct);
@@ -51,7 +52,7 @@ public sealed class PostgresHealthEventStore(string connectionString) : IHealthE
 }
 
 /// <summary>The Postgres advisory lock (<see cref="HealthWatcherLock"/>).</summary>
-public sealed class PostgresSingleWriterLock(string connectionString) : ISingleWriterLock, IAsyncDisposable
+public sealed class PostgresSingleWriterLock(string connectionString) : ISingleWriterLock
 {
     private readonly HealthWatcherLock _lock = new(connectionString);
 
@@ -83,7 +84,8 @@ public sealed class ChannelSettingsAlertDispatcher(IDocumentStore docs, HttpClie
 /// the page open. One writer across API replicas: each tick first tries the Postgres advisory lock and a replica
 /// that does not hold it skips the tick. Opening and resolving an event sends a <see cref="AlertKind.Health"/>
 /// alert through the channel routing matrix (ADR 0016). Every failure is logged and retried next tick; the
-/// watcher never takes the API down.
+/// watcher never takes the API down. The watcher owns <c>writerLock</c>: when its loop ends (a graceful stop) it
+/// disposes the lock, which closes the lock's dedicated connection and so releases the advisory lock.
 /// </summary>
 public sealed class HealthWatcher(
     HealthWatchSettings settings,
@@ -97,7 +99,7 @@ public sealed class HealthWatcher(
 {
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly HealthFlapControl _flap = new(settings.OpenAfter, settings.CloseAfter);
-    private readonly RestartTracker _restarts = new(RestartTracker.DefaultWindow);
+    private RestartTracker _restarts = new(RestartTracker.DefaultWindow);
     private bool _ensured;
     private bool _resync = true;
 
@@ -106,23 +108,33 @@ public sealed class HealthWatcher(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                await TickAsync(stoppingToken);
+                try
+                {
+                    await TickAsync(stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _resync = true;
+                    log.LogWarning(ex, "Health watcher tick failed; retrying in {Interval}", settings.Interval);
+                }
+                try { await Task.Delay(settings.Interval, _time, stoppingToken); }
+                catch (OperationCanceledException) { break; }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _resync = true;
-                log.LogWarning(ex, "Health watcher tick failed; retrying in {Interval}", settings.Interval);
-            }
-            try { await Task.Delay(settings.Interval, _time, stoppingToken); }
-            catch (OperationCanceledException) { break; }
+        }
+        finally
+        {
+            // Release the single-writer lock on the way out, so a graceful stop hands over to another replica
+            // straight away rather than leaving an idle session holding it.
+            try { await writerLock.DisposeAsync(); }
+            catch (Exception ex) { log.LogWarning(ex, "Releasing the health watcher lock failed"); }
         }
     }
 
@@ -141,6 +153,12 @@ public sealed class HealthWatcher(
         var (held, acquiredNow) = await writerLock.TryHoldAsync(ct);
         if (!held)
             return false;
+        if (acquiredNow)
+        {
+            // A fresh restart baseline on every (re)acquisition: restart counters observed the last time this
+            // replica held the lock (possibly hours ago) would report every restart since then as recent.
+            _restarts = new RestartTracker(RestartTracker.DefaultWindow);
+        }
         if (acquiredNow || _resync)
         {
             _flap.Resume(await events.OpenEventsAsync(ct));

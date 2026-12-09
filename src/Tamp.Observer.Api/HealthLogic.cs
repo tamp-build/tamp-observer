@@ -40,23 +40,76 @@ public static class HealthLogic
 
     // ----- status derivation -----
 
-    /// <summary>Valkey stage status: unreachable is critical, any lagging stream is a warning.</summary>
-    public static string ValkeyStatus(ValkeyHealth? valkey) =>
-        valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
+    /// <summary>Valkey status: off when no Valkey is configured (the floor tier spools the raw bucket to files, so
+    /// Valkey is optional), critical when configured but unreachable, a warning when any stream lags.</summary>
+    public static string ValkeyStatus(ValkeyHealth? valkey, bool configured) =>
+        !configured ? "off" : valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
 
-    /// <summary>The overall banner status and its one-sentence message (null when healthy).</summary>
-    public static (string Status, string? Message) Overall(ValkeyHealth? valkey, bool postgresOk)
+    /// <summary>The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey
+    /// is not a fault: there is no buffering to read, so it neither degrades nor fails the banner.</summary>
+    public static (string Status, string? Message) Overall(ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk)
     {
         var lagging = valkey?.LaggingCount ?? 0;
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var dominant = valkey?.Streams.OrderByDescending(s => s.Pending).FirstOrDefault();
-        if (valkey is null)
+        if (valkeyConfigured && valkey is null)
             return ("critical", "Valkey is unreachable; ingest buffering cannot be read.");
         if (!postgresOk)
             return ("critical", "Postgres is unreachable.");
         if (lagging > 0)
             return ("degraded", $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.");
         return ("healthy", null);
+    }
+
+    /// <summary>
+    /// The ingest pipeline stages. Optional stages read "off" with a "not configured" fact when their tier is not
+    /// configured (Valkey on the floor tier, the DuckDB read accelerator, ClickHouse); only a configured stage that
+    /// cannot be reached reads as down.
+    /// </summary>
+    public static IReadOnlyList<PipelineStage> Pipeline(
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, string storeTier, bool clickHouse, long quarantineTotal)
+    {
+        var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
+        var lagging = valkey?.LaggingCount ?? 0;
+        var duck = storeTier == "duckdb";
+        return
+        [
+            new("Receivers", "ok", ["OTLP gRPC :4317", "OTLP HTTP :4318", "POST /ingest/replay"], null),
+            new("Collector", "ok", ["Go OTel", valkeyConfigured ? "landing to Valkey" : "landing to the file spool"], null),
+            new("Valkey streams", ValkeyStatus(valkey, valkeyConfigured),
+                !valkeyConfigured
+                    ? ["not configured", "raw bucket is the file spool"]
+                    : valkey is null
+                        ? ["unreachable"]
+                        : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
+                null),
+            new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
+            new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write"),
+            new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read"),
+            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),
+        ];
+    }
+
+    /// <summary>
+    /// The components table. Valkey is optional: with none configured its row reads "off" (not configured), never
+    /// critical, so the health watcher never opens an event for it (<see cref="HealthRules"/> only acts on warn and
+    /// crit). Postgres is required, so unreachable is critical.
+    /// </summary>
+    public static IReadOnlyList<ComponentHealth> Components(
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, IReadOnlyList<PodMetrics> pods, DateTimeOffset now)
+    {
+        var lagging = valkey?.LaggingCount ?? 0;
+        // A lagging stream shows on the Evaluator row (it is the one falling behind), not on Valkey.
+        var valkeyStatus = !valkeyConfigured ? "off" : valkey is null ? "crit" : "ok";
+        return
+        [
+            Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
+            Component("Collector", "collector", "Go OTel", "ok", pods, now),
+            Component("Evaluator", "evaluator", ".NET workers", lagging > 0 ? "warn" : "ok", pods, now),
+            Component("Valkey", "valkey", valkeyConfigured ? "streams" : "not configured", valkeyStatus, pods, now),
+            Component("Postgres", "postgres", "write store", postgresOk ? "ok" : "crit", pods, now),
+            Component("Dex", "dex", "OIDC broker", "ok", pods, now),
+        ];
     }
 
     // ----- components -----

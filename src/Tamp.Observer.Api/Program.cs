@@ -115,8 +115,9 @@ var valkeyConn = Environment.GetEnvironmentVariable("OBSERVER_VALKEY");
 // Health watcher (TOBS-33, design 7.8): evaluates the Storage & health rules every 30 s (configurable) and keeps
 // the persisted health-event log, one writer across replicas via a Postgres advisory lock. Opening and resolving
 // an event sends a Health alert through the saved channel routing (ADR 0016). OBSERVER_HEALTH_WATCH_ENABLED=0
-// turns it off; the log stays readable.
-var healthWatch = HealthWatchSettings.FromEnvironment();
+// turns it off; the log stays readable. Read through the configuration (environment variables included) so a test
+// host can turn it off with a setting: the fast lane must never touch a real database.
+var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
 // The build-time OpenAPI generator boots this host too; it must not start polling Postgres.
 var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
 if (healthWatch.Enabled && !generatingOpenApi)

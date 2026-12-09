@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -13,6 +15,15 @@ public sealed class ApiTests
 {
     private static readonly Guid Project = Guid.NewGuid();
     private static string LatencyUrl => $"/api/projects/{Project}/latency?start=0&end=1000";
+
+    [Fact]
+    public void Test_host_does_not_run_the_health_watcher()
+    {
+        // The watcher would create its table and take the advisory lock on whatever Postgres the default
+        // connection string reaches (a developer's local database); the fast lane must never touch one.
+        using var app = new ApiFactory();
+        Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is HealthWatcher);
+    }
 
     [Fact]
     public async Task Health_is_anonymous()

@@ -126,6 +126,17 @@ export function keep(days: Num): string {
   return n === 1 ? "1 day" : `${n} days`;
 }
 
+/** A component's status label: an optional component that is not configured (status "off", e.g. Valkey on the
+ *  floor tier) reads as such, never as down. */
+export function componentLabel(status: string): string {
+  return status === "ok" ? "Healthy" : status === "warn" ? "Degraded" : status === "off" ? "Not configured" : "Down";
+}
+
+/** Whether the report says Valkey is configured: its component row reads "off" when it is not. */
+export function valkeyConfigured(components: { name: string; status: string }[] | null | undefined): boolean {
+  return (components ?? []).find((c) => c.name === "Valkey")?.status !== "off";
+}
+
 // ----- health-event log (TOBS-33) -----
 
 /** How a health event reads in the log: its status pill (an open warning by severity, a closed one as resolved,

@@ -130,4 +130,20 @@ public sealed class HealthWatcherIntegrationTests : IAsyncLifetime
         Assert.Single(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10));
         Assert.Empty(restarted.Sent);
     }
+
+    [Fact]
+    public async Task A_graceful_stop_releases_the_advisory_lock_at_once()
+    {
+        await using var a = new Replica(_conn) { ValkeyStatus = "ok" };
+        await a.Watcher.StartAsync(CancellationToken.None);
+        for (var i = 0; i < 100 && a.Observations == 0; i++)
+            await Task.Delay(50);
+        Assert.True(a.Observations >= 1); // the loop ticked, so it holds the lock
+
+        await using var other = new HealthWatcherLock(_conn);
+        Assert.Equal((false, false), await other.TryHoldAsync());
+
+        await a.Watcher.StopAsync(CancellationToken.None);
+        Assert.Equal((true, true), await other.TryHoldAsync()); // released on stop, not at process exit
+    }
 }

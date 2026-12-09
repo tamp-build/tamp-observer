@@ -76,6 +76,14 @@ public sealed class HealthWatcherTests
     {
         public bool Held { get; set; } = true;
         public bool AcquiredNext { get; set; } = true;
+        public int Disposed { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed++;
+            Held = false;
+            return ValueTask.CompletedTask;
+        }
 
         public Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct)
         {
@@ -98,9 +106,9 @@ public sealed class HealthWatcherTests
         }
     }
 
-    private static HealthView View(string valkeyStatus) => new(
+    private static HealthView View(string valkeyStatus, int? restarts = null) => new(
         "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"), false,
-        [new ComponentHealth("Valkey", "streams", valkeyStatus, null, null, null, null, null)], null,
+        [new ComponentHealth("Valkey", "streams", valkeyStatus, null, null, null, restarts, null)], null,
         new RetentionView("ok", null, null, null, null, null, [], "note"));
 
     private sealed class Rig
@@ -110,6 +118,7 @@ public sealed class HealthWatcherTests
         public RecordingDispatcher Alerts { get; } = new();
         public FakeTimeProvider Time { get; } = new(T0);
         public string ValkeyStatus { get; set; } = "ok";
+        public int? Restarts { get; set; }
         public int Observations { get; private set; }
         public HealthWatcher Watcher { get; }
 
@@ -125,7 +134,7 @@ public sealed class HealthWatcherTests
             _ =>
             {
                 Observations++;
-                return Task.FromResult(new HealthObservation(View(ValkeyStatus), null));
+                return Task.FromResult(new HealthObservation(View(ValkeyStatus, Restarts), null));
             },
             _ => Task.FromResult<IEnforcementGate>(new EnforcementGate(EnforcementMode.Advisory)),
             Alerts, NullLogger<HealthWatcher>.Instance, Time);
@@ -267,6 +276,61 @@ public sealed class HealthWatcherTests
             await Task.Delay(20);
         Assert.True(rig.Observations >= 1);
         await rig.Watcher.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task A_graceful_stop_releases_the_writer_lock()
+    {
+        var rig = new Rig();
+        await rig.Watcher.StartAsync(CancellationToken.None);
+        for (var i = 0; i < 50 && rig.Observations == 0; i++)
+            await Task.Delay(20);
+        Assert.Equal(0, rig.Lock.Disposed);
+
+        await rig.Watcher.StopAsync(CancellationToken.None);
+        Assert.Equal(1, rig.Lock.Disposed);
+    }
+
+    // ----- restarts across a lock hand-over -----
+
+    private const string RestartsRule = "restarts";
+
+    private static bool RestartsOpen(Rig rig) =>
+        rig.Store.Rows.Any(r => r.Rule == RestartsRule && r.EndedAt is null);
+
+    [Fact]
+    public async Task A_replica_that_takes_the_lock_back_does_not_report_restarts_from_while_it_was_away()
+    {
+        var rig = new Rig { Restarts = 2 };
+        await rig.Tick();                      // holds the lock; baseline 2
+
+        rig.Lock.Held = false;                 // another replica takes over for hours
+        rig.Restarts = 9;                      // the component restarts 7 times meanwhile
+        for (var i = 0; i < 3; i++) Assert.False(await rig.Tick());
+        rig.Time.Advance(TimeSpan.FromHours(3));
+
+        rig.Lock.Held = true;
+        rig.Lock.AcquiredNext = true;          // this replica takes the lock back
+        for (var i = 0; i < 4; i++) await rig.Tick();
+
+        Assert.False(RestartsOpen(rig));
+        Assert.Empty(rig.Alerts.Sent);
+    }
+
+    [Fact]
+    public async Task Restarts_after_the_new_baseline_are_still_reported()
+    {
+        var rig = new Rig { Restarts = 2 };
+        await rig.Tick();                      // first acquisition: baseline 2
+        rig.Lock.AcquiredNext = true;          // the lock is re-taken (hand-over): a fresh baseline at 5
+        rig.Restarts = 5;
+        await rig.Tick();
+        Assert.False(RestartsOpen(rig));
+
+        rig.Restarts = 6;                      // a real restart while holding the lock
+        for (var i = 0; i < 3; i++) await rig.Tick();
+        var open = Assert.Single(rig.Store.Rows, r => r.Rule == RestartsRule);
+        Assert.Equal("Valkey restarted 1 time in the last 10 min.", open.Message);
     }
 
     [Fact]
