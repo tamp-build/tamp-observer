@@ -71,10 +71,10 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
                 session.QueueSqlCommand(RollupSchema.UpsertSignalSql,
                     r.ProjectId, r.ServiceId, r.Signal, r.BucketStart,
                     r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
-                    r.AdmitHist ?? LatencyHistogram.Empty(), r.AdmitMaxNano);
+                    r.AdmitHist ?? LatencyHistogram.Empty(), r.AdmitMaxNano, r.LatMaxNano);
             foreach (var o in rollups.Operations)
                 session.QueueSqlCommand(RollupSchema.UpsertOperationSql,
-                    o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist);
+                    o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano);
             foreach (var i in rollups.Issues)
                 session.QueueSqlCommand(RollupSchema.UpsertIssueSql,
                     i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count);

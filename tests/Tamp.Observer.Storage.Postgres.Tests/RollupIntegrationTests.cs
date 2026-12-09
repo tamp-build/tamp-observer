@@ -350,6 +350,49 @@ INSERT INTO observer.observer_rollup_signal VALUES
     }
 
     [Fact]
+    public async Task The_latency_maximum_merges_by_max_and_bounds_the_p95()
+    {
+        // TOBS-143: every span sits at 4.1-4.3 ms, near the floor of the [4.096, 8.192) ms band, so interpolating across
+        // the band put p95 near 8 ms, above any span seen. The maximum, kept by GREATEST on upsert, bounds it.
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        var b0 = Bucket * 100;
+        SignalRollupRow Signal(long duration) => new(project, service, "span", b0, 10, 0, 0,
+            Hist(duration, 10), LatencyHistogram.Empty(), LatMaxNano: duration);
+        OperationRollupRow Op(long duration) => new(project, service, "GET /slow", b0, 10, 0, Hist(duration, 10), LatMaxNano: duration);
+        await WriteRollup(new RollupDelta([Signal(4_300_000)], [Op(4_300_000)], [], []));
+        await WriteRollup(new RollupDelta([Signal(4_100_000)], [Op(4_100_000)], [], []));
+
+        var query = new SpanQuery(project, new TimeWindow(b0, b0 + Bucket));
+        Assert.Equal(4_300_000, Assert.Single(await _reads.GetSpanSeriesAsync(query, 1)).P95Nano);
+        var op = Assert.Single(await _reads.GetOperationSeriesAsync(query, 1));
+        Assert.Equal(4_300_000, op.P95Nano);
+        Assert.Equal(4_300_000, Assert.Single(op.Buckets).P95Nano);
+
+        // A rollup without the column (an API upgraded before the evaluator's schema ensure) still reads, unbounded.
+        await ExecAsync(string.Join("\n", new[] { RollupSchema.SignalTable, RollupSchema.OperationTable }
+            .SelectMany(t => new[] { t, RollupSchema.Backfill(t) })
+            .Select(t => $"ALTER TABLE observer.{t} DROP COLUMN lat_max;")));
+        var unbounded = Assert.Single(await _reads.GetSpanSeriesAsync(query, 1)).P95Nano;
+        Assert.True(unbounded > 4_300_000, $"p95 {unbounded} should be the unclamped interpolation");
+        Assert.Equal(unbounded, Assert.Single(await _reads.GetOperationSeriesAsync(query, 1)).P95Nano);
+
+        // Ensuring adds it back in place; the rows written before it read 0, "not recorded", until a new upsert.
+        await RollupSchema.EnsureAsync(_conn);
+        Assert.Equal(unbounded, Assert.Single(await _reads.GetSpanSeriesAsync(query, 1)).P95Nano);
+        await WriteRollup(new RollupDelta([Signal(4_200_000)], [], [], []));
+        Assert.Equal(4_200_000, Assert.Single(await _reads.GetSpanSeriesAsync(query, 1)).P95Nano);
+    }
+
+    private async Task ExecAsync(string sql)
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
     public async Task Retention_pass_prunes_and_records_its_status()
     {
         var now = DateTimeOffset.UtcNow;

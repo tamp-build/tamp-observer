@@ -36,15 +36,15 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
 
         var p = await Reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(0, 1000)));
 
-        // Exact quantile_cont (linear interpolation) over [100, 200, 300, 400].
+        // Nearest-rank (TOBS-143) over [100, 200, 300, 400]: ranks ceil(2), ceil(3.8) and ceil(3.96).
         Assert.Equal(4, p.Count);
-        Assert.Equal(250, p.P50, 6);
-        Assert.Equal(385, p.P95, 6);
-        Assert.Equal(397, p.P99, 6);
+        Assert.Equal(200, p.P50);
+        Assert.Equal(400, p.P95);
+        Assert.Equal(400, p.P99);
 
         var onlyB = await Reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(0, 1000), b));
         Assert.Equal(2, onlyB.Count);
-        Assert.Equal(350, onlyB.P50, 6);
+        Assert.Equal(300, onlyB.P50);
     }
 
     [Fact]
@@ -143,7 +143,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
     }
 
     [Fact]
-    public async Task Span_series_buckets_volume_errors_and_exact_p95()
+    public async Task Span_series_buckets_volume_errors_and_nearest_rank_p95()
     {
         var project = Guid.NewGuid();
         var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
@@ -158,7 +158,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal([0L, 250, 500, 750], all.Select(x => x.StartUnixNano));
         Assert.Equal([2L, 1, 1, 0], all.Select(x => x.Count));
         Assert.Equal([1L, 0, 0, 0], all.Select(x => x.ErrorCount));
-        Assert.Equal([290L, 1000, 50, 0], all.Select(x => x.P95Nano)); // 100 + 0.95 * (300 - 100) = 290
+        Assert.Equal([300L, 1000, 50, 0], all.Select(x => x.P95Nano)); // nearest-rank over [100, 300]: rank ceil(1.9) = 2
 
         var onlyA = await Reads.GetSpanSeriesAsync(new SpanQuery(project, window, a), buckets: 4);
         Assert.Equal([2L, 0, 1, 0], onlyA.Select(x => x.Count));
@@ -196,7 +196,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal(["GET /a", "GET /b"], top.Select(o => o.Operation)); // ties broken by name
         var opA = top[0];
         Assert.Equal((3L, 1L), (opA.Count, opA.ErrorCount));
-        Assert.Equal(290, opA.P95Nano); // 200 + 0.9 * (300 - 200), quantile_cont over [100, 200, 300]
+        Assert.Equal(300, opA.P95Nano); // nearest-rank over [100, 200, 300]: rank ceil(2.85) = 3
         Assert.Equal([2L, 0, 0, 1], opA.Buckets.Select(x => x.Count));
         Assert.Equal([1L, 0, 0, 0], opA.Buckets.Select(x => x.ErrorCount));
         Assert.Equal([0L, 250, 500, 750], opA.Buckets.Select(x => x.StartUnixNano));

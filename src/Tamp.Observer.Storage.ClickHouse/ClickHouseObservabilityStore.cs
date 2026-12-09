@@ -10,7 +10,7 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// <summary>
 /// The ClickHouse translator for <see cref="IObservabilityStore"/> (ADR 0006). The same capability
 /// intents as the Postgres provider, but the analytical reductions are pushed DOWN into ClickHouse as
-/// native <c>quantile</c> and <c>GROUP BY</c> rather than reduced in-process. This is the concrete payoff
+/// native nearest-rank percentiles and <c>GROUP BY</c> rather than reduced in-process. This is the concrete payoff
 /// of a capability-based interface over shared SQL: the columnar engine does what it is good at.
 /// <para>Not everything lives on this tier (ADR 0005). The tiered sink keeps metric points in Postgres, the system of
 /// record, and the raw-bucket wait the ingest-health history needs exists only in the Postgres signal rollup, so
@@ -142,14 +142,14 @@ GROUP BY session_id";
     }
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
+        // Nearest-rank (TOBS-143), the definition every tier shares, over the window's sorted durations.
         var where = SpanWhere(query, out var hasService);
         var sql = $@"
-SELECT count() AS c,
-       quantileExact(0.5)(duration_nano) AS p50,
-       quantileExact(0.95)(duration_nano) AS p95,
-       quantileExact(0.99)(duration_nano) AS p99,
-       countIf(status_code = 2) AS e
-FROM {ClickHouseSchema.SpansTable} WHERE {where}";
+SELECT c, e, {NearestRankSql("s", "c", 50)} AS p50, {NearestRankSql("s", "c", 95)} AS p95, {NearestRankSql("s", "c", 99)} AS p99
+FROM (
+    SELECT count() AS c, countIf(status_code = 2) AS e, arraySort(groupArray(duration_nano)) AS s
+    FROM {ClickHouseSchema.SpansTable} WHERE {where}
+)";
 
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
@@ -199,11 +199,14 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {{limit:UInt32}}";
         var spans = new List<IngestedSpan>();
         await using (var cmd = (ClickHouseCommand)conn.CreateCommand())
         {
+            // The order every tier uses (TOBS-143): start, span id, then the document id as its canonical text (a
+            // ClickHouse UUID does not sort as its text does, a Postgres uuid does).
             cmd.CommandText = $@"
-SELECT project_id, service_id, environment_id, version_id, trace_id, span_id, parent_span_id, name, kind,
+SELECT id, project_id, service_id, environment_id, version_id, trace_id, span_id, parent_span_id, name, kind,
        start_unix_nano, end_unix_nano, duration_nano, status_code, status_message, instance_id, attributes, fingerprint,
        receipt_id, received_at
-FROM {ClickHouseSchema.SpansTable} WHERE project_id = {{projectId:UUID}} AND trace_id = {{traceId:String}}";
+FROM {ClickHouseSchema.SpansTable} WHERE project_id = {{projectId:UUID}} AND trace_id = {{traceId:String}}
+ORDER BY start_unix_nano, span_id, toString(id)";
             cmd.AddParameter("projectId", "UUID", projectId);
             cmd.AddParameter("traceId", "String", traceId);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -215,9 +218,10 @@ FROM {ClickHouseSchema.SpansTable} WHERE project_id = {{projectId:UUID}} AND tra
         await using (var cmd = (ClickHouseCommand)conn.CreateCommand())
         {
             cmd.CommandText = $@"
-SELECT project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
+SELECT id, project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
        trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at
-FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND trace_id = {{traceId:String}}";
+FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND trace_id = {{traceId:String}}
+ORDER BY time_unix_nano, toString(id)";
             cmd.AddParameter("projectId", "UUID", projectId);
             cmd.AddParameter("traceId", "String", traceId);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -258,11 +262,12 @@ FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND trac
         var logs = new List<IngestedLog>();
         var order = query.Ascending ? "ASC" : "DESC";
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        // Ties on time break on the document id as text, the same way on every tier (TOBS-143).
         cmd.CommandText = $@"
-SELECT project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
+SELECT id, project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text, body,
        trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at
 FROM {ClickHouseSchema.LogsTable} WHERE {where}
-ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
+ORDER BY time_unix_nano {order}, toString(id) {order} LIMIT {{limit:UInt32}}";
         // Bound rather than interpolated. The value was already safe -- an int from a
         // clamped request -- but binding it leaves no interpolated caller-derived value in
         // the SQL text at all, which is what csharpsquid:S2077 actually asks for.
@@ -298,16 +303,17 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
 
     // The Issue correlation walk (ADR 0014) over the fingerprint column (TOBS-35). Each lookup takes the newest
     // matching span and the newest matching log in one round trip and keeps the later of the two; on a tie the
-    // span wins ('span' sorts after 'log'), matching the Postgres and DuckDB providers.
+    // span wins ('span' sorts after 'log'), matching the Postgres and DuckDB providers. The session and trace anchors
+    // only take occurrences of an Issue, a non-empty fingerprint, as the other tiers do (TOBS-143).
 
     public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
         LatestOccurrenceAsync(projectId, "fingerprint = {match:String}", fingerprint, ct);
 
     public Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
-        LatestOccurrenceAsync(projectId, $"fingerprint IS NOT NULL AND {SessionExpr} = {{match:String}}", sessionId, ct);
+        LatestOccurrenceAsync(projectId, $"{HasIssueFingerprint} AND {SessionExpr} = {{match:String}}", sessionId, ct);
 
     public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) =>
-        LatestOccurrenceAsync(projectId, "fingerprint IS NOT NULL AND trace_id = {match:String}", traceId, ct);
+        LatestOccurrenceAsync(projectId, $"{HasIssueFingerprint} AND trace_id = {{match:String}}", traceId, ct);
 
     // Series reads are served from the materialized rollup (TOBS-25 stage 5, ClickHouseRollupSchema). Each query
     // re-aggregates by (key, rollup bucket) because merges are eventual, then the dense 60s rollup buckets are
@@ -323,29 +329,33 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         var errors = new long[buckets];
         var bytes = new long[buckets];
         var lat = NewHistograms(buckets);
+        var max = new long[buckets];
 
         var where = $"{RollupWhere(query.ServiceId is not null)} AND signal = 'span'";
-        string Sql(bool withBackfill) => $@"
-SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat
+        string Sql(string latMax, bool withBackfill) => $@"
+SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat,
+       {latMax} AS mx
 FROM {ClickHouseRollupSchema.SignalTable} WHERE {where} GROUP BY bucket_start"
             + (!withBackfill ? "" : $@"
 UNION ALL
-SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEach(lat_hist) AS lat
+SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEach(lat_hist) AS lat,
+       {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start");
-        await ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+        await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
         {
             var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
             counts[b] += Convert.ToInt64(reader["c"]);
             errors[b] += Convert.ToInt64(reader["e"]);
             bytes[b] += Convert.ToInt64(reader["b"]);
             LatencyHistogram.AddInto(lat[b], Histogram(reader["lat"]));
+            max[b] = Math.Max(max[b], Convert.ToInt64(reader["mx"]));
         }, ct);
 
         var list = new List<SeriesBucket>(buckets);
         for (var i = 0; i < buckets; i++)
             list.Add(new SeriesBucket(
                 query.Window.StartUnixNano + (long)i * width, counts[i], errors[i],
-                (long)LatencyHistogram.Percentile(lat[i], 0.95), bytes[i]));
+                (long)LatencyHistogram.Percentile(lat[i], 0.95, max[i]), bytes[i]));
         return list;
     }
 
@@ -357,14 +367,14 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE
         var byOp = new Dictionary<string, OperationAgg>(StringComparer.Ordinal);
 
         var where = RollupWhere(query.ServiceId is not null);
-        string Sql(bool withBackfill) => $@"
-SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat
+        string Sql(string latMax, bool withBackfill) => $@"
+SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat, {latMax} AS mx
 FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, bucket_start"
             + (!withBackfill ? "" : $@"
 UNION ALL
-SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat
+SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat, {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start");
-        await ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
+        await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
         {
             var op = (string)reader["operation"];
             if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new OperationAgg(buckets);
@@ -373,6 +383,7 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WH
             agg.Counts[b] += count;
             agg.Errors[b] += Convert.ToInt64(reader["e"]);
             LatencyHistogram.AddInto(agg.Lat[b], Histogram(reader["lat"]));
+            agg.Max[b] = Math.Max(agg.Max[b], Convert.ToInt64(reader["mx"]));
             agg.Total += count;
         }, ct);
 
@@ -383,18 +394,20 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WH
             .Select(kv =>
             {
                 var all = LatencyHistogram.Empty();
+                long allMax = 0;
                 var series = new List<SeriesBucket>(buckets);
                 long total = 0, errs = 0;
                 for (var i = 0; i < buckets; i++)
                 {
                     LatencyHistogram.AddInto(all, kv.Value.Lat[i]);
+                    allMax = Math.Max(allMax, kv.Value.Max[i]);
                     total += kv.Value.Counts[i];
                     errs += kv.Value.Errors[i];
                     series.Add(new SeriesBucket(
                         query.Window.StartUnixNano + (long)i * width, kv.Value.Counts[i], kv.Value.Errors[i],
-                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95)));
+                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95, kv.Value.Max[i])));
                 }
-                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95), series);
+                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95, allMax), series);
             })
             .ToList();
     }
@@ -485,6 +498,7 @@ FROM (
         public long[] Counts { get; } = new long[buckets];
         public long[] Errors { get; } = new long[buckets];
         public long[][] Lat { get; } = NewHistograms(buckets);
+        public long[] Max { get; } = new long[buckets];
         public long Total { get; set; }
     }
 
@@ -545,6 +559,25 @@ FROM (
 
     // ClickHouse server error code UNKNOWN_TABLE.
     internal const int UnknownTable = 60;
+
+    // ClickHouse server error code UNKNOWN_IDENTIFIER: a column the table does not have.
+    internal const int UnknownIdentifier = 47;
+
+    /// <summary>A latency rollup read that also takes the latency maximum (TOBS-143), <c>max(lat_max)</c>. An API
+    /// upgraded before the evaluator's schema ensure added the column (TOBS-79) reads it as 0, "not recorded", which
+    /// never clamps a percentile; the missing column is reported while the query is planned, before any row.</summary>
+    private async Task ReadLatencyRollupAsync(
+        Func<string, bool, string> sql, Action<ClickHouseCommand> bind, Action<DbDataReader> onRow, CancellationToken ct)
+    {
+        try
+        {
+            await ReadRollupAsync(withBackfill => sql("max(lat_max)", withBackfill), bind, onRow, ct);
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownIdentifier)
+        {
+            await ReadRollupAsync(withBackfill => sql("toInt64(0)", withBackfill), bind, onRow, ct);
+        }
+    }
 
     /// <summary>A histogram value read back from <c>sumForEachMerge</c> as a long[], whatever array/element type
     /// the driver materialized it as.</summary>
@@ -720,8 +753,14 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
             cmd.AddParameter("serviceId", "UUID", query.ServiceId!.Value);
     }
 
+    // The nearest-rank percentile (NearestRank, TOBS-143) of an ascending-sorted array of `count` values: the element at
+    // 1-based rank intDiv(p * count + 99, 100), the integer arithmetic of NearestRank.Rank.
+    private static string NearestRankSql(string sortedArray, string count, int percent) =>
+        $"{sortedArray}[intDiv({percent} * {count} + 99, 100)]";
+
     private static IngestedSpan MapSpan(DbDataReader r) => new()
     {
+        Id = (Guid)r["id"],
         ProjectId = (Guid)r["project_id"],
         ServiceId = (Guid)r["service_id"],
         EnvironmentId = NullableGuid(r, "environment_id"),
@@ -745,6 +784,7 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
 
     private static IngestedLog MapLog(DbDataReader r) => new()
     {
+        Id = (Guid)r["id"],
         ProjectId = (Guid)r["project_id"],
         ServiceId = (Guid)r["service_id"],
         EnvironmentId = NullableGuid(r, "environment_id"),
