@@ -89,6 +89,11 @@ spec:
               value: {{ ternary "1" "0" .Values.api.oidc.allowHttp | quote }}
             - name: OBSERVER_REPLAY_BLOB
               value: /data/replay
+            # Storage & health chart thresholds in seconds (TOBS-33): freshness target and raw-bucket lag threshold.
+            - name: OBSERVER_HEALTH_FRESHNESS_TARGET_SEC
+              value: {{ .Values.api.health.freshnessTargetSec | toString | quote }}
+            - name: OBSERVER_HEALTH_LAG_THRESHOLD_SEC
+              value: {{ .Values.api.health.lagThresholdSec | toString | quote }}
             # Read-only Valkey introspection for the Storage & health page (raw-bucket stream stats).
             - name: OBSERVER_VALKEY
               value: {{ printf "%s:6379" (include "tamp-observer.valkeyHost" .) | quote }}

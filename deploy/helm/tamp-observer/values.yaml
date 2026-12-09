@@ -117,6 +117,12 @@ api:
   # then omits CPU/memory/restarts/uptime and shows the static component list.
   healthMetrics:
     enabled: true
+  # Storage & health thresholds (TOBS-33), in seconds. freshnessTargetSec is the dashed target on the freshness
+  # p95 chart (received to queryable); lagThresholdSec is the dashed threshold on the raw-bucket wait chart.
+  # Must be positive; a missing or invalid value falls back to the default shown here.
+  health:
+    freshnessTargetSec: 10
+    lagThresholdSec: 30
   resources:
     # DuckDB runs in-process and is vectorized; a tight memory limit OOMKills the whole pod mid-aggregation.
     requests: { cpu: 250m, memory: 512Mi }
