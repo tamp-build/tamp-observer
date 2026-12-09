@@ -98,7 +98,8 @@ spec:
             # Where the agent ships enriched OTLP logs: the central gateway collector Service, gRPC 4317.
             - name: OBSERVER_GATEWAY_OTLP
               value: {{ .Values.logAgent.gatewayOtlp | default (printf "%s.%s.svc:%d" $collectorHost .Release.Namespace (int .Values.collector.service.grpcPort)) | quote }}
-            # k8sattributes associates records to pods by UID; expose the node name for downstream filtering.
+            # The node this agent runs on. Records carry k8s.node.name from k8sattributes (the tailed pod's
+            # spec.nodeName, TOBS-184); this is the same value, from the downward API, for the agent's own use.
             - name: K8S_NODE_NAME
               valueFrom:
                 fieldRef:

@@ -121,8 +121,8 @@ builder.Services.AddSingleton(TimeProvider.System);
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
 // connector. Off unless a collector endpoint is configured, so the floor is unaffected.
 var selfOtlp = Environment.GetEnvironmentVariable("OBSERVER_SELF_OTLP");
-var selfProject = Environment.GetEnvironmentVariable("OBSERVER_SELF_PROJECT") ?? "tamp-observer";
-var selfEnv = Environment.GetEnvironmentVariable("OBSERVER_SELF_ENV") ?? "dev";
+// The project and environment it reports under; empty counts as unset (TOBS-184).
+var (selfProject, selfEnv) = SelfTelemetrySettings.From(Environment.GetEnvironmentVariable);
 // OTLP/HTTP endpoint for relaying browser telemetry (ADR 0018): browsers cannot carry the Access-gated OTLP
 // endpoint, so the API relays client events to the collector's HTTP receiver. Default: the gRPC collector host
 // on the HTTP port (collectors expose both), overridable explicitly. Empty counts as unset (TOBS-183).

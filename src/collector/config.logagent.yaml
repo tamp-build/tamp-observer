@@ -96,6 +96,9 @@ processors:
         - k8s.namespace.name
         - k8s.pod.name
         - k8s.pod.uid
+        # The node the pod runs on (TOBS-184), read from the pod's spec.nodeName: the same value the DaemonSet passes
+        # the agent as K8S_NODE_NAME, so records name the node rather than nothing (or the agent pod's host name).
+        - k8s.node.name
       labels:
         # Sample pods carry app in (service-b,service-a,service-c,service-d,service-e,...).
         # Promote that label straight into service.name so the evaluator's EntityResolver discovers one
