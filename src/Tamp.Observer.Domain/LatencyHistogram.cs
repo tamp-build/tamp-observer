@@ -5,7 +5,8 @@ namespace Tamp.Observer.Domain;
 /// in 32 base-2 exponential buckets anchored at 1µs, counts only. Histograms are summable (element-wise add),
 /// so a percentile over an arbitrary query window is derived by summing the per-rollup-bucket arrays and
 /// walking the cumulative counts. The reported value is accurate to the containing power-of-two band, which is
-/// what tiles and sparklines need; an exact percentile still comes from a raw span scan. The same layout backs
+/// what tiles and sparklines need; an exact percentile still comes from a raw span scan. Every tier's series p95 is
+/// this estimate, DuckDB's included, which builds the same histograms from raw spans (TOBS-159). The same layout backs
 /// the freshness/replay-lag histogram (receivedAt - eventTime).
 /// </summary>
 public static class LatencyHistogram
@@ -25,6 +26,17 @@ public static class LatencyHistogram
         var micros = durationNano / MicroNano;
         var idx = 64 - System.Numerics.BitOperations.LeadingZeroCount((ulong)micros); // floor(log2(micros)) + 1
         return Math.Clamp(idx, 0, Buckets - 1);
+    }
+
+    /// <summary>The shortest duration (nanoseconds) that <see cref="Bucketize"/> puts in bucket
+    /// <paramref name="index"/>: 0 for bucket 0, otherwise 2^(index-1) µs. A duration lands in the highest bucket whose
+    /// floor it reaches, so a reader that cannot call <see cref="Bucketize"/> (a SQL engine, TOBS-159) gets the same
+    /// index by counting the floors of buckets 1..31 a duration is at or above, in exact integer comparisons.</summary>
+    public static long BucketFloorNano(int index)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, Buckets);
+        return index == 0 ? 0 : (1L << (index - 1)) * MicroNano;
     }
 
     /// <summary>Add <paramref name="durationNano"/> into <paramref name="hist"/> (mutating).</summary>

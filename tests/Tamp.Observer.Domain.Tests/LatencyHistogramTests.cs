@@ -19,6 +19,24 @@ public sealed class LatencyHistogramTests
         Assert.Equal(expectedIndex, LatencyHistogram.Bucketize(durationNano));
 
     [Fact]
+    public void Bucket_floors_are_where_bucketize_steps_up()
+    {
+        // TOBS-159: a SQL engine bucketizes by counting the floors a duration reaches, so each floor must be exactly the
+        // first duration of its bucket.
+        Assert.Equal(0, LatencyHistogram.BucketFloorNano(0));
+        for (var i = 1; i < LatencyHistogram.Buckets; i++)
+        {
+            var floor = LatencyHistogram.BucketFloorNano(i);
+            Assert.Equal(i, LatencyHistogram.Bucketize(floor));
+            Assert.Equal(i - 1, LatencyHistogram.Bucketize(floor - 1));
+            var reached = Enumerable.Range(1, LatencyHistogram.Buckets - 1).Count(j => floor >= LatencyHistogram.BucketFloorNano(j));
+            Assert.Equal(i, reached);
+        }
+        Assert.Throws<ArgumentOutOfRangeException>(() => LatencyHistogram.BucketFloorNano(LatencyHistogram.Buckets));
+        Assert.Throws<ArgumentOutOfRangeException>(() => LatencyHistogram.BucketFloorNano(-1));
+    }
+
+    [Fact]
     public void Bucketize_clamps_huge_durations_to_overflow()
     {
         Assert.Equal(LatencyHistogram.Buckets - 1, LatencyHistogram.Bucketize(long.MaxValue));
