@@ -77,9 +77,6 @@ public sealed record HealthWatchSettings(
     /// <summary>The setting that turns the watcher off (0/false/off/no).</summary>
     public const string EnabledKey = "OBSERVER_HEALTH_WATCH_ENABLED";
 
-    /// <summary>Read the settings from the process environment.</summary>
-    public static HealthWatchSettings FromEnvironment() => From(Environment.GetEnvironmentVariable);
-
     /// <summary>Read the settings through <paramref name="read"/> (the API passes its configuration, which carries
     /// the environment variables unprefixed and also lets a test host turn the watcher off).</summary>
     public static HealthWatchSettings From(Func<string, string?> read) => From(
