@@ -89,6 +89,22 @@ describe("startRecording", () => {
     expect(currentSessionId()).toBeNull();
   });
 
+  it("scrubs the query string from startUrl and rrweb Meta hrefs", async () => {
+    vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues?token=abc#frag`, origin: ORIGIN });
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key");
+    rr.state.emit?.({ type: 4, timestamp: 1, data: { href: `${ORIGIN}/p/x/issues?token=abc`, width: 1, height: 1 } });
+    rr.state.emit?.({ type: 3, timestamp: 2, data: { source: 2 } });
+    rec.stop();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    const body = posted[0].body;
+    expect(body.startUrl).toBe("/p/x/issues");
+    const events = body.events as { type: number; data: Record<string, unknown> }[];
+    expect(events[0].data).toEqual({ href: "/p/x/issues", width: 1, height: 1 });
+    expect(events[1].data).toEqual({ source: 2 });
+  });
+
   it("records calls made through the typed api client and stamps them with a traceparent", async () => {
     // The app talks to the backend through `api` (openapi-fetch), not raw fetch. The client is created at module
     // load, long before recording starts, so this pins that it still goes through the recording wrapper.
