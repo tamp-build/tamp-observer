@@ -4,8 +4,9 @@ syntax = "proto3";
 // and stores (ADR 0004 admit path; resource attributes for entity resolution, plus span and log
 // bodies). Field numbers and wire types match the real OTLP definitions, and protobuf ignores unknown
 // fields, so this parses real collector output. Enums are declared as int32 (wire-compatible with the
-// real enums). This is a deliberate spike schema; full OTLP types (events, links, metric points,
-// histograms) come with deep reconstruction (ADR 0009).
+// real enums). This is a deliberate spike schema; full OTLP types (links, histograms, non-string
+// attribute values) come with deep reconstruction (ADR 0009). Span events are read only far enough
+// to find OTel `exception` events (TOBS-91, ADR 0015).
 package tamp.observer.otlpmin;
 
 option csharp_namespace = "Tamp.Observer.Evaluator.Otlp";
@@ -55,7 +56,16 @@ message Span {
   fixed64 start_time_unix_nano = 7;
   fixed64 end_time_unix_nano = 8;
   repeated KeyValue attributes = 9;
+  repeated Event events = 11;
   Status status = 15;
+
+  // A time-stamped annotation on the span. OTel records an exception as an event named `exception`
+  // carrying exception.type / exception.message / exception.stacktrace.
+  message Event {
+    fixed64 time_unix_nano = 1;
+    string name = 2;
+    repeated KeyValue attributes = 3;
+  }
 }
 
 message Status {

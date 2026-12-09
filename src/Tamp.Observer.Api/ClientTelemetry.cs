@@ -70,3 +70,33 @@ public static class ClientTelemetry
         return JsonSerializer.Serialize(doc);
     }
 }
+
+/// <summary>
+/// Relays OTLP/JSON logs built by <see cref="ClientTelemetry"/> to the collector's OTLP/HTTP receiver (ADR 0018),
+/// carrying the ingest token when one is configured (ADR 0020, TOBS-92). With no endpoint the relay is off and
+/// <c>/ingest/client</c> drops batches quietly, so the floor is unaffected.
+/// </summary>
+public sealed class ClientTelemetryRelay(string? endpoint, CollectorIngestToken token)
+{
+    private readonly string? _endpoint = string.IsNullOrWhiteSpace(endpoint) ? null : endpoint.TrimEnd('/');
+
+    /// <summary>True when a collector OTLP/HTTP endpoint is configured.</summary>
+    public bool Enabled => _endpoint is not null;
+
+    /// <summary>POSTs <paramref name="otlpJson"/> to <c>{endpoint}/v1/logs</c>. True on a 2xx reply. Throws on a
+    /// transport failure, as <see cref="HttpClient"/> does.</summary>
+    public async Task<bool> SendLogsAsync(HttpClient client, string otlpJson, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (_endpoint is null)
+            throw new InvalidOperationException("The client telemetry relay has no collector endpoint.");
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_endpoint}/v1/logs")
+        {
+            Content = new StringContent(otlpJson, Encoding.UTF8, "application/json"),
+        };
+        token.ApplyTo(request);
+        using var response = await client.SendAsync(request, ct);
+        return response.IsSuccessStatusCode;
+    }
+}

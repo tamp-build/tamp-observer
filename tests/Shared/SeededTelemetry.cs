@@ -2,12 +2,12 @@ using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Tamp.Observer.Storage.Abstractions;
 
-namespace Tamp.Observer.Storage.ClickHouse.Tests;
+namespace Tamp.Observer.Tests.Shared;
 
 /// <summary>
-/// A deterministic mix of spans and logs for the rollup parity and backfill tests: several services and operations,
-/// latencies from sub-microsecond to seconds, errors, Issue fingerprints and sessions, spread over many 60s buckets
-/// and several batches. Each batch carries the rollup delta the evaluator's <see cref="RollupAccumulator"/> folds
+/// A deterministic mix of spans and logs for the rollup parity and backfill tests of both tiers (linked into each
+/// storage test project): several services and operations, latencies from sub-microsecond to seconds, errors, Issue
+/// fingerprints and sessions, spread over many 60s buckets and several batches. Each batch carries the rollup delta the evaluator's <see cref="RollupAccumulator"/> folds
 /// from it, exactly as admit would. The same seed always yields the same input, so a failure is reproducible.
 /// </summary>
 internal static class SeededTelemetry
@@ -76,4 +76,21 @@ internal static class SeededTelemetry
 
     /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
     public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };
+
+    /// <summary>Every rollup-served series read for <paramref name="project"/> over <paramref name="window"/>, as one
+    /// comparable string (bucket offsets relative to the window, so two projects over the same window compare).</summary>
+    public static async Task<string> Snapshot(IObservabilityStore reads, Guid project, TimeWindow window)
+    {
+        var spans = await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 10);
+        var ops = await reads.GetOperationSeriesAsync(new SpanQuery(project, window), 10);
+        var top = await reads.GetTopOperationsAsync(new SpanQuery(project, window));
+        var issues = await reads.GetIssueSeriesAsync(project, window, 10);
+        return string.Join("\n",
+            string.Join(";", spans.Select(b => $"{b.StartUnixNano - window.StartUnixNano}:{b.Count}:{b.ErrorCount}:{b.P95Nano}:{b.Bytes}")),
+            string.Join(";", ops.Select(o => $"{o.Operation}:{o.Count}:{o.ErrorCount}:{o.P95Nano}:{string.Join(",", o.Buckets.Select(b => b.Count))}")),
+            string.Join(";", top.OrderByDescending(o => o.Count).ThenBy(o => o.Operation, StringComparer.Ordinal)
+                .Select(o => $"{o.Operation}:{o.Count}:{o.ErrorCount}")),
+            string.Join(";", issues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)
+                .Select(i => $"{i.Fingerprint}:{i.Sessions}:{string.Join(",", i.Buckets)}")));
+    }
 }

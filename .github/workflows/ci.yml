@@ -24,7 +24,10 @@ jobs:
       # authenticated to the Cloudflare Access gate on otlp.brewingcoder.com with the CI service token.
       OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otlp.brewingcoder.com'
       OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf'
-      OTEL_EXPORTER_OTLP_HEADERS: 'CF-Access-Client-Id=${{ secrets.CF_ACCESS_CLIENT_ID }},CF-Access-Client-Secret=${{ secrets.CF_ACCESS_CLIENT_SECRET }}'
+      # OTLP ingest auth (ADR 0020): when the OBSERVER_OTLP_TOKEN repository secret is set, the build also sends it as
+      # a bearer token (percent-encoded space, per the OTel header format). Unset, as on forks and in PRs that get no
+      # secrets, nothing is added and the headers are exactly as before.
+      OTEL_EXPORTER_OTLP_HEADERS: "CF-Access-Client-Id=${{ secrets.CF_ACCESS_CLIENT_ID }},CF-Access-Client-Secret=${{ secrets.CF_ACCESS_CLIENT_SECRET }}${{ secrets.OBSERVER_OTLP_TOKEN && format(',Authorization=Bearer%20{0}', secrets.OBSERVER_OTLP_TOKEN) || '' }}"
       OBSERVER_BUILD_ENV: 'ci'
 
     steps:

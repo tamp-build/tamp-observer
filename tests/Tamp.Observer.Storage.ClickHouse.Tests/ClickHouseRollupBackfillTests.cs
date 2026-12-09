@@ -1,6 +1,6 @@
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
-using static Tamp.Observer.Storage.ClickHouse.Tests.SeededTelemetry;
+using static Tamp.Observer.Tests.Shared.SeededTelemetry;
 
 namespace Tamp.Observer.Storage.ClickHouse.Tests;
 

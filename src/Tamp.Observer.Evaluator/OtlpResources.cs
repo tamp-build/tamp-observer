@@ -17,6 +17,15 @@ public static class ResourceKeys
     /// <summary>OTLP exception attribute; the preferred Issue fingerprint source (ADR 0015).</summary>
     public const string ExceptionType = "exception.type";
 
+    /// <summary>OTLP exception attribute: the exception's message.</summary>
+    public const string ExceptionMessage = "exception.message";
+
+    /// <summary>OTLP exception attribute: the exception's stack trace (read by the stack-trace panel, TOBS-27).</summary>
+    public const string ExceptionStacktrace = "exception.stacktrace";
+
+    /// <summary>The name of the OTel span event that records an exception (TOBS-91).</summary>
+    public const string ExceptionEventName = "exception";
+
     /// <summary>The browser-minted session id, stamped on spans/logs for the correlation walk (ADR 0010/0014).</summary>
     public const string SessionId = "tamp.session.id";
 
@@ -31,11 +40,13 @@ public sealed class ResourceAttributes(IReadOnlyDictionary<string, string> attrs
     public IReadOnlyDictionary<string, string> All => attrs;
 }
 
-/// <summary>A span extracted from a trace payload.</summary>
+/// <summary>A span extracted from a trace payload. <paramref name="ExceptionEvents"/> holds the string attributes of
+/// the span's OTel <c>exception</c> events in recording order (TOBS-91); every other span event is not read.</summary>
 public sealed record ParsedSpan(
     string TraceId, string SpanId, string? ParentSpanId, string Name, int Kind,
     long StartUnixNano, long EndUnixNano, int StatusCode, string? StatusMessage,
-    IReadOnlyDictionary<string, string> Attributes);
+    IReadOnlyDictionary<string, string> Attributes,
+    IReadOnlyList<IReadOnlyDictionary<string, string>>? ExceptionEvents = null);
 
 /// <summary>A log record extracted from a logs payload.</summary>
 public sealed record ParsedLog(
@@ -79,7 +90,7 @@ public static class OtlpParser
                     spans.Add(new ParsedSpan(
                         Hex(s.TraceId), Hex(s.SpanId), NullableHex(s.ParentSpanId), s.Name, s.Kind,
                         (long)s.StartTimeUnixNano, (long)s.EndTimeUnixNano,
-                        s.Status?.Code ?? 0, s.Status?.Message, StringAttrs(s.Attributes)));
+                        s.Status?.Code ?? 0, s.Status?.Message, StringAttrs(s.Attributes), ExceptionEvents(s)));
             result.Add(new ParsedResource(Attrs(rs.Resource), spans, [], []));
         }
         return result;
@@ -126,6 +137,17 @@ public static class OtlpParser
             result.Add(new ParsedResource(Attrs(rm.Resource), [], [], points));
         }
         return result;
+    }
+
+    // Only the exception events are kept: they are all the admit path reads (TOBS-91), and a span can carry many
+    // other events (messaging, retries) that would otherwise be copied for nothing. Null when there are none.
+    private static List<IReadOnlyDictionary<string, string>>? ExceptionEvents(Span span)
+    {
+        List<IReadOnlyDictionary<string, string>>? events = null;
+        foreach (var e in span.Events)
+            if (e.Name == ResourceKeys.ExceptionEventName)
+                (events ??= []).Add(StringAttrs(e.Attributes));
+        return events;
     }
 
     private static ResourceAttributes Attrs(Resource? resource)

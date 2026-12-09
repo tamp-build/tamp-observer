@@ -402,7 +402,7 @@ class Build : TampBuild
 
     // ----- Helm chart (dogfood Tamp.Helm, rule #3; k8s deploy) -----
 
-    Target HelmLint => _ => _
+    Target HelmRender => _ => _
         .Description("Lint (strict) and render the tamp-observer Helm chart once per OTLP ingest-auth mode (ADR 0020).")
         .Executes(() => HelmModes.SelectMany(mode => new[]
         {
@@ -424,24 +424,56 @@ class Build : TampBuild
             }),
         }));
 
-    static readonly (string Name, Dictionary<string, string> Values)[] HelmModes =
+    Target HelmLint => _ => _
+        .DependsOn(nameof(HelmRender))
+        .Description("Lint and render the Helm chart per ingest-auth mode, then check the api gets the ingest token "
+            + "exactly when auth is on (TOBS-92).")
+        .Executes(() =>
+        {
+            foreach (var mode in HelmModes)
+            {
+                var api = Artifacts / "helm" / mode.Name / "tamp-observer" / "templates" / "api.yaml";
+                if (!System.IO.File.Exists(api.Value))
+                    throw new InvalidOperationException($"HelmLint: {mode.Name} rendered no api manifest at {api}.");
+                var text = System.IO.File.ReadAllText(api.Value);
+                var sendsToken = text.Contains("- name: OBSERVER_OTLP_TOKEN\n", StringComparison.Ordinal)
+                    || text.Contains("- name: OBSERVER_OTLP_TOKEN\r\n", StringComparison.Ordinal);
+                if (sendsToken != mode.ApiToken)
+                    throw new InvalidOperationException(mode.ApiToken
+                        ? $"HelmLint: {mode.Name} turns ingest auth on, but the api has no OBSERVER_OTLP_TOKEN env."
+                        : $"HelmLint: {mode.Name} leaves ingest auth off, but the api has an OBSERVER_OTLP_TOKEN env.");
+                Console.WriteLine($"  {mode.Name}: api OBSERVER_OTLP_TOKEN {(sendsToken ? "wired" : "absent")}, as expected");
+            }
+        });
+
+    static readonly (string Name, bool ApiToken, Dictionary<string, string> Values)[] HelmModes =
     [
-        // Defaults: ingest auth off, the floor.
-        ("ingest-auth-off", []),
-        // Ingest auth on with a chart-created dev Secret (both tokens), plus the log-agent that must send the token.
-        ("ingest-auth-chart-secret", new()
+        // Defaults: ingest auth off, the floor. The api gets no token.
+        ("ingest-auth-off", false, []),
+        // Ingest auth on with a chart-created dev Secret (both tokens), plus the log-agent and the api's
+        // self-telemetry, which must send the token.
+        ("ingest-auth-chart-secret", true, new()
         {
             ["collector.ingestAuth.enabled"] = "true",
             ["collector.ingestAuth.token"] = "lint-current",
             ["collector.ingestAuth.previousToken"] = "lint-previous",
             ["logAgent.enabled"] = "true",
+            ["api.selfTelemetry.enabled"] = "true",
         }),
-        // Ingest auth on, token from an existing Secret (no chart-created Secret, no checksum annotation).
-        ("ingest-auth-existing-secret", new()
+        // Ingest auth on, token from an existing Secret (no chart-created Secret, no checksum annotation). The api
+        // gets the token even with self-telemetry off: the browser-telemetry relay may still be configured.
+        ("ingest-auth-existing-secret", true, new()
         {
             ["collector.ingestAuth.enabled"] = "true",
             ["collector.ingestAuth.existingSecret"] = "observer-ingest-auth",
             ["logAgent.enabled"] = "true",
+        }),
+        // CI source-map upload clients (ADR 0019): the value is rendered into the API container env. Commas
+        // would need escaping for helm --set, so use a single client with a single project here. Ingest auth
+        // stays off, so the api gets no token.
+        ("symbol-upload-clients", false, new()
+        {
+            ["api.symbolUploadClients"] = "lint-ci=lint-project",
         }),
     ];
 }

@@ -126,6 +126,12 @@ api:
     audience: "tamp-observer"
     clientId: "tamp-observer"   # the SPA's public PKCE client (the Dex staticClient id), served to the browser
     allowHttp: false
+  # CI source-map uploads by IdP machine identity (ADR 0019): OBSERVER_SYMBOL_UPLOAD_CLIENTS. Format:
+  # clientId=projectKey[,projectKey...], entries separated by ';' (for example "ci-client=web-frontend,admin;
+  # other-ci=mobile"). Each client may upload source maps to the listed projects and do nothing else; there is no
+  # wildcard, and the SPA's own client id (api.oidc.clientId) is refused at startup. Empty (the default) admits no
+  # machine identity, so CI uploads stay closed. A malformed value fails API startup. See docs/deployment.md.
+  symbolUploadClients: ""
   selfTelemetry:
     enabled: false
     otlp: ""              # e.g. http://<release>-collector:4317
