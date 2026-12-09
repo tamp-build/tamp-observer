@@ -20,8 +20,13 @@ var connectionString = Environment.GetEnvironmentVariable("OBSERVER_DB")
     ?? "Host=localhost;Port=5432;Database=observer;Username=observer;Password=observer";
 var spoolDirectory = Environment.GetEnvironmentVariable("OBSERVER_SPOOL")
     ?? "./_spool";
+// Tier dials, resolved before anything else so a misspelled value stops the evaluator here instead of silently
+// writing the floor while the API reads another tier (TOBS-137). Unset keeps the floor; values match
+// case-insensitively; anything else throws with the valid values.
 // Raw-bucket tier dial (ADR 0004 section 2): "file" (floor) or "valkey" (high).
-var rawBucketTier = Environment.GetEnvironmentVariable("OBSERVER_RAWBUCKET") ?? "file";
+var rawBucketTier = TierDials.RawBucket(Environment.GetEnvironmentVariable(TierDials.RawBucketVariable));
+// Storage-tier write dial (ADR 0005/0006, TOBS-19): "postgres" (floor) or "clickhouse".
+var sinkTier = TierDials.Sink(Environment.GetEnvironmentVariable(TierDials.SinkVariable));
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
 // Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
 // pending are redelivered to its successor at once. A standby evaluator can share it, since it reads only once it holds
@@ -74,7 +79,14 @@ if (args.Length >= 2 && args[0] == "create-project")
 if (args.Length >= 2 && args[0] == "allow-user")
 {
     var email = args[1];
-    var role = args.Length >= 3 && Enum.TryParse<Role>(args[2], ignoreCase: true, out var r) ? r : Role.Viewer;
+    // A role by name only (TOBS-130): a number such as "7" would store a role that grants nothing.
+    var role = Role.Viewer;
+    if (args.Length >= 3 && !EnumNames.TryParse(args[2], out role))
+    {
+        Console.Error.WriteLine($"unknown role '{args[2]}': must be one of {string.Join(", ", EnumNames.Lower<Role>())}");
+        Environment.ExitCode = 2;
+        return;
+    }
     using var store = ObserverStore.For(connectionString);
     await ObserverSchema.ApplyAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
@@ -95,7 +107,7 @@ static RollupFold NewRollupFold()
     return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
 }
 
-if (args.Length >= 1 && args[0] == "rollup-backfill" && Environment.GetEnvironmentVariable("OBSERVER_SINK") == "clickhouse")
+if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
@@ -123,8 +135,7 @@ builder.Services.AddTampObserverStore(connectionString);
 // Storage-tier write dial (ADR 0005/0006, TOBS-19): the floor writes everything to Postgres. Dialing the
 // telemetry tier up to ClickHouse keeps entities/issues in Postgres (the system of record) and fans the
 // high-volume spans/logs to ClickHouse via a composite sink. Absent OBSERVER_SINK = postgres floor; the
-// loosening to a second tier is explicit, never defaulted on.
-var sinkTier = Environment.GetEnvironmentVariable("OBSERVER_SINK") ?? "postgres";
+// loosening to a second tier is explicit, never defaulted on. The dial itself is read at the top.
 if (sinkTier == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
@@ -167,8 +178,9 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
         ClaimIdle = valkeyClaimIdle,
         MaxDeliveries = valkeyMaxDeliveries,
     },
-    // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116); orphans
-    // past the grace period are removed and unreadable files skipped (TOBS-118).
+    // "file", the only other value TierDials admits. A consumed spool file that cannot be deleted is held, never
+    // admitted twice, and logged here (TOBS-116); orphans past the grace period are removed and unreadable files
+    // skipped (TOBS-118).
     _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
     {
         OrphanGrace = spoolOrphanGrace,

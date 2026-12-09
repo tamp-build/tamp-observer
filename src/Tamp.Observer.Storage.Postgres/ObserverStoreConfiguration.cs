@@ -60,24 +60,29 @@ public static class ObserverStoreConfiguration
             .Index(x => x.QuarantinedAt);
 
         // Promoted telemetry (ADR 0004 admit path). Indexed for the common slice/correlation reads:
-        // by entity (Service, Version), by trace, and by time.
+        // by entity (Service, Version), by trace, and by time. ReceivedAt is indexed for retention (TOBS-137): the
+        // prune and the oldest-record read key on when a row was received, never on the agent's clock, and use
+        // TelemetryRetention.ReceivedAtExpr, the expression of this index.
         options.Schema.For<IngestedSpan>()
             .Index(x => x.ServiceId)
             .Index(x => x.VersionId)
             .Index(x => x.TraceId)
-            .Index(x => x.StartUnixNano);
+            .Index(x => x.StartUnixNano)
+            .Index(x => x.ReceivedAt);
 
         options.Schema.For<IngestedLog>()
             .Index(x => x.ServiceId)
             .Index(x => x.VersionId)
             .Index(x => x.TraceId)
-            .Index(x => x.TimeUnixNano);
+            .Index(x => x.TimeUnixNano)
+            .Index(x => x.ReceivedAt);
 
         // Gauge/sum metric points (ADR 0004 admit path, TOBS-43): queried by name over a time window.
         options.Schema.For<IngestedMetric>()
             .Index(x => x.ServiceId)
             .Index(x => x.Name)
-            .Index(x => x.TimeUnixNano);
+            .Index(x => x.TimeUnixNano)
+            .Index(x => x.ReceivedAt);
 
         // Issue model (ADR 0015): one Issue per (Project, Service, Fingerprint); queried by status/recency.
         // Optimistic concurrency (TOBS-73): the evaluator's projection and a human status change both write the whole
