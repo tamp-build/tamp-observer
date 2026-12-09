@@ -446,24 +446,32 @@ partial class Build : TampBuild
 
     Target HelmRender => _ => _
         .Description("Lint (strict) and render the tamp-observer Helm chart once per OTLP ingest-auth mode (ADR 0020).")
-        .Executes(() => HelmModes.SelectMany(mode => new[]
+        .Executes(() => HelmModes.SelectMany(mode =>
         {
-            Helm.Lint(HelmBin, s =>
+            // helm template --output-dir appends hook manifests (the provision Job) to a file that already exists, so a
+            // re-render would carry the previous run's Job into HelmLint's checks: start each mode from an empty dir.
+            var outDir = Artifacts / "helm" / mode.Name;
+            if (System.IO.Directory.Exists(outDir.Value))
+                outDir.Delete();
+            return new[]
             {
-                s.Chart = Chart.Value;
-                s.Strict = true;
-                foreach (var (key, value) in mode.Values)
-                    s.Values[key] = value;
-            }),
-            // Lint reports a failed `required` only as INFO; a render fails on it, so render every mode as well.
-            Helm.Template(HelmBin, s =>
-            {
-                s.Release = "lint";
-                s.Chart = Chart.Value;
-                s.OutputDir = (Artifacts / "helm" / mode.Name).Value;
-                foreach (var (key, value) in mode.Values)
-                    s.Values[key] = value;
-            }),
+                Helm.Lint(HelmBin, s =>
+                {
+                    s.Chart = Chart.Value;
+                    s.Strict = true;
+                    foreach (var (key, value) in mode.Values)
+                        s.Values[key] = value;
+                }),
+                // Lint reports a failed `required` only as INFO; a render fails on it, so render every mode as well.
+                Helm.Template(HelmBin, s =>
+                {
+                    s.Release = "lint";
+                    s.Chart = Chart.Value;
+                    s.OutputDir = outDir.Value;
+                    foreach (var (key, value) in mode.Values)
+                        s.Values[key] = value;
+                }),
+            };
         }));
 
     Target HelmLint => _ => _
@@ -471,7 +479,9 @@ partial class Build : TampBuild
         .Description("Lint and render the Helm chart per mode, then check the api gets the ingest token exactly when "
             + "auth is on (TOBS-92), an nginx ingress's body-size limit follows the upload cap (TOBS-97), the raw bucket "
             + "is Valkey on every component, every pod with a writable PVC sets fsGroup, and an unsupported or "
-            + "contradictory raw-bucket choice fails the render with its reason (TOBS-115).")
+            + "contradictory raw-bucket choice fails the render with its reason (TOBS-115), every pod but the listed "
+            + "root ones sets runAsNonRoot and the non-root components run hardened containers, and a leftover "
+            + "valkey.enabled=false is refused (TOBS-122).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -489,6 +499,7 @@ partial class Build : TampBuild
                 Console.WriteLine($"  {mode.Name}: api OBSERVER_OTLP_TOKEN {(sendsToken ? "wired" : "absent")}, as expected");
                 HelmCheckRawBucket(mode.Name);
                 HelmCheckWritableVolumes(mode.Name);
+                HelmCheckPodSecurity(mode.Name);
 
                 if (mode.IngressBodySize is not { } expected)
                     continue;
@@ -594,8 +605,9 @@ partial class Build : TampBuild
             ["collector.rawBucket"] = "file",
             ["valkey.enabled"] = "false",
         }),
-        // Contradictory: the Valkey tier with the bundled Valkey off, and there is no external Valkey setting.
-        ("raw-bucket-valkey-disabled", "collector.rawBucket=valkey needs valkey.enabled=true", new()
+        // TOBS-122: valkey.enabled was removed; a site file that still turns Valkey off is told so, since there is no
+        // external Valkey setting to fall back on.
+        ("valkey-enabled-false", "valkey.enabled was removed from this chart", new()
         {
             ["valkey.enabled"] = "false",
         }),
@@ -625,6 +637,120 @@ partial class Build : TampBuild
                     $"HelmLint: {refusal.Name} failed the render without saying '{refusal.ExpectedMessage}':\n{stderr}");
             Console.WriteLine($"  {refusal.Name}: render refused, as expected: {refusal.ExpectedMessage}");
         }
+
+        // TOBS-122: a site file written for the older chart may still say valkey.enabled=true, which is what the chart
+        // does anyway, so it must keep rendering.
+        var leftoverStderr = new StringWriter();
+        var leftover = ProcessRunner.Execute(Helm.Template(HelmBin, s =>
+        {
+            s.Release = "lint";
+            s.Chart = Chart.Value;
+            s.Values["valkey.enabled"] = "true";
+        }), stdout: TextWriter.Null, stderr: leftoverStderr, sourceTargetName: nameof(HelmLint));
+        if (leftover != 0)
+            throw new InvalidOperationException($"HelmLint: a leftover valkey.enabled=true must still render:\n{leftoverStderr}");
+        Console.WriteLine("  valkey-enabled-true: renders, as expected (the leftover value is ignored)");
+    }
+
+    // Pods that run as root, and why. Every other rendered workload must set runAsNonRoot (TOBS-122).
+    static readonly Dictionary<string, string> HelmRootPods = new()
+    {
+        ["postgres"] = "the image starts as root and owns its own data directory before dropping to postgres",
+        ["log-agent"] = "it reads root-owned node log files",
+    };
+
+    // TOBS-122: components whose containers run hardened, with the pod securityContext lines each needs beyond
+    // runAsNonRoot (a pinned uid where the image starts as root or names its user instead of a uid) and any other
+    // line its manifest needs (Dex's entrypoint writes its rendered config to /tmp, so that stays writable).
+    static readonly Dictionary<string, (string[] PodLines, string[] ManifestLines)> HelmHardenedPods = new()
+    {
+        ["collector"] = ([], []),
+        ["evaluator"] = ([], []),
+        ["provision-sample"] = ([], []),
+        ["valkey"] = (["runAsUser: 999", "runAsGroup: 1000"], []),
+        ["dex"] = (["runAsUser: 1001", "runAsGroup: 1001"], ["mountPath: /tmp", "medium: Memory"]),
+    };
+
+    static readonly string[] HelmHardenedContainerLines =
+        ["allowPrivilegeEscalation: false", "readOnlyRootFilesystem: true"];
+
+    // The block under the first `key:` at exactly this indent, and every later one (one per container), as text.
+    static string YamlBlocks(string doc, int indent, string key)
+    {
+        var blocks = new List<string>();
+        var lines = doc.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i] != new string(' ', indent) + key + ":")
+                continue;
+            for (i++; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (line.Trim().Length > 0 && line.Length - line.TrimStart(' ').Length <= indent)
+                {
+                    i--;
+                    break;
+                }
+                blocks.Add(line);
+            }
+        }
+        return string.Join("\n", blocks);
+    }
+
+    static bool HasYamlLine(string block, string line) =>
+        Regex.IsMatch(block, $@"^\s+{Regex.Escape(line)}\s*$", RegexOptions.Multiline);
+
+    // TOBS-122: if an image regressed to root, runAsNonRoot makes the kubelet refuse it instead of running it. Checks
+    // every rendered workload, so one added later is held to the same rule unless it is listed as a root pod.
+    void HelmCheckPodSecurity(string mode)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var report = new List<string>();
+        var hardened = new HashSet<string>();
+        foreach (var file in System.IO.Directory.EnumerateFiles(templates.Value, "*.yaml").Order(StringComparer.Ordinal))
+        {
+            foreach (var doc in Regex.Split(ReadRendered(file), @"^---\s*$", RegexOptions.Multiline))
+            {
+                var kind = Regex.Match(doc, @"^kind:\s*(\S+)", RegexOptions.Multiline).Groups[1].Value;
+                if (kind is not ("Deployment" or "StatefulSet" or "DaemonSet" or "Job"))
+                    continue;
+                var component = Regex.Match(doc, @"app\.kubernetes\.io/component:\s*(\S+)").Groups[1].Value;
+                var where = $"the {kind} '{component}' in {System.IO.Path.GetFileName(file)}";
+                if (HelmRootPods.TryGetValue(component, out var reason))
+                {
+                    report.Add($"{component} (root: {reason})");
+                    continue;
+                }
+                // spec.template.spec.securityContext sits at indent 6 in every workload kind the chart renders.
+                var pod = YamlBlocks(doc, 6, "securityContext");
+                if (!HasYamlLine(pod, "runAsNonRoot: true"))
+                    throw new InvalidOperationException(
+                        $"HelmLint: {mode}: {where} sets no pod securityContext.runAsNonRoot: true, so a root image would run.");
+                if (!HelmHardenedPods.TryGetValue(component, out var expected))
+                {
+                    report.Add($"{component} (runAsNonRoot)");
+                    continue;
+                }
+                foreach (var line in expected.PodLines)
+                    if (!HasYamlLine(pod, line))
+                        throw new InvalidOperationException($"HelmLint: {mode}: {where}: the pod securityContext is missing '{line}'.");
+                var container = YamlBlocks(doc, 10, "securityContext");
+                foreach (var line in HelmHardenedContainerLines)
+                    if (!HasYamlLine(container, line))
+                        throw new InvalidOperationException($"HelmLint: {mode}: {where}: the container securityContext is missing '{line}'.");
+                if (!Regex.IsMatch(container, @"^\s+drop:\n\s+- ALL\s*$", RegexOptions.Multiline))
+                    throw new InvalidOperationException($"HelmLint: {mode}: {where}: the container does not drop ALL capabilities.");
+                foreach (var line in expected.ManifestLines)
+                    if (!HasYamlLine(doc, line))
+                        throw new InvalidOperationException($"HelmLint: {mode}: {where} is missing '{line}'.");
+                hardened.Add(component);
+                report.Add($"{component} (runAsNonRoot, hardened container)");
+            }
+        }
+        var missing = HelmHardenedPods.Keys.Where(c => !hardened.Contains(c)).ToList();
+        if (missing.Count > 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: expected hardened workloads did not render: {string.Join(", ", missing)}.");
+        Console.WriteLine($"  {mode}: pod security: {string.Join(", ", report)}");
     }
 
     // Name, whether the api must get the ingest token, the expected ingress proxy-body-size annotation (null: the

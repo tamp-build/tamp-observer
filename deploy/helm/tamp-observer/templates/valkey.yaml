@@ -1,4 +1,5 @@
-{{- if .Values.valkey.enabled }}
+{{- /* Always deployed: Valkey is the only raw bucket (TOBS-115), and there is no valkey.enabled (TOBS-122). The
+tamp-observer.rawBucket helper, which the collector and evaluator include, refuses a leftover valkey.enabled=false. */}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -29,6 +30,11 @@ spec:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "valkey") | nindent 8 }}
     spec:
+      {{- with .Values.valkey.podSecurityContext }}
+      # The image starts as root and drops to valkey (uid 999); start it as that user directly (TOBS-122).
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: valkey
           image: {{ .Values.valkey.image | quote }}
@@ -45,4 +51,7 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.valkey.resources | nindent 12 }}
-{{- end }}
+          {{- with .Values.valkey.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
