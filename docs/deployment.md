@@ -206,14 +206,15 @@ top of it, since the live rollup already covers those events.
 
 ### Agent clocks and the charts
 
-Every chart (span, operation and issue series, top operations, the Overview totals served from the rollup) is drawn
+Every chart (span, operation and issue series, top operations, the Overview's request and error-rate tiles) is drawn
 by when each event happened, as long as the agent's clock can be believed. The evaluator compares each event's own
 timestamp with the time the collector received it: within `OBSERVER_CLOCK_SKEW_PAST_MINUTES` (default 1440, a day)
 before receipt and `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` (default 15) after it, the event is charted at its own time,
 so telemetry an exporter queued through an outage or a browser sent after being offline still lands where it
 happened. Outside those bounds the agent's clock is taken to be wrong and the event is charted when it was received:
 an agent a year slow shows up now, not in a bucket that retention deletes on its next pass, and one a day fast shows
-up now, not in the future. Traces, logs and the percentile read still show each event's own timestamp.
+up now, not in the future. Traces, logs and the percentile read (the Overview latency tile) still show each event's
+own timestamp.
 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
