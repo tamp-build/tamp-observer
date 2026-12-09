@@ -852,7 +852,6 @@ ORDER BY at_nano DESC LIMIT 1";
     private async Task ReadAsync(
         DuckDBConnection conn, string sql, (string Name, object Value)[] bind, Action<DbDataReader> row, CancellationToken ct)
     {
-        string? refreshedFor = null;
         for (var attempt = 0; ; attempt++)
         {
             await using var cmd = Command(conn, sql, bind);
@@ -864,18 +863,16 @@ ORDER BY at_nano DESC LIMIT 1";
             catch (DuckDBException ex) when (IsMissingTable(ex))
             {
                 // TOBS-85: a table that never exists (no metrics sent) must not clear the cached schema of every
-                // table on every read. A table recently confirmed absent reads as empty without a refresh; it is
-                // re-checked once the interval passes, so a table that appears later is seen after it.
-                var table = MissingTableName(ex);
-                if (attempt > 0 || IsKnownAbsent(table))
+                // table on every read. Ask Postgres directly whether the table exists now (one catalog lookup that
+                // leaves the cache alone) and refresh only when it does, so a table created after the attach is
+                // still seen on the very next read (TOBS-59).
+                if (attempt > 0)
+                    return;
+                if (MissingTableName(ex) is { } table && !await ExistsInPostgresAsync(conn, table, ct))
                     return;
                 await RefreshCatalogAsync(conn, ct);
-                MarkAbsent(table);
-                refreshedFor = table;
                 continue;
             }
-            if (refreshedFor is not null)
-                _absentUntil.TryRemove(refreshedFor, out _);
             await using (reader)
                 while (await reader.ReadAsync(ct))
                     row(reader);
@@ -883,32 +880,34 @@ ORDER BY at_nano DESC LIMIT 1";
         }
     }
 
-    /// <summary>How long a table confirmed absent is remembered before the next read refreshes the catalog again.</summary>
-    internal static readonly TimeSpan AbsentTableInterval = TimeSpan.FromSeconds(30);
-
-    /// <summary>Clock for the absent-table memo. Test seam.</summary>
-    internal Func<DateTime> UtcNow { get; init; } = static () => DateTime.UtcNow;
-
     /// <summary>Number of catalog refreshes (pg_clear_cache) issued. Test seam.</summary>
     internal int CatalogRefreshCount => Volatile.Read(ref _refreshes);
 
     private int _refreshes;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _absentUntil = new(StringComparer.Ordinal);
 
-    private bool IsKnownAbsent(string table) =>
-        _absentUntil.TryGetValue(table, out var until) && UtcNow() < until;
+    // Whether the document schema holds a table of this name right now, asked of Postgres itself through the attached
+    // database, which bypasses the extension's cached catalog. The name comes from DuckDB's error about our own SQL
+    // and is checked to be a plain identifier before it is spliced into the remote query.
+    private async Task<bool> ExistsInPostgresAsync(DuckDBConnection conn, string table, CancellationToken ct)
+    {
+        if (!PlainIdentifier(table) || !PlainIdentifier(schema))
+            return true;
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText =
+            $"SELECT * FROM postgres_query('pg', 'SELECT to_regclass(''{schema}.{table}'') IS NOT NULL AS present')";
+        return await cmd.ExecuteScalarAsync(ct) is true;
+    }
 
-    // Marked before the retry; a retry that succeeds clears the mark (the refresh revealed the table).
-    private void MarkAbsent(string table) => _absentUntil[table] = UtcNow() + AbsentTableInterval;
+    private static bool PlainIdentifier(string s) => System.Text.RegularExpressions.Regex.IsMatch(s, "^[A-Za-z0-9_]+$");
 
     // "Catalog Error: Table with name mt_doc_ingestedmetric does not exist!" -> "mt_doc_ingestedmetric". Falls back
-    // to the whole message when the shape differs, which still memoizes per distinct error text.
-    internal static string MissingTableName(DuckDBException ex)
+    // to null when the shape differs (a missing schema, say), which takes the plain refresh path.
+    internal static string? MissingTableName(DuckDBException ex)
     {
         const string marker = "Table with name ";
         var i = ex.Message.IndexOf(marker, StringComparison.Ordinal);
         if (i < 0)
-            return ex.Message;
+            return null;
         var rest = ex.Message[(i + marker.Length)..];
         var end = rest.IndexOf(' ');
         return end < 0 ? rest : rest[..end];

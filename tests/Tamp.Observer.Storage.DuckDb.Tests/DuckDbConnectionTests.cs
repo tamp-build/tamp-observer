@@ -193,35 +193,37 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
     }
 
     [Fact]
-    public async Task A_table_known_to_be_absent_does_not_clear_the_catalog_on_every_read()
+    public async Task A_table_that_does_not_exist_does_not_clear_the_catalog_on_every_read()
     {
-        // TOBS-85: an install that sends no metrics has no metric table; each read used to run pg_clear_cache.
+        // TOBS-85: an install that sends no metrics has no metric table; each read used to run pg_clear_cache, dropping
+        // the cached schema of every attached table. Now Postgres is asked directly and the cache is left alone.
         var cold = await CreateDatabase();
-        var now = DateTime.UtcNow;
-        using var reads = new DuckDbObservabilityStore(cold) { UtcNow = () => now };
+        using var reads = new DuckDbObservabilityStore(cold);
         var project = Guid.NewGuid();
         var svc = Guid.NewGuid();
+        using (var store = ObserverStore.For(cold))
+        {
+            // Another table exists, so the schema is there and only the metric table is missing.
+            await using var s = store.LightweightSession();
+            s.Store(Log(project, svc, 200, "hello"));
+            await s.SaveChangesAsync();
+        }
 
-        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
-        var afterFirst = reads.CatalogRefreshCount;
-        Assert.True(afterFirst >= 1);
+        Assert.Single(await reads.GetLogsAsync(new LogQuery(project, Window)));
+        var before = reads.CatalogRefreshCount;
+        for (var i = 0; i < 3; i++)
+            Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Equal(before, reads.CatalogRefreshCount);
 
-        // Within the interval: still empty, and no further refresh.
-        now += TimeSpan.FromSeconds(5);
-        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
-        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
-        Assert.Equal(afterFirst, reads.CatalogRefreshCount);
-
-        // The table appears; past the interval it is re-checked and seen.
+        // The table appears: the very next read sees it (TOBS-59 still holds), refreshing at most once.
         using (var store = ObserverStore.For(cold))
         {
             await using var s = store.LightweightSession();
             s.Store(Metric(project, svc, "queue.depth", 4, 300));
             await s.SaveChangesAsync();
         }
-        now += DuckDbObservabilityStore.AbsentTableInterval + TimeSpan.FromSeconds(1);
         Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300)], await reads.GetLatestMetricsAsync(project, Window));
-        Assert.True(reads.CatalogRefreshCount > afterFirst);
+        Assert.InRange(reads.CatalogRefreshCount, before, before + 1);
     }
 
     private async Task<string> CreateDatabase()
