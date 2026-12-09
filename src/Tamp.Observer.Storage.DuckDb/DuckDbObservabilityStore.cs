@@ -16,8 +16,9 @@ namespace Tamp.Observer.Storage.DuckDb;
 /// pre-bundles the extension. The span/log fields are read out of Marten's jsonb `data` column.
 /// <para>The reads the other tiers serve from the rollup (span, operation and issue series, top operations) are
 /// answered here from the raw events, keyed by the rollup bucket each event falls in (<see cref="RollupGrid"/>), so
-/// they count exactly what the rollup counts on any window (TOBS-143). Percentiles are nearest-rank
-/// (<see cref="NearestRank"/>), the one definition every tier computes identically.</para>
+/// they count exactly what the rollup counts on any window (TOBS-143). Raw percentiles are nearest-rank
+/// (<see cref="NearestRank"/>), the one definition every tier computes identically; series p95s are the rollup's
+/// histogram estimate, built here from the raw durations on the same grid (TOBS-159).</para>
 /// <para>Those reads key on the same chart time the rollup is bucketed by (TOBS-156, <see cref="ClockSkewTolerance"/>):
 /// <paramref name="clockSkew"/> must be the evaluator's tolerance (null: the default). Document reads (traces, logs,
 /// percentiles) stay on each event's own time.</para>
@@ -472,34 +473,22 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
         var (where, spanBind) = SpanWhere(query, onGrid: true);
-        var bind = spanBind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToList();
-        // DuckDB is the columnar accelerator: volume and errors per bucket, keyed by rollup bucket so they match the
-        // rollup the other tiers read (TOBS-143), and an exact nearest-rank p95 over the bucket's raw durations, where
-        // the rollup tiers can only estimate one from a histogram.
+        var bind = spanBind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
+        // Volume, errors and the latency histogram per output bucket, keyed by rollup bucket so they match the rollup the
+        // other tiers read (TOBS-143). The p95 is the rollup's estimate over the same histogram and maximum (TOBS-159),
+        // so it agrees with the other tiers to the nanosecond rather than being a different, exact statistic.
         var sql = $@"
-SELECT b, c, e, {NearestRankSql("s", "c", 95)} AS p95 FROM (
-    SELECT {Bucket("StartUnixNano")} AS b,
-           count(*) AS c,
-           count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e,
-           list_sort(list(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT))) AS s
-    FROM {_spans} WHERE {where} GROUP BY b
-)";
-        var counts = new long[buckets];
-        var errors = new long[buckets];
-        var p95 = new long[buckets];
+SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE err) AS e, max(d) AS mx FROM (
+    SELECT {Bucket("StartUnixNano")} AS b, {SpanDuration} AS d, {SpanIsError} AS err
+    FROM {_spans} WHERE {where}
+) GROUP BY b, h";
+        var agg = new LatencyAgg(buckets);
         await using (var lease = await OpenAsync(ct))
-        {
-            await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
-            {
-                var b = Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1);
-                counts[b] += Convert.ToInt64(r["c"]);
-                errors[b] += Convert.ToInt64(r["e"]);
-                p95[b] = (long)Dbl(r["p95"]);
-            }, ct);
-        }
+            await ReadAsync(lease.Conn, sql, bind, r => agg.Add(r), ct);
+
         var list = new List<SeriesBucket>(buckets);
         for (var i = 0; i < buckets; i++)
-            list.Add(new SeriesBucket(query.Window.StartUnixNano + (long)i * width, counts[i], errors[i], p95[i]));
+            list.Add(new SeriesBucket(query.Window.StartUnixNano + (long)i * width, agg.Counts[i], agg.Errors[i], agg.P95(i)));
         return list;
     }
 
@@ -508,50 +497,84 @@ SELECT b, c, e, {NearestRankSql("s", "c", 95)} AS p95 FROM (
         buckets = Math.Clamp(buckets, 1, 500);
         limit = limit <= 0 ? 10 : limit;
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
-        // Keyed by rollup bucket, as the other tiers' rollup is (TOBS-143).
+        // Keyed by rollup bucket, as the other tiers' rollup is (TOBS-143), with the latency histogram per (operation,
+        // output bucket) so both the sparkline p95s and the overall p95 are the rollup's estimate (TOBS-159). Every
+        // operation is folded and the top ones picked here, as the rollup tiers pick them: by calls, then name ordinally.
         var (where, bind) = SpanWhere(query, onGrid: true);
         var bindW = bind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
-        const string dur = "CAST(json_extract_string(data,'$.DurationNano') AS BIGINT)";
-        const string isErr = "CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2";
-
-        await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-
-        // Top operations with an exact nearest-rank overall p95.
-        var top = new List<(string Op, long Count, long Err, long P95)>();
-        var topSql = $@"
-SELECT op, c, e, {NearestRankSql("s", "c", 95)} AS p95 FROM (
-    SELECT json_extract_string(data,'$.Name') AS op, count(*) AS c,
-           count(*) FILTER (WHERE {isErr}) AS e, list_sort(list({dur})) AS s
-    FROM {_spans} WHERE {where} GROUP BY op
-) ORDER BY c DESC, op LIMIT {limit}";
-        await ReadAsync(conn, topSql, bind,
-            r => top.Add(((string)r["op"], Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), (long)Dbl(r["p95"]))), ct);
-
-        // Per-(operation, bucket) call volume for the sparklines.
-        var series = new Dictionary<string, (long[] C, long[] E)>(StringComparer.Ordinal);
-        var seriesSql = $@"
-SELECT json_extract_string(data,'$.Name') AS op,
-       {Bucket("StartUnixNano")} AS b,
-       count(*) AS c, count(*) FILTER (WHERE {isErr}) AS e
-FROM {_spans} WHERE {where} GROUP BY op, b";
-        await ReadAsync(conn, seriesSql, bindW, r =>
+        var sql = $@"
+SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE err) AS e, max(d) AS mx FROM (
+    SELECT json_extract_string(data,'$.Name') AS op, {Bucket("StartUnixNano")} AS b, {SpanDuration} AS d, {SpanIsError} AS err
+    FROM {_spans} WHERE {where}
+) GROUP BY op, b, h";
+        var byOp = new Dictionary<string, LatencyAgg>(StringComparer.Ordinal);
+        await using (var lease = await OpenAsync(ct))
         {
-            var op = (string)r["op"];
-            if (!series.TryGetValue(op, out var agg)) series[op] = agg = (new long[buckets], new long[buckets]);
+            await ReadAsync(lease.Conn, sql, bindW, r =>
+            {
+                var op = (string)r["op"];
+                if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new LatencyAgg(buckets);
+                agg.Add(r);
+            }, ct);
+        }
+
+        return byOp
+            .OrderByDescending(kv => kv.Value.Total)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Take(limit)
+            .Select(kv =>
+            {
+                var agg = kv.Value;
+                var series = new List<SeriesBucket>(buckets);
+                for (var i = 0; i < buckets; i++)
+                    series.Add(new SeriesBucket(query.Window.StartUnixNano + (long)i * width, agg.Counts[i], agg.Errors[i], agg.P95(i)));
+                return new OperationSeries(kv.Key, agg.Total, agg.Errors.Sum(), agg.OverallP95(), series);
+            })
+            .ToList();
+    }
+
+    // A span's duration as the rollup records it: negative durations count as 0 (RollupAccumulator).
+    private const string SpanDuration = "greatest(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0)";
+
+    private const string SpanIsError = "CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2";
+
+    // The LatencyHistogram bucket a non-negative duration lands in (LatencyHistogram.Bucketize), as the number of
+    // bucket floors 1..31 it reaches: exact integer comparisons, where a log2 in floating point could round across a
+    // band edge.
+    private static string HistogramBucketSql(string duration) =>
+        "(" + string.Join(" + ", Enumerable.Range(1, LatencyHistogram.Buckets - 1)
+            .Select(i => $"CAST({duration} >= {LatencyHistogram.BucketFloorNano(i)} AS INTEGER)")) + ")";
+
+    // Per output bucket: calls, errors, the latency histogram and its maximum, folded from (bucket, histogram bucket)
+    // rows; the p95 is the one the rollup tiers derive from the same sums (LatencyHistogram.Percentile).
+    private sealed class LatencyAgg(int buckets)
+    {
+        public long[] Counts { get; } = new long[buckets];
+        public long[] Errors { get; } = new long[buckets];
+        private readonly long[][] _lat = Enumerable.Range(0, buckets).Select(_ => LatencyHistogram.Empty()).ToArray();
+        private readonly long[] _max = new long[buckets];
+        public long Total { get; private set; }
+
+        public void Add(DbDataReader r)
+        {
             var b = Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1);
-            agg.C[b] += Convert.ToInt64(r["c"]);
-            agg.E[b] += Convert.ToInt64(r["e"]);
-        }, ct);
+            var h = Math.Clamp(Convert.ToInt32(r["h"]), 0, LatencyHistogram.Buckets - 1);
+            var c = Convert.ToInt64(r["c"]);
+            Counts[b] += c;
+            Errors[b] += Convert.ToInt64(r["e"]);
+            _lat[b][h] += c;
+            _max[b] = Math.Max(_max[b], Convert.ToInt64(r["mx"]));
+            Total += c;
+        }
 
-        return top.Select(t =>
+        public long P95(int b) => (long)LatencyHistogram.Percentile(_lat[b], 0.95, _max[b]);
+
+        public long OverallP95()
         {
-            var (cc, ee) = series.GetValueOrDefault(t.Op, (new long[buckets], new long[buckets]));
-            var sb = new List<SeriesBucket>(buckets);
-            for (var i = 0; i < buckets; i++)
-                sb.Add(new SeriesBucket(query.Window.StartUnixNano + (long)i * width, cc[i], ee[i]));
-            return new OperationSeries(t.Op, t.Count, t.Err, t.P95, sb);
-        }).ToList();
+            var all = LatencyHistogram.Empty();
+            foreach (var lat in _lat) LatencyHistogram.AddInto(all, lat);
+            return (long)LatencyHistogram.Percentile(all, 0.95, _max.Max());
+        }
     }
 
     // Metric reads fetch rows and reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155),
@@ -971,7 +994,7 @@ ORDER BY at_nano DESC LIMIT 1";
 
     // The bucket a row falls in: floor((g - start) / width) where g is the start of the row's rollup bucket (the
     // grid the other tiers' rollup is keyed by, TOBS-143), clamped to the last bucket so rows past the final
-    // even-width boundary fold into it before aggregation (keeping per-bucket quantiles exact). Same rule as the
+    // even-width boundary fold into it before aggregation. Same rule as the
     // Postgres provider's BucketIndex over its rollup rows. DuckDB's "/" is float division and CAST rounds to
     // nearest, so the integer "//" is required: "/" pushed every row in the upper half of a bucket into the next one
     // (TOBS-58). Binds $grid.

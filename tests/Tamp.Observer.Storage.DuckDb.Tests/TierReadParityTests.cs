@@ -12,7 +12,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// TOBS-143: DuckDB answers the reads a live comparison found drifting from the Postgres floor on identical data.
 /// The trace and log reads hand back every field of each document, in one order; the raw percentiles are the same
 /// nearest-rank values; and the reads the floor serves from its 60s rollup (series, top operations, issue series) count
-/// the same events on windows whose ends fall inside a minute, which is what the Releases rail asks for.
+/// the same events on windows whose ends fall inside a minute, which is what the Releases rail asks for. TOBS-159: their
+/// p95s are the rollup's histogram estimate on both tiers, equal to the nanosecond.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -158,8 +159,8 @@ public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixtur
                     Assert.Equal(Counts(await Postgres.GetSpanSeriesAsync(query, buckets)), Counts(await duck.GetSpanSeriesAsync(query, buckets)));
                     var pgOps = await Postgres.GetOperationSeriesAsync(query, buckets);
                     var duckOps = await duck.GetOperationSeriesAsync(query, buckets);
-                    Assert.Equal(pgOps.Select(o => $"{o.Operation}:{o.Count}/{o.ErrorCount}:{string.Join(",", Counts(o.Buckets))}"),
-                        duckOps.Select(o => $"{o.Operation}:{o.Count}/{o.ErrorCount}:{string.Join(",", Counts(o.Buckets))}"));
+                    Assert.Equal(pgOps.Select(o => $"{o.Operation}:{o.Count}/{o.ErrorCount}:{o.P95Nano}:{string.Join(",", Counts(o.Buckets))}"),
+                        duckOps.Select(o => $"{o.Operation}:{o.Count}/{o.ErrorCount}:{o.P95Nano}:{string.Join(",", Counts(o.Buckets))}"));
                 }
             }
             foreach (var buckets in new[] { 1, 4 })
@@ -176,8 +177,63 @@ public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal(both, before + after);
     }
 
+    [Fact]
+    public async Task Series_p95_is_the_rollup_estimate_on_both_tiers_across_every_band_edge()
+    {
+        // TOBS-159: DuckDB used to report an exact nearest-rank p95 per series bucket where the floor estimates one from
+        // the rollup's latency histogram, so the same spans charted differently by tier. Minute i holds one span just
+        // under the floor of histogram band i and one exactly on it, so a duration put in the wrong band moves the
+        // band the maximum falls in and with it the clamp, and the p95 no longer matches.
+        var project = Guid.NewGuid();
+        var svc = Guid.NewGuid();
+        const long m = RollupGrid.BucketNanos;
+        var t0 = RollupGrid.Floor(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L) - 40 * m;
+        var acc = new RollupAccumulator();
+        var spans = new List<IngestedSpan>();
+        for (var band = 1; band < LatencyHistogram.Buckets; band++)
+        {
+            var floor = LatencyHistogram.BucketFloorNano(band);
+            foreach (var duration in new[] { floor - 1, floor })
+            {
+                var s = Span(project, svc, $"op-{band % 3}", t0 + (band - 1) * m + duration % 1_000_000_000, duration);
+                spans.Add(s);
+                acc.AddStoredSpan(s);
+            }
+        }
+        // A minute whose durations spread across several bands, where the estimate and the nearest rank differ.
+        for (var i = 0; i < 40; i++)
+        {
+            var s = Span(project, svc, "op-spread", t0 + 32 * m + i * 1_000_000_000L, 1_000_000 + i * 150_000);
+            spans.Add(s);
+            acc.AddStoredSpan(s);
+        }
+        await new MartenEventSink(db.Store).WriteAsync(new AdmittedBatch([], [], [], spans, [], [], acc.Build()));
+
+        using var duck = new DuckDbObservabilityStore(db.ConnectionString);
+        var window = new TimeWindow(t0, t0 + 33 * m);
+        foreach (var buckets in new[] { 33, 11, 1 })
+        {
+            var query = new SpanQuery(project, window);
+            var floorSeries = await Postgres.GetSpanSeriesAsync(query, buckets);
+            Assert.Equal(Counts(floorSeries), Counts(await duck.GetSpanSeriesAsync(query, buckets)));
+            var floorOps = await Postgres.GetOperationSeriesAsync(query, buckets);
+            Assert.Equal(floorOps.Select(o => $"{o.Operation}:{o.P95Nano}:{string.Join(",", Counts(o.Buckets))}"),
+                (await duck.GetOperationSeriesAsync(query, buckets)).Select(o => $"{o.Operation}:{o.P95Nano}:{string.Join(",", Counts(o.Buckets))}"));
+            if (buckets == 33)
+            {
+                // Guard against a vacuous pass: each band-edge minute clamps to the span on the floor, and the spread
+                // minute's estimate is not the nearest-rank value the raw percentile read gives for the same spans.
+                for (var band = 1; band < LatencyHistogram.Buckets; band++)
+                    Assert.Equal(LatencyHistogram.BucketFloorNano(band), floorSeries[band - 1].P95Nano);
+                var spread = new SpanQuery(project, new TimeWindow(t0 + 32 * m, t0 + 33 * m));
+                Assert.NotEqual((long)(await duck.GetLatencyPercentilesAsync(spread)).P95, floorSeries[32].P95Nano);
+            }
+        }
+    }
+
+    // Each bucket's volume, errors and p95 (TOBS-159: the p95 is compared exactly, not within a tolerance).
     private static string[] Counts(IEnumerable<SeriesBucket> series) =>
-        series.Select(b => $"{b.StartUnixNano}:{b.Count}/{b.ErrorCount}").ToArray();
+        series.Select(b => $"{b.StartUnixNano}:{b.Count}/{b.ErrorCount}:{b.P95Nano}").ToArray();
 
     private static string[] Issues(IEnumerable<IssueSeries> series) =>
         series.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)

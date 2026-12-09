@@ -10,7 +10,18 @@ namespace Tamp.Observer.Storage.Abstractions;
 /// <para>Reads served from the rollup (the span, operation and issue series and the top operations) can only see whole
 /// rollup buckets, so for them an event belongs to the window when its <see cref="RollupGrid">rollup bucket</see>
 /// start does (TOBS-143). Every tier answers those reads that way, the ones that scan raw events included, so they agree
-/// on any window; on a window whose ends lie on the rollup grid the two rules are the same.</para>
+/// on any window; on a window whose ends lie on the rollup grid the two rules are the same. The time those reads bucket
+/// is the event's chart time (TOBS-156, <see cref="ClockSkewTolerance.ChartTime(long, long)"/>): its own time, or its
+/// receipt when its agent's clock is off by more than the tolerance.</para>
+/// <para>Every other read (log search and the live tail's window, trace views, raw percentiles and the Overview tiles
+/// they feed, operation issues, environment counts, occurrence anchors, metrics) windows on the event's own time, on
+/// every tier, deliberately (TOBS-159). Those reads hand back the events themselves: they display, sort and page on the
+/// time each event states ((time, id) log cursors, TOBS-150), and a window on another time would return rows that sort
+/// outside it and break the cursor's boundary. Their range predicates are also what each tier's time index serves (the
+/// ClickHouse sort key, the Postgres time indexes), where a chart-time predicate would read every row whose receipt
+/// could put it in the window. The cost is that an agent whose clock is off by more than the tolerance has its events
+/// charted at receipt in the series but found by a log search or a percentile only at the time the agent stated; the
+/// chart's count for such a window can therefore exceed what a raw read over the same window returns.</para>
 /// </summary>
 public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
@@ -33,8 +44,11 @@ public sealed record LatencyPercentiles(long Count, double P50, double P95, doub
 /// <c>(p * n + 99) / 100</c> with integer division, which each dialect writes the same way, and the answer is an
 /// element lookup in the sorted values, with no floating-point step that could round differently per engine. The
 /// tiers then agree to the nanosecond on the same data, which is what lets a parity test compare them exactly.</para>
-/// <para>Series p95 values served from a rollup (the Postgres and ClickHouse series reads) are a different, approximate
-/// statistic: see <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>.</para>
+/// <para>Series p95 values (span and operation series, and an operation's overall p95) are a different, approximate
+/// statistic, the same on every tier: the estimate <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>
+/// reads from the summed per-minute latency histograms and their maximum. The Postgres and ClickHouse tiers read those
+/// from the rollup; DuckDB builds them from the raw spans on the same minute grid (TOBS-159), so a series p95 agrees
+/// to the nanosecond across tiers, while it can differ from this nearest-rank value over the same spans.</para>
 /// </summary>
 public static class NearestRank
 {

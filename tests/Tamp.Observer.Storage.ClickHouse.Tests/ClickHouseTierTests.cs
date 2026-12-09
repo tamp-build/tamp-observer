@@ -27,7 +27,8 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         var version = Guid.NewGuid();
         // Times an honest agent would send, just before receipt: top operations window on chart time (TOBS-156),
         // which for a near-epoch timestamp received now is the receipt.
-        var t = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000) * 1_000_000L;
+        // A millisecond into a minute, so the window below starts inside it.
+        var t = RollupGrid.Floor(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L) - 2 * RollupGrid.BucketNanos + 1_000_000;
 
         var spans = new[]
         {
@@ -51,8 +52,11 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         Assert.True(p.P50 <= p.P95 && p.P95 <= p.P99);
         Assert.InRange(p.P99, 40, 50);
 
-        // Top operations via GROUP BY pushdown.
-        var top = await _reads.GetTopOperationsAsync(query);
+        // Top operations via GROUP BY pushdown, windowed by rollup bucket as the floor's rollup is (TOBS-159): the window
+        // has to hold the start of the minute these spans sit in.
+        Assert.Empty(await _reads.GetTopOperationsAsync(query));
+        var minute = RollupGrid.Floor(t);
+        var top = await _reads.GetTopOperationsAsync(query with { Window = new TimeWindow(minute, minute + RollupGrid.BucketNanos) });
         Assert.Equal(2, top.Count);
         Assert.Equal(new OperationStat("op1", 3, 0), top[0]);
         Assert.Equal(new OperationStat("op2", 2, 1), top[1]);
