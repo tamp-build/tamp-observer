@@ -13,12 +13,15 @@ public static class TelemetryIndexes
 {
     private const string Schema = ObserverStoreConfiguration.SchemaName;
 
+    /// <summary>A telemetry row's project, as the reads compare it and as Marten compares a Guid member. The indexes
+    /// below lead with exactly this expression, so the reads' predicate matches it.</summary>
+    internal const string Project = "CAST(data ->> 'ProjectId' as uuid)";
+
     /// <summary>The metric document table, unqualified.</summary>
     public const string MetricTable = "mt_doc_ingestedmetric";
 
-    /// <summary>A metric row's project, as the metric reads compare it. The index below is built over exactly this
-    /// expression, so the reads' predicate matches it.</summary>
-    internal const string MetricProject = "CAST(data ->> 'ProjectId' as uuid)";
+    /// <summary>A metric row's project, as the metric reads compare it.</summary>
+    internal const string MetricProject = Project;
 
     /// <summary>A metric row's time, as the metric reads compare and rank it, and as Marten's own TimeUnixNano index
     /// is built.</summary>
@@ -34,12 +37,32 @@ public static class TelemetryIndexes
     internal static readonly string MetricProjectTimeSql =
         $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {MetricProjectTimeIndex} ON {Schema}.{MetricTable} ({MetricProject}, {MetricTime})";
 
+    /// <summary>The log document table, unqualified.</summary>
+    public const string LogTable = "mt_doc_ingestedlog";
+
+    /// <summary>A log row's received time, as the live tail compares and orders it, and as Marten's own ReceivedAt
+    /// index is built (a <see cref="DateTimeOffset"/> member through Marten's immutable timestamptz function).</summary>
+    internal const string LogReceived = Schema + ".mt_immutable_timestamptz(data ->> 'ReceivedAt')";
+
+    /// <summary>
+    /// The (project, received) index on the log table (TOBS-188). The live tail reads one project's logs received after
+    /// its cursor, in received order. Over Marten's ReceivedAt index alone, shared by every project, a quiet project's
+    /// poll walks past every other project's rows received since its cursor before it fills a page; leading with the
+    /// project, the walk reads that project's rows only.
+    /// </summary>
+    public const string LogProjectReceivedIndex = LogTable + "_idx_project_received";
+
+    internal static readonly string LogProjectReceivedSql =
+        $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {LogProjectReceivedIndex} ON {Schema}.{LogTable} ({Project}, {LogReceived})";
+
     /// <summary>Build the indexes where they are missing (or left invalid by an interrupted build). Runs under
     /// <see cref="ObserverSchema.ApplyLockKey"/>, after Marten created the tables, on its own plain connection: a
-    /// concurrent index build cannot run inside a transaction.</summary>
-    internal static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
+    /// concurrent index build cannot run inside a transaction. Public so a test fixture that applies Marten's schema
+    /// on its own can add these too.</summary>
+    public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = await SessionAdvisoryLock.OpenUnpooledAsync(connectionString, ct);
         await RollupSchema.EnsureIndexConcurrentlyAsync(conn, MetricProjectTimeIndex, MetricProjectTimeSql, ct);
+        await RollupSchema.EnsureIndexConcurrentlyAsync(conn, LogProjectReceivedIndex, LogProjectReceivedSql, ct);
     }
 }

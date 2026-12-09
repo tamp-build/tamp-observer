@@ -23,6 +23,9 @@ spec:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "provision-sample") | nindent 8 }}
     spec:
       restartPolicy: Never
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.evaluator.podSecurityContext }}
       # The evaluator image, so the evaluator's securityContext values: non-root, uid 1654 (TOBS-122).
       securityContext:
@@ -39,6 +42,10 @@ spec:
                 secretKeyRef:
                   name: {{ include "tamp-observer.secretName" . }}
                   key: observer-db
+            {{- with .Values.evaluator.extraEnv }}
+            # The evaluator image, so the evaluator's extraEnv (TOBS-178), after the chart's own variables.
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: 500m, memory: 256Mi }

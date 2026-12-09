@@ -42,6 +42,12 @@ services:
       OBSERVER_DB: "Host=postgres;Port=5432;Database=observer;Username=observer;Password=observer"
       OBSERVER_RAWBUCKET: valkey
       OBSERVER_VALKEY: "valkey:6379"
+      # The consumer name stays fixed across restarts, so a recreated evaluator is handed what its predecessor left
+      # pending at once; entries another consumer has left pending this many seconds are claimed; an entry delivered
+      # more than this many times without being consumed is quarantined (TOBS-132, TOBS-133).
+      OBSERVER_VALKEY_CONSUMER: "${OBSERVER_VALKEY_CONSUMER:-evaluator}"
+      OBSERVER_VALKEY_CLAIM_IDLE_SEC: "${OBSERVER_VALKEY_CLAIM_IDLE_SEC:-300}"
+      OBSERVER_VALKEY_MAX_DELIVERIES: "${OBSERVER_VALKEY_MAX_DELIVERIES:-10}"
     depends_on:
       postgres:
         condition: service_healthy
