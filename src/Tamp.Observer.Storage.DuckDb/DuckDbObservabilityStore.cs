@@ -34,6 +34,10 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
     /// rebuild-on-broken path; production code never touches it.</summary>
     internal DuckDBConnection? SharedConnection => _shared;
 
+    /// <summary>Builds the in-process DuckDB connection. Test seam to observe the half-opened connection when the
+    /// attach fails.</summary>
+    internal Func<DuckDBConnection> ConnectionFactory { get; init; } = static () => new DuckDBConnection("DataSource=:memory:");
+
     private sealed class Lease(SemaphoreSlim gate, DuckDBConnection conn) : IAsyncDisposable
     {
         public DuckDBConnection Conn => conn;
@@ -398,10 +402,10 @@ FROM {_metrics}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
   AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end";
+        // A metric table Marten has not created yet reads as no rows (ReadAsync); an unreachable Postgres throws.
         var latest = new Dictionary<(string, string), (double Val, long T)>();
-        try
+        await using (var lease = await OpenAsync(ct))
         {
-            await using var lease = await OpenAsync(ct);
             await ReadAsync(lease.Conn, sql,
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)], r =>
                 {
@@ -409,11 +413,6 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
                     var t = Convert.ToInt64(r["t"]);
                     if (!latest.TryGetValue(key, out var cur) || t >= cur.T) latest[key] = (ParseDouble(r["val"]), t);
                 }, ct);
-        }
-        catch (DuckDBException)
-        {
-            // Metric table not created yet (Marten makes it on first metric write): no metrics is empty, not an error.
-            return [];
         }
         return latest
             .Select(kv => new MetricLatest(kv.Key.Item1, Guid.Parse(kv.Key.Item2), kv.Value.Val, kv.Value.T))
@@ -445,19 +444,14 @@ FROM {_metrics} WHERE {where}";
         var last = new double[buckets];
         var lastAt = new long[buckets];
         var seen = new bool[buckets];
-        try
+        await using (var lease = await OpenAsync(ct))
         {
-            await using var lease = await OpenAsync(ct);
             await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
             {
                 var t = Convert.ToInt64(r["t"]);
                 var b = (int)Math.Clamp((t - window.StartUnixNano) / width, 0, buckets - 1);
                 if (!seen[b] || t >= lastAt[b]) { last[b] = ParseDouble(r["val"]); lastAt[b] = t; seen[b] = true; }
             }, ct);
-        }
-        catch (DuckDBException)
-        {
-            // Metric table not created yet: return a zero-filled series rather than erroring.
         }
         var series = new List<MetricBucket>(buckets);
         for (var i = 0; i < buckets; i++)
@@ -473,7 +467,7 @@ FROM {_metrics} WHERE {where}";
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
         var byFp = new Dictionary<string, long[]>();
-        var sessions = new Dictionary<string, HashSet<string>>();
+        var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
 
@@ -499,29 +493,38 @@ GROUP BY fp, b";
                 }, ct);
         }
 
-        async Task Sessions(string table)
+        // Distinct sessions per fingerprint, windowed like the Postgres provider's session dedup set: a
+        // (fingerprint, service, session) counts when its LAST occurrence (spans and logs together) falls in the window.
+        async Task LastSeen(string table, string timeField)
         {
             var sql = $@"
-SELECT DISTINCT json_extract_string(data,'$.Fingerprint') AS fp,
-       json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid
+SELECT json_extract_string(data,'$.Fingerprint') AS fp,
+       json_extract_string(data,'$.ServiceId') AS svc,
+       json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
+       max(CAST(json_extract_string(data,'$.{timeField}') AS BIGINT)) AS last_seen
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
-  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') IS NOT NULL";
+  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') <> ''
+GROUP BY fp, svc, sid";
             await ReadAsync(conn, sql, [("projectId", projectId.ToString())], r =>
             {
-                var fp = (string)r["fp"];
-                if (!sessions.TryGetValue(fp, out var set)) sessions[fp] = set = new HashSet<string>(StringComparer.Ordinal);
-                set.Add((string)r["sid"]);
+                var key = ((string)r["fp"], (string)r["svc"], (string)r["sid"]);
+                var t = Convert.ToInt64(r["last_seen"]);
+                if (!lastSeen.TryGetValue(key, out var prev) || t > prev) lastSeen[key] = t;
             }, ct);
         }
 
         await Bucketize(_spans, "StartUnixNano");
         await Bucketize(_logs, "TimeUnixNano");
-        await Sessions(_spans);
-        await Sessions(_logs);
+        await LastSeen(_spans, "StartUnixNano");
+        await LastSeen(_logs, "TimeUnixNano");
 
-        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.TryGetValue(kv.Key, out var s) ? s.Count : 0)).ToList();
+        var sessions = lastSeen
+            .Where(kv => kv.Value >= window.StartUnixNano && kv.Value < window.EndUnixNano)
+            .GroupBy(kv => kv.Key.Fp, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Select(kv => kv.Key.Sid).Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
+        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
     }
 
     public async Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
@@ -630,6 +633,7 @@ ORDER BY at_nano DESC LIMIT 1";
             if (_shared is null || _shared.State != ConnectionState.Open)
             {
                 _shared?.Dispose();
+                _shared = null;
                 _shared = await CreateAsync(ct);
             }
             return new Lease(_gate, _shared);
@@ -643,20 +647,29 @@ ORDER BY at_nano DESC LIMIT 1";
 
     private async Task<DuckDBConnection> CreateAsync(CancellationToken ct)
     {
-        var conn = new DuckDBConnection("DataSource=:memory:");
-        await conn.OpenAsync(ct);
-        foreach (var stmt in new[]
+        var conn = ConnectionFactory();
+        try
         {
-            "INSTALL postgres;",
-            "LOAD postgres;",
-            $"ATTACH '{_attach}' AS pg (TYPE postgres, READ_ONLY);",
-        })
-        {
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = stmt;
-            await cmd.ExecuteNonQueryAsync(ct);
+            await conn.OpenAsync(ct);
+            foreach (var stmt in new[]
+            {
+                "INSTALL postgres;",
+                "LOAD postgres;",
+                $"ATTACH '{_attach}' AS pg (TYPE postgres, READ_ONLY);",
+            })
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = stmt;
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+            return conn;
         }
-        return conn;
+        catch
+        {
+            // A failed open or attach (Postgres unreachable) must not leak the half-opened in-process database.
+            conn.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
@@ -668,7 +681,9 @@ ORDER BY at_nano DESC LIMIT 1";
     // Run a read, handing each row to `row`. The postgres extension caches the attached catalog for the life of the
     // connection, so a table Marten creates after the long-lived connection attached (fresh install: first metric,
     // span or log write) stays invisible until a restart. On a missing-table error, refresh the attached catalog and
-    // retry once (TOBS-59). Binding fails before any row is produced, so the retry never double-counts.
+    // retry once (TOBS-59). Binding fails before any row is produced, so the retry never double-counts. A table that
+    // is still missing after the refresh genuinely does not exist yet and reads as no rows, as on the Postgres
+    // provider, where Marten creates a document table on first query and the rollup reads tolerate 42P01 (TOBS-60).
     private static async Task ReadAsync(
         DuckDBConnection conn, string sql, (string Name, object Value)[] bind, Action<DbDataReader> row, CancellationToken ct)
     {
@@ -680,8 +695,10 @@ ORDER BY at_nano DESC LIMIT 1";
             {
                 reader = await cmd.ExecuteReaderAsync(ct);
             }
-            catch (DuckDBException ex) when (attempt == 0 && IsMissingTable(ex))
+            catch (DuckDBException ex) when (IsMissingTable(ex))
             {
+                if (attempt > 0)
+                    return;
                 await RefreshCatalogAsync(conn, ct);
                 continue;
             }

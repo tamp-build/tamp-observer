@@ -11,7 +11,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// Series bucketing on the DuckDB tier (TOBS-58): a row belongs to floor((t - start) / width), clamped to the last
 /// bucket, exactly as the Postgres provider folds its rollup. Covers the two former defects (DuckDB's float "/"
 /// plus a rounding CAST moved upper-half rows into the next bucket, and the span series overwrote rather than
-/// accumulated colliding groups) and checks bucket-for-bucket parity with the Postgres provider on the same input.
+/// accumulated colliding groups) and checks bucket-for-bucket parity with the Postgres provider on the same input,
+/// including the per-issue session counts (TOBS-60).
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -95,8 +96,8 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
         var duckIssues = await Reads.GetIssueSeriesAsync(project, window, buckets);
         var pgIssues = await postgres.GetIssueSeriesAsync(project, window, buckets);
         Assert.Equal(
-            pgIssues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal).Select(i => (i.Fingerprint, string.Join(",", i.Buckets))),
-            duckIssues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal).Select(i => (i.Fingerprint, string.Join(",", i.Buckets))));
+            pgIssues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal).Select(i => (i.Fingerprint, string.Join(",", i.Buckets), i.Sessions)),
+            duckIssues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal).Select(i => (i.Fingerprint, string.Join(",", i.Buckets), i.Sessions)));
     }
 
     private static string[] Shape(IEnumerable<SeriesBucket> series) =>
