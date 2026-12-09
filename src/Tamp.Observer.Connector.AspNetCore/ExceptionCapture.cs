@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using OpenTelemetry;
 
 namespace Tamp.Observer.Connector.AspNetCore;
 
@@ -113,10 +114,14 @@ internal sealed class ExceptionCaptureStartupFilter : IStartupFilter
 /// through <see cref="DeveloperPageExceptionCapture"/>.
 /// </summary>
 /// <remarks>
-/// Recording after the pipeline returns, rather than as the handler sees the exception, is deliberate: the ASP.NET
-/// Core instrumentation reacts to the handler's diagnostic event by setting the span status to Error with no
+/// <para>Recording after the pipeline returns, rather than as the handler sees the exception, is deliberate: the
+/// ASP.NET Core instrumentation reacts to the handler's diagnostic event by setting the span status to Error with no
 /// description (and, with <c>RecordException</c> on, by adding its own exception event). Recording last keeps the
-/// status message, and the once-per-exception check sees any event the instrumentation already added.
+/// status message, and the once-per-exception check sees any event the instrumentation already added.</para>
+/// <para>An exception that escapes the pipeline is recorded later still (TOBS-121). Hosting reports it with its own
+/// diagnostic event only once it has left every middleware, this one included, and the instrumentation reacts to
+/// that event the same way. So the middleware only notes the exception on the span, and
+/// <see cref="EscapedExceptionProcessor"/> records it when the span ends.</para>
 /// </remarks>
 internal sealed class ExceptionCaptureMiddleware(RequestDelegate next)
 {
@@ -128,7 +133,7 @@ internal sealed class ExceptionCaptureMiddleware(RequestDelegate next)
         }
         catch (Exception ex)
         {
-            ExceptionAttributes.Record(RequestActivity(context), ex);
+            EscapedExceptionProcessor.Note(RequestActivity(context), ex);
             throw;
         }
 
@@ -143,6 +148,38 @@ internal sealed class ExceptionCaptureMiddleware(RequestDelegate next)
 
     private static Activity? RequestActivity(HttpContext context) =>
         context.Features.Get<IHttpActivityFeature>()?.Activity ?? Activity.Current;
+}
+
+/// <summary>
+/// Records the exception that escaped a request's pipeline once the request span ends (TOBS-121).
+/// </summary>
+/// <remarks>
+/// <para>With no exception handler (Production without <c>UseExceptionHandler</c>), the exception leaves
+/// <see cref="ExceptionCaptureMiddleware"/> and only then does hosting write its
+/// <c>Microsoft.AspNetCore.Hosting.UnhandledException</c> diagnostic event. The ASP.NET Core instrumentation handles
+/// it by setting the span status to Error with no description, overwriting <c>error.type</c> with the closed
+/// <c>Type.FullName</c>, and, with <c>RecordException</c> on, adding its own exception event. Anything recorded in
+/// the middleware's catch was therefore partly undone (the status message was lost) or doubled (two exception
+/// events). The span ends after all of that: hosting writes the instrumentation's stop event, then stops the
+/// activity, and only then do the tracer provider's processors run.</para>
+/// <para>So the middleware notes the exception on the span as a custom property (never exported), and this
+/// processor records it in <see cref="OnEnd"/>, through the same once-per-exception
+/// <see cref="ExceptionAttributes.Record"/> as every other path. The connector registers it ahead of the adopter's
+/// processors and the exporter, so they all see the final span. A span with no noted exception is left exactly as
+/// it is.</para>
+/// </remarks>
+internal sealed class EscapedExceptionProcessor : BaseProcessor<Activity>
+{
+    private const string PropertyName = "Tamp.Observer.Connector.EscapedException";
+
+    /// <summary>Notes <paramref name="ex"/> on <paramref name="activity"/> for recording when the span ends.</summary>
+    public static void Note(Activity? activity, Exception ex) => activity?.SetCustomProperty(PropertyName, ex);
+
+    public override void OnEnd(Activity data)
+    {
+        if (data.GetCustomProperty(PropertyName) is Exception ex)
+            ExceptionAttributes.Record(data, ex);
+    }
 }
 
 /// <summary>The exception the developer exception page rendered for this request (TOBS-113).</summary>
