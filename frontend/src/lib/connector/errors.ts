@@ -8,9 +8,12 @@
 // group by, so those group by their normalized message, exactly as before.
 //
 // Messages and stacks go through the replay capture's scrubbing (secret-shaped values, emails, long numbers,
-// query strings) and are bounded, because this runs inside someone else's application.
+// query strings) and are bounded, because this runs inside someone else's application. An error's URL loses its query
+// string and fragment at every level, and under strict masking its path segments too, exactly as the replay masks
+// paths (TOBS-109): the level is the one the replay recorder resolved, read when a batch is sent.
 import type { ClientEventPayload } from "../sink";
 import { scrubText, scrubUrl } from "../replay/capture";
+import type { MaskingLevel } from "../replay/masking";
 
 export const ERROR_FLUSH_MS = 5000;
 export const MAX_BATCH = 25;
@@ -120,6 +123,10 @@ export interface ErrorCaptureOptions {
   serviceName?: string | null;
   serviceVersion?: string | null;
   environment?: string | null;
+  /** The masking level the replay records at (the stricter of the one asked for and the project's floor), read when
+   *  each batch is sent. Under strict an error URL's path segments are masked, as the replay masks paths. Null while
+   *  the level is not yet known: masked as strict, failing closed like the recorder. Absent: paths are kept. */
+  maskingLevel?: () => MaskingLevel | null;
   /** Default: the global fetch at send time (so the replay recorder's hook and its exclusions apply). */
   send?: (url: string, init: RequestInit) => Promise<unknown>;
   now?: () => number;
@@ -138,10 +145,16 @@ export interface ErrorCapture {
   stop(): void;
 }
 
+/** A queued error: its wire event, plus its URL with the path masked, for a batch sent under strict. */
+interface Queued {
+  event: ClientEventPayload;
+  maskedUrl?: string;
+}
+
 export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
   const now = opts.now ?? (() => Date.now());
   const send = opts.send ?? ((url: string, init: RequestInit) => globalThis.fetch(url, init));
-  let queue: ClientEventPayload[] = [];
+  let queue: Queued[] = [];
   let stopped = false;
   // Only the stated values: an absent one is left out of the body rather than sent as null.
   const identity: Record<string, string> = {};
@@ -152,7 +165,9 @@ export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
   function report(e: ReportedError): void {
     if (stopped) return;
     try {
-      queue.push(toClientEvent(e, opts.origin, now()));
+      const event = toClientEvent(e, opts.origin, now());
+      // Both forms are taken now, while the URL is at hand; which one is sent is decided per batch.
+      queue.push(event.url && e.url ? { event, maskedUrl: scrubUrl(e.url, opts.origin, true) } : { event });
     } catch {
       return; // Capturing must never throw into the page.
     }
@@ -164,11 +179,13 @@ export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
     if (queue.length === 0) return;
     const batch = queue.slice(0, MAX_BATCH);
     queue = queue.slice(MAX_BATCH);
+    const maskPaths = opts.maskingLevel ? (opts.maskingLevel() ?? "strict") === "strict" : false;
+    const events = batch.map((q) => (maskPaths && q.maskedUrl !== undefined ? { ...q.event, url: q.maskedUrl } : q.event));
     try {
       await send(opts.ingestUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": opts.projectKey },
-        body: JSON.stringify({ sessionId: opts.sessionId(), userAgent: opts.userAgent, ...identity, events: batch }),
+        body: JSON.stringify({ sessionId: opts.sessionId(), userAgent: opts.userAgent, ...identity, events }),
         keepalive,
       });
     } catch {

@@ -45,6 +45,7 @@ describe("the browser connector", () => {
     rr.state.options = null;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input) === `${ENDPOINT}/ingest/replay/policy`) {
+        if (floor === "pending") return new Promise<Response>(() => {});
         return new Response(JSON.stringify({ minimumMaskingLevel: floor, enforced: floor === "strict" }), { status: 200 });
       }
       const req = input instanceof Request ? input : new Request(String(input), init);
@@ -194,5 +195,64 @@ describe("the browser connector", () => {
 
     await vi.waitFor(() => expect(toReplay()).toHaveLength(1));
     expect(toReplay()[0].body.attributes).toMatchObject({ "tamp.masking.level": "strict" });
+  });
+  describe("error URLs follow the level the recorder resolved (TOBS-109)", () => {
+    const errorUrls = () => toClient().flatMap((p) => (p.body.events as { url?: string }[]).map((e) => e.url));
+    const reportAndStop = async () => {
+      reportError({ kind: "dotnet", message: "m", url: `${location.origin}/customers/jane-doe?x=1` });
+      stop();
+      await vi.waitFor(() => expect(toClient()).toHaveLength(1));
+    };
+
+    it("masks paths when the project's floor raised the recording to strict, without asking the policy twice", async () => {
+      floor = "strict";
+      const policyAsks: string[] = [];
+      const inner = globalThis.fetch;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/policy")) policyAsks.push(String(input));
+        return inner(input, init);
+      });
+      start({ ...CONFIG, maskingLevel: "default" });
+      await recording();
+      await reportAndStop();
+      expect(errorUrls()).toEqual(["/*********/********"]);
+      expect(policyAsks).toHaveLength(1);
+    });
+
+    it.each(["default", "inputs"] as const)("keeps today's paths when the recording runs at %s", async (level) => {
+      start({ ...CONFIG, maskingLevel: level });
+      await recording();
+      await reportAndStop();
+      expect(errorUrls()).toEqual(["/customers/jane-doe"]);
+    });
+
+    it("masks while the level is not yet known", async () => {
+      floor = "pending";
+      start(CONFIG);
+      await reportAndStop();
+      expect(rr.state.starts).toBe(0);
+      expect(errorUrls()).toEqual(["/*********/********"]);
+    });
+
+    it("stays masked when the recorder fails to start", async () => {
+      rr.record.mockImplementationOnce(() => {
+        throw new Error("no recorder here");
+      });
+      const calls = rr.record.mock.calls.length;
+      start({ ...CONFIG, maskingLevel: "inputs" });
+      await vi.waitFor(() => expect(rr.record.mock.calls.length).toBe(calls + 1));
+      await reportAndStop();
+      expect(errorUrls()).toEqual(["/*********/********"]);
+    });
+
+    it("uses the configured level when replay is off, since nothing resolves another", async () => {
+      start({ ...CONFIG, replay: false, maskingLevel: "strict" });
+      await reportAndStop();
+      expect(errorUrls()).toEqual(["/*********/********"]);
+      posted = [];
+      start({ ...CONFIG, replay: false });
+      await reportAndStop();
+      expect(errorUrls()).toEqual(["/customers/jane-doe"]);
+    });
   });
 });

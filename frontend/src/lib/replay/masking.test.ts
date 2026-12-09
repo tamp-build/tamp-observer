@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { record } from "rrweb";
 import {
   BLOCK_CLASS,
   consoleText,
@@ -15,6 +16,7 @@ import {
   STRICT_BLOCK_SELECTOR,
   strictAttributes,
   stricterLevel,
+  type MaskingLevel,
 } from "./masking";
 import { EMPTY_CSS_URL } from "./css-urls";
 
@@ -557,5 +559,205 @@ describe("strict: every event that carries DOM or CSS (TOBS-108)", () => {
     const untagged = { type: 2, data: { node: { type: 2, attributes: { title: "Jane" } } } };
     expect(masker(untagged)).toEqual({ type: 2, data: { node: { type: 2, attributes: { title: "****" } } } });
     expect(maskEventAttributes(null, "default")).toBeNull();
+  });
+});
+
+// ----- text placed directly in a shadow root (TOBS-109) -----
+
+type Ev = { type: number; timestamp: number; data: Record<string, unknown> };
+type Text = { id: number; value: string };
+type Add = { parentId: number; nextId: null; node: { type: number; id: number; textContent?: string; isShadow?: boolean } };
+
+const mutation = (timestamp: number, m: { texts?: Text[]; adds?: Add[]; removes?: { parentId: number; id: number }[] }): Ev => ({
+  type: 3,
+  timestamp,
+  data: { source: 0, texts: m.texts ?? [], attributes: [], removes: m.removes ?? [], adds: m.adds ?? [] },
+});
+
+/** What rrweb emits at default or strict for a page with a shadow host (id 4): text directly in its shadow root
+ *  (id 5) arrives in the snapshot already masked by rrweb (`snapshotText`), but a later change to it, a text node added
+ *  to the shadow root (id 9) and a change to that arrive as the page wrote them. Text in an element (id 7, inside the
+ *  shadow root, and id 8, in the page) is masked by rrweb itself and is left alone. */
+function shadowRecording(snapshotText: string): Ev[] {
+  return [
+    {
+      type: 2,
+      timestamp: 1,
+      data: {
+        node: {
+          type: 0,
+          id: 1,
+          childNodes: [
+            {
+              type: 2,
+              id: 2,
+              tagName: "html",
+              attributes: {},
+              childNodes: [
+                {
+                  type: 2,
+                  id: 3,
+                  tagName: "body",
+                  attributes: {},
+                  childNodes: [
+                    {
+                      type: 2,
+                      id: 4,
+                      tagName: "x-card",
+                      attributes: {},
+                      isShadowHost: true,
+                      childNodes: [
+                        { type: 3, id: 5, textContent: snapshotText, isShadow: true },
+                        { type: 2, id: 6, tagName: "b", attributes: {}, isShadow: true, childNodes: [{ type: 3, id: 7, textContent: "rrweb masked" }] },
+                      ],
+                    },
+                    { type: 3, id: 8, textContent: "rrweb masked" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        initialOffset: { top: 0, left: 0 },
+      },
+    },
+    mutation(2, { texts: [{ id: 5, value: "Jane Doe jane@example.com" }, { id: 7, value: "rrweb masked" }, { id: 8, value: "rrweb masked" }] }),
+    mutation(3, { adds: [{ parentId: 4, nextId: null, node: { type: 3, id: 9, textContent: "Card 4111 1111 1111 1111", isShadow: true } }] }),
+    mutation(4, { texts: [{ id: 9, value: "token=abc123" }] }),
+  ];
+}
+
+const texts = (e: unknown) => (e as Ev).data.texts as Text[];
+const addedNode = (e: unknown) => ((e as Ev).data.adds as Add[])[0].node;
+
+describe("text placed directly in a shadow root (TOBS-109)", () => {
+  it("strict masks it when it changes after the snapshot, when it is added and when an added one changes", () => {
+    const out = shadowRecording("***** *******").map(createEventMasker("strict"));
+    // The snapshot's copy was masked by rrweb; masking it again changes nothing.
+    expect(JSON.stringify(out[0])).toBe(JSON.stringify(shadowRecording("***** *******")[0]));
+    expect(texts(out[1])).toEqual([
+      { id: 5, value: "**** *** ****************" },
+      { id: 7, value: "rrweb masked" },
+      { id: 8, value: "rrweb masked" },
+    ]);
+    expect(addedNode(out[2])).toEqual({ type: 3, id: 9, textContent: "**** **** **** **** ****", isShadow: true });
+    expect(texts(out[3])).toEqual([{ id: 9, value: "************" }]);
+  });
+
+  it("strict masks it in a snapshot too, should rrweb ever leave it unmasked there", () => {
+    const [snapshot] = shadowRecording("Jane Doe").map(createEventMasker("strict"));
+    expect(JSON.stringify(snapshot)).not.toContain("Jane Doe");
+    expect(JSON.stringify(snapshot)).toContain('"textContent":"**** ***","isShadow":true');
+  });
+
+  it("default scrubs it of PII patterns, leaving the snapshot's copy (rrweb scrubbed it already) as it was", () => {
+    const input = shadowRecording("Hello [email]");
+    const out = input.map(createEventMasker("default"));
+    expect(JSON.stringify(out[0])).toBe(JSON.stringify(input[0]));
+    expect(texts(out[1])).toEqual([
+      { id: 5, value: "Jane Doe [email]" },
+      { id: 7, value: "rrweb masked" },
+      { id: 8, value: "rrweb masked" },
+    ]);
+    expect(addedNode(out[2])).toEqual({ type: 3, id: 9, textContent: "Card [number]", isShadow: true });
+    expect(texts(out[3])).toEqual([{ id: 9, value: "token=[masked]" }]);
+    // rrweb's own objects are never changed.
+    expect(input).toEqual(shadowRecording("Hello [email]"));
+  });
+
+  it("inputs records it as it is, like all page text", () => {
+    const input = shadowRecording("Hello jane@example.com");
+    const out = input.map(createEventMasker("inputs"));
+    out.forEach((e, i) => expect(e).toBe(input[i]));
+  });
+
+  it("forgets a node moved out of a shadow root or removed, and passes events with no shadow-root text through", () => {
+    const masker = createEventMasker("default");
+    shadowRecording("x").forEach(masker);
+    // Moved into an element: rrweb records a remove and an add of the same id, now masked by rrweb itself.
+    const moved = mutation(5, {
+      removes: [{ parentId: 4, id: 9 }],
+      adds: [{ parentId: 6, nextId: null, node: { type: 3, id: 9, textContent: "rrweb masked" } }],
+    });
+    expect(masker(moved)).toEqual(moved);
+    // Removed outright.
+    masker(mutation(6, { removes: [{ parentId: 4, id: 5 }] }));
+    const later = mutation(7, { texts: [{ id: 9, value: "rrweb masked jane@example.com" }, { id: 5, value: "jane@example.com" }] });
+    expect(texts(masker(later))).toEqual(texts(later));
+    // Odd shapes: no id, no value, an empty value, non-arrays.
+    const odd = { type: 3, data: { source: 0, texts: [{ id: 3 }, { id: 5, value: "" }, { id: "5", value: "x" }], adds: [{ parentId: 1, node: null }], removes: [null, { id: "9" }] } };
+    const strict = createEventMasker("strict");
+    shadowRecording("*").forEach(strict);
+    expect(strict(odd)).toEqual(odd);
+    const noArrays = { type: 3, data: { source: 0, texts: "x", adds: 1, removes: {} } };
+    expect(createEventMasker("default")(noArrays)).toEqual(noArrays);
+  });
+
+  it("is remembered per recording, and maskEventAttributes masks an added one too", () => {
+    createEventMasker("strict")(shadowRecording("*")[0]);
+    // A fresh masker has not seen the snapshot, so a change alone is not known to be shadow-root text.
+    const change = mutation(2, { texts: [{ id: 5, value: "Jane" }] });
+    expect(texts(createEventMasker("strict")(change))).toEqual([{ id: 5, value: "Jane" }]);
+    expect(addedNode(maskEventAttributes(shadowRecording("*")[2], "strict"))).toMatchObject({ textContent: "**** **** **** **** ****" });
+  });
+});
+
+// Against the real rrweb recorder: the shape the masker relies on. happy-dom cannot give rrweb text content (rrweb
+// reads it through accessors taken from a fresh iframe, which happy-dom leaves empty), so this pins the structure
+// (rrweb marks shadow-root text isShadow in the snapshot and in added nodes, and a later change names the snapshot's
+// id), and then sends the same masker the change rrweb would have emitted with its text.
+async function recordShadowPage(level: MaskingLevel) {
+  document.body.innerHTML = "";
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const shadow = host.attachShadow({ mode: "open" });
+  const initial = document.createTextNode("Snapshot for jane@example.com");
+  shadow.appendChild(initial);
+  // rrweb's polyfill step reads NodeList and DOMTokenList off the window, which happy-dom lists without defining.
+  const win = window as unknown as Record<string, unknown>;
+  const missing = ["NodeList", "DOMTokenList"].filter((k) => k in win && !win[k]);
+  for (const k of missing) win[k] = Array;
+
+  const events: Ev[] = [];
+  const mask = createEventMasker(level);
+  const stop = record({
+    emit(event) {
+      events.push(event as unknown as Ev);
+      mask(event);
+    },
+    ...maskingOptions(level),
+  });
+  try {
+    initial.data = "Changed for jane@example.com";
+    shadow.appendChild(document.createTextNode("Added 4111 1111 1111 1111"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  } finally {
+    stop?.();
+    document.body.innerHTML = "";
+    for (const k of missing) win[k] = undefined;
+  }
+
+  const snapshot = JSON.stringify(events.find((e) => e.type === 2));
+  const snapshotTextId = Number(/"type":3,"textContent":"[^"]*",(?:"rootId":\d+,)?"id":(\d+),"isShadow":true/.exec(snapshot)?.[1]);
+  const mutations = events.filter((e) => e.type === 3 && e.data.source === 0);
+  const changed = mutations.flatMap((e) => e.data.texts as Text[]).find((t) => t.id === snapshotTextId);
+  const added = mutations.flatMap((e) => e.data.adds as Add[]).find((a) => a.node.type === 3 && a.node.isShadow === true);
+  // What rrweb would emit next with real text content: a change to each.
+  const later = (id: number, value: string) => texts(mask(mutation(9, { texts: [{ id, value }] })))[0].value;
+  return { snapshotTextId, changed, added, later };
+}
+
+describe("shadow-root text under the real rrweb recorder (TOBS-109)", () => {
+  it.each([
+    ["strict", "******* *** ****************", "******* **** **** **** ****"],
+    ["default", "Changed for [email]", "Changed [number]"],
+    ["inputs", "Changed for jane@example.com", "Changed 4111 1111 1111 1111"],
+  ] as const)("%s: the masker knows the snapshot's and the added shadow-root text and masks their changes", async (level, first, second) => {
+    const { snapshotTextId, changed, added, later } = await recordShadowPage(level);
+    expect(snapshotTextId).toBeGreaterThan(0);
+    expect(changed).toBeDefined();
+    expect(added).toBeDefined();
+    expect(later(snapshotTextId, "Changed for jane@example.com")).toBe(first);
+    expect(later(added!.node.id, "Changed 4111 1111 1111 1111")).toBe(second);
   });
 });

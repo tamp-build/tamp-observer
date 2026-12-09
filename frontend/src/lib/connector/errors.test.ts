@@ -269,6 +269,70 @@ describe("installErrorCapture", () => {
     expect(capture.pending()).toBe(0);
   });
 
+  describe("error URLs under the replay's masking level (TOBS-109)", () => {
+    // A script error's file, a failed resource and a host-reported error, each with a path worth hiding.
+    function reportAll(capture: ReturnType<typeof setup>["capture"], win: ReturnType<typeof setup>["win"]) {
+      win.fire("error", { message: "boom", error: new Error("boom"), filename: `${ORIGIN}/customers/jane-doe/app.js?v=3`, target: win });
+      win.fire("error", { target: { tagName: "IMG", src: "https://cdn.example/avatars/jane.png?sig=1" } });
+      capture.report({ kind: "dotnet", message: "m", url: "/orders/42#top" });
+      capture.report({ message: "no url" });
+    }
+    const urls = (sent: ReturnType<typeof setup>["sent"], i = 0) => (sent[i].body.events as unknown as { url?: string }[]).map((e) => e.url);
+
+    it("masks every path segment under strict, exactly as the replay masks paths", async () => {
+      const { win, sent, capture } = setup({ maskingLevel: () => "strict" });
+      reportAll(capture, win);
+      await capture.flush();
+      expect(urls(sent)).toEqual(["/*********/********/******", "https://cdn.example/*******/********", "/******/**", undefined]);
+    });
+
+    it.each(["default", "inputs"] as const)("keeps today's paths at %s (query strings and fragments dropped)", async (level) => {
+      const { win, sent, capture } = setup({ maskingLevel: () => level });
+      reportAll(capture, win);
+      await capture.flush();
+      expect(urls(sent)).toEqual(["/customers/jane-doe/app.js", "https://cdn.example/avatars/jane.png", "/orders/42", undefined]);
+    });
+
+    it("keeps today's paths when no level is wired (the option is absent)", async () => {
+      const { win, sent, capture } = setup();
+      reportAll(capture, win);
+      await capture.flush();
+      expect(urls(sent)).toEqual(["/customers/jane-doe/app.js", "https://cdn.example/avatars/jane.png", "/orders/42", undefined]);
+    });
+
+    it("masks as strict while the level is not yet known, and applies the level in force when each batch is sent", async () => {
+      let level: "inputs" | null = null;
+      const { sent, capture } = setup({ maskingLevel: () => level });
+      capture.report({ message: "early", url: "/customers/42" });
+      await capture.flush();
+      level = "inputs";
+      capture.report({ message: "later", url: "/customers/43" });
+      await capture.flush();
+      expect([urls(sent, 0), urls(sent, 1)]).toEqual([["/*********/**"], ["/customers/43"]]);
+    });
+
+    it("decides per batch, so an error queued before the level resolved is sent at the level resolved", async () => {
+      let level: "default" | "strict" | null = null;
+      const { sent, capture } = setup({ maskingLevel: () => level });
+      capture.report({ message: "queued", url: "/customers/42" });
+      level = "default";
+      await capture.flush();
+      level = "strict";
+      capture.report({ message: "raised", url: "/customers/42" });
+      await capture.flush();
+      expect([urls(sent, 0), urls(sent, 1)]).toEqual([["/customers/42"], ["/*********/**"]]);
+    });
+
+    it("records a data: URL as its media type alone at every level", async () => {
+      for (const level of ["strict", "default", "inputs"] as const) {
+        const { win, sent, capture } = setup({ maskingLevel: () => level });
+        win.fire("error", { target: { tagName: "IMG", src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg" } });
+        await capture.flush();
+        expect(urls(sent)).toEqual(["data:image/png"]);
+      }
+    });
+  });
+
   it("uses the global fetch and timers by default", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn(async () => new Response(null, { status: 202 }));
