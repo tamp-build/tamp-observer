@@ -5,9 +5,10 @@ namespace Tamp.Observer.Domain;
 /// bucket (a spool file the evaluator can read but not delete, TOBS-116) are held as consumed and never admitted
 /// twice, but the bucket does not drain, so the Storage and health page shows it as a fault. Files the reader could
 /// not read, and orphaned files (half of a pair whose other half is gone) it could not remove, are faults too
-/// (TOBS-118); orphans it did remove are counted for information. Written by the evaluator whenever the report
-/// changes, and on its first drain after start; one document per installation. Absent until an evaluator that
-/// reports it has drained once.
+/// (TOBS-118); orphans it did remove are counted for information. Malformed envelopes, envelopes naming a payload
+/// outside the spool and a spool directory that cannot be listed are faults too (TOBS-123). Written by the evaluator
+/// whenever the report changes, and on its first drain after start; one document per installation. Absent until an
+/// evaluator that reports it has drained once.
 /// </summary>
 public class RawBucketStatus
 {
@@ -41,9 +42,21 @@ public class RawBucketStatus
     /// <summary>When the evaluator last removed an orphaned file; null when it has removed none since it started.</summary>
     public DateTimeOffset? LastOrphanRemovedAt { get; set; }
 
+    /// <summary>Malformed envelopes the latest drain pass found that are not yet old enough to be removed as orphans;
+    /// they are never admitted. 0 when healthy.</summary>
+    public int MalformedItems { get; set; }
+
+    /// <summary>Envelopes rejected because their payload path is rooted or outside the spool directory; their payload
+    /// is never read or removed, and they stay until an operator removes them. 0 when healthy.</summary>
+    public int UnsafePayloadPaths { get; set; }
+
+    /// <summary>True when the latest drain pass could not list the spool directory, so nothing is admitted.</summary>
+    public bool SpoolUnreadable { get; set; }
+
     /// <summary>When the evaluator wrote this report (UTC).</summary>
     public DateTimeOffset ReportedAt { get; set; }
 
     /// <summary>True when the report describes a fault.</summary>
-    public bool IsFaulted => HeldItems > 0 || UnreadableItems > 0 || UndeletableOrphans > 0;
+    public bool IsFaulted => HeldItems > 0 || UnreadableItems > 0 || UndeletableOrphans > 0 || MalformedItems > 0
+        || UnsafePayloadPaths > 0 || SpoolUnreadable;
 }

@@ -140,6 +140,9 @@ const stageReasonLabels = new Map<string, string>([
   ["admission-paused", "Admission paused"],
   ["read-failing", "Read failing"],
   ["orphans-undeletable", "Orphans not removable"],
+  ["spool-unlistable", "Spool unlistable"],
+  ["malformed-envelopes", "Malformed envelopes"],
+  ["payload-path-rejected", "Payload path rejected"],
   ["unreachable", "Unreachable"],
 ]);
 

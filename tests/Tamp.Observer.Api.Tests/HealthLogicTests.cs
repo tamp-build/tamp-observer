@@ -208,6 +208,65 @@ public sealed class HealthLogicTests
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report)).Severity);
     }
 
+    [Fact]
+    public void Malformed_and_rejected_envelopes_are_a_fault_on_the_banner_the_evaluator_stage_and_a_warning()
+    {
+        var report = new RawBucketStatus
+        {
+            MalformedItems = 2, UnsafePayloadPaths = 1, FaultSince = new DateTimeOffset(2026, 12, 9, 11, 30, 0, TimeSpan.Zero),
+            LastError = "spool envelope x.traces.json names a payload outside the spool directory", ReportedAt = Now,
+        };
+        Assert.True(report.IsFaulted);
+
+        var (status, msg) = HealthLogic.Overall(null, false, true, report);
+        Assert.Equal("degraded", status);
+        Assert.Equal(
+            "The evaluator found 2 malformed spool envelope(s) since 2026-12-09 11:30 UTC; they are never admitted, and are "
+            + "removed with their payload once past the orphan grace period. "
+            + "The evaluator rejected 1 spool envelope(s) naming a payload outside the spool directory; the payload is "
+            + "never read or removed. Inspect and remove the envelope(s). "
+            + "Last error: spool envelope x.traces.json names a payload outside the spool directory", msg);
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal(("warn", StageReasons.PayloadPathRejected), (stage.Status, stage.Reason));
+        Assert.Equal(
+            [".NET workers", "0 quarantined", "2 malformed spool envelope(s)",
+                "1 spool envelope(s) with a payload outside the spool"],
+            stage.Facts);
+        var view = new HealthView(
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        Assert.Equal((HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Rule, condition.Severity, condition.Message));
+    }
+
+    [Fact]
+    public void A_spool_directory_that_cannot_be_listed_is_critical()
+    {
+        var report = new RawBucketStatus
+        {
+            SpoolUnreadable = true, FaultSince = new DateTimeOffset(2026, 12, 9, 11, 30, 0, TimeSpan.Zero),
+            LastError = "Access to the path is denied.", ReportedAt = Now,
+        };
+        Assert.True(report.IsFaulted);
+
+        var (status, msg) = HealthLogic.Overall(null, false, true, report);
+        Assert.Equal("degraded", status);
+        Assert.Equal(
+            "The evaluator cannot list the spool directory since 2026-12-09 11:30 UTC, so nothing is admitted; check the "
+            + "evaluator's read access to the spool directory. Last error: Access to the path is denied.", msg);
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal(("crit", StageReasons.SpoolUnlistable), (stage.Status, stage.Reason));
+        Assert.Contains("spool directory cannot be listed", stage.Facts);
+        Assert.Equal("crit", HealthLogic.Components(null, false, true, [], Now, report).Single(c => c.Name == "Evaluator").Status);
+        var view = new HealthView(
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        Assert.Equal((HealthRuleKeys.RawBucketFault, "crit", msg), (condition.Rule, condition.Severity, condition.Message));
+    }
+
     // ----- stage reasons (TOBS-119): a warn stage is not always lagging -----
 
     private static string? ReasonOf(IReadOnlyList<PipelineStage> pipeline, string name) =>
@@ -308,11 +367,15 @@ public sealed class HealthLogicTests
         Assert.Equal(StageReasons.AdmissionPaused, HealthLogic.RawBucketReason(RawBucket(1, paused: true)));
         Assert.Equal(StageReasons.ReadFailing, HealthLogic.RawBucketReason(new RawBucketStatus { UnreadableItems = 2 }));
         Assert.Equal(StageReasons.OrphansUndeletable, HealthLogic.RawBucketReason(new RawBucketStatus { UndeletableOrphans = 1 }));
+        Assert.Equal(StageReasons.SpoolUnlistable, HealthLogic.RawBucketReason(new RawBucketStatus { SpoolUnreadable = true }));
+        Assert.Equal(StageReasons.MalformedEnvelopes, HealthLogic.RawBucketReason(new RawBucketStatus { MalformedItems = 1 }));
+        Assert.Equal(StageReasons.PayloadPathRejected, HealthLogic.RawBucketReason(new RawBucketStatus { UnsafePayloadPaths = 1 }));
         // Removed orphans alone are not a fault: no reason.
         Assert.Null(HealthLogic.RawBucketReason(new RawBucketStatus { OrphansRemoved = 4 }));
     }
 
-    // ----- several raw-bucket faults at once (TOBS-118 kinds): the worst wins, on the stage and the row alike -----
+    // ----- several raw-bucket faults at once (TOBS-118 and TOBS-123 kinds): the worst wins, on the stage and the row
+    // alike -----
 
     public static TheoryData<RawBucketStatus, string, string> RawBucketFaultKinds => new()
     {
@@ -322,6 +385,14 @@ public sealed class HealthLogicTests
         { new RawBucketStatus { HeldItems = 3 }, "warn", StageReasons.DeleteFailing },
         { new RawBucketStatus { HeldItems = 3, UnreadableItems = 2, UndeletableOrphans = 1 }, "warn", StageReasons.DeleteFailing },
         { new RawBucketStatus { HeldItems = 3, UnreadableItems = 2, UndeletableOrphans = 1, AdmissionPaused = true }, "crit", StageReasons.AdmissionPaused },
+        // TOBS-123 kinds.
+        { new RawBucketStatus { MalformedItems = 2 }, "warn", StageReasons.MalformedEnvelopes },
+        { new RawBucketStatus { MalformedItems = 2, UndeletableOrphans = 1 }, "warn", StageReasons.MalformedEnvelopes },
+        { new RawBucketStatus { UnsafePayloadPaths = 1 }, "warn", StageReasons.PayloadPathRejected },
+        { new RawBucketStatus { UnsafePayloadPaths = 1, MalformedItems = 2, UndeletableOrphans = 1 }, "warn", StageReasons.PayloadPathRejected },
+        { new RawBucketStatus { UnreadableItems = 2, UnsafePayloadPaths = 1 }, "warn", StageReasons.ReadFailing },
+        { new RawBucketStatus { SpoolUnreadable = true }, "crit", StageReasons.SpoolUnlistable },
+        { new RawBucketStatus { SpoolUnreadable = true, HeldItems = 3, AdmissionPaused = true }, "crit", StageReasons.SpoolUnlistable },
     };
 
     [Theory]

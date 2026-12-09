@@ -758,6 +758,84 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         }
     }
 
+    /// <summary>TOBS-123: a malformed envelope and one naming a payload outside the spool are reported and never
+    /// admitted, the payload outside is never touched, a spool directory that cannot be listed is reported without
+    /// failing the drain, and the report clears once the spool lists again and the envelopes are gone.</summary>
+    [Fact]
+    public async Task Malformed_and_rejected_envelopes_and_an_unlistable_spool_are_reported_and_the_drain_keeps_running()
+    {
+        await SeedProjectAsync("acme");
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        var malformed = Path.Combine(_spoolDir, "0001.traces.json");
+        File.WriteAllText(malformed, "{ not json");
+        var outside = _spoolDir + "-outside.otlp";
+        File.WriteAllBytes(outside, [1, 2, 3]);
+        var rejected = Path.Combine(_spoolDir, "0002.traces.json");
+        File.WriteAllBytes(rejected, JsonSerializer.SerializeToUtf8Bytes(new RawEnvelope
+        {
+            ReceiptId = "0002",
+            ReceivedAt = DateTimeOffset.UtcNow,
+            Signal = "traces",
+            PayloadFile = "../" + Path.GetFileName(outside),
+        }));
+
+        try
+        {
+            var unlistable = false;
+            var reader = new FileSpoolRawBucketReader(_spoolDir, NullLogger.Instance, timeProvider: null, File.Delete,
+                readFile: null,
+                listFiles: dir => unlistable
+                    ? throw new UnauthorizedAccessException($"Access to the path '{dir}' is denied.")
+                    : new DirectoryInfo(dir).EnumerateFiles().ToList());
+            var evaluator = new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+
+            Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+            Assert.True(File.Exists(malformed));
+            Assert.True(File.Exists(rejected));
+            Assert.True(File.Exists(outside));
+            await using (var q = _store.QuerySession())
+            {
+                var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+                Assert.NotNull(status);
+                Assert.True(status.IsFaulted);
+                Assert.Equal((1, 1, false), (status.MalformedItems, status.UnsafePayloadPaths, status.SpoolUnreadable));
+                Assert.NotNull(status.FaultSince);
+                Assert.Equal(0, await q.Query<QuarantinedEvent>().CountAsync());
+            }
+
+            unlistable = true;
+            Assert.Equal(new DrainStats(0, 0), await evaluator.DrainAsync()); // reported, not thrown
+            await using (var q = _store.QuerySession())
+            {
+                var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+                Assert.NotNull(status);
+                Assert.True(status.SpoolUnreadable);
+                Assert.True(status.IsFaulted);
+                Assert.Contains("denied", status.LastError, StringComparison.Ordinal);
+            }
+
+            // Listable again, and an operator removed the two envelopes: the report clears.
+            unlistable = false;
+            File.Delete(malformed);
+            File.Delete(rejected);
+            Assert.Equal(new DrainStats(0, 0), await evaluator.DrainAsync());
+            await using (var q = _store.QuerySession())
+            {
+                var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+                Assert.NotNull(status);
+                Assert.False(status.IsFaulted);
+                Assert.Equal((0, 0, false), (status.MalformedItems, status.UnsafePayloadPaths, status.SpoolUnreadable));
+                Assert.Null(status.FaultSince);
+                Assert.Null(status.LastError);
+            }
+            Assert.True(File.Exists(outside));
+        }
+        finally
+        {
+            File.Delete(outside);
+        }
+    }
+
     private async Task<Guid> SingleIssueIdAsync()
     {
         await using var q = _store.QuerySession();

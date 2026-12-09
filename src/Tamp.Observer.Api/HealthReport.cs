@@ -68,6 +68,18 @@ public static class StageReasons
 
     /// <summary>Orphaned spool files past their grace period the evaluator could not remove (status warn, TOBS-118).</summary>
     public const string OrphansUndeletable = "orphans-undeletable";
+
+    /// <summary>The evaluator cannot list the spool directory, so nothing is read or admitted (status crit,
+    /// TOBS-123).</summary>
+    public const string SpoolUnlistable = "spool-unlistable";
+
+    /// <summary>Malformed spool envelopes, never admitted and removed once past the orphan grace (status warn,
+    /// TOBS-123).</summary>
+    public const string MalformedEnvelopes = "malformed-envelopes";
+
+    /// <summary>Spool envelopes whose payload path is rooted or outside the spool directory; the payload is never read
+    /// or removed and the envelope waits for an operator (status warn, TOBS-123).</summary>
+    public const string PayloadPathRejected = "payload-path-rejected";
 }
 public sealed record ValkeyHealth(ValkeyServer Server, IReadOnlyList<StreamStat> Streams, int LaggingCount);
 public sealed record ValkeyServer(

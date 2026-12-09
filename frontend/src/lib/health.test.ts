@@ -175,6 +175,9 @@ describe("stageLabel", () => {
     expect(stageLabel("crit", "admission-paused")).toBe("Admission paused");
     expect(stageLabel("warn", "read-failing")).toBe("Read failing");
     expect(stageLabel("warn", "orphans-undeletable")).toBe("Orphans not removable");
+    expect(stageLabel("crit", "spool-unlistable")).toBe("Spool unlistable");
+    expect(stageLabel("warn", "malformed-envelopes")).toBe("Malformed envelopes");
+    expect(stageLabel("warn", "payload-path-rejected")).toBe("Payload path rejected");
     expect(stageLabel("crit", "unreachable")).toBe("Unreachable");
   });
   it("reads ok and off the same whatever the reason", () => {
