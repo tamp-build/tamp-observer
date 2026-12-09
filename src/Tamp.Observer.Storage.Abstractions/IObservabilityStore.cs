@@ -158,8 +158,7 @@ public interface IObservabilityStore
     /// <see cref="IssueSeries.Sessions"/> (a session counts for an Issue when its latest hit of it, per service, falls
     /// in the window), but a session that hit several Issues counts once, so it is not the sum of the per-Issue
     /// counts. Drives the Overview's "sessions hit an error". Null when the provider cannot answer.</summary>
-    Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
-        => Task.FromResult<long?>(null);
+    Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>Top operations over the window with calls/errors, p95 latency, and a dense call-volume series each
     /// (TOBS-25). Providers back this from their rollup.</summary>
