@@ -150,6 +150,10 @@ services:
       # OTLP ingest auth (ADR 0020): the same token the collector requires. The API sends it as a bearer header on
       # its own self-telemetry and its browser-telemetry relay; empty sends nothing, matching an auth-off collector.
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
+      # Replay blobs (TOBS-117) on a named volume, so recordings survive the container being recreated.
+      OBSERVER_REPLAY_BLOB: /data/replay
+    volumes:
+      - observer-replay:/data/replay
     extra_hosts:
       - "id.localhost:host-gateway"
     depends_on:
@@ -162,3 +166,4 @@ services:
 volumes:
   observer-pgdata:
   observer-spool:
+  observer-replay:

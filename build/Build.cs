@@ -247,17 +247,17 @@ partial class Build : TampBuild
             .SetOrganization(SonarOrganization)
             .SetHostUrl(SonarHostUrl)
             .SetToken(SonarToken)
-            // build/**            — build tooling (NUKE-style DSL), not shipped product code.
-            // src/*.TestIngestor/** — a synthetic-telemetry generator (IsPackable=false, Exe) used
+            // build/**           : build tooling (NUKE-style DSL), not shipped product code.
+            // src/*.TestIngestor/**: a synthetic-telemetry generator (IsPackable=false, Exe) used
             //                       to put fake spans through the pipeline during development. Its
             //                       findings are noise in every category: csharpsquid:S2245 fires on
             //                       `new Random(1337)`, whose fixed seed is the entire point, since
             //                       generated telemetry has to be reproducible. Excluding the project
             //                       is more honest than suppressing that rule one call at a time.
             .SetProperty("sonar.exclusions",
-                // build/**            — build tooling, not shipped product code.
-                // TestIngestor/**     — a synthetic-telemetry generator; its fixed RNG seed is the point.
-                // design/**           — UI design mockups (19 standalone .html files, nothing references
+                // build/**           : build tooling, not shipped product code.
+                // TestIngestor/**    : a synthetic-telemetry generator; its fixed RNG seed is the point.
+                // design/**          : UI design mockups (19 standalone .html files, nothing references
                 //                       them). They were 12.8% of the project's duplication and the entire
                 //                       reason the gate's duplication condition failed: source/*.dc.html
                 //                       and static/*.html are two renderings of the SAME page, so they

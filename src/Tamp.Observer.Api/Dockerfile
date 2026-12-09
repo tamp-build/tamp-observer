@@ -38,6 +38,9 @@ RUN OBSERVER_STORE=duckdb OBSERVER_DB="Host=localhost;Port=5432;Database=x;Usern
 # the DuckDB extension cache is populated while still root, then handed over -- the app only needs
 # to read it at run time, and chown keeps it writable if a future INSTALL wants to refresh it.
 RUN chown -R $APP_UID:$APP_UID /app
+# Replay blob store (TOBS-117): created here owned by the app user, so a fresh named volume mounted on it starts
+# with that ownership and the non-root api can write chunks without an init step.
+RUN mkdir -p /data/replay && chown $APP_UID:$APP_UID /data/replay
 USER $APP_UID
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "Tamp.Observer.Api.dll"]
