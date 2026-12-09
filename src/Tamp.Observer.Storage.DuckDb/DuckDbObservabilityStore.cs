@@ -34,7 +34,6 @@ public sealed class DuckDbObservabilityStore(
     private readonly string _attach = ToLibpq(postgresConnectionString);
     private readonly string _spans = $"pg.{schema}.mt_doc_ingestedspan";
     private readonly string _logs = $"pg.{schema}.mt_doc_ingestedlog";
-    private readonly string _metrics = $"pg.{schema}.mt_doc_ingestedmetric";
     // The signal rollup and its backfill twin (RollupSchema on the Postgres floor): plain tables, not documents.
     private readonly string _signalRollup = $"pg.{schema}.observer_rollup_signal";
     private readonly string _signalRollupBackfill = $"pg.{schema}.observer_rollup_signal_backfill";
@@ -347,9 +346,9 @@ ORDER BY received_us, id";
     /// <summary>
     /// A tail poll as Postgres runs it (TOBS-150, TOBS-174): the project's logs received strictly after the cursor, narrowed
     /// by the explorer's filters, in received order and then id order, at most a page of them. The same predicates, order
-    /// and limit as the floor's tail (MartenObservabilityStore.TailQuery), so both tiers serve the same rows. The received
-    /// bound and order go through the expression Marten builds its ReceivedAt index over, so the poll is a walk along that
-    /// index which stops at the limit.
+    /// and limit as the floor's tail (MartenObservabilityStore.TailQuery), so both tiers serve the same rows. The project
+    /// and the received bound and order go through the expressions the floor's (project, received) index is built over
+    /// (TOBS-188), so the poll is a walk along that index over this project's rows only, which stops at the limit.
     /// <para>postgres_query takes no parameters, so every value is written into the text: a Guid, a timestamp and a
     /// number are formatted here from typed values, and caller text (a trace id, category, session id or search) is
     /// sent hex-encoded and decoded by Postgres (<see cref="PgText"/>), so no character of it can end the literal.</para>
@@ -362,7 +361,7 @@ ORDER BY received_us, id";
         var after = $"'{from}+00'::timestamptz";
         var f = query.Filters;
         var where = $"{received} >= {after} AND ({received} > {after} OR id > '{query.After.Id:D}'::uuid)"
-                  + $" AND data ->> 'ProjectId' = '{query.ProjectId:D}'";
+                  + $" AND {PgProject} = '{query.ProjectId:D}'::uuid";
         if (f.ServiceId is Guid serviceId)
             where += $" AND data ->> 'ServiceId' = '{serviceId:D}'";
         if (f.EnvironmentId is Guid envId)
@@ -390,6 +389,15 @@ ORDER BY received_us, id";
     /// settings are.</summary>
     private static string PgText(string value) =>
         $"convert_from(decode('{Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(value))}', 'hex'), 'UTF8')";
+
+    /// <summary>A telemetry row's project as the floor compares it and as its (project, ...) indexes lead with it
+    /// (TelemetryIndexes on the Postgres tier, TOBS-167 and TOBS-188), so a remote predicate on it is an index range.</summary>
+    private const string PgProject = "CAST(data ->> 'ProjectId' as uuid)";
+
+    /// <summary>A number as a Postgres bigint expression, formatted invariantly. Spelled as a cast, so a negative value
+    /// written after a minus sign cannot read as a comment.</summary>
+    private static string PgBigint(long value) =>
+        $"CAST({value.ToString(System.Globalization.CultureInfo.InvariantCulture)} AS bigint)";
 
     private static int LogLimit(int limit) => limit <= 0 ? 200 : limit;
 
@@ -595,15 +603,18 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
 
     // Metric reads reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155), so instances
     // and attribute sets combine identically on both tiers (TOBS-158: each row carries the series it belongs to, built
-    // by MetricReadings.SeriesKey from the environment, instance and attributes). DuckDB hands over only the rows the
-    // reduction uses (TOBS-163): each series' newest points, per bucket for the series read, every point tied at that
+    // by MetricReadings.SeriesKey from the environment, instance and attributes). Only the rows the reduction uses are
+    // handed over (TOBS-163): each series' newest points, per bucket for the series read, every point tied at that
     // instant kept (rank, not arg_max, so a redelivery still averages and the kinds of a tie still decide). Value is read
     // as text and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point
     // is stored as (TOBS-149) back to the same doubles the Marten reads return. The filter bar's Environment and Version
     // (TOBS-141) narrow the rows before they are ranked, as on the floor.
-    // These read the metric table through the attach, and every predicate is a JSON expression over the data column,
-    // which the attach does not push into Postgres (it pushes plain column comparisons only). So they do not use the
-    // floor's (project, time) index (TOBS-167): the scan copies the metric table into DuckDB and narrows it here.
+    // The selection runs inside Postgres (postgres_query, TOBS-187): the project, window and filters, and the rank of each
+    // series' newest points, in the same SQL the floor runs (MartenObservabilityStore.LatestMetricQuery and
+    // MetricSeriesQuery), so Postgres reads one project's points through the floor's (project, time) index (TOBS-167)
+    // and hands DuckDB only the selected rows. Read through the attach instead, every predicate was a JSON expression the
+    // attach does not push into Postgres (it pushes plain column comparisons only), so each read copied the whole metric
+    // table into DuckDB to narrow it here.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
         Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
         MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, environmentId, versionId, ct));
@@ -619,30 +630,11 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
     internal async Task<List<StoredMetricPoint>> LatestMetricPointsAsync(
         Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
-        var (scope, scopeBind) = MetricScope(environmentId, versionId);
-        var sql = $@"
-SELECT * FROM (
-    SELECT json_extract_string(data,'$.Name') AS name,
-           json_extract_string(data,'$.ServiceId') AS svc,
-           json_extract_string(data,'$.Value') AS val,
-           CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
-           json_extract_string(data,'$.Kind') AS kind,
-           {SeriesColumns}
-    FROM {_metrics}
-    WHERE json_extract_string(data,'$.ProjectId') = $projectId
-      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
-      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end{scope}
-) QUALIFY rank() OVER (PARTITION BY name, svc, env, inst, attrs ORDER BY t DESC) = 1";
-        // A metric table Marten has not created yet reads as no rows (ReadAsync); an unreachable Postgres throws.
         var points = new List<StoredMetricPoint>();
-        await using (var lease = await OpenAsync(ct))
-        {
-            await ReadAsync(lease.Conn, sql,
-                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), .. scopeBind], r =>
-                    points.Add(new StoredMetricPoint(
-                        (string)r["name"], Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]),
-                        r["kind"] as string, SeriesKey(r))), ct);
-        }
+        await ReadMetricRowsAsync(LatestMetricRemoteSql(projectId, window, environmentId, versionId), r =>
+            points.Add(new StoredMetricPoint(
+                (string)r["name"], Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]),
+                r["kind"] as string, SeriesKey(r))), ct);
         return points;
     }
 
@@ -654,45 +646,89 @@ SELECT * FROM (
         Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
         Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
-        var (count, width) = MetricReadings.Bucketing(window, buckets);
-        // From the staleness interval before the window, so a series live at its start counts in the first buckets.
-        var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-            + " AND json_extract_string(data,'$.Name') = $name"
-            + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $from"
-            + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end"
-            + " AND json_type(data,'$.Value') <> 'VARCHAR'";
-        var bind = new List<(string, object)>
-        {
-            ("projectId", projectId.ToString()), ("name", name),
-            ("from", window.StartUnixNano - MetricReadings.StalenessNano), ("start", window.StartUnixNano),
-            ("end", window.EndUnixNano), ("width", width), ("last", (long)count - 1),
-        };
-        if (serviceId is Guid svc)
-        {
-            where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
-            bind.Add(("serviceId", svc.ToString()));
-        }
-        var (scope, scopeBind) = MetricScope(environmentId, versionId);
-        where += scope;
-        bind.AddRange(scopeBind);
-        var sql = $@"
-SELECT * FROM (
-    SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val,
-           json_extract_string(data,'$.Kind') AS kind, json_extract_string(data,'$.ServiceId') AS svc,
-           {SeriesColumns}
-    FROM {_metrics} WHERE {where}
-) QUALIFY rank() OVER (
-    PARTITION BY svc, env, inst, attrs, CASE WHEN t < $start THEN -1 ELSE least((t - $start) // $width, $last) END
-    ORDER BY t DESC) = 1";
         var points = new List<StoredMetricPoint>();
-        await using (var lease = await OpenAsync(ct))
-        {
-            await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
-                points.Add(new StoredMetricPoint(
-                    name, Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]), r["kind"] as string,
-                    SeriesKey(r))), ct);
-        }
+        await ReadMetricRowsAsync(MetricSeriesRemoteSql(projectId, name, window, buckets, serviceId, environmentId, versionId), r =>
+            points.Add(new StoredMetricPoint(
+                name, Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]), r["kind"] as string,
+                SeriesKey(r))), ct);
         return points;
+    }
+
+    // The metric table in Postgres, and the time and series of a row as the floor's metric reads write them. The time is
+    // the expression the (project, time) index is built over, beside the project (PgProject).
+    private string PgMetricTable => $"{schema}.mt_doc_ingestedmetric";
+    private const string PgMetricTime = "CAST(data ->> 'TimeUnixNano' as bigint)";
+    private const string PgMetricSeries = "data ->> 'ServiceId', data ->> 'EnvironmentId', data ->> 'InstanceId', data -> 'Attributes'";
+
+    /// <summary>
+    /// The selection of <see cref="LatestMetricPointsAsync"/> as Postgres runs it (TOBS-187): the floor's latest-metrics
+    /// query (MartenObservabilityStore.LatestMetricQuery) with its values written into the text, since postgres_query
+    /// takes no parameters. Every value is a Guid or a number formatted here from a typed one. Exposed for the index test.
+    /// </summary>
+    internal string LatestMetricRemoteSql(Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null) =>
+        $"SELECT data::text AS data FROM ("
+        + $"SELECT data, rank() OVER (PARTITION BY data ->> 'Name', {PgMetricSeries} ORDER BY {PgMetricTime} DESC) AS r"
+        + $" FROM {PgMetricTable}"
+        + $" WHERE {PgProject} = '{projectId:D}'::uuid AND {PgMetricTime} >= {PgBigint(window.StartUnixNano)}"
+        + $" AND {PgMetricTime} < {PgBigint(window.EndUnixNano)}{PgMetricScope(environmentId, versionId)}"
+        + ") latest WHERE r = 1";
+
+    /// <summary>
+    /// The selection of <see cref="MetricSeriesPointsAsync"/> as Postgres runs it (TOBS-187): the floor's series query
+    /// (MartenObservabilityStore.MetricSeriesQuery), from the staleness interval before the window so a series live at
+    /// its start counts in the first buckets, with its values written into the text. The metric name is caller text and
+    /// goes hex-encoded (<see cref="PgText"/>); everything else is a Guid or a number. Exposed for the index test.
+    /// </summary>
+    internal string MetricSeriesRemoteSql(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null)
+    {
+        var (count, width) = MetricReadings.Bucketing(window, buckets);
+        var start = PgBigint(window.StartUnixNano);
+        var bucket = $"CASE WHEN {PgMetricTime} < {start} THEN -1"
+                   + $" ELSE LEAST(({PgMetricTime} - {start}) / {PgBigint(width)}, {PgBigint((long)count - 1)}) END";
+        var service = serviceId is Guid svc ? $" AND CAST(data ->> 'ServiceId' as uuid) = '{svc:D}'::uuid" : "";
+        return $"SELECT data::text AS data FROM ("
+             + $"SELECT data, rank() OVER (PARTITION BY {PgMetricSeries}, {bucket} ORDER BY {PgMetricTime} DESC) AS r"
+             + $" FROM {PgMetricTable}"
+             + $" WHERE {PgProject} = '{projectId:D}'::uuid AND data ->> 'Name' = {PgText(name)}"
+             + $" AND {PgMetricTime} >= {PgBigint(window.StartUnixNano - MetricReadings.StalenessNano)}"
+             + $" AND {PgMetricTime} < {PgBigint(window.EndUnixNano)} AND jsonb_typeof(data -> 'Value') = 'number'"
+             + $"{service}{PgMetricScope(environmentId, versionId)}"
+             + ") latest WHERE r = 1";
+    }
+
+    // The Environment / Version narrowing of a metric read (TOBS-141), as the floor writes it.
+    private static string PgMetricScope(Guid? environmentId, Guid? versionId) =>
+        (environmentId is Guid env ? $" AND data ->> 'EnvironmentId' = '{env:D}'" : "")
+        + (versionId is Guid ver ? $" AND data ->> 'VersionId' = '{ver:D}'" : "");
+
+    // Run a metric selection in Postgres and hand each selected row to `row`, its columns read out of the document here.
+    // Value is read as text and parsed invariantly (ParseDouble). A metric table Marten has not created yet (no metric
+    // stored) reads as no rows, as on the floor; an unreachable Postgres throws. postgres_query asks Postgres itself, so
+    // the attached catalog's cache (TOBS-59, TOBS-85) plays no part and is never refreshed here.
+    private async Task ReadMetricRowsAsync(string remoteSql, Action<DbDataReader> row, CancellationToken ct)
+    {
+        var sql = $@"
+SELECT json_extract_string(data,'$.Name') AS name,
+       json_extract_string(data,'$.ServiceId') AS svc,
+       json_extract_string(data,'$.Value') AS val,
+       CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
+       json_extract_string(data,'$.Kind') AS kind,
+       {SeriesColumns}
+FROM postgres_query('pg', '{remoteSql.Replace("'", "''")}')";
+        await using var lease = await OpenAsync(ct);
+        try
+        {
+            await using var cmd = Command(lease.Conn, sql, []);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                row(reader);
+        }
+        catch (DuckDBException ex) when (ex.Message.Contains("does not exist", StringComparison.Ordinal))
+        {
+            // No metric has been stored yet (Marten creates the table on first write): no rows, as on the floor.
+        }
     }
 
     // The columns a metric row's series is built from (TOBS-158), read back by SeriesKey.
@@ -1137,24 +1173,6 @@ ORDER BY at_nano DESC LIMIT 1";
         {
             where += " AND json_extract_string(data,'$.VersionId') = $verId";
             bind.Add(("verId", verId.ToString()));
-        }
-        return (where, bind.ToArray());
-    }
-
-    // The Environment / Version narrowing of a metric read (TOBS-141), appended to its WHERE clause.
-    private static (string Where, (string Name, object Value)[] Bind) MetricScope(Guid? environmentId, Guid? versionId)
-    {
-        var where = "";
-        var bind = new List<(string, object)>();
-        if (environmentId is Guid env)
-        {
-            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
-            bind.Add(("envId", env.ToString()));
-        }
-        if (versionId is Guid ver)
-        {
-            where += " AND json_extract_string(data,'$.VersionId') = $verId";
-            bind.Add(("verId", ver.ToString()));
         }
         return (where, bind.ToArray());
     }
