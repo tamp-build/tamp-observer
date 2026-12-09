@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
+    <Compile Include="..\Shared\SpanExceptionIngest.cs" Link="Shared\SpanExceptionIngest.cs" />
   </ItemGroup>
 
 </Project>
