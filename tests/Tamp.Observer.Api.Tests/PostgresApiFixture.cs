@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Testcontainers.PostgreSql;
@@ -118,6 +119,9 @@ public sealed class PostgresApiFixture : IAsyncLifetime
 
     private sealed class Factory : WebApplicationFactory<Program>
     {
+        // A host that refuses to start (TOBS-129) reports its own error, not a disposal it raced (TOBS-194).
+        protected override IHost CreateHost(IHostBuilder builder) => HostStartupFailure.CreateHost(builder, base.CreateHost);
+
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
             builder.ConfigureTestServices(services =>
                 services.AddAuthentication(TestAuthHandler.SchemeName)
