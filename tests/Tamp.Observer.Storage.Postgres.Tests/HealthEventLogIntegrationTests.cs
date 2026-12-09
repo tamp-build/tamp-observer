@@ -179,12 +179,14 @@ public sealed class HealthEventLogIntegrationTests : IAsyncLifetime
         await using var b = new HealthWatcherLock(_conn);
         Assert.True((await a.TryHoldAsync()).Held);
 
-        // Kill every other backend holding the lock: the holder's session is gone, so is the lock.
+        // Kill every other backend holding the lock: the holder's session is gone, so is the lock. The timeout form
+        // waits for each backend to exit (and release the lock); the plain form only signals it, so the retake below
+        // could race the old session's exit.
         await using (var admin = new NpgsqlConnection(_conn))
         {
             await admin.OpenAsync();
             await using var kill = new NpgsqlCommand(
-                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()", admin);
+                "SELECT pg_terminate_backend(pid, 10000) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()", admin);
             await kill.ExecuteNonQueryAsync();
         }
 
