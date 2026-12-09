@@ -129,9 +129,12 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         // find it rather than send its CREATE INDEX CONCURRENTLY, which takes SHARE UPDATE EXCLUSIVE even when it exists.
         Assert.Contains(TelemetryIndexes.MetricTable, tables);
         Assert.True(await TableExistsAsync(TelemetryIndexes.MetricProjectTimeIndex));
-        // So is the log table's (project, received) index (TOBS-188).
+        // So are the log table's (project, received) index (TOBS-188) and the span and log tables' (project, ...)
+        // indexes (TOBS-201).
         Assert.Contains(TelemetryIndexes.LogTable, tables);
-        Assert.True(await TableExistsAsync(TelemetryIndexes.LogProjectReceivedIndex));
+        Assert.Contains(TelemetryIndexes.SpanTable, tables);
+        foreach (var index in TelemetryIndexes.Names)
+            Assert.True(await TableExistsAsync(index), $"{index} was not built");
         foreach (var table in tables)
         {
             await using var lockCmd = new NpgsqlCommand(
