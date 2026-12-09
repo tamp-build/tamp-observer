@@ -577,6 +577,8 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
 SELECT json_extract_string(data,'$.Attributes.""exception.type""') AS etype,
        json_extract_string(data,'$.Attributes.""exception.message""') AS emsg,
        json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
+       json_extract_string(data,'$.ServiceId') AS service_id,
+       json_extract_string(data,'$.VersionId') AS version_id,
        CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
@@ -586,9 +588,13 @@ ORDER BY at_nano DESC LIMIT 1";
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct))
             return null;
-        var detail = new ExceptionDetail(r["etype"] as string, r["emsg"] as string, r["estack"] as string);
+        var detail = new ExceptionDetail(
+            r["etype"] as string, r["emsg"] as string, r["estack"] as string,
+            ParseGuid(r["service_id"] as string), ParseGuid(r["version_id"] as string));
         return (detail, Convert.ToInt64(r["at_nano"]));
     }
+
+    private static Guid? ParseGuid(string? value) => Guid.TryParse(value, out var g) ? g : null;
 
     private async Task<IssueOccurrence?> LatestOccurrence(
         DuckDBConnection conn, string table, string timeField, string source, Guid projectId, string matchSql, string matchValue, CancellationToken ct)

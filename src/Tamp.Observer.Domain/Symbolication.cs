@@ -32,8 +32,27 @@ public class SymbolArtifact
 /// <summary>A minified stack frame (1-based line/column, as stack traces report).</summary>
 public readonly record struct MinifiedFrame(string File, int Line, int Column);
 
-/// <summary>A resolved original frame (1-based line/column).</summary>
-public sealed record OriginalFrame(string Source, int Line, int Column, string? Name);
+/// <summary>
+/// A window of original source around a resolved frame (from the map's <c>sourcesContent</c>).
+/// <see cref="StartLine"/> is the 1-based line number of the first entry in <see cref="Lines"/>.
+/// </summary>
+public sealed record SourceContext(int StartLine, IReadOnlyList<string> Lines);
+
+/// <summary>
+/// A resolved original frame (1-based line/column). <see cref="Name"/> is the original identifier the map
+/// records at the generated position (for a call site, the callee), not necessarily the enclosing function.
+/// <see cref="Context"/> is present only when the map embeds the original source.
+/// </summary>
+public sealed record OriginalFrame(string Source, int Line, int Column, string? Name, SourceContext? Context = null);
+
+/// <summary>
+/// The outcome of symbolicating a whole stack against one release (ADR 0017). <see cref="Frames"/> is
+/// index-aligned with the input (null where a frame could not be resolved). <see cref="ArtifactFiles"/> are
+/// the generated files that had a usable artifact; <see cref="MissingFiles"/> those with none uploaded for
+/// the version, which is what the "not symbolicated" warning reports.
+/// </summary>
+public sealed record StackSymbolication(
+    IReadOnlyList<OriginalFrame?> Frames, IReadOnlyList<string> ArtifactFiles, IReadOnlyList<string> MissingFiles);
 
 /// <summary>Loads and stores symbol artifacts (ADR 0017).</summary>
 public interface ISymbolArtifactStore
@@ -46,4 +65,8 @@ public interface ISymbolArtifactStore
 public interface ISymbolicator
 {
     Task<OriginalFrame?> SymbolicateAsync(Guid projectId, Guid serviceId, Guid versionId, MinifiedFrame frame, CancellationToken ct = default);
+
+    /// <summary>Resolves every frame of a stack, loading and decoding each generated file's artifact once.</summary>
+    Task<StackSymbolication> SymbolicateStackAsync(
+        Guid projectId, Guid serviceId, Guid versionId, IReadOnlyList<MinifiedFrame> frames, CancellationToken ct = default);
 }

@@ -19,4 +19,8 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Symbolication\Tamp.Observer.Symbolication.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

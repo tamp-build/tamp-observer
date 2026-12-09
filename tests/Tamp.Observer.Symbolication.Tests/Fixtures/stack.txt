@@ -1,0 +1,5 @@
+TypeError: quantity is not a number: x
+    at u (https://app.example.test/assets/app.min.js:1:555)
+    at c (https://app.example.test/assets/app.min.js:1:631)
+    at Object.q (https://app.example.test/assets/app.min.js:1:688)
+    at https://app.example.test/assets/vendor.min.js:3:17

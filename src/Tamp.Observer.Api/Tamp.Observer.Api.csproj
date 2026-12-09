@@ -29,6 +29,7 @@
     <ProjectReference Include="..\Tamp.Observer.Storage.ClickHouse\Tamp.Observer.Storage.ClickHouse.csproj" />
     <ProjectReference Include="..\Tamp.Observer.Replay.FileBlob\Tamp.Observer.Replay.FileBlob.csproj" />
     <ProjectReference Include="..\Tamp.Observer.Connector.AspNetCore\Tamp.Observer.Connector.AspNetCore.csproj" />
+    <ProjectReference Include="..\Tamp.Observer.Symbolication\Tamp.Observer.Symbolication.csproj" />
   </ItemGroup>
 
 </Project>

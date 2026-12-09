@@ -34,8 +34,11 @@ public sealed record MetricLatest(string Name, Guid ServiceId, double Value, lon
 public sealed record MetricBucket(long StartUnixNano, double Value);
 
 /// <summary>The exception detail of an Issue's latest occurrence: the OTLP exception.* attributes, when present
-/// (TOBS-27). Stacktrace is the raw string; the API parses it into frames.</summary>
-public sealed record ExceptionDetail(string? Type, string? Message, string? Stacktrace);
+/// (TOBS-27). Stacktrace is the raw string; the API parses it into frames. ServiceId/VersionId identify the
+/// release the occurrence came from, which picks the matching symbol artifacts (ADR 0017); null when the
+/// provider does not report them, in which case the API falls back to the Issue's last-seen version.</summary>
+public sealed record ExceptionDetail(
+    string? Type, string? Message, string? Stacktrace, Guid? ServiceId = null, Guid? VersionId = null);
 
 /// <summary>The spans and logs sharing a trace id (the correlation walk, ADR 0010).</summary>
 public sealed record TraceView(IReadOnlyList<IngestedSpan> Spans, IReadOnlyList<IngestedLog> Logs);

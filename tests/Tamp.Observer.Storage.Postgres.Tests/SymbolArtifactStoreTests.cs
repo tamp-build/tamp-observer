@@ -55,4 +55,30 @@ public sealed class SymbolArtifactStoreTests : IAsyncLifetime
         Assert.Equal("app.js", original!.Source);
         Assert.Equal("greet", original.Name);
     }
+
+    [Fact]
+    public async Task Saving_the_same_release_file_again_replaces_the_artifact()
+    {
+        var p = Guid.NewGuid();
+        var s = Guid.NewGuid();
+        var v = Guid.NewGuid();
+        SymbolArtifact Upload(string content) => new()
+        {
+            ProjectId = p,
+            ServiceId = s,
+            VersionId = v,
+            Kind = SymbolKind.JavaScriptSourceMap,
+            GeneratedFile = "app.min.js",
+            Content = content,
+        };
+
+        var first = Upload(Map);
+        await _artifacts.SaveAsync(first);
+        var second = Upload(Map.Replace("greet", "hello", StringComparison.Ordinal));
+        await _artifacts.SaveAsync(second);
+
+        Assert.Equal(first.Id, second.Id);
+        var stored = await _artifacts.FindAsync(p, s, v, "app.min.js");
+        Assert.Contains("hello", stored!.Content, StringComparison.Ordinal);
+    }
 }
