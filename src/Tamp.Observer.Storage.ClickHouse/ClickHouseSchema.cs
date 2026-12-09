@@ -8,6 +8,9 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// system of record (ADR 0005 section 7, Postgres-canonical). Tables are flat, matching the superset
 /// write model (ADR 0006). Retention (TOBS-24) is native MergeTree TTL on <c>received_at</c>, applied on both
 /// create and (for already-created tables) an ALTER MODIFY TTL so a changed window takes effect.
+/// The Issue fingerprint (ADR 0015, TOBS-35) is a first-class column with a bloom-filter skip index, so the
+/// Issue correlation walk and per-Issue series are query-ready on this tier as they are on Postgres; tables
+/// created before it existed are upgraded in place by an idempotent ADD COLUMN / ADD INDEX.
 /// </summary>
 public static class ClickHouseSchema
 {
@@ -32,8 +35,10 @@ CREATE TABLE IF NOT EXISTS {SpansTable} (
     status_message Nullable(String),
     instance_id String,
     attributes String,
+    fingerprint Nullable(String),
     receipt_id String,
-    received_at DateTime64(9, 'UTC')
+    received_at DateTime64(9, 'UTC'),
+    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, start_unix_nano)
   TTL toDateTime(received_at) + INTERVAL {retentionDays} DAY";
 
@@ -51,10 +56,18 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     span_id Nullable(String),
     instance_id String,
     attributes String,
+    fingerprint Nullable(String),
     receipt_id String,
-    received_at DateTime64(9, 'UTC')
+    received_at DateTime64(9, 'UTC'),
+    INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, time_unix_nano)
   TTL toDateTime(received_at) + INTERVAL {retentionDays} DAY";
+
+    private static string AddFingerprint(string table) =>
+        $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS fingerprint Nullable(String) AFTER attributes";
+
+    private static string AddFingerprintIndex(string table) =>
+        $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4";
 
     /// <summary>Create the telemetry tables if they do not exist, and apply the retention TTL (TOBS-24). The
     /// ALTER MODIFY TTL ensures an existing table (created before TTL, or with a different window) adopts the
@@ -70,6 +83,12 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             CreateLogs(days),
             $"ALTER TABLE {SpansTable} MODIFY TTL toDateTime(received_at) + INTERVAL {days} DAY",
             $"ALTER TABLE {LogsTable} MODIFY TTL toDateTime(received_at) + INTERVAL {days} DAY",
+            // TOBS-35: upgrade tables created before the fingerprint column existed. AFTER attributes keeps the
+            // column order identical to a freshly created table.
+            AddFingerprint(SpansTable),
+            AddFingerprint(LogsTable),
+            AddFingerprintIndex(SpansTable),
+            AddFingerprintIndex(LogsTable),
         };
         foreach (var ddl in statements)
         {
