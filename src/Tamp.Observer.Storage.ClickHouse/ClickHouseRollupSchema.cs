@@ -1,4 +1,5 @@
 using ClickHouse.Client.ADO;
+using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.ClickHouse;
 
@@ -18,7 +19,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// <c>ReplacingMergeTree</c> versioned by <c>last_seen_nano</c>, which is the Postgres <c>GREATEST</c> upsert.</item>
 /// </list>
 /// Merges are eventual, so every read re-aggregates (<c>sum</c>, <c>sumForEachMerge</c>, <c>max</c>); it never
-/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time.
+/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time, which is the chart
+/// time (TOBS-156), plus the past clock-skew tolerance so it is measured from when the events were received.
 /// <para>The signal and operation rollups also keep <c>lat_max</c>, the longest duration in <c>lat_hist</c>
 /// (TOBS-143), a <c>max</c> that merges as the histogram does and bounds the percentile read from it. Installs that
 /// predate it gain the column in place and have their materialized views rewritten to fill it
@@ -47,8 +49,12 @@ public static class ClickHouseRollupSchema
     /// default: aggregates outlive the raw events (30 days) so long-range series stay drawable.</summary>
     public const int DefaultRetentionDays = 90;
 
-    private static string Ttl(string nanoColumn, int days) =>
-        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY";
+    // Rows are bucketed by chart time (TOBS-156), never more than the past clock-skew tolerance before the events in
+    // them were received, so the TTL allows that on top of the window: every row lives at least the rollup retention
+    // after its events were received, as the raw tables' received_at TTL measures it, and as the Postgres floor's
+    // prune does (RetentionPolicy.RollupCutoffNano).
+    private static string Ttl(string nanoColumn, int days, long skewSeconds) =>
+        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY + INTERVAL {skewSeconds} SECOND";
 
     private const string SignalView = SignalTable + "_mv";
     private const string OperationView = OperationTable + "_mv";
@@ -76,8 +82,10 @@ GROUP BY project_id, service_id, operation, bucket_start";
     ];
 
     // Catalog-first (TOBS-159): each step is sent only when its table, column, setting or TTL is missing or different.
-    private static IEnumerable<SchemaStep> Steps(int days)
+    private static IEnumerable<SchemaStep> Steps(int days, ClockSkewTolerance skew)
     {
+        string Ttl(string nanoColumn, int d) => ClickHouseRollupSchema.Ttl(nanoColumn, d, (long)skew.Past.TotalSeconds);
+
         // Signal rollup: (project, signal, service, bucket) -> counts, bytes, latency + freshness histograms.
         yield return SchemaStep.Create(SignalTable, $@"
 CREATE TABLE IF NOT EXISTS {SignalTable} (
@@ -226,17 +234,20 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
 
     /// <summary>Create the rollup tables and views if they do not exist (idempotent) and apply the rollup
     /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.
-    /// Catalog-first (TOBS-159): DDL is sent only for what is missing or different.</summary>
-    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays, CancellationToken ct = default) =>
-        await ApplyAsync(connectionString, retentionDays, ct);
+    /// <paramref name="clockSkew"/> is the tolerance the rollup is bucketed with (null: the default); its past bound
+    /// is added to the TTL. Catalog-first (TOBS-159): DDL is sent only for what is missing or different.</summary>
+    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays,
+        ClockSkewTolerance? clockSkew = null, CancellationToken ct = default) =>
+        await ApplyAsync(connectionString, retentionDays, clockSkew, ct);
 
     /// <summary><see cref="EnsureAsync"/>, returning the DDL it sent.</summary>
-    internal static async Task<IReadOnlyList<string>> ApplyAsync(string connectionString, int retentionDays, CancellationToken ct)
+    internal static async Task<IReadOnlyList<string>> ApplyAsync(
+        string connectionString, int retentionDays, ClockSkewTolerance? clockSkew, CancellationToken ct)
     {
         var days = retentionDays > 0 ? retentionDays : DefaultRetentionDays;
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
-        var sent = new List<string>(await SchemaStep.ApplyAsync(conn, Steps(days), ct));
+        var sent = new List<string>(await SchemaStep.ApplyAsync(conn, Steps(days, clockSkew ?? ClockSkewTolerance.Default), ct));
 
         foreach (var (view, table, query) in new[] { (SignalView, SignalTable, SignalViewQuery), (OperationView, OperationTable, OperationViewQuery) })
             sent.AddRange(await UpgradeViewAsync(conn, view, table, query, ct));

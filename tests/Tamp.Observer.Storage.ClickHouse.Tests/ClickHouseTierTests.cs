@@ -25,21 +25,25 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
         var version = Guid.NewGuid();
+        // Times an honest agent would send, just before receipt: top operations window on chart time (TOBS-156),
+        // which for a near-epoch timestamp received now is the receipt.
+        // A millisecond into a minute, so the window below starts inside it.
+        var t = RollupGrid.Floor(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L) - 2 * RollupGrid.BucketNanos + 1_000_000;
 
         var spans = new[]
         {
-            Span(project, service, version, "trace-1", "op1", start: 1000, duration: 10, status: 0),
-            Span(project, service, version, "trace-1", "op1", 1100, 20, 0),
-            Span(project, service, version, "trace-2", "op1", 1200, 30, 0),
-            Span(project, service, version, "trace-2", "op2", 1300, 40, 2),   // error
-            Span(project, service, version, "trace-2", "op2", 1400, 50, 0),
-            Span(project, Guid.NewGuid(), version, "trace-3", "other", 1500, 999, 0), // other service
+            Span(project, service, version, "trace-1", "op1", start: t + 1000, duration: 10, status: 0),
+            Span(project, service, version, "trace-1", "op1", t + 1100, 20, 0),
+            Span(project, service, version, "trace-2", "op1", t + 1200, 30, 0),
+            Span(project, service, version, "trace-2", "op2", t + 1300, 40, 2),   // error
+            Span(project, service, version, "trace-2", "op2", t + 1400, 50, 0),
+            Span(project, Guid.NewGuid(), version, "trace-3", "other", t + 1500, 999, 0), // other service
         };
         var logs = new[] { Log(project, service, version, "trace-1", "boom") };
 
         await _sink.WriteAsync(new AdmittedBatch([], [], [], spans, logs, []));
 
-        var query = new SpanQuery(project, new TimeWindow(1000, 2000), ServiceId: service);
+        var query = new SpanQuery(project, new TimeWindow(t + 1000, t + 2000), ServiceId: service);
 
         // Percentiles pushed down natively. Assert count + monotonic + bounds (not CH's exact algorithm).
         var p = await _reads.GetLatencyPercentilesAsync(query);
@@ -48,10 +52,11 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         Assert.True(p.P50 <= p.P95 && p.P95 <= p.P99);
         Assert.InRange(p.P99, 40, 50);
 
-        // Top operations via GROUP BY pushdown, windowed by rollup bucket as the floor's rollup is (TOBS-159): these
-        // spans sit in the minute starting at 0, so the window has to hold that minute's start.
+        // Top operations via GROUP BY pushdown, windowed by rollup bucket as the floor's rollup is (TOBS-159): the window
+        // has to hold the start of the minute these spans sit in.
         Assert.Empty(await _reads.GetTopOperationsAsync(query));
-        var top = await _reads.GetTopOperationsAsync(query with { Window = new TimeWindow(0, 2000) });
+        var minute = RollupGrid.Floor(t);
+        var top = await _reads.GetTopOperationsAsync(query with { Window = new TimeWindow(minute, minute + RollupGrid.BucketNanos) });
         Assert.Equal(2, top.Count);
         Assert.Equal(new OperationStat("op1", 3, 0), top[0]);
         Assert.Equal(new OperationStat("op2", 2, 1), top[1]);

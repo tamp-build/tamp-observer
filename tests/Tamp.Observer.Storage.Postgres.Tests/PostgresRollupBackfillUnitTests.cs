@@ -143,6 +143,8 @@ public sealed class PostgresRollupBackfillUnitTests
         Assert.Equal(70 * day + 7 * bucket, PostgresRollupBackfill.Cutoff(30, now));
         Assert.Equal(PostgresRollupBackfill.Cutoff(PostgresRollupBackfill.DefaultRetentionDays, now), PostgresRollupBackfill.Cutoff(0, now));
         Assert.Equal(PostgresRollupBackfill.Cutoff(PostgresRollupBackfill.DefaultRetentionDays, now), PostgresRollupBackfill.Cutoff(-3, now));
+        // The past clock-skew tolerance is allowed on top, as the rollup prune allows it (TOBS-156).
+        Assert.Equal(69 * day + 7 * bucket, PostgresRollupBackfill.Cutoff(30, now, skewPastNano: day));
     }
 
     [Fact]

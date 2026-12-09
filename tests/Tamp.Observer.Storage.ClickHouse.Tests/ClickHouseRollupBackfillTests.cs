@@ -1,3 +1,4 @@
+using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
 using static Tamp.Observer.Tests.Shared.SeededTelemetry;
@@ -68,16 +69,21 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
     [Fact]
     public async Task Events_older_than_the_rollup_retention_are_not_folded()
     {
-        var db = await fx.CreateEnsuredDatabaseAsync("backfill_retention");
+        // Raw rows are kept by receipt (TOBS-137): a long raw window keeps the 40-day-old receipt below, so only the
+        // rollup cutoff decides whether it is folded.
+        var db = await fx.CreateEnsuredDatabaseAsync("backfill_retention", retentionDays: 90);
         var sink = new ClickHouseEventSink(db);
         var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
         var project = Guid.NewGuid();
         var now = ClickHouseRollupTests.RecentBucket();
         var old = now - 40L * 86_400_000_000_000L; // 40 days ago
         var recent = now - 2 * Bucket;
+        // Received when it happened, by an honest clock: a span received now would chart now (TOBS-156).
+        var oldSpan = Rows.Span(project, Services[0], Guid.NewGuid(), "t", "op", old, 10, 0);
+        oldSpan.ReceivedAt = DateTimeOffset.FromUnixTimeMilliseconds(old / 1_000_000);
         await sink.WriteAsync(new AdmittedBatch([], [], [],
         [
-            Rows.Span(project, Services[0], Guid.NewGuid(), "t", "op", old, 10, 0),
+            oldSpan,
             Rows.Span(project, Services[0], Guid.NewGuid(), "t", "op", recent, 10, 2, "fp", Rows.Session("s1")),
         ],
         [Rows.Log(project, Services[0], Guid.NewGuid(), null, "e", recent + 1, 17, "fp")], []));
@@ -85,7 +91,7 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
         var result = await ClickHouseRollupBackfill.RunAsync(db, RollupParityTests.NewFold, retentionDays: 30, nowUnixNano: now);
         Assert.Equal(1, result.Spans);
         Assert.Equal(1, result.Logs);
-        Assert.Equal(now - 30L * 86_400_000_000_000L, result.CutoffUnixNano);
+        Assert.Equal(now - 30L * 86_400_000_000_000L - ClockSkewTolerance.Default.PastNano, result.CutoffUnixNano);
 
         var all = new TimeWindow(old - Bucket, now + Bucket);
         Assert.Equal(1, (await reads.GetSpanSeriesAsync(new SpanQuery(project, all), 1))[0].Count);

@@ -203,6 +203,24 @@ Releases before this one added the backfill straight into the live rollup. Histo
 is (including any doubling from running the old one-shot more than once), and the current one-shot adds nothing on
 top of it, since the live rollup already covers those events.
 
+### Agent clocks and the charts
+
+Every chart (span, operation and issue series, top operations, the Overview totals served from the rollup) is drawn
+by when each event happened, as long as the agent's clock can be believed. The evaluator compares each event's own
+timestamp with the time the collector received it: within `OBSERVER_CLOCK_SKEW_PAST_MINUTES` (default 1440, a day)
+before receipt and `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` (default 15) after it, the event is charted at its own time,
+so telemetry an exporter queued through an outage or a browser sent after being offline still lands where it
+happened. Outside those bounds the agent's clock is taken to be wrong and the event is charted when it was received:
+an agent a year slow shows up now, not in a bucket that retention deletes on its next pass, and one a day fast shows
+up now, not in the future. Traces, logs and the percentile read still show each event's own timestamp.
+
+Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
+alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
+uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
+two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
+5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
+events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier
@@ -379,6 +397,8 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
+| `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". |
+| `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. |
 | `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |

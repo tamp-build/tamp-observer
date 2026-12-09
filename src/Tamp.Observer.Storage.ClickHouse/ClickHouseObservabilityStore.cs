@@ -16,10 +16,16 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// record, and the raw-bucket wait the ingest-health history needs exists only in the Postgres signal rollup, so
 /// those reads are answered by <paramref name="systemOfRecord"/> (the Postgres floor's store) rather than from an
 /// empty ClickHouse table (TOBS-135).</para>
+/// <para>Reads the rollup serves are windowed by chart time (TOBS-156): <paramref name="clockSkew"/> is the tolerance
+/// the evaluator bucketed the rollup with (null: the default), and the one read here answered from raw rows instead
+/// (top operations) keys on the same chart time.</para>
 /// </summary>
-public sealed class ClickHouseObservabilityStore(string connectionString, IObservabilityStore systemOfRecord) : IObservabilityStore
+public sealed class ClickHouseObservabilityStore(
+    string connectionString, IObservabilityStore systemOfRecord, ClockSkewTolerance? clockSkew = null) : IObservabilityStore
 {
     private readonly IObservabilityStore _systemOfRecord = systemOfRecord ?? throw new ArgumentNullException(nameof(systemOfRecord));
+    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
+    private string SpanChartTime => ClickHouseSchema.ChartTimeSql("start_unix_nano", _clockSkew);
 
     // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch), so a
     // non-finite point reads exactly as on the floor: as reported in the latest read, skipped in a series (TOBS-149).
@@ -170,10 +176,10 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // The floor serves this from its operation rollup, which can only resolve time to the rollup grid, so the raw
-        // rows are windowed by the rollup bucket each falls in, as DuckDB does (TOBS-159): on a window whose ends fall
-        // inside a minute, both count the same spans.
-        var where = SpanWhere(query, out var hasService, GridStartSql("start_unix_nano")) + " AND " + GridPrefilter("start_unix_nano");
+        // The floor serves this from its operation rollup, which buckets each span by chart time (TOBS-156) and can only
+        // resolve that to the rollup grid, so the raw rows are windowed by the rollup bucket their chart time falls in,
+        // as DuckDB does (TOBS-159): on a window whose ends fall inside a minute, both count the same spans.
+        var where = SpanWhere(query, out var hasService, GridStartSql(SpanChartTime)) + " AND " + ClickHouseSchema.ReceivedBoundSql;
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
 SELECT name, count() AS c, countIf(status_code = 2) AS e
@@ -186,7 +192,12 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {{limit:UInt32}}";
         cmd.CommandText = sql;
         cmd.AddParameter("limit", "UInt32", top);
         BindSpanParams(cmd, query, hasService);
-        BindGridPrefilter(cmd, query.Window);
+        // A chart time whose bucket starts before the window end can lie up to a bucket past it.
+        var (rfrom, rto) = ClickHouseSchema.ReceivedBound(query.Window.StartUnixNano,
+            query.Window.EndUnixNano > long.MaxValue - RollupGrid.BucketNanos ? long.MaxValue : query.Window.EndUnixNano + RollupGrid.BucketNanos,
+            _clockSkew);
+        cmd.AddParameter("rfrom", "Int64", rfrom);
+        cmd.AddParameter("rto", "Int64", rto);
 
         var result = new List<OperationStat>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -801,19 +812,6 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
     // The start of the rollup bucket a time falls in, t - t % width, exactly as the evaluator's accumulator computes it
     // (RollupGrid.BucketOf): ClickHouse's integer % truncates toward zero, as C#'s does.
     private static string GridStartSql(string time) => $"({time} - {time} % {RollupGrid.BucketNanos})";
-
-    // A plain range on the time itself that holds every row whose rollup bucket is in [start, end) (a bucket start is
-    // within one width of the time), so the primary key still narrows the scan the grid predicate alone would not.
-    // Binds {gridFrom} and {gridTo} (BindGridPrefilter), widened in C# so the bounds saturate rather than wrap.
-    private static string GridPrefilter(string time) => $"{time} > {{gridFrom:Int64}} AND {time} < {{gridTo:Int64}}";
-
-    private static void BindGridPrefilter(ClickHouseCommand cmd, TimeWindow window)
-    {
-        cmd.AddParameter("gridFrom", "Int64", window.StartUnixNano < long.MinValue + RollupGrid.BucketNanos
-            ? long.MinValue : window.StartUnixNano - RollupGrid.BucketNanos);
-        cmd.AddParameter("gridTo", "Int64", window.EndUnixNano > long.MaxValue - RollupGrid.BucketNanos
-            ? long.MaxValue : window.EndUnixNano + RollupGrid.BucketNanos);
-    }
 
     private static void BindSpanParams(ClickHouseCommand cmd, SpanQuery query, bool hasService)
     {

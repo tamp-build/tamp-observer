@@ -157,6 +157,14 @@ alerting:
   retryBaseSec: 10        # > 0, at most 3600
   retryMaxSec: 300        # > 0, at most 86400; raised to retryBaseSec if lower
 
+# ---- Agent clocks (TOBS-156) ----
+# An event is charted at its own timestamp while that is at most pastMinutes before, and futureMinutes after, the time
+# the collector received it; outside that the agent's clock is taken to be wrong and the event is charted at receipt.
+# Rollup retention allows pastMinutes on top of evaluator.retention.rollupDays. Passed to the evaluator and the api.
+clockSkew:
+  pastMinutes: 1440
+  futureMinutes: 15
+
 # ---- Evaluator: drains the raw bucket, admits, writes storage ----
 evaluator:
   repository: tamp-observer-evaluator
