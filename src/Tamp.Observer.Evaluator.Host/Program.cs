@@ -1,6 +1,7 @@
 using Marten;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Tamp.Observer.Alerting;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
@@ -29,6 +30,8 @@ var telemetryRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OB
 var rollupRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ROLLUP_RETENTION_DAYS"), out var rd) && rd > 0 ? rd : 90;
 // Keep window of the health-event log (TOBS-33): closed events older than this are pruned; open ones never are.
 var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_RETENTION_DAYS"), out var hd) && hd > 0 ? hd : 30;
+// Keep window of the alert history (TOBS-99): alerts fired longer ago than this are pruned.
+var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ALERT_HISTORY_RETENTION_DAYS"), out var ad) && ad > 0 ? ad : 30;
 
 // Admin one-shot: create the trust-root Project (ADR 0007: a human creates projects; they are never
 // auto-created from telemetry). Usage: create-project <key> [name]
@@ -121,6 +124,9 @@ await RollupSchema.EnsureAsync(connectionString);
 // The health-event log (TOBS-33) is written by the API's health watcher, but the retention pass here prunes it
 // and records purges in it, so ensure it too (idempotent and serialized against the API's own ensure).
 await HealthEventSchema.EnsureAsync(connectionString);
+// The alert history (TOBS-99): the evaluator records issue alerts in it and its retention pass prunes it. The API's
+// health watcher writes it too and ensures it itself before its first write.
+await AlertHistorySchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(_ => rawBucketTier switch
 {
@@ -156,18 +162,21 @@ if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_HOST") is { Length: 
 var publicUrl = AlertLinks.ParsePublicUrl(Environment.GetEnvironmentVariable("OBSERVER_PUBLIC_URL"));
 
 builder.Services.AddSingleton(alertHttp);
+// Every alert fanned out is recorded with its per-channel outcomes (TOBS-99); a failed recording is logged, never
+// raised into ingest.
 builder.Services.AddSingleton<IAlertDispatcher>(sp =>
-    new DbChannelAlertDispatcher(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels, publicUrl));
+    new DbChannelAlertDispatcher(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels, publicUrl,
+        new PostgresAlertRecorder(connectionString), sp.GetRequiredService<ILogger<DbChannelAlertDispatcher>>()));
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
-// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events), pruned hourly. Windows are
-// configured at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health events to 30.
-// Issues/entities/auth are never pruned.
+// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history), pruned hourly.
+// Windows are configured at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health
+// events and the alert history to 30. Issues/entities/auth are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
-        TimeSpan.FromDays(healthEventRetentionDays))));
+        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
 
 var host = builder.Build();
 

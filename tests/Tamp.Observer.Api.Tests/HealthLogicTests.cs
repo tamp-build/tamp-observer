@@ -369,4 +369,23 @@ public sealed class HealthLogicTests
         Assert.Null(old.KeepDays);
         Assert.Equal("off", old.Status);
     }
+
+    [Fact]
+    public void Retention_shows_the_alert_history_with_its_own_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new("alerts", 128, DaysAgo(40))];
+        var status = Status(Now.AddMinutes(-10));
+        status.AlertRetentionDays = 30;
+        status.LastAlertsRemoved = 2;
+
+        var r = HealthLogic.Retention(inventory, status, Now);
+        var row = Assert.Single(r.Types);
+        Assert.Equal(("Alert history", 30, "warn"), (row.Label, row.KeepDays!.Value, row.Status)); // 40 days old > 30
+        Assert.Equal(12, r.LastPurgeRemoved); // 7 telemetry + 3 rollup + 2 alerts
+
+        // An evaluator that predates the alert history reports 0: not reported, not "keep 0 days".
+        status.AlertRetentionDays = 0;
+        var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Equal(((int?)null, "off"), (old.KeepDays, old.Status));
+    }
 }

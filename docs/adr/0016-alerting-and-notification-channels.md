@@ -56,6 +56,13 @@ An `IAlertDispatcher` holds the enabled channels and sends each alert to each. P
 isolated and swallowed (best-effort; a bad channel never blocks the others or the pipeline). Dispatch runs
 after the admit write succeeds, off the critical path.
 
+**Alert history (TOBS-99).** After the fan-out the dispatcher hands each alert, with what every enabled channel
+did with it (sent, failed with the reason, skipped by the enforcement gate, or not routed), to an `IAlertRecorder`.
+The Postgres recorder appends it to a plain table in the system of record, shared by the evaluator (issue alerts)
+and the API's health watcher (health alerts), read by the Alerts page and issue detail and pruned by the retention
+pass with its own keep window. Recording is as best-effort as delivery: a failed write is logged, never raised, so
+it cannot fail ingest or a health tick. It is a record of what happened, not an outbox: nothing is redelivered.
+
 ### 4. Enforcement decides which channels are allowed (air-gap reconciliation)
 
 A channel declares whether it is **reachback** (leaves the installation's network). Cloud channels

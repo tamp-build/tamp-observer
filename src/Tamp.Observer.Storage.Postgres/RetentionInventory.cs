@@ -27,6 +27,8 @@ public static class RetentionInventory
         // Pruned by end time (open events are kept), so the oldest record is the earliest end, an open event
         // counting as ending now.
         ("health-events", [HealthEventSchema.Table], "(extract(epoch from COALESCE(ended_at, now())) * 1000000000)::bigint"),
+        // The alert history (TOBS-99), pruned by when each alert fired.
+        ("alerts", [AlertHistorySchema.Table], "(extract(epoch from fired_at) * 1000000000)::bigint"),
     ];
 
     public static async Task<IReadOnlyList<RetentionInventoryRow>> ReadAsync(string connectionString, CancellationToken ct = default)

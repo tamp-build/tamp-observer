@@ -23,6 +23,10 @@ public class RetentionStatus
     /// wrote this report predates the health-event log, which the page shows as "not reported".</summary>
     public int HealthEventRetentionDays { get; set; }
 
+    /// <summary>Alert history rows (TOBS-99) fired more than this many days ago are purged. 0 when the evaluator that
+    /// wrote this report predates the alert history, which the page shows as "not reported".</summary>
+    public int AlertRetentionDays { get; set; }
+
     /// <summary>How often the scheduler runs, in minutes.</summary>
     public int IntervalMinutes { get; set; }
 
@@ -37,6 +41,9 @@ public class RetentionStatus
 
     /// <summary>Health-event log rows the last pass removed.</summary>
     public long LastHealthEventsRemoved { get; set; }
+
+    /// <summary>Alert history rows the last pass removed.</summary>
+    public long LastAlertsRemoved { get; set; }
 
     /// <summary>Why the last pass failed, or null when it succeeded.</summary>
     public string? LastError { get; set; }
@@ -58,4 +65,7 @@ public class RetentionStatus
 
     /// <summary>Health-event log rows removed on <see cref="PurgeDay"/>.</summary>
     public long PurgeDayHealthEventsRemoved { get; set; }
+
+    /// <summary>Alert history rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayAlertsRemoved { get; set; }
 }

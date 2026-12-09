@@ -38,6 +38,8 @@ spec:
               value: {{ .Values.evaluator.retention.rollupDays | quote }}
             - name: OBSERVER_HEALTH_EVENT_RETENTION_DAYS
               value: {{ .Values.evaluator.retention.healthEventDays | toString | quote }}
+            - name: OBSERVER_ALERT_HISTORY_RETENTION_DAYS
+              value: {{ .Values.evaluator.retention.alertDays | toString | quote }}
             {{- with .Values.evaluator.publicUrl }}
             - name: OBSERVER_PUBLIC_URL
               value: {{ . | quote }}

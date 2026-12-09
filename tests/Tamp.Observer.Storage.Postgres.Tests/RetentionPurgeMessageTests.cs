@@ -10,8 +10,8 @@ public sealed class RetentionPurgeMessageTests
 {
     private static readonly DateTimeOffset Day = new(2026, 12, 9, 0, 0, 0, TimeSpan.Zero);
 
-    private static RetentionStatus Pass(long telemetry = 0, long rollup = 0, long events = 0) =>
-        new() { LastTelemetryRemoved = telemetry, LastRollupRemoved = rollup, LastHealthEventsRemoved = events };
+    private static RetentionStatus Pass(long telemetry = 0, long rollup = 0, long events = 0, long alerts = 0) =>
+        new() { LastTelemetryRemoved = telemetry, LastRollupRemoved = rollup, LastHealthEventsRemoved = events, LastAlertsRemoved = alerts };
 
     [Fact]
     public void An_empty_day_is_not_logged()
@@ -48,6 +48,20 @@ public sealed class RetentionPurgeMessageTests
         Assert.Equal((2, 15L, 1L), (third.PurgeDayPasses, third.PurgeDayTelemetryRemoved, third.PurgeDayHealthEventsRemoved));
         Assert.Equal("Retention purges on 2026-12-09 (UTC) removed 15 telemetry rows, 1 health events in 2 passes.",
             RetentionRunner.PurgeMessage(third));
+    }
+
+    [Fact]
+    public void Alert_history_purges_count_and_accumulate_like_the_other_types()
+    {
+        var first = Pass(alerts: 4);
+        RetentionRunner.Accumulate(null, first, Day.AddHours(1));
+        Assert.Equal(4, RetentionRunner.Removed(first));
+        var second = Pass(telemetry: 2, alerts: 1);
+        RetentionRunner.Accumulate(first, second, Day.AddHours(2));
+
+        Assert.Equal((2, 5L), (second.PurgeDayPasses, second.PurgeDayAlertsRemoved));
+        Assert.Equal("Retention purges on 2026-12-09 (UTC) removed 2 telemetry rows, 5 alerts in 2 passes.",
+            RetentionRunner.PurgeMessage(second));
     }
 
     [Fact]

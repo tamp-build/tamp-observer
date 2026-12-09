@@ -192,8 +192,9 @@ The browser archetype, and a flagship feature.
   Planned rule types: outlier **spike** (errors/min over baseline, z-score/multiplier, absolute count in a
   window), **threshold**, **heartbeat** (absence of expected telemetry). Rules are operator-authored,
   server-side, per project/environment.
-- **Alert history / feed**: what fired, when, which issue/service/version, which channels were notified,
-  acknowledge state.
+- **Alert history / feed**: what fired, when, which issue/service/version, which channels were notified
+  **[built, TOBS-99: each channel's outcome (sent / failed / skipped / not routed), on the Alerts page, the Overview
+  rail and the issue detail's last alert]**, acknowledge state **[planned]**.
 - Design the rule builder (condition + scope + channels + severity) and the alert feed.
 
 ### 6.8 Notification channels [planned UI; channels built]

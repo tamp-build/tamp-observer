@@ -25,6 +25,7 @@
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { deployMarker, environmentRows, environmentTags, versionLabel } from "../issueDetail";
   import { issueKey, issuePath } from "../issueKey";
+  import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
   import IssueKey from "../components/issue/IssueKey.svelte";
 
   interface Props {
@@ -41,6 +42,7 @@
   type Triage = components["schemas"]["IssueTriageView"];
   type EnvCount = components["schemas"]["EnvironmentCount"];
   type Version = components["schemas"]["VersionSummary"];
+  type LastAlert = components["schemas"]["IssueLastAlertView"];
 
   let issue = $state<Issue | null>(null);
   let series = $state<Series | null>(null);
@@ -65,6 +67,8 @@
   let envCounts = $state<EnvCount[]>([]);
   let envNames = $state<Record<string, string>>({});
   let versions = $state<Version[]>([]);
+  // The latest recorded alert for this Issue (TOBS-99); null until read, or when the read failed.
+  let lastAlert = $state<LastAlert | null>(null);
   let windowNanos = $state({ start: 0, end: 0 });
 
   const marker = $derived(
@@ -104,13 +108,15 @@
     const range = filters.rangeNanos;
     windowNanos = range;
     const path = { projectId, issueId: resolvedId };
-    const [tri, envs, names, vers] = await Promise.all([
+    const [tri, envs, names, vers, last] = await Promise.all([
       api.GET("/api/projects/{projectId}/issues/{issueId}/triage", { params: { path } }),
       api.GET("/api/projects/{projectId}/issues/{issueId}/environments", { params: { path, query: range } }),
       api.GET("/api/projects/{projectId}/environments", { params: { path: { projectId } } }),
       api.GET("/api/projects/{projectId}/versions", { params: { path: { projectId } } }),
+      api.GET("/api/projects/{projectId}/issues/{issueId}/last-alert", { params: { path } }),
     ]);
     triage = tri.data ?? null;
+    lastAlert = last.data ?? null;
     envCounts = envs.data ?? [];
     envNames = Object.fromEntries((names.data ?? []).map((e) => [e.id, e.name]));
     versions = vers.data ?? [];
@@ -232,7 +238,19 @@
           <dt class="muted">Fingerprint</dt><dd class="mono fp">{issue.fingerprint}</dd>
           {#if key}<dt class="muted">Short id</dt><dd class="mono">{key}</dd>{/if}
           <dt class="muted">Issue id</dt><dd class="mono fp">{issue.id}</dd>
-          <dt class="muted">Last alert</dt><dd class="muted" title="Alert history is not persisted yet (alerts are dispatched, not recorded).">Not recorded</dd>
+          <dt class="muted">Last alert</dt>
+          {#if lastAlert?.latest}
+            {@const la = lastAlert.latest}
+            {@const sent = deliverySummary(la.deliveries)}
+            <dd class="last-alert" title={new Date(la.atUtc).toLocaleString()}>
+              {alertKindLabel(la.kind)} · {timeAgo(la.atUtc)}
+              <span class="adeliv {sent.tone}" title={la.deliveries.map(deliveryTitle).join("\n")}>{sent.text}</span>
+            </dd>
+          {:else if lastAlert}
+            <dd class="muted last-alert">None recorded</dd>
+          {:else}
+            <dd class="muted last-alert">-</dd>
+          {/if}
         </dl>
       </Panel>
     </div>
@@ -249,6 +267,11 @@
   .msg { color: var(--text-2); word-break: break-word; }
   .actions { display: flex; gap: var(--gap-2); align-items: flex-start; flex-wrap: wrap; }
   .small { font-size: 12px; }
+  .last-alert { display: flex; flex-direction: column; gap: 2px; }
+  .adeliv { font-size: 12px; color: var(--muted); }
+  .adeliv.ok { color: var(--res-fg); }
+  .adeliv.err { color: var(--err); }
+  .adeliv.warn { color: var(--warn); }
 
   .cols { display: flex; flex-wrap: wrap; gap: var(--gap-3); align-items: flex-start; }
   .main-col { flex: 3 1 520px; min-width: 0; display: flex; flex-direction: column; gap: var(--gap-3); }

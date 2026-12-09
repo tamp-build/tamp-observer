@@ -162,10 +162,15 @@ if (healthWatch.Enabled && !generatingOpenApi)
                     await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings(), null);
             },
             new ChannelSettingsAlertDispatcher(docs, new HttpClient { Timeout = TimeSpan.FromSeconds(15) },
-                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>()),
+                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>(), new PostgresAlertRecorder(connectionString)),
             sp.GetRequiredService<ILogger<HealthWatcher>>());
     });
 }
+
+// The alert history (TOBS-99): the evaluator records issue alerts and the health watcher health alerts, in Postgres
+// whatever the telemetry tier; the Alerts page and issue detail read it here.
+builder.Services.AddSingleton<IAlertHistoryReader>(sp =>
+    new PostgresAlertHistoryReader(connectionString, sp.GetRequiredService<IDocumentStore>()));
 
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
@@ -1159,23 +1164,44 @@ api.MapGet("/projects/{projectId:guid}/logs/tail", async (
     .Produces<IReadOnlyList<IngestedLog>>()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Alerts (ADR 0016). ViewErrors. Built-in rules fire on new/regressed issues today; spike/threshold/heartbeat
-// rules and persisted history are future work, so history is empty for now.
+// Alerts (ADR 0016). ViewErrors. Built-in rules fire on new/regressed issues today; spike/threshold/heartbeat rules
+// are future work. History (TOBS-99) is the project's recorded alerts with each channel's outcome, newest first:
+// limit (default 50, at most 200) per page, cursor = the previous page's nextCursor, before = only alerts fired
+// before this instant.
 api.MapGet("/projects/{projectId:guid}/alerts", async (
-        Guid projectId, HttpContext http, IAllowedIdentityStore allow, CancellationToken ct) =>
+        Guid projectId, int? limit, string? cursor, DateTimeOffset? before,
+        HttpContext http, IAllowedIdentityStore allow, IAlertHistoryReader history, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
+        if (!AlertHistoryViews.ValidCursor(cursor))
+            return Results.BadRequest("cursor is not one this endpoint returned");
         var rules = new[]
         {
             new AlertRuleView("new-issue", "New issue", true),
             new AlertRuleView("regressed-issue", "Regressed issue", true),
         };
-        return Results.Ok(new AlertsView(rules, Array.Empty<AlertEventView>()));
+        var page = await history.ProjectAsync(projectId, AlertHistoryViews.Limit(limit), cursor, before, ct);
+        return Results.Ok(new AlertsView(rules, page.History, page.NextCursor));
     })
     .WithName("ProjectAlerts")
     .Produces<AlertsView>()
+    .Produces(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status403Forbidden);
+
+// The latest alert recorded for one Issue (TOBS-99), for the issue detail's "Last alert". ViewErrors. Latest is null
+// when none was recorded (or it aged out of the alert history's retention).
+api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/last-alert", async (
+        Guid projectId, Guid issueId, HttpContext http, IAllowedIdentityStore allow, IAlertHistoryReader history, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
+        if (denied is not null)
+            return denied;
+        return Results.Ok(new IssueLastAlertView(issueId, await history.LatestForIssueAsync(projectId, issueId, ct)));
+    })
+    .WithName("IssueLastAlert")
+    .Produces<IssueLastAlertView>()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Issue triage (assign, Area tags) and the issue-detail side reads (TOBS-26).

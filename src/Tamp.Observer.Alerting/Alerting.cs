@@ -149,24 +149,79 @@ public interface IAlertDispatcher
     Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default);
 }
 
+/// <summary>What happened to one alert on one enabled channel (TOBS-99).</summary>
+public enum DeliveryOutcome
+{
+    /// <summary>The channel accepted the alert.</summary>
+    Sent,
+
+    /// <summary>The channel was tried and failed (an error or a timeout); the reason says why.</summary>
+    Failed,
+
+    /// <summary>Policy kept the alert off the channel: a reachback channel refused by the enforcement gate.</summary>
+    Skipped,
+
+    /// <summary>The routing matrix does not send this alert kind to the channel.</summary>
+    NotRouted,
+}
+
+/// <summary>One enabled channel's outcome for one alert. <see cref="Reason"/> is set for every outcome but
+/// <see cref="DeliveryOutcome.Sent"/>.</summary>
+public sealed record ChannelDelivery(string Channel, DeliveryOutcome Outcome, string? Reason = null);
+
+/// <summary>An alert as the dispatcher fanned it out (TOBS-99): when, and what each enabled channel did with it. An
+/// alert raised with no channel enabled has no deliveries.</summary>
+public sealed record DispatchedAlert(AlertEvent Alert, DateTimeOffset FiredAt, IReadOnlyList<ChannelDelivery> Deliveries);
+
+/// <summary>
+/// Keeps the alert history (TOBS-99). The dispatcher hands it every alert after the fan-out, with the per-channel
+/// outcomes. Recording is best-effort like delivery (ADR 0016): the dispatcher logs a recording failure and carries
+/// on, so a history write can never fail an ingest pass or a health tick.
+/// </summary>
+public interface IAlertRecorder
+{
+    Task RecordAsync(IReadOnlyList<DispatchedAlert> alerts, CancellationToken ct = default);
+}
+
 /// <summary>Fans out to the enabled channels, honoring the enforcement gate for reachback channels. An optional
 /// routing map (alert kind to the set of channel names that should receive it, ADR 0016 / TOBS-29) filters
-/// delivery; when null, every alert goes to every channel (the pre-routing behaviour).</summary>
+/// delivery; when null, every alert goes to every channel (the pre-routing behaviour). With a
+/// <paramref name="recorder"/>, every alert and its per-channel outcomes are recorded after the fan-out (TOBS-99).</summary>
 public sealed class AlertDispatcher(
     IEnumerable<INotificationChannel> channels,
     Action<string, Exception>? onError = null,
-    IReadOnlyDictionary<AlertKind, IReadOnlySet<string>>? routing = null)
+    IReadOnlyDictionary<AlertKind, IReadOnlySet<string>>? routing = null,
+    IAlertRecorder? recorder = null,
+    Action<Exception>? onRecordError = null,
+    TimeProvider? time = null)
     : IAlertDispatcher
 {
+    /// <summary>The longest failure reason kept with a delivery.</summary>
+    public const int MaxReasonLength = 500;
+
     private readonly IReadOnlyList<INotificationChannel> _channels = [.. channels];
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
 
-    public async Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
+    public Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default) =>
+        SendAsync(alerts, gate, ct);
+
+    /// <summary>Fan the alerts out and return what each enabled channel did with each, then record them when a
+    /// recorder is set. A channel that throws (or times out) is recorded as failed and never stops the others; only
+    /// the caller's own cancellation ends the fan-out early.</summary>
+    public async Task<IReadOnlyList<DispatchedAlert>> SendAsync(
+        IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
     {
-        if (_channels.Count == 0 || alerts.Count == 0)
-            return;
+        ArgumentNullException.ThrowIfNull(alerts);
+        ArgumentNullException.ThrowIfNull(gate);
+        if (alerts.Count == 0)
+            return [];
 
+        var dispatched = new List<DispatchedAlert>(alerts.Count);
         foreach (var alert in alerts)
         {
+            var firedAt = _time.GetUtcNow();
+            var deliveries = new List<ChannelDelivery>(_channels.Count);
+
             // When a routing matrix is configured, only the channels mapped to this alert kind receive it.
             IReadOnlySet<string>? routed = null;
             routing?.TryGetValue(alert.Kind, out routed);
@@ -174,21 +229,59 @@ public sealed class AlertDispatcher(
             foreach (var channel in _channels)
             {
                 if (routing is not null && (routed is null || !routed.Contains(channel.Name)))
+                {
+                    deliveries.Add(new ChannelDelivery(channel.Name, DeliveryOutcome.NotRouted, NotRoutedReason));
                     continue; // not routed to this channel for this alert kind.
+                }
 
                 if (channel.IsReachback && !gate.Allows(Loosening.ComponentReachback, advisoryOverride: true))
-                    continue; // reachback refused under enforcing/locked: the path is absent.
+                {
+                    // Reachback refused under enforcing/locked: the path is absent.
+                    deliveries.Add(new ChannelDelivery(channel.Name, DeliveryOutcome.Skipped, ReachbackReason(gate)));
+                    continue;
+                }
 
                 try
                 {
                     await channel.SendAsync(alert, ct);
+                    deliveries.Add(new ChannelDelivery(channel.Name, DeliveryOutcome.Sent));
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    // Best-effort: one channel's failure never blocks the others or the pipeline.
+                    // Best-effort: one channel's failure (a timeout included) never blocks the others or the pipeline.
                     onError?.Invoke(channel.Name, ex);
+                    deliveries.Add(new ChannelDelivery(channel.Name, DeliveryOutcome.Failed, Reason(ex)));
                 }
             }
+            dispatched.Add(new DispatchedAlert(alert, firedAt, deliveries));
         }
+
+        if (recorder is not null)
+        {
+            try
+            {
+                await recorder.RecordAsync(dispatched, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // The history is a record of delivery, not delivery itself: a failed write is reported, never raised.
+                onRecordError?.Invoke(ex);
+            }
+        }
+        return dispatched;
+    }
+
+    /// <summary>The reason recorded for a channel the routing matrix leaves out.</summary>
+    public const string NotRoutedReason = "Not routed to this channel for this alert kind.";
+
+    /// <summary>The reason recorded for a reachback channel the enforcement gate refuses.</summary>
+    public static string ReachbackReason(IEnforcementGate gate) =>
+        $"Reachback channel refused under {gate.Mode} mode.";
+
+    /// <summary>A failure's reason: the exception message, capped at <see cref="MaxReasonLength"/>.</summary>
+    public static string Reason(Exception ex)
+    {
+        var message = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message.Trim();
+        return message.Length <= MaxReasonLength ? message : message[..(MaxReasonLength - 3)] + "...";
     }
 }

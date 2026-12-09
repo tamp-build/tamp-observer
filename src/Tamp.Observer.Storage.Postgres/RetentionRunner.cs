@@ -4,8 +4,10 @@ using Tamp.Observer.Domain;
 namespace Tamp.Observer.Storage.Postgres;
 
 /// <summary>The retention windows and cadence the scheduler runs with (TOBS-24). <paramref name="HealthEvents"/> is
-/// the keep window of the health-event log (TOBS-33); null leaves that log unpruned.</summary>
-public sealed record RetentionPolicy(TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null);
+/// the keep window of the health-event log (TOBS-33) and <paramref name="Alerts"/> that of the alert history
+/// (TOBS-99); null leaves that table unpruned.</summary>
+public sealed record RetentionPolicy(
+    TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null);
 
 /// <summary>
 /// One retention pass (TOBS-24): prune raw telemetry and the rollup past their windows, then record what was done
@@ -24,6 +26,7 @@ public static class RetentionRunner
             RollupRetentionDays = (int)policy.Rollup.TotalDays,
             IntervalMinutes = (int)policy.Interval.TotalMinutes,
             HealthEventRetentionDays = policy.HealthEvents is { } he ? (int)he.TotalDays : 0,
+            AlertRetentionDays = policy.Alerts is { } al ? (int)al.TotalDays : 0,
         };
         var previous = await PreviousAsync(store, ct);
         var errors = new List<string>();
@@ -52,6 +55,17 @@ public static class RetentionRunner
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 errors.Add($"health-event prune failed: {ex.Message}");
+            }
+        }
+        if (policy.Alerts is { } keepAlerts)
+        {
+            try
+            {
+                status.LastAlertsRemoved = await AlertHistorySchema.PruneAsync(connectionString, now - keepAlerts, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"alert history prune failed: {ex.Message}");
             }
         }
         status.LastRunAt = now;
@@ -94,7 +108,8 @@ public static class RetentionRunner
     public const string PurgeRule = "purge";
 
     /// <summary>Rows the last pass removed, across every type.</summary>
-    public static long Removed(RetentionStatus s) => s.LastTelemetryRemoved + s.LastRollupRemoved + s.LastHealthEventsRemoved;
+    public static long Removed(RetentionStatus s) =>
+        s.LastTelemetryRemoved + s.LastRollupRemoved + s.LastHealthEventsRemoved + s.LastAlertsRemoved;
 
     /// <summary>Carry the day's running totals from <paramref name="previous"/> into <paramref name="status"/> and add
     /// this pass: totals restart on a new UTC day (or with no readable previous report).</summary>
@@ -109,6 +124,7 @@ public static class RetentionRunner
             status.PurgeDayTelemetryRemoved = previous.PurgeDayTelemetryRemoved;
             status.PurgeDayRollupRemoved = previous.PurgeDayRollupRemoved;
             status.PurgeDayHealthEventsRemoved = previous.PurgeDayHealthEventsRemoved;
+            status.PurgeDayAlertsRemoved = previous.PurgeDayAlertsRemoved;
         }
         if (Removed(status) <= 0)
             return;
@@ -116,19 +132,21 @@ public static class RetentionRunner
         status.PurgeDayTelemetryRemoved += status.LastTelemetryRemoved;
         status.PurgeDayRollupRemoved += status.LastRollupRemoved;
         status.PurgeDayHealthEventsRemoved += status.LastHealthEventsRemoved;
+        status.PurgeDayAlertsRemoved += status.LastAlertsRemoved;
     }
 
     /// <summary>The day's health-event log line from the running totals, or null when nothing was removed that
     /// day.</summary>
     public static string? PurgeMessage(RetentionStatus s)
     {
-        var total = s.PurgeDayTelemetryRemoved + s.PurgeDayRollupRemoved + s.PurgeDayHealthEventsRemoved;
+        var total = s.PurgeDayTelemetryRemoved + s.PurgeDayRollupRemoved + s.PurgeDayHealthEventsRemoved + s.PurgeDayAlertsRemoved;
         if (total <= 0 || s.PurgeDay is not { } day)
             return null;
         var parts = new List<string>();
         if (s.PurgeDayTelemetryRemoved > 0) parts.Add($"{N(s.PurgeDayTelemetryRemoved)} telemetry rows");
         if (s.PurgeDayRollupRemoved > 0) parts.Add($"{N(s.PurgeDayRollupRemoved)} rollup rows");
         if (s.PurgeDayHealthEventsRemoved > 0) parts.Add($"{N(s.PurgeDayHealthEventsRemoved)} health events");
+        if (s.PurgeDayAlertsRemoved > 0) parts.Add($"{N(s.PurgeDayAlertsRemoved)} alerts");
         var passes = s.PurgeDayPasses == 1 ? "1 pass" : $"{s.PurgeDayPasses} passes";
         return $"Retention purges on {day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)} (UTC) removed {string.Join(", ", parts)} in {passes}.";
     }

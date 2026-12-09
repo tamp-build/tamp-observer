@@ -108,6 +108,8 @@ evaluator:
     rollupDays: 90
     # Closed health events (TOBS-33) older than this are pruned by the same pass; open ones never are.
     healthEventDays: 30
+    # Recorded alerts (TOBS-99, the alert history) fired longer ago than this are pruned by the same pass.
+    alertDays: 30
   # The URL people open the UI at (e.g. https://observer.example.com). Set it and new / regressed Issue alerts link
   # straight to the Issue (/p/<project>/issues/ISS-n); empty, they name the Issue by its short id without a link.
   publicUrl: ""

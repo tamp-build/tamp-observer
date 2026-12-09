@@ -149,7 +149,7 @@ describe("trace page", () => {
 describe("overview and alerts links", () => {
   const history = (issueShortId: number | null) => ({
     rules: [],
-    history: [{ kind: "NewIssue", issueId: ISSUE, title: "Boom", atUtc: "2026-12-09T10:00:00Z", issueShortId }],
+    history: [{ id: 1, kind: "NewIssue", issueId: ISSUE, title: "Boom", atUtc: "2026-12-09T10:00:00Z", issueShortId, deliveries: [] }],
   });
 
   function overviewAnswers(issueShortId: number | null): Answers {

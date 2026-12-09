@@ -33,7 +33,7 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
         public PostgresSingleWriterLock Lock { get; }
         public HealthWatcher Watcher { get; }
 
-        public Replica(string conn)
+        public Replica(string conn, IAlertDispatcher? alerts = null)
         {
             Lock = new PostgresSingleWriterLock(conn);
             Watcher = new HealthWatcher(
@@ -45,7 +45,7 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
                     return Task.FromResult(new HealthObservation(View(ValkeyStatus), null));
                 },
                 _ => Task.FromResult<IEnforcementGate>(new EnforcementGate(EnforcementMode.Advisory)),
-                new Recording(Sent), NullLogger<HealthWatcher>.Instance, Time);
+                alerts ?? new Recording(Sent), NullLogger<HealthWatcher>.Instance, Time);
         }
 
         public async Task<bool> Tick()
@@ -125,6 +125,25 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
 
         Assert.Single(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10));
         Assert.Empty(restarted.Sent);
+    }
+
+    /// <summary>TOBS-99: the live health dispatcher records each health alert in the alert history the evaluator
+    /// records issue alerts in, with no deliveries when no channel is enabled (the alert is logged, not sent).</summary>
+    [Fact]
+    public async Task Health_alerts_are_recorded_in_the_alert_history()
+    {
+        using var docs = ObserverStore.For(_conn);
+        using var http = new HttpClient();
+        var dispatcher = new ChannelSettingsAlertDispatcher(docs, http, NullLogger.Instance, new PostgresAlertRecorder(_conn));
+        await using var a = new Replica(_conn, dispatcher);
+        for (var i = 0; i < 3; i++) await a.Tick();
+        a.ValkeyStatus = "ok";
+        for (var i = 0; i < 3; i++) await a.Tick();
+
+        var rows = await AlertHistory.HealthAsync(_conn, 10);
+        Assert.Equal([true, false], rows.Select(r => r.HealthResolved!.Value)); // newest first: resolved, then opened
+        Assert.All(rows, r => Assert.Equal(("Health", "Valkey", (Guid?)null), (r.Kind, r.HealthComponent, r.ProjectId)));
+        Assert.All(rows, r => Assert.Empty(r.Deliveries));
     }
 
     [Fact]

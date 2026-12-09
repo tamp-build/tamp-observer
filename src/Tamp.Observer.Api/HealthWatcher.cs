@@ -65,15 +65,20 @@ public sealed class PostgresSingleWriterLock(string connectionString) : ISingleW
 /// Live-config dispatch for health alerts (ADR 0016, TOBS-33): reads the saved <see cref="ChannelSettings"/> on
 /// each dispatch, like the evaluator does for issue alerts, so routing edits apply without a restart. The API has
 /// no env-configured fallback channels (those are the evaluator's), so with no channel enabled nothing is sent.
+/// With a <paramref name="recorder"/>, each alert and its per-channel outcomes go to the alert history (TOBS-99),
+/// the same store the evaluator records issue alerts in; a recording failure is logged, never raised.
 /// </summary>
-public sealed class ChannelSettingsAlertDispatcher(IDocumentStore docs, HttpClient http, ILogger? log = null) : IAlertDispatcher
+public sealed class ChannelSettingsAlertDispatcher(
+    IDocumentStore docs, HttpClient http, ILogger? log = null, IAlertRecorder? recorder = null) : IAlertDispatcher
 {
     public async Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
     {
         await using var session = docs.QuerySession();
         var settings = await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId, ct);
         await ChannelFactory.Dispatcher(settings, http, [],
-                (channel, ex) => log?.LogWarning(ex, "Health alert delivery to {Channel} failed", channel))
+                (channel, ex) => log?.LogWarning(ex, "Health alert delivery to {Channel} failed", channel),
+                recorder,
+                ex => log?.LogWarning(ex, "Recording {Count} health alert(s) in the alert history failed", alerts.Count))
             .DispatchAsync(alerts, gate, ct);
     }
 }

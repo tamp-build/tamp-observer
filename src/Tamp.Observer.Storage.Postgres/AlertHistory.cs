@@ -1,0 +1,340 @@
+using System.Globalization;
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+using Tamp.Observer.Alerting;
+
+namespace Tamp.Observer.Storage.Postgres;
+
+/// <summary>One channel's outcome for a recorded alert: sent, failed, skipped or not-routed, with the reason for
+/// anything but sent (TOBS-99).</summary>
+public sealed record AlertDeliveryRow(string Channel, string Outcome, string? Reason);
+
+/// <summary>
+/// One row of the alert history (TOBS-99): an alert the dispatcher fanned out, when, and what each enabled channel
+/// did with it. Issue alerts carry the project, service, Issue (and its short number), version and occurrence count;
+/// a health alert is instance-wide, so those are null and the health fields are set. <see cref="Kind"/> is the
+/// <see cref="AlertKind"/> name.
+/// </summary>
+public sealed record AlertHistoryRow(
+    long Id,
+    DateTimeOffset FiredAt,
+    string Kind,
+    Guid? ProjectId,
+    Guid? ServiceId,
+    Guid? IssueId,
+    long? IssueShortId,
+    long? VersionSequence,
+    string Title,
+    string? ErrorType,
+    long Count,
+    string? HealthComponent,
+    string? HealthRule,
+    string? HealthSeverity,
+    bool? HealthResolved,
+    IReadOnlyList<AlertDeliveryRow> Deliveries);
+
+/// <summary>A page of history, newest first, and the cursor for the next (older) page; null when this is the last.</summary>
+public sealed record AlertHistoryPage(IReadOnlyList<AlertHistoryRow> Rows, string? NextCursor);
+
+/// <summary>
+/// The alert history table (TOBS-99): a plain Postgres table in the system of record, whatever the telemetry tier,
+/// like the health-event log (<see cref="HealthEventSchema"/>). Two processes write it (the evaluator for issue
+/// alerts, the API's health watcher for health alerts), every replica reads it, and the retention pass deletes by
+/// time; a table with a time index serves all three with single statements and no document-store schema to keep in
+/// step between hosts. The per-channel outcomes are one jsonb column, since they are only ever read with their alert.
+/// </summary>
+public static class AlertHistorySchema
+{
+    private const string Schema = ObserverStoreConfiguration.SchemaName;
+
+    /// <summary>The table name, unqualified (it lives in the <c>observer</c> schema).</summary>
+    public const string Table = "observer_alert";
+
+    // The evaluator ensures the table at startup and both writers ensure it before their first write. A
+    // transaction-scoped advisory lock serializes the DDL, since concurrent CREATE ... IF NOT EXISTS can collide.
+    private const long DdlLockKey = 0x746F62735F616C31; // "tobs_al1"
+
+    private static readonly string Create = $@"
+CREATE SCHEMA IF NOT EXISTS {Schema};
+CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
+    id               bigserial   PRIMARY KEY,
+    fired_at         timestamptz NOT NULL,
+    kind             text        NOT NULL,
+    project_id       uuid        NULL,
+    service_id       uuid        NULL,
+    issue_id         uuid        NULL,
+    issue_short_id   bigint      NULL,
+    version_sequence bigint      NULL,
+    title            text        NOT NULL,
+    error_type       text        NULL,
+    occurrences      bigint      NOT NULL DEFAULT 0,
+    health_component text        NULL,
+    health_rule      text        NULL,
+    health_severity  text        NULL,
+    health_resolved  boolean     NULL,
+    deliveries       jsonb       NOT NULL DEFAULT '[]'::jsonb
+);
+CREATE INDEX IF NOT EXISTS {Table}_project ON {Schema}.{Table} (project_id, fired_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS {Table}_issue ON {Schema}.{Table} (issue_id, fired_at DESC, id DESC) WHERE issue_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);";
+
+    /// <summary>Create the table and its indexes if they do not exist (idempotent, safe to race).</summary>
+    public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
+        {
+            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
+            await lockCmd.ExecuteNonQueryAsync(ct);
+        }
+        await using (var cmd = new NpgsqlCommand(Create, conn, tx))
+            await cmd.ExecuteNonQueryAsync(ct);
+        await tx.CommitAsync(ct);
+    }
+
+    /// <summary>Delete alerts fired before <paramref name="cutoff"/>. Returns the rows removed; 0 when the table does
+    /// not exist yet.</summary>
+    public static async Task<int> PruneAsync(string connectionString, DateTimeOffset cutoff, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        if (!await ExistsAsync(conn, ct))
+            return 0;
+        await using var cmd = new NpgsqlCommand($"DELETE FROM {Schema}.{Table} WHERE fired_at < @cutoff", conn);
+        cmd.Parameters.AddWithValue("cutoff", cutoff.ToUniversalTime());
+        return await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    internal static async Task<bool> ExistsAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("SELECT to_regclass(@t) IS NOT NULL", conn);
+        cmd.Parameters.AddWithValue("t", $"{Schema}.{Table}");
+        return await cmd.ExecuteScalarAsync(ct) is true;
+    }
+}
+
+/// <summary>Reads and writes of the alert history (TOBS-99).</summary>
+public static class AlertHistory
+{
+    private const string T = $"{ObserverStoreConfiguration.SchemaName}.{AlertHistorySchema.Table}";
+    private const string Columns =
+        "id, fired_at, kind, project_id, service_id, issue_id, issue_short_id, version_sequence, title, error_type, occurrences, "
+        + "health_component, health_rule, health_severity, health_resolved, deliveries";
+
+    /// <summary>The largest page a read returns.</summary>
+    public const int MaxPage = 200;
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    /// <summary>The stored name of an outcome: <c>sent</c>, <c>failed</c>, <c>skipped</c> or <c>not-routed</c>.</summary>
+    public static string OutcomeName(DeliveryOutcome outcome) => outcome switch
+    {
+        DeliveryOutcome.Sent => "sent",
+        DeliveryOutcome.Failed => "failed",
+        DeliveryOutcome.Skipped => "skipped",
+        DeliveryOutcome.NotRouted => "not-routed",
+        _ => outcome.ToString().ToLowerInvariant(),
+    };
+
+    /// <summary>Append dispatched alerts, in one round trip. The table must exist (<see cref="AlertHistorySchema.EnsureAsync"/>).</summary>
+    public static async Task AppendAsync(string connectionString, IReadOnlyList<DispatchedAlert> alerts, CancellationToken ct = default)
+    {
+        if (alerts.Count == 0)
+            return;
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var batch = new NpgsqlBatch(conn);
+        foreach (var d in alerts)
+        {
+            var a = d.Alert;
+            var health = a.Health;
+            var cmd = new NpgsqlBatchCommand(
+                $@"INSERT INTO {T} (fired_at, kind, project_id, service_id, issue_id, issue_short_id, version_sequence, title,
+                       error_type, occurrences, health_component, health_rule, health_severity, health_resolved, deliveries)
+                   VALUES (@at, @kind, @project, @service, @issue, @short, @version, @title,
+                       @etype, @count, @hc, @hr, @hs, @hres, @deliveries)");
+            cmd.Parameters.AddWithValue("at", d.FiredAt.ToUniversalTime());
+            cmd.Parameters.AddWithValue("kind", a.Kind.ToString());
+            cmd.Parameters.Add(Nullable("project", NpgsqlDbType.Uuid, health is null ? a.ProjectId : null));
+            cmd.Parameters.Add(Nullable("service", NpgsqlDbType.Uuid, health is null ? a.ServiceId : null));
+            cmd.Parameters.Add(Nullable("issue", NpgsqlDbType.Uuid, health is null ? a.IssueId : null));
+            cmd.Parameters.Add(Nullable("short", NpgsqlDbType.Bigint, health is null ? a.ShortId : null));
+            cmd.Parameters.Add(Nullable("version", NpgsqlDbType.Bigint, health is null ? a.VersionSequence : null));
+            cmd.Parameters.AddWithValue("title", a.Title);
+            cmd.Parameters.Add(Nullable("etype", NpgsqlDbType.Text, a.ErrorType));
+            cmd.Parameters.AddWithValue("count", a.Count);
+            cmd.Parameters.Add(Nullable("hc", NpgsqlDbType.Text, health?.Component));
+            cmd.Parameters.Add(Nullable("hr", NpgsqlDbType.Text, health?.Rule));
+            cmd.Parameters.Add(Nullable("hs", NpgsqlDbType.Text, health?.Severity));
+            cmd.Parameters.Add(Nullable("hres", NpgsqlDbType.Boolean, health?.Resolved));
+            var deliveries = d.Deliveries.Select(x => new AlertDeliveryRow(x.Channel, OutcomeName(x.Outcome), x.Reason)).ToList();
+            cmd.Parameters.Add(new NpgsqlParameter("deliveries", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(deliveries, Json) });
+            batch.BatchCommands.Add(cmd);
+        }
+        await batch.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
+    /// A project's alerts, newest first, at most <paramref name="limit"/> (1 to <see cref="MaxPage"/>), starting
+    /// after <paramref name="cursor"/> (the previous page's <see cref="AlertHistoryPage.NextCursor"/>), or only those
+    /// fired before <paramref name="before"/>. Keyset paging on (fired at, id), so a page never skips or repeats a row
+    /// however many are written meanwhile. Empty, not an error, before the table exists.
+    /// </summary>
+    public static async Task<AlertHistoryPage> ProjectPageAsync(
+        string connectionString, Guid projectId, int limit, string? cursor = null, DateTimeOffset? before = null,
+        CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, MaxPage);
+        var after = ParseCursor(cursor);
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        if (!await AlertHistorySchema.ExistsAsync(conn, ct))
+            return new AlertHistoryPage([], null);
+
+        var where = "project_id = @project";
+        await using var cmd = new NpgsqlCommand { Connection = conn };
+        cmd.Parameters.AddWithValue("project", projectId);
+        if (after is { } c)
+        {
+            where += " AND (fired_at, id) < (@cat, @cid)";
+            cmd.Parameters.AddWithValue("cat", c.FiredAt);
+            cmd.Parameters.AddWithValue("cid", c.Id);
+        }
+        if (before is { } b)
+        {
+            where += " AND fired_at < @before";
+            cmd.Parameters.AddWithValue("before", b.ToUniversalTime());
+        }
+        cmd.Parameters.AddWithValue("limit", limit + 1);
+        cmd.CommandText = $"SELECT {Columns} FROM {T} WHERE {where} ORDER BY fired_at DESC, id DESC LIMIT @limit";
+        var rows = await ReadAsync(cmd, ct);
+        if (rows.Count <= limit)
+            return new AlertHistoryPage(rows, null);
+        rows.RemoveAt(rows.Count - 1);
+        return new AlertHistoryPage(rows, Cursor(rows[^1]));
+    }
+
+    /// <summary>The latest alert recorded for one Issue of a project, or null.</summary>
+    public static async Task<AlertHistoryRow?> LatestForIssueAsync(
+        string connectionString, Guid projectId, Guid issueId, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        if (!await AlertHistorySchema.ExistsAsync(conn, ct))
+            return null;
+        await using var cmd = new NpgsqlCommand(
+            $"SELECT {Columns} FROM {T} WHERE issue_id = @issue AND project_id = @project ORDER BY fired_at DESC, id DESC LIMIT 1", conn);
+        cmd.Parameters.AddWithValue("issue", issueId);
+        cmd.Parameters.AddWithValue("project", projectId);
+        var rows = await ReadAsync(cmd, ct);
+        return rows.Count == 1 ? rows[0] : null;
+    }
+
+    /// <summary>The instance-wide health alerts, newest first, at most <paramref name="limit"/>.</summary>
+    public static async Task<IReadOnlyList<AlertHistoryRow>> HealthAsync(string connectionString, int limit, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        if (!await AlertHistorySchema.ExistsAsync(conn, ct))
+            return [];
+        await using var cmd = new NpgsqlCommand(
+            $"SELECT {Columns} FROM {T} WHERE project_id IS NULL AND kind = @kind ORDER BY fired_at DESC, id DESC LIMIT @limit", conn);
+        cmd.Parameters.AddWithValue("kind", nameof(AlertKind.Health));
+        cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, MaxPage));
+        return await ReadAsync(cmd, ct);
+    }
+
+    /// <summary>The opaque cursor that resumes after <paramref name="row"/>: its fired-at in Unix microseconds (the
+    /// column's precision) and its id.</summary>
+    public static string Cursor(AlertHistoryRow row)
+    {
+        var micros = (row.FiredAt.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10;
+        return string.Create(CultureInfo.InvariantCulture, $"{micros}.{row.Id}");
+    }
+
+    /// <summary>Parse a cursor made by <see cref="Cursor"/>; null for null, empty or malformed input (which reads
+    /// from the newest).</summary>
+    public static (DateTimeOffset FiredAt, long Id)? ParseCursor(string? cursor)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+            return null;
+        var parts = cursor.Split('.');
+        if (parts.Length != 2
+            || !long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var micros)
+            || !long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
+            return null;
+        try
+        {
+            return (DateTimeOffset.UnixEpoch.AddTicks(checked(micros * 10)), id);
+        }
+        catch (Exception ex) when (ex is OverflowException or ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
+
+    private static NpgsqlParameter Nullable(string name, NpgsqlDbType type, object? value) =>
+        new(name, type) { Value = value ?? DBNull.Value };
+
+    private static async Task<List<AlertHistoryRow>> ReadAsync(NpgsqlCommand cmd, CancellationToken ct)
+    {
+        var rows = new List<AlertHistoryRow>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            rows.Add(new AlertHistoryRow(
+                r.GetInt64(0),
+                Utc(r.GetFieldValue<DateTime>(1)),
+                r.GetString(2),
+                r.IsDBNull(3) ? null : r.GetGuid(3),
+                r.IsDBNull(4) ? null : r.GetGuid(4),
+                r.IsDBNull(5) ? null : r.GetGuid(5),
+                r.IsDBNull(6) ? null : r.GetInt64(6),
+                r.IsDBNull(7) ? null : r.GetInt64(7),
+                r.GetString(8),
+                r.IsDBNull(9) ? null : r.GetString(9),
+                r.GetInt64(10),
+                r.IsDBNull(11) ? null : r.GetString(11),
+                r.IsDBNull(12) ? null : r.GetString(12),
+                r.IsDBNull(13) ? null : r.GetString(13),
+                r.IsDBNull(14) ? null : r.GetBoolean(14),
+                JsonSerializer.Deserialize<List<AlertDeliveryRow>>(r.GetString(15), Json) ?? []));
+        }
+        return rows;
+    }
+
+    private static DateTimeOffset Utc(DateTime t) => new(DateTime.SpecifyKind(t, DateTimeKind.Utc));
+}
+
+/// <summary>
+/// The Postgres alert recorder (TOBS-99): ensures the table before its first write (and again after a failed one,
+/// in case the table was dropped), then appends. Throws on failure; the dispatcher catches and logs it, so a
+/// recording failure never reaches ingest or the health watcher.
+/// </summary>
+public sealed class PostgresAlertRecorder(string connectionString) : IAlertRecorder
+{
+    private volatile bool _ensured;
+
+    public async Task RecordAsync(IReadOnlyList<DispatchedAlert> alerts, CancellationToken ct = default)
+    {
+        if (alerts.Count == 0)
+            return;
+        if (!_ensured)
+        {
+            await AlertHistorySchema.EnsureAsync(connectionString, ct);
+            _ensured = true;
+        }
+        try
+        {
+            await AlertHistory.AppendAsync(connectionString, alerts, ct);
+        }
+        catch
+        {
+            _ensured = false;
+            throw;
+        }
+    }
+}

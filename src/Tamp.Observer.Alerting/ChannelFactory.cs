@@ -64,18 +64,19 @@ public static class ChannelFactory
     /// or <paramref name="fallback"/> with no routing when the saved settings enable no channel. A saved matrix
     /// with no row at all delivers every kind to every enabled channel; once rows exist, a kind with no row (or an
     /// empty one) reaches nobody. Shared by the evaluator (issue alerts) and the API (health alerts) so both route
-    /// the same way.
+    /// the same way. With a <paramref name="recorder"/>, every alert and its per-channel outcomes go to the alert
+    /// history after the fan-out (TOBS-99); a recording failure goes to <paramref name="onRecordError"/>.
     /// </summary>
     public static AlertDispatcher Dispatcher(
         ChannelSettings? settings, HttpClient http, IReadOnlyList<INotificationChannel> fallback,
-        Action<string, Exception>? onError = null)
+        Action<string, Exception>? onError = null, IAlertRecorder? recorder = null, Action<Exception>? onRecordError = null)
     {
         if (settings is not null && (settings.Smtp.Enabled || settings.Slack.Enabled || settings.Telegram.Enabled))
         {
             var map = Routing(settings);
-            return new AlertDispatcher(BuildEnabled(settings, http), onError, map.Count > 0 ? map : null);
+            return new AlertDispatcher(BuildEnabled(settings, http), onError, map.Count > 0 ? map : null, recorder, onRecordError);
         }
-        return new AlertDispatcher(fallback, onError);
+        return new AlertDispatcher(fallback, onError, recorder: recorder, onRecordError: onRecordError);
     }
 
     /// <summary>Translate the stored routing matrix to a dispatcher map. Planned alert kinds that are not real
