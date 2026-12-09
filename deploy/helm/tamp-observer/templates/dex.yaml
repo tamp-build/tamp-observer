@@ -73,6 +73,11 @@ spec:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "dex") | nindent 8 }}
     spec:
+      {{- with .Values.dex.podSecurityContext }}
+      # The image names its user (dex) instead of a uid, so the uid is pinned for runAsNonRoot (TOBS-122).
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: dex
           image: {{ .Values.dex.image | quote }}
@@ -94,10 +99,23 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/dex
+            # The entrypoint renders the config to a temporary file here before starting Dex, so /tmp stays writable
+            # under a read-only root filesystem (TOBS-122).
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.dex.resources | nindent 12 }}
+          {{- with .Values.dex.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ $dexName }}
+        # Scratch space for the rendered config (about 1 KB), in memory, so nothing is written to the node's disk.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
 {{- end }}

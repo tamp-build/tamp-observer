@@ -131,6 +131,25 @@ public sealed class DuckDbIssueReadTests(DuckDbPostgresFixture db) : IClassFixtu
         Assert.Null(await Reads.GetLatestExceptionAsync(project, "ex-unknown"));
     }
 
+    [Fact]
+    public async Task Latest_exception_names_a_log_exporter_exception_by_its_full_type()
+    {
+        // The OTel .NET log exporter stores exception.type as the short Type.Name; the read gives the full name the
+        // stack trace states, the one the Issue was grouped by (TOBS-120), and a closed generic its open form.
+        var project = Guid.NewGuid();
+        var svc = Guid.NewGuid();
+        const string stack = "App.Errors.BoomException: it broke\n   at App.Orders.Place()";
+        await db.Save(
+            Log(project, svc, 100, "boom", fingerprint: "ex-exporter", attrs: ExceptionAttrs("BoomException", "it broke", stack)),
+            Span(project, svc, "op", 100, 1, fingerprint: "ex-generic",
+                attrs: ExceptionAttrs("App.Failure`1[System.String]", "generic", "at A.B()")));
+
+        Assert.Equal(("App.Errors.BoomException", "it broke", stack, (Guid?)svc),
+            Core(await Reads.GetLatestExceptionAsync(project, "ex-exporter")));
+        Assert.Equal(("App.Failure`1", "generic", "at A.B()", (Guid?)svc),
+            Core(await Reads.GetLatestExceptionAsync(project, "ex-generic")));
+    }
+
     // The type, message and stack of the newest occurrence, plus the service it came from (TOBS-27 added the
     // release ids to ExceptionDetail; the version is whatever the fixture stamped).
     private static (string?, string?, string?, Guid?)? Core(ExceptionDetail? d) =>

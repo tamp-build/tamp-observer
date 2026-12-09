@@ -37,7 +37,7 @@ public static class HealthRuleKeys
         Status => "Component status",
         Freshness => "Freshness p95 over target",
         RawBucketLag => "Raw-bucket lag over threshold",
-        RawBucketFault => "Raw bucket cannot remove consumed events",
+        RawBucketFault => "Raw bucket cannot read or remove events",
         Restarts => "Restarts",
         RetentionFailed => "Retention pass failed",
         RetentionMissed => "Retention pass missed",
@@ -158,14 +158,18 @@ public static class HealthRules
         RawBucketStatus? rawBucket = null)
     {
         var conditions = new List<HealthCondition>();
+        var rawBucketFault = HealthLogic.RawBucketFaultMessage(rawBucket);
 
         foreach (var c in view.Components)
         {
-            if (c.Status is "warn" or "crit")
+            // One event per fault (TOBS-119): a raw-bucket fault raises its own condition below, so a row it degrades is
+            // judged by what else is wrong with it (a lagging stream, a pod not ready), and raises nothing if nothing is.
+            var status = rawBucketFault is not null && c.StatusWithoutRawBucketFault is { } without ? without : c.Status;
+            if (status is "warn" or "crit")
             {
-                var what = c.Status == "crit" ? "down" : "degraded";
+                var what = status == "crit" ? "down" : "degraded";
                 var detail = c.RunningDesired is { } rd ? $" ({rd} ready)" : "";
-                conditions.Add(new HealthCondition(c.Name, HealthRuleKeys.Status, c.Status, $"{c.Name} is {what}{detail}."));
+                conditions.Add(new HealthCondition(c.Name, HealthRuleKeys.Status, status, $"{c.Name} is {what}{detail}."));
             }
 
             restarts.Observe(c.Name, c.Restarts, now);
@@ -185,9 +189,9 @@ public static class HealthRules
                     $"Raw-bucket wait reached {Sec(wait)}, over the {Sec(thresholds.LagThresholdSec)} lag threshold."));
         }
 
-        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116): critical once admission has
-        // paused, a warning while they are only held.
-        if (HealthLogic.RawBucketFaultMessage(rawBucket) is { } fault)
+        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116), or spool files it could not
+        // read or orphans it could not remove (TOBS-118): critical once admission has paused, otherwise a warning.
+        if (rawBucketFault is { } fault)
             conditions.Add(new HealthCondition("Raw bucket", HealthRuleKeys.RawBucketFault,
                 rawBucket!.AdmissionPaused ? "crit" : "warn", fault));
 

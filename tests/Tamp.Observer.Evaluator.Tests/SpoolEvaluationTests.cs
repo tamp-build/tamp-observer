@@ -711,6 +711,53 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         }
     }
 
+    /// <summary>TOBS-118: an unreadable spool file does not stop the drain, an orphan past the grace period is removed,
+    /// and both are recorded for the Storage and health page; the unreadable event is admitted once it can be
+    /// read.</summary>
+    [Fact]
+    public async Task An_unreadable_file_and_an_orphan_are_reported_and_the_rest_of_the_spool_drains()
+    {
+        await SeedProjectAsync("acme");
+        LandErrorTrace("acme", "api", "v1", "Locked");
+        var lockedEnvelope = Assert.Single(Directory.GetFiles(_spoolDir, "*.json"));
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        var orphan = Path.Combine(_spoolDir, "0123.traces.otlp");
+        File.WriteAllBytes(orphan, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow - TimeSpan.FromHours(1));
+
+        var locked = true;
+        var reader = new FileSpoolRawBucketReader(_spoolDir, NullLogger.Instance, timeProvider: null, File.Delete,
+            path => locked && path == lockedEnvelope ? throw new IOException("the file is locked") : File.ReadAllBytes(path));
+        var evaluator = new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+        Assert.False(File.Exists(orphan));
+        Assert.Equal([lockedEnvelope], Directory.GetFiles(_spoolDir, "*.json"));
+        await using (var q = _store.QuerySession())
+        {
+            var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+            Assert.NotNull(status);
+            Assert.True(status.IsFaulted);
+            Assert.Equal((1, 0, 0, 1L), (status.UnreadableItems, status.UndeletableOrphans, status.HeldItems, status.OrphansRemoved));
+            Assert.NotNull(status.FaultSince);
+            Assert.NotNull(status.LastOrphanRemovedAt);
+            Assert.Contains("locked", status.LastError, StringComparison.Ordinal);
+        }
+
+        locked = false;
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+        Assert.Empty(Directory.GetFiles(_spoolDir));
+        await using (var q = _store.QuerySession())
+        {
+            var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+            Assert.NotNull(status);
+            Assert.False(status.IsFaulted);
+            Assert.Equal((0, 1L), (status.UnreadableItems, status.OrphansRemoved));
+            Assert.Null(status.FaultSince);
+            Assert.Null(status.LastError);
+        }
+    }
+
     private async Task<Guid> SingleIssueIdAsync()
     {
         await using var q = _store.QuerySession();

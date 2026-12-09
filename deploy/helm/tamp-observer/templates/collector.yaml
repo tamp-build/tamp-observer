@@ -41,6 +41,11 @@ spec:
         checksum/ingest-auth: {{ printf "%s/%s" $ingestAuth.token $ingestAuth.previousToken | sha256sum }}
       {{- end }}
     spec:
+      {{- with .Values.collector.podSecurityContext }}
+      # Non-root (uid 65532 in the image); the kubelet refuses to run it as root (TOBS-122).
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: collector
           image: {{ include "tamp-observer.image" (dict "root" . "repository" .Values.collector.repository "tag" .Values.collector.tag) | quote }}
@@ -73,3 +78,7 @@ spec:
               containerPort: 4318
           resources:
             {{- toYaml .Values.collector.resources | nindent 12 }}
+          {{- with .Values.collector.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}

@@ -23,6 +23,11 @@ spec:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "provision-sample") | nindent 8 }}
     spec:
       restartPolicy: Never
+      {{- with .Values.evaluator.podSecurityContext }}
+      # The evaluator image, so the evaluator's securityContext values: non-root, uid 1654 (TOBS-122).
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: provision
           image: {{ include "tamp-observer.image" (dict "root" . "repository" .Values.evaluator.repository "tag" .Values.evaluator.tag) | quote }}
@@ -37,4 +42,8 @@ spec:
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: 500m, memory: 256Mi }
+          {{- with .Values.evaluator.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 {{- end }}

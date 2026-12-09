@@ -173,6 +173,8 @@ describe("stageLabel", () => {
     expect(stageLabel("warn", "delete-failing")).toBe("Delete failing");
     expect(stageLabel("warn", "admission-paused")).toBe("Admission paused");
     expect(stageLabel("crit", "admission-paused")).toBe("Admission paused");
+    expect(stageLabel("warn", "read-failing")).toBe("Read failing");
+    expect(stageLabel("warn", "orphans-undeletable")).toBe("Orphans not removable");
     expect(stageLabel("crit", "unreachable")).toBe("Unreachable");
   });
   it("reads ok and off the same whatever the reason", () => {
@@ -189,7 +191,7 @@ describe("stageLabel", () => {
     expect(stageLabel("crit", null)).toBe("Down");
   });
   it("falls back to a generic label for a reason code it does not know yet", () => {
-    expect(stageLabel("warn", "spool-orphans")).toBe("Degraded");
+    expect(stageLabel("warn", "some-future-fault")).toBe("Degraded");
     expect(stageLabel("crit", "something-new")).toBe("Down");
     expect(stageLabel("warn", "toString")).toBe("Degraded");
   });

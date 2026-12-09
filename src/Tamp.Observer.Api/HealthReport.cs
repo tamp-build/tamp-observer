@@ -1,5 +1,6 @@
 using Marten;
 using Npgsql;
+using System.Text.Json.Serialization;
 using StackExchange.Redis;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -60,6 +61,13 @@ public static class StageReasons
 
     /// <summary>Removal is failing and the reader holds as many as it can track, so it admits nothing new (status crit).</summary>
     public const string AdmissionPaused = "admission-paused";
+
+    /// <summary>Spool files the evaluator could not read; their events are skipped until a pass reads them (status
+    /// warn, TOBS-118).</summary>
+    public const string ReadFailing = "read-failing";
+
+    /// <summary>Orphaned spool files past their grace period the evaluator could not remove (status warn, TOBS-118).</summary>
+    public const string OrphansUndeletable = "orphans-undeletable";
 }
 public sealed record ValkeyHealth(ValkeyServer Server, IReadOnlyList<StreamStat> Streams, int LaggingCount);
 public sealed record ValkeyServer(
@@ -74,7 +82,16 @@ public sealed record TableSize(string Name, long Bytes);
 public sealed record DuckTier(bool Enabled, string Store);
 public sealed record ComponentHealth(
     string Name, string Subtitle, string Status, string? RunningDesired,
-    double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime);
+    double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime)
+{
+    /// <summary>
+    /// The status this row would have without the raw-bucket fault, set only on a row that fault degrades (the
+    /// Evaluator); null otherwise. The fault raises its own health event, so the health watcher judges the row by
+    /// this instead and opens one event per fault (TOBS-119). Internal to the watcher: not part of the API contract.
+    /// </summary>
+    [JsonIgnore]
+    public string? StatusWithoutRawBucketFault { get; init; }
+}
 
 /// <summary>One signal's throughput small multiple: events/s per bucket, or null with a note when the signal has
 /// no history to draw.</summary>
@@ -194,7 +211,7 @@ public static class HealthReport
         }
     }
 
-    /// <summary>The evaluator's raw-bucket removal fault report (TOBS-116), or null when absent or unreadable.</summary>
+    /// <summary>The evaluator's raw-bucket fault report (TOBS-116, TOBS-118), or null when absent or unreadable.</summary>
     public static async Task<RawBucketStatus?> RawBucketStatusAsync(IDocumentStore docs, CancellationToken ct)
     {
         try

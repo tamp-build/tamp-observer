@@ -2,7 +2,7 @@ tamp-observer {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}"
 
 Components (all pods):
   - postgres   (system of record + what DuckDB reads){{ if not .Values.postgres.enabled }} [DISABLED]{{ end }}
-  - valkey     (raw-bucket buffer)
+  - valkey     (raw-bucket buffer; always deployed, the only raw bucket: there is no valkey.enabled)
   - collector  (OTLP in -> {{ include "tamp-observer.rawBucket" . }})
   - evaluator  (drain -> admit -> sink: {{ .Values.evaluator.sink }})
   - api        (read API + SPA; store: {{ .Values.api.store }}; DuckDB in-process)
@@ -53,6 +53,9 @@ Reminders:
     mounts skip it (fsGroupChangePolicy OnRootMismatch).
     {{- end }}
   {{- end }}{{ end }}
+  - By default every pod sets runAsNonRoot (TOBS-122) except Postgres (its image starts as root to own PGDATA) and
+    the log agent (reads root-owned node logs). Override per component with <component>.podSecurityContext and, for
+    the collector, evaluator, valkey and dex, <component>.containerSecurityContext; see docs/deployment.md.
   - Telemetry retention (TOBS-24): raw spans/logs/metrics are pruned after {{ .Values.evaluator.retention.telemetryDays }}d, rollup
     aggregates after {{ .Values.evaluator.retention.rollupDays }}d (evaluator, hourly; ClickHouse uses native TTL). Issues/entities are kept.
   - The alert history (TOBS-99) is pruned after {{ .Values.evaluator.retention.alertDays }}d, closed health events after

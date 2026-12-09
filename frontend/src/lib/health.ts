@@ -138,11 +138,13 @@ const stageReasonLabels = new Map<string, string>([
   ["lagging", "Lagging"],
   ["delete-failing", "Delete failing"],
   ["admission-paused", "Admission paused"],
+  ["read-failing", "Read failing"],
+  ["orphans-undeletable", "Orphans not removable"],
   ["unreachable", "Unreachable"],
 ]);
 
 /** A pipeline stage's status pill label, from its status and the reason the API gives for it (TOBS-119). A warn stage
- *  is not always lagging (a raw-bucket removal fault warns the Evaluator stage), so the reason decides the wording. A
+ *  is not always lagging (a raw-bucket fault warns the Evaluator stage), so the reason decides the wording. A
  *  stage with no reason, or one this page does not know yet, falls back to a generic label for its status: Degraded
  *  for warn, Down for crit. Off always reads Off. */
 export function stageLabel(status: string, reason?: string | null): string {

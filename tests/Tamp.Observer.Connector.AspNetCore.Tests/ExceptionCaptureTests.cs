@@ -27,6 +27,7 @@ public sealed class ExceptionCaptureTests
     {
         app.MapGet("/ok", () => "fine");
         app.MapGet("/boom", string () => throw new BoomException("kaboom from the endpoint"));
+        app.MapGet("/boom-generic", string () => throw new GenericBoom<int>("generic kaboom"));
     }
 
     private static Task<TestApp> StartAsync(
@@ -362,6 +363,90 @@ public sealed class ExceptionCaptureTests
 
         Assert.Equal(1, calls);
         Assert.Same(ex, context.Features.Get<DeveloperPageExceptionFeature>()?.Error);
+    }
+
+    // ----- TOBS-121: an exception that escapes the pipeline (Production, no exception handler) -----
+
+    /// <summary>
+    /// With no exception handler, the exception leaves the connector's middleware and hosting reports it afterwards;
+    /// the ASP.NET Core instrumentation reacts by clearing the status description and, with RecordException on, by
+    /// adding a second exception event. The connector records the escaped exception as the span ends instead, so the
+    /// span carries Error status with the exception message as its description, the open-generic error.type and
+    /// exactly one exception event, and so does what a processor added through ConfigureTracing sees in OnEnd.
+    /// </summary>
+    [Theory]
+    [InlineData("/boom", false)]
+    [InlineData("/boom", true)]
+    [InlineData("/boom-generic", false)]
+    [InlineData("/boom-generic", true)]
+    public async Task An_escaping_exception_keeps_its_status_message_and_is_recorded_once(string path, bool instrumentationRecords)
+    {
+        var (type, message) = path == "/boom"
+            ? (typeof(BoomException).FullName!, "kaboom from the endpoint")
+            : (typeof(GenericBoom<>).FullName!, "generic kaboom");
+        var capture = new ActivityCapture();
+        await using var app = await StartAsync(
+            withConnector: true,
+            capture,
+            services: instrumentationRecords ? InstrumentationRecordsExceptions : null,
+            environment: Production);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, (await GetAsync(app, path)).Status);
+
+        var span = await RequestSpan(capture, app, path);
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Equal(message, span.StatusDescription);
+        Assert.Equal(type, span.GetTagItem("error.type"));
+        var attrs = SingleExceptionEvent(span);
+        Assert.Equal(message, attrs["exception.message"]);
+        if (!instrumentationRecords)
+            Assert.Equal(type, attrs["exception.type"]);
+
+        // The adopter's processor runs after the connector's, so it already saw the finished span.
+        Assert.Equal(new SpanAtEnd(ActivityStatusCode.Error, message, type, 1), capture.AtEnd[span]);
+    }
+
+    [Fact]
+    public void The_escaped_exception_processor_leaves_a_span_with_no_noted_exception_alone()
+    {
+        using var activity = new Activity("op");
+        activity.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        activity.IsAllDataRequested = true;
+        activity.Start();
+        activity.SetStatus(ActivityStatusCode.Error, "set by someone else");
+        activity.SetTag("error.type", "500");
+        activity.Stop();
+
+        using var processor = new EscapedExceptionProcessor();
+        processor.OnEnd(activity);
+
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal("set by someone else", activity.StatusDescription);
+        Assert.Equal("500", activity.GetTagItem("error.type"));
+        Assert.Empty(activity.Events);
+    }
+
+    [Fact]
+    public void The_escaped_exception_processor_records_a_noted_exception_once()
+    {
+        using var activity = new Activity("op");
+        activity.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        activity.IsAllDataRequested = true;
+        activity.Start();
+        var ex = new BoomException("noted on the span");
+        EscapedExceptionProcessor.Note(activity, ex);
+        // What the instrumentation does when hosting reports the escaped exception.
+        activity.AddException(ex);
+        activity.SetStatus(ActivityStatusCode.Error);
+        activity.Stop();
+
+        using var processor = new EscapedExceptionProcessor();
+        processor.OnEnd(activity);
+
+        Assert.Single(activity.Events, e => e.Name == "exception");
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal("noted on the span", activity.StatusDescription);
+        Assert.Equal(typeof(BoomException).FullName, activity.GetTagItem("error.type"));
     }
 
     private static string FirstLine(string body) => body.Split('\n')[0].TrimEnd('\r');
