@@ -61,7 +61,7 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
     private Task<IReadOnlyList<AlertOutboxRow>> Outbox() => AlertOutbox.ListAsync(_conn, AlertSources.Api);
 
     private static HealthView View(string valkeyStatus) => new(
-        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"), false,
+        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
         [new ComponentHealth("Valkey", "streams", valkeyStatus, null, null, null, null, null)], null,
         new RetentionView("ok", null, null, null, null, null, [], "note"));
 

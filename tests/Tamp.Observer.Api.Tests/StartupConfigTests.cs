@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Trace;
 using Tamp.Observer.Domain;
@@ -97,7 +98,7 @@ public sealed class StartupConfigTests
         var view = await client.GetFromJsonAsync<HealthView>("/api/health/overview");
 
         Assert.NotNull(view);
-        Assert.False(view.ClickHouseConfigured);
+        Assert.False(view.Tiers.ClickHouse);
     }
 
     [Fact]
@@ -126,7 +127,7 @@ public sealed class StartupConfigTests
             ("OBSERVER_OIDC_AUDIENCE", "observer-api"),
             ("OBSERVER_OIDC_CLIENT_ID", "observer-spa"),
             ("OBSERVER_OIDC_ALLOW_HTTP", "1"));
-        using var app = new BareFactory();
+        using var app = new BareFactory(instance: new InstanceSettings());
         using var client = app.CreateClient();
 
         var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
@@ -229,6 +230,72 @@ public sealed class StartupConfigTests
         Assert.Equal(expected, export.Authorization);
     }
 
+    public static TheoryData<EnforcementMode, bool> EnforcingOrLocked => new()
+    {
+        { EnforcementMode.Enforcing, false },
+        { EnforcementMode.Enforcing, true },
+        { EnforcementMode.Advisory, true },
+    };
+
+    [Theory]
+    [MemberData(nameof(EnforcingOrLocked))]
+    public void Http_idp_metadata_is_refused_at_startup_on_an_enforcing_or_locked_instance(EnforcementMode mode, bool locked)
+    {
+        // TOBS-129: plain-HTTP discovery and signing keys are a development convenience; an enforcing or locked
+        // instance refuses to start with them rather than quietly trusting keys anyone on the path could swap.
+        using var env = new EnvScope(("OBSERVER_OIDC_AUTHORITY", "http://idp.test/realm"), ("OBSERVER_OIDC_ALLOW_HTTP", "1"));
+        using var app = new BareFactory(instance: new InstanceSettings { EnforcementMode = mode, Locked = locked });
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        var message = Flatten(ex);
+        Assert.Contains("OBSERVER_OIDC_ALLOW_HTTP=1 is refused", message);
+        Assert.Contains(locked ? $"{mode} (locked)" : mode.ToString(), message);
+    }
+
+    [Fact]
+    public void Http_idp_metadata_is_allowed_on_an_advisory_unlocked_instance()
+    {
+        using var env = new EnvScope(("OBSERVER_OIDC_AUTHORITY", "http://idp.test/realm"), ("OBSERVER_OIDC_ALLOW_HTTP", "1"));
+        using var app = new BareFactory(instance: new InstanceSettings());
+
+        var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+
+        Assert.False(bearer.RequireHttpsMetadata);
+        Assert.Contains(app.Services.GetServices<IHostedService>(), s => s is OidcHttpMetadataGuard);
+    }
+
+    [Fact]
+    public void Http_idp_metadata_fails_closed_when_the_posture_cannot_be_read()
+    {
+        // No posture override: the real Marten source, aimed at a database nothing listens on.
+        using var env = new EnvScope(("OBSERVER_OIDC_ALLOW_HTTP", "1"));
+        using var app = new BareFactory();
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        Assert.Contains("could not be read", Flatten(ex));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0")]
+    [InlineData("true")] // only the exact value 1 turns it on, as before
+    public void Without_http_idp_metadata_the_posture_is_never_read(string? allowHttp)
+    {
+        // An enforcing posture that would refuse plain HTTP; with HTTPS required there is nothing to refuse, and no
+        // startup read of the database at all.
+        using var env = new EnvScope(("OBSERVER_OIDC_ALLOW_HTTP", allowHttp));
+        using var app = new BareFactory(instance: new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing, Locked = true });
+
+        var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+
+        Assert.True(bearer.RequireHttpsMetadata);
+        Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is OidcHttpMetadataGuard);
+    }
+
     private static string Flatten(Exception ex)
     {
         var messages = new List<string>();
@@ -238,8 +305,10 @@ public sealed class StartupConfigTests
     }
 
     /// <summary>The real host with only the IdP and the admission list swapped, so the storage wiring under
-    /// test is exactly what Program.cs built. No endpoint used here touches the database.</summary>
-    internal sealed class BareFactory : WebApplicationFactory<Program>
+    /// test is exactly what Program.cs built. No endpoint used here touches the database. <paramref name="instance"/>
+    /// is the stored enforcement posture the startup checks read (TOBS-129); null leaves the real Marten source, which
+    /// cannot reach the unreachable test database.</summary>
+    internal sealed class BareFactory(InstanceSettings? instance = null) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0") // TOBS-131: no background database work
@@ -248,8 +317,16 @@ public sealed class StartupConfigTests
                 services.AddAuthentication(TestAuthHandler.SchemeName)
                     .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
                 services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(true, Role.Admin));
+                services.AddSingleton<IProjectDirectory>(new FakeProjectDirectory());
                 services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
+                if (instance is not null)
+                    services.AddSingleton<IInstanceSettingsSource>(new FixedInstanceSettings(instance));
             });
+    }
+
+    private sealed class FixedInstanceSettings(InstanceSettings instance) : IInstanceSettingsSource
+    {
+        public Task<InstanceSettings> LoadAsync(CancellationToken ct) => Task.FromResult(instance);
     }
 }
 

@@ -103,7 +103,35 @@ public sealed class SymbolsSettingsTests
         Assert.Equal(1, view.StacksScanned);
         Assert.Equal(v.Id, view.VersionId);
         Assert.Equal([new MissingScriptView("vendor.js", 1)], view.Scripts);
+        Assert.Equal(2, view.BrowserScripts);
         Assert.Equal((v.Id, SymbolsSettings.StackScanLimit), store.LastStacktraceQuery);
+    }
+
+    [Fact]
+    public async Task A_server_only_release_has_no_browser_scripts_rather_than_every_script_mapped()
+    {
+        // TOBS-147: the page said "Every browser script in 1 recent stack trace has a source map" for a .NET stack.
+        var store = new FakeObservabilityStore
+        {
+            Stacktraces = ["System.InvalidOperationException: boom\n   at Payments.ChargeService.Charge() in /src/Payments/ChargeService.cs:line 84"],
+        };
+
+        var view = await SymbolsSettings.MissingAsync(P, Version(P, 2), store, new InMemorySymbolArtifactStore());
+
+        Assert.Equal((true, 1, 0), (view!.Known, view.StacksScanned, view.BrowserScripts));
+        Assert.Empty(view.Scripts);
+    }
+
+    [Fact]
+    public void Referenced_scripts_count_mapped_and_unmapped_app_scripts()
+    {
+        string[] stacks = ["Error\n    at a (https://h/app.min.js:1:1)\n    at b (https://h/vendor.js:1:1)", "Error\n    at a (https://h/app.min.js:2:2)"];
+
+        var referenced = SymbolsSettings.ReferencedScripts(stacks, ["app.min.js"]);
+
+        Assert.Equal(2, referenced["app.min.js"]);
+        Assert.Equal(1, referenced["vendor.js"]);
+        Assert.Empty(SymbolsSettings.ReferencedScripts(["   at Ns.Type.M() in C:\\src\\T.cs:line 4"], []));
     }
 
     [Fact]

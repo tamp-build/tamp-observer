@@ -170,6 +170,46 @@ describe("instance store", () => {
     expect(instance.loaded).toBe(true);
     expect(instance.projects).toEqual([]);
     expect(instance.enforcement).toBeNull();
+    // A list that never loaded cannot say a project is unknown.
+    await instance.checkProject("p1");
+    expect(instance.isUnknownProject("p1")).toBe(false);
+  });
+
+  it("settles an id the project list lacks as unknown, after reading the list again (TOBS-146)", async () => {
+    backend({
+      "/api/projects": { data: [{ id: "p1", name: "One" }] },
+      "/api/enforcement": { data: { mode: "Enforce" } },
+    });
+    const instance = await load();
+    await instance.load();
+    GET.mockClear();
+
+    await instance.checkProject("p1");
+    expect(GET).not.toHaveBeenCalled();
+    expect(instance.isUnknownProject("p1")).toBe(false);
+
+    await instance.checkProject("nope");
+    expect(GET).toHaveBeenCalledWith("/api/projects");
+    expect(instance.isUnknownProject("nope")).toBe(true);
+
+    // Settled once: no further reads for the same id.
+    await instance.checkProject("nope");
+    expect(GET).toHaveBeenCalledTimes(1);
+  });
+
+  it("finds a project created since sign-in on the second read", async () => {
+    backend({
+      "/api/projects": { data: [{ id: "p1", name: "One" }] },
+      "/api/enforcement": { data: { mode: "Enforce" } },
+    });
+    const instance = await load();
+    await instance.load();
+    backend({ "/api/projects": { data: [{ id: "p1", name: "One" }, { id: "p2", name: "Two" }] } });
+
+    await instance.checkProject("p2");
+
+    expect(instance.isUnknownProject("p2")).toBe(false);
+    expect(instance.project("p2")?.name).toBe("Two");
   });
 });
 

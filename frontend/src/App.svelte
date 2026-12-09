@@ -16,6 +16,7 @@
   import EmptyState from "./lib/components/ui/EmptyState.svelte";
   import ErrorBoundary from "./lib/components/ui/ErrorBoundary.svelte";
   import ErrorToast from "./lib/components/ui/ErrorToast.svelte";
+  import ProjectNotFound from "./lib/components/shell/ProjectNotFound.svelte";
 
   import Overview from "./lib/routes/Overview.svelte";
   import Issues from "./lib/routes/Issues.svelte";
@@ -105,6 +106,13 @@
     location.reload();
   }
 
+  // A project id in the address that the project list does not hold is settled once against a fresh list (TOBS-146),
+  // so the page can say "project not found" instead of rendering an empty project.
+  $effect(() => {
+    const routed = route.params.projectId;
+    if (!booting && session.me && routed) void instance.checkProject(routed);
+  });
+
   // Home with projects resolved: send to the first project's issues.
   $effect(() => {
     if (!booting && session.me && route.name === "home" && projectId) {
@@ -131,6 +139,8 @@
     <ErrorBoundary>
     {#if !projectId && route.name !== "not-admitted"}
       <EmptyState message="You do not have access to any projects yet. Ask an admin to grant access." />
+    {:else if route.params.projectId && instance.isUnknownProject(route.params.projectId)}
+      <ProjectNotFound projectId={route.params.projectId} />
     {:else if route.name === "overview"}
       <Overview {projectId} />
     {:else if route.name === "issues"}

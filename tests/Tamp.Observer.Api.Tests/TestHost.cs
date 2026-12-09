@@ -40,8 +40,10 @@ public sealed class TestAuthHandler(
         var email = Request.Headers.TryGetValue(EmailHeader, out var e) && !string.IsNullOrEmpty(e)
             ? e.ToString()
             : $"{sub}@test.local";
+        // The IdP vouches for the email, as a real login does (TOBS-129: admission requires it).
         var identity = new ClaimsIdentity(
-            [new Claim(ClaimTypes.NameIdentifier, sub!), new Claim("email", email)], SchemeName);
+            [new Claim(ClaimTypes.NameIdentifier, sub!), new Claim("email", email),
+             new Claim(EmailVerification.ClaimType, "true", ClaimValueTypes.Boolean)], SchemeName);
         var ticket = new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName);
         return Task.FromResult(AuthenticateResult.Success(ticket));
     }
@@ -300,6 +302,16 @@ public sealed class FakeIssueStore : IIssueStore
     }
 }
 
+/// <summary>A project directory where every project exists unless a test lists it as missing (TOBS-146), so the
+/// project-scope check runs without a database and a test can ask for a project that is not there.</summary>
+public sealed class FakeProjectDirectory : IProjectDirectory
+{
+    public HashSet<Guid> Missing { get; } = [];
+
+    public Task<bool> ExistsAsync(Guid projectId, CancellationToken ct = default) =>
+        Task.FromResult(!Missing.Contains(projectId));
+}
+
 /// <summary>In-memory replay session metadata (ADR 0010), keyed by (project, session).</summary>
 public sealed class FakeReplaySessionStore : IReplaySessionStore
 {
@@ -388,6 +400,7 @@ public sealed class ApiFactory(
     public FakeAlertHistoryReader AlertHistory { get; } = new();
     public FakeHealthEventReader HealthEvents { get; } = new();
     public FakeAlertRecorder Recorded { get; } = new();
+    public FakeProjectDirectory Projects { get; } = new();
 
     /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
     public HttpClient CreateAuthedClient(string subject = "user-123")
@@ -418,6 +431,7 @@ public sealed class ApiFactory(
             services.AddSingleton<IAlertHistoryReader>(AlertHistory);
             services.AddSingleton<IHealthEventReader>(HealthEvents);
             services.AddSingleton<IAlertRecorder>(Recorded);
+            services.AddSingleton<IProjectDirectory>(Projects);
         });
     }
 }
@@ -459,6 +473,9 @@ public sealed class FakeHealthEventReader : IHealthEventReader
 
     public Task<HealthEventRow?> GetAsync(long id, CancellationToken ct) =>
         Task.FromResult(Events.FirstOrDefault(e => e.Id == id));
+
+    public Task<IReadOnlyList<HealthEventRow>> OpenAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<HealthEventRow>>([.. Events.Where(e => e.EndedAt is null)]);
 }
 
 /// <summary>An alert history writer that keeps what it was given (TOBS-102), so a fast-lane test can check that an

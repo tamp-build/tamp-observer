@@ -132,8 +132,8 @@ public sealed class HealthEventLogicTests
         "1h", 0, 60, [], freshness, wait, Thresholds.FreshnessTargetSec, Thresholds.LagThresholdSec);
 
     private static HealthView View(IReadOnlyList<ComponentHealth>? components = null, HealthHistory? history = null) => new(
-        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
-        false, components ?? [], history,
+        "healthy", null, new HealthKpis(null, null, 0, null, 0, 0), [], null, null, HealthLogic.Tiers(false, "postgres", false),
+        components ?? [], history,
         new RetentionView("ok", null, null, null, null, null, [], "note"));
 
     private static RetentionStatus Retention(DateTimeOffset? lastRun, string? error = null) => new()
