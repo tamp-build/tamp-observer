@@ -27,7 +27,18 @@ public class SymbolArtifact
     public required string Content { get; set; }
 
     public DateTimeOffset UploadedAtUtc { get; set; }
+
+    /// <summary>Size of <see cref="Content"/> in UTF-8 bytes, recorded at upload so listings need not load the map.</summary>
+    public int Bytes { get; set; }
+
+    /// <summary>Who uploaded it: the caller's email, or its subject when the identity carries no email (a CI
+    /// machine identity). Null for artifacts stored before this was recorded.</summary>
+    public string? UploadedBy { get; set; }
 }
+
+/// <summary>A stored symbol artifact without its content: what the Symbols settings page lists (TOBS-70).</summary>
+public sealed record SymbolArtifactInfo(
+    Guid Id, Guid ServiceId, Guid VersionId, string GeneratedFile, int Bytes, DateTimeOffset UploadedAtUtc, string? UploadedBy);
 
 /// <summary>A minified stack frame (1-based line/column, as stack traces report).</summary>
 public readonly record struct MinifiedFrame(string File, int Line, int Column);
@@ -59,6 +70,12 @@ public interface ISymbolArtifactStore
 {
     Task<SymbolArtifact?> FindAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default);
     Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default);
+
+    /// <summary>The artifacts stored for a project (optionally one version), without their content.</summary>
+    Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid projectId, Guid? versionId = null, CancellationToken ct = default);
+
+    /// <summary>Deletes the artifact for one release file; false when there was none.</summary>
+    Task<bool> DeleteAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default);
 }
 
 /// <summary>Resolves a minified frame to its original source (ADR 0017).</summary>

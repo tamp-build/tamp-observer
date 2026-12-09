@@ -590,6 +590,38 @@ export interface paths {
         get?: never;
         put: operations["UploadSourceMap"];
         post?: never;
+        delete: operations["DeleteSourceMap"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{projectId}/symbols": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ListSymbols"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{projectId}/versions/{versionId}/symbols/missing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["MissingSymbols"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1040,6 +1072,19 @@ export interface components {
             /** Format: int64 */
             timeUnixNano: number | string;
         };
+        MissingScriptsView: {
+            /** Format: uuid */
+            versionId: string;
+            known: boolean;
+            /** Format: int32 */
+            stacksScanned: number | string;
+            scripts: components["schemas"]["MissingScriptView"][];
+        };
+        MissingScriptView: {
+            file: string;
+            /** Format: int32 */
+            stacks: number | string;
+        };
         OperationSeries: {
             operation: string;
             /** Format: int64 */
@@ -1245,6 +1290,21 @@ export interface components {
             bytes: number | string;
             /** Format: date-time */
             uploadedAtUtc: string;
+            uploadedBy: null | string;
+        };
+        SymbolsOverview: {
+            versions: components["schemas"]["SymbolVersionView"][];
+        };
+        SymbolVersionView: {
+            /** Format: uuid */
+            versionId: string;
+            /** Format: uuid */
+            serviceId: string;
+            serviceName: null | string;
+            version: string;
+            /** Format: int64 */
+            sequence: number | string;
+            maps: components["schemas"]["SymbolArtifactView"][];
         };
         TableSize: {
             name: string;
@@ -2418,6 +2478,118 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    DeleteSourceMap: {
+        parameters: {
+            query: {
+                file: string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+                versionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ListSymbols: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SymbolsOverview"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    MissingSymbols: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+                versionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MissingScriptsView"];
                 };
             };
             /** @description Forbidden */

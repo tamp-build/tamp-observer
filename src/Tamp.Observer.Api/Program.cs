@@ -956,11 +956,71 @@ api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async
         ServiceVersion? version;
         await using (var session = docs.QuerySession())
             version = await session.LoadAsync<ServiceVersion>(versionId, ct);
-        return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, ct);
+        return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, SymbolUpload.Uploader(http.User), ct);
     })
     .WithName("UploadSourceMap")
     .Produces<SymbolArtifactView>()
     .ProducesProblem(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status404NotFound)
+    .Produces(StatusCodes.Status403Forbidden);
+
+// Delete the map stored for one generated file of a release (TOBS-70). Same gating as upload (Editor+).
+api.MapDelete("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
+        Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file,
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.EditCapturePolicy, ct);
+        if (denied is not null)
+            return denied;
+        ServiceVersion? version;
+        await using (var session = docs.QuerySession())
+            version = await session.LoadAsync<ServiceVersion>(versionId, ct);
+        return await SymbolUpload.DeleteAsync(projectId, version, file, artifacts, ct);
+    })
+    .WithName("DeleteSourceMap")
+    .Produces(StatusCodes.Status204NoContent)
+    .ProducesProblem(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status404NotFound)
+    .Produces(StatusCodes.Status403Forbidden);
+
+// The Symbols settings page (TOBS-70): every release of the project with the maps uploaded for it. Viewing is for
+// any admitted user (every role holds ViewErrors, the capability the stack-trace panel that links here uses).
+api.MapGet("/projects/{projectId:guid}/symbols", async (
+        Guid projectId, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
+        if (denied is not null)
+            return denied;
+        IReadOnlyList<ServiceVersion> versions;
+        IReadOnlyList<Service> services;
+        await using (var session = docs.QuerySession())
+        {
+            versions = await session.Query<ServiceVersion>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
+            services = await session.Query<Service>().Where(s => s.ProjectId == projectId).ToListAsync(ct);
+        }
+        return Results.Ok(await SymbolsSettings.OverviewAsync(projectId, versions, services, artifacts, ct));
+    })
+    .WithName("ListSymbols")
+    .Produces<SymbolsOverview>()
+    .Produces(StatusCodes.Status403Forbidden);
+
+// Scripts a release's captured stack traces reference that have no map (TOBS-70), read through the store
+// abstraction; Known=false when the configured tier cannot answer.
+api.MapGet("/projects/{projectId:guid}/versions/{versionId:guid}/symbols/missing", async (
+        Guid projectId, Guid versionId, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs,
+        IObservabilityStore store, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
+        if (denied is not null)
+            return denied;
+        ServiceVersion? version;
+        await using (var session = docs.QuerySession())
+            version = await session.LoadAsync<ServiceVersion>(versionId, ct);
+        var view = await SymbolsSettings.MissingAsync(projectId, version, store, artifacts, ct);
+        return view is null ? Results.NotFound() : Results.Ok(view);
+    })
+    .WithName("MissingSymbols")
+    .Produces<MissingScriptsView>()
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 

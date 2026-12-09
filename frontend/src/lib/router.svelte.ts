@@ -26,6 +26,7 @@ const patterns: Pattern[] = [
   { name: "admin-channels", segments: ["admin", "channels"] },
   { name: "admin-enforcement", segments: ["admin", "enforcement"] },
   { name: "admin-storage", segments: ["admin", "storage"] },
+  { name: "settings-symbols", segments: ["p", ":projectId", "settings", "symbols"] },
   { name: "issue-detail", segments: ["p", ":projectId", "issues", ":issueId"] },
   { name: "issues", segments: ["p", ":projectId", "issues"] },
   { name: "trace", segments: ["p", ":projectId", "traces", ":traceId"] },

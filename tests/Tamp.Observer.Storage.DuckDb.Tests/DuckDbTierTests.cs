@@ -35,6 +35,71 @@ public sealed class DuckDbTierTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Exception_stacktraces_of_a_release_are_distinct_newest_first()
+    {
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        var version = Guid.NewGuid();
+        var otherVersion = Guid.NewGuid();
+        await using (var s = _store.LightweightSession())
+        {
+            IngestedLog Log(Guid v, long at, string? stack, string? fingerprint = "fp-stacks")
+            {
+                var attrs = new Dictionary<string, string>();
+                if (stack is not null)
+                    attrs["exception.stacktrace"] = stack;
+                return new IngestedLog
+                {
+                    ProjectId = project,
+                    ServiceId = service,
+                    VersionId = v,
+                    TimeUnixNano = at,
+                    SeverityNumber = 17,
+                    SeverityText = "ERROR",
+                    Body = "boom",
+                    Fingerprint = fingerprint,
+                    Attributes = attrs,
+                    InstanceId = "host-1",
+                    ReceiptId = Guid.NewGuid().ToString("N"),
+                    ReceivedAt = DateTimeOffset.UtcNow,
+                };
+            }
+            s.Store(Log(version, 1000, "    at a (https://h/old.js:1:1)"));
+            s.Store(Log(version, 2000, "    at b (https://h/app.min.js:1:2)"));
+            s.Store(Log(version, 3000, "    at b (https://h/app.min.js:1:2)"));
+            s.Store(Log(version, 4000, null));
+            s.Store(Log(otherVersion, 5000, "    at c (https://h/other.js:1:1)"));
+            s.Store(new IngestedSpan
+            {
+                ProjectId = project,
+                ServiceId = service,
+                VersionId = version,
+                TraceId = "t-stacks",
+                SpanId = "s-stacks",
+                Name = "GET /",
+                StartUnixNano = 2500,
+                EndUnixNano = 2600,
+                StatusCode = 2,
+                Fingerprint = "fp-span",
+                Attributes = new() { ["exception.stacktrace"] = "    at d (https://h/span.js:1:1)" },
+                InstanceId = "host-1",
+                ReceiptId = Guid.NewGuid().ToString("N"),
+                ReceivedAt = DateTimeOffset.UtcNow,
+            });
+            await s.SaveChangesAsync();
+        }
+
+        var stacks = await _reads.GetExceptionStacktracesAsync(project, version);
+        var limited = await _reads.GetExceptionStacktracesAsync(project, version, limit: 1);
+
+        Assert.NotNull(stacks);
+        Assert.Equal(
+            ["    at b (https://h/app.min.js:1:2)", "    at d (https://h/span.js:1:1)", "    at a (https://h/old.js:1:1)"],
+            stacks);
+        Assert.Equal(["    at b (https://h/app.min.js:1:2)"], limited);
+    }
+
+    [Fact]
     public async Task Latest_exception_carries_the_release_it_came_from()
     {
         var project = Guid.NewGuid();

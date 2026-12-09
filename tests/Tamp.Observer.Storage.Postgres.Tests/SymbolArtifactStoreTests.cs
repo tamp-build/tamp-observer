@@ -81,4 +81,64 @@ public sealed class SymbolArtifactStoreTests : IAsyncLifetime
         var stored = await _artifacts.FindAsync(p, s, v, "app.min.js");
         Assert.Contains("hello", stored!.Content, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task List_returns_metadata_without_content_scoped_to_project_and_version()
+    {
+        var p = Guid.NewGuid();
+        var s = Guid.NewGuid();
+        var v1 = Guid.NewGuid();
+        var v2 = Guid.NewGuid();
+        SymbolArtifact Upload(Guid project, Guid version, string file, string? by) => new()
+        {
+            ProjectId = project,
+            ServiceId = s,
+            VersionId = version,
+            Kind = SymbolKind.JavaScriptSourceMap,
+            GeneratedFile = file,
+            Content = Map,
+            UploadedBy = by,
+        };
+        await _artifacts.SaveAsync(Upload(p, v1, "vendor.js", null));
+        await _artifacts.SaveAsync(Upload(p, v1, "app.min.js", "dev@example.test"));
+        await _artifacts.SaveAsync(Upload(p, v2, "app.min.js", "ci-bot"));
+        await _artifacts.SaveAsync(Upload(Guid.NewGuid(), v1, "app.min.js", "other"));
+
+        var all = await _artifacts.ListAsync(p);
+        var one = await _artifacts.ListAsync(p, v1);
+
+        Assert.Equal(3, all.Count);
+        Assert.Equal(["app.min.js", "vendor.js"], one.Select(a => a.GeneratedFile));
+        Assert.Equal(("dev@example.test", System.Text.Encoding.UTF8.GetByteCount(Map), s, v1),
+            (one[0].UploadedBy, one[0].Bytes, one[0].ServiceId, one[0].VersionId));
+        Assert.Null(one[1].UploadedBy);
+        Assert.NotEqual(default, one[0].UploadedAtUtc);
+    }
+
+    [Fact]
+    public async Task Delete_removes_only_the_named_release_file()
+    {
+        var p = Guid.NewGuid();
+        var s = Guid.NewGuid();
+        var v = Guid.NewGuid();
+        foreach (var file in new[] { "app.min.js", "vendor.js" })
+        {
+            await _artifacts.SaveAsync(new SymbolArtifact
+            {
+                ProjectId = p,
+                ServiceId = s,
+                VersionId = v,
+                Kind = SymbolKind.JavaScriptSourceMap,
+                GeneratedFile = file,
+                Content = Map,
+            });
+        }
+
+        Assert.True(await _artifacts.DeleteAsync(p, s, v, "app.min.js"));
+        Assert.False(await _artifacts.DeleteAsync(p, s, v, "app.min.js"));
+        Assert.False(await _artifacts.DeleteAsync(Guid.NewGuid(), s, v, "vendor.js"));
+
+        Assert.Null(await _artifacts.FindAsync(p, s, v, "app.min.js"));
+        Assert.Equal("vendor.js", Assert.Single(await _artifacts.ListAsync(p, v)).GeneratedFile);
+    }
 }
