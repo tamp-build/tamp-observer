@@ -31,6 +31,9 @@ spec:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "postgres") | nindent 8 }}
     spec:
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       containers:
         - name: postgres
           image: {{ .Values.postgres.image | quote }}
@@ -47,6 +50,10 @@ spec:
                   key: postgres-password
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+            {{- with .Values.postgres.extraEnv }}
+            # postgres.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: postgres
               containerPort: 5432

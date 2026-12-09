@@ -41,6 +41,9 @@ spec:
         checksum/ingest-auth: {{ printf "%s/%s" $ingestAuth.token $ingestAuth.previousToken | sha256sum }}
       {{- end }}
     spec:
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.collector.podSecurityContext }}
       # Non-root (uid 65532 in the image); the kubelet refuses to run it as root (TOBS-122).
       securityContext:
@@ -70,6 +73,10 @@ spec:
                   name: {{ include "tamp-observer.ingestAuthSecretName" . }}
                   key: {{ $ingestAuth.previousTokenKey }}
                   optional: true
+            {{- end }}
+            {{- with .Values.collector.extraEnv }}
+            # collector.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:
             - name: otlp-grpc

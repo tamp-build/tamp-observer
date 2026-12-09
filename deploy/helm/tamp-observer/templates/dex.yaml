@@ -73,6 +73,9 @@ spec:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "dex") | nindent 8 }}
     spec:
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.dex.podSecurityContext }}
       # The image names its user (dex) instead of a uid, so the uid is pinned for runAsNonRoot (TOBS-122).
       securityContext:
@@ -93,6 +96,10 @@ spec:
                 secretKeyRef:
                   name: {{ include "tamp-observer.secretName" . }}
                   key: dex-github-client-secret
+            {{- with .Values.dex.extraEnv }}
+            # dex.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 5556

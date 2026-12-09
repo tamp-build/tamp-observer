@@ -11,7 +11,16 @@ image:
   pullPolicy: IfNotPresent
   tag: ""               # defaults to .Chart.AppVersion when empty
 
+# Secrets the kubelet pulls images with (TOBS-HELM). Applied to every pod the chart runs (api, collector, evaluator, Valkey,
+# Postgres, Dex, the log agent and the provision Job), since a private registry mirror usually serves the upstream
+# images too. Either the Kubernetes shape or bare names: [{ name: regcred }] or [regcred].
 imagePullSecrets: []
+
+# Every workload takes an extraEnv list (TOBS-HELM): container env entries in the Kubernetes shape, `name` with `value` or
+# `valueFrom`, appended after the chart's own variables. It is the escape hatch for a setting the chart has no value
+# for; where the chart has one, use the value. A name the chart already sets is overridden (Kubernetes keeps the last
+# definition, and warns that it hides the earlier one). The provision Job runs the evaluator image and uses
+# evaluator.extraEnv. See docs/deployment.md, "Extra environment and image pull secrets on Kubernetes".
 
 # Secrets. By default the chart generates a Secret from the values below (fine for dev). In production set
 # secrets.existingSecret to a pre-created Secret providing the same keys and the inline values are ignored.
@@ -38,6 +47,7 @@ postgres:
   resources:
     requests: { cpu: 250m, memory: 512Mi }
     limits: { cpu: "1", memory: 2Gi }
+  extraEnv: []
 
 # DuckDB is the in-process analytical accelerator; it is NOT a deployable. It runs inside the api pod, which is
 # why the api is given generous memory below. Nothing to configure here beyond OBSERVER_STORE=duckdb on the api.
@@ -65,6 +75,7 @@ valkey:
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: 500m, memory: 1Gi }
+  extraEnv: []
   # Pod securityContext (TOBS-122). The image starts as root and its entrypoint drops to its valkey user (uid 999,
   # gid 1000), so the chart starts it as that user directly: the entrypoint then skips its root-only chown and the
   # pod never holds root. A pinned uid also satisfies runAsNonRoot when the image declares no user. If you change
@@ -99,6 +110,7 @@ collector:
   resources:
     requests: { cpu: 100m, memory: 128Mi }
     limits: { cpu: 500m, memory: 256Mi }
+  extraEnv: []
   # Pod securityContext (TOBS-122). The image runs as distroless's nonroot user, uid 65532; runAsNonRoot makes the
   # kubelet refuse to start it as root if an image ever regressed. Override like api.podSecurityContext: null the
   # whole map (`podSecurityContext: null` in a values file, or --set collector.podSecurityContext=null) or single
@@ -145,6 +157,7 @@ logAgent:
   resources:
     requests: { cpu: 50m, memory: 96Mi }
     limits: { cpu: 300m, memory: 256Mi }
+  extraEnv: []
 
 # ---- Alert delivery (TOBS-128): read by both the evaluator (Issue alerts) and the api (health alerts) ----
 # Alerts go through a transactional outbox and are sent by a delivery worker, off the ingest path. Each channel send
@@ -190,9 +203,24 @@ evaluator:
   # The URL people open the UI at (e.g. https://observer.example.com). Set it and new / regressed Issue alerts link
   # straight to the Issue (/p/<project>/issues/ISS-n); empty, they name the Issue by its short id without a link.
   publicUrl: ""
+  # Reading the Valkey raw bucket (TOBS-132, TOBS-HELM); the chart always runs the evaluator on Valkey.
+  valkey:
+    # The evaluator's consumer name in the stream's consumer group (OBSERVER_VALKEY_CONSUMER). Keep it fixed: a
+    # recreated pod reads under its predecessor's name, so the entries the old pod left pending are handed to it at
+    # once. That is why it is not the pod name, which changes with every pod; entries left under any other name wait
+    # for claimIdleSec. Empty means the evaluator's own default, evaluator.
+    consumer: evaluator
+    # Entries another consumer has left pending this long are claimed (OBSERVER_VALKEY_CLAIM_IDLE_SEC, > 0). Keep it
+    # well above the time one batch takes.
+    claimIdleSec: 300
+    # Deliveries before an entry that keeps failing is quarantined with its last error (OBSERVER_VALKEY_MAX_DELIVERIES,
+    # > 0); transient failures are not counted.
+    maxDeliveries: 10
   resources:
     requests: { cpu: 150m, memory: 256Mi }
     limits: { cpu: "1", memory: 512Mi }    # CPU limit >=1 so Marten startup codegen is not throttled
+  # Also used by the provision Job, which runs this image.
+  extraEnv: []
   # Pod securityContext (TOBS-122), also used by the logAgent.provisionProject Job, which runs this image. The image
   # runs as its non-root app user, uid 1654; runAsNonRoot makes the kubelet refuse to start it as root if an image
   # ever regressed. Override like api.podSecurityContext: null the whole map (`podSecurityContext: null` in a values
@@ -276,7 +304,13 @@ api:
     clientMaxFieldChars: 16384
   selfTelemetry:
     enabled: false
-    otlp: ""              # e.g. http://<release>-collector:4317
+    otlp: ""              # e.g. http://<release>-collector:4317; empty = this release's collector on its gRPC port
+    # Where the browser-telemetry relay (/ingest/client) sends OTLP/HTTP (OBSERVER_SELF_OTLP_HTTP, TOBS-HELM). Empty with otlp
+    # also empty = this release's collector on collector.service.httpPort; empty with otlp set = the api swaps :4317 for
+    # :4318 in otlp.
+    otlpHttp: ""
+    project: tamp-observer  # OBSERVER_SELF_PROJECT: the project key the api's own telemetry is filed under
+    environment: ""         # OBSERVER_SELF_ENV; empty = the release namespace
   # Health watcher (TOBS-33): evaluates the Storage & health rules every intervalSec and keeps the persisted
   # health-event log, one writer across api replicas (a Postgres advisory lock). A warning opens after it has held
   # openAfterSec and resolves after it has been clear closeAfterSec; both send a Health alert through the
@@ -301,6 +335,7 @@ api:
     # DuckDB runs in-process and is vectorized; a tight memory limit OOMKills the whole pod mid-aggregation.
     requests: { cpu: 250m, memory: 512Mi }
     limits: { cpu: "2", memory: 4Gi }
+  extraEnv: []
 
 # ---- Dex: bundled OIDC broker to GitHub ----
 dex:
@@ -319,6 +354,7 @@ dex:
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: 200m, memory: 128Mi }
+  extraEnv: []
   # Pod securityContext (TOBS-122). The image runs as its dex user, uid 1001 in group 1001, but names it rather than
   # giving a number, and the kubelet cannot verify a named user against runAsNonRoot, so the chart pins the uid. If
   # you change dex.image to one with a different user, set runAsUser/runAsGroup to match. Override like

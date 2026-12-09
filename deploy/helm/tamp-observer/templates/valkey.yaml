@@ -51,6 +51,9 @@ spec:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "valkey") | nindent 8 }}
     spec:
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.valkey.podSecurityContext }}
       # The image starts as root and drops to valkey (uid 999); start it as that user directly (TOBS-122).
       securityContext:
@@ -68,6 +71,11 @@ spec:
           {{- else }}
           # valkey.persistence.enabled=false: memory only. A restart loses everything not yet drained.
           args: ["valkey-server", "--save", "", "--appendonly", "no"]
+          {{- end }}
+          {{- with .Values.valkey.extraEnv }}
+          # valkey.extraEnv (TOBS-HELM): the chart sets no variables of its own here.
+          env:
+            {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
             - name: valkey

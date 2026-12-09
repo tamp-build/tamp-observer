@@ -110,6 +110,15 @@ services:
       OBSERVER_DB: "Host=postgres;Port=5432;Database=observer;Username=observer;Password=observer"
       OBSERVER_SPOOL: /spool
       OBSERVER_RAWBUCKET: file
+      # File spool (TOBS-118, TOBS-133): unpaired spool files older than this many seconds are removed (at least 60), and
+      # an event that fails this many times, transient failures not counted, is quarantined.
+      OBSERVER_SPOOL_ORPHAN_GRACE_SEC: "${OBSERVER_SPOOL_ORPHAN_GRACE_SEC:-600}"
+      OBSERVER_SPOOL_MAX_ATTEMPTS: "${OBSERVER_SPOOL_MAX_ATTEMPTS:-10}"
+      # Retention (TOBS-24, TOBS-25, TOBS-33), pruned hourly: raw spans, logs and metrics, the rollup, and closed health
+      # events, in days.
+      OBSERVER_TELEMETRY_RETENTION_DAYS: "${OBSERVER_TELEMETRY_RETENTION_DAYS:-30}"
+      OBSERVER_ROLLUP_RETENTION_DAYS: "${OBSERVER_ROLLUP_RETENTION_DAYS:-90}"
+      OBSERVER_HEALTH_EVENT_RETENTION_DAYS: "${OBSERVER_HEALTH_EVENT_RETENTION_DAYS:-30}"
       # Keep window of the alert history (TOBS-99): recorded alerts fired longer ago than this many days are pruned
       # by the hourly retention pass, which also prunes telemetry, the rollup and closed health events.
       OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
@@ -131,6 +140,17 @@ services:
       OBSERVER_ALERT_MAX_ATTEMPTS: "${OBSERVER_ALERT_MAX_ATTEMPTS:-5}"
       OBSERVER_ALERT_RETRY_BASE_SEC: "${OBSERVER_ALERT_RETRY_BASE_SEC:-10}"
       OBSERVER_ALERT_RETRY_MAX_SEC: "${OBSERVER_ALERT_RETRY_MAX_SEC:-300}"
+      # Where people open the UI (TOBS-98): set it and Issue alerts link to the Issue. Empty, they name it without a link.
+      OBSERVER_PUBLIC_URL: "${OBSERVER_PUBLIC_URL:-}"
+      # Alert channels from the environment, used only while the saved channel settings enable none (ADR 0016). Each is
+      # off while empty. SMTP needs host[:port], from and to (comma separated); NO_TLS=1 allows a plaintext relay.
+      OBSERVER_ALERT_SLACK_WEBHOOK: "${OBSERVER_ALERT_SLACK_WEBHOOK:-}"
+      OBSERVER_ALERT_TELEGRAM_TOKEN: "${OBSERVER_ALERT_TELEGRAM_TOKEN:-}"
+      OBSERVER_ALERT_TELEGRAM_CHAT: "${OBSERVER_ALERT_TELEGRAM_CHAT:-}"
+      OBSERVER_ALERT_SMTP_HOST: "${OBSERVER_ALERT_SMTP_HOST:-}"
+      OBSERVER_ALERT_SMTP_FROM: "${OBSERVER_ALERT_SMTP_FROM:-}"
+      OBSERVER_ALERT_SMTP_TO: "${OBSERVER_ALERT_SMTP_TO:-}"
+      OBSERVER_ALERT_SMTP_NO_TLS: "${OBSERVER_ALERT_SMTP_NO_TLS:-}"
     volumes:
       - observer-spool:/spool
     # Reads and deletes in the spool through the spool group (see spool-init).
@@ -156,6 +176,8 @@ services:
       # host-gateway alias below, to the same Dex from inside this container, so the token issuer matches both.
       OBSERVER_OIDC_AUTHORITY: "${OBSERVER_OIDC_AUTHORITY:-http://id.localhost:5556/dex}"
       OBSERVER_OIDC_AUDIENCE: "${OBSERVER_OIDC_AUDIENCE:-tamp-observer}"
+      # The SPA's public PKCE client id at the IdP, served to the browser (the bundled Dex's is tamp-observer).
+      OBSERVER_OIDC_CLIENT_ID: "${OBSERVER_OIDC_CLIENT_ID:-tamp-observer}"
       # Plain-HTTP IdP metadata, for the bundled Dex only. The API refuses to start with it once the instance
       # enforcement mode is enforcing or locked (TOBS-129); serve your IdP over HTTPS and set this to 0 then.
       OBSERVER_OIDC_ALLOW_HTTP: "${OBSERVER_OIDC_ALLOW_HTTP:-1}"
@@ -196,6 +218,20 @@ services:
       OBSERVER_ALERT_MAX_ATTEMPTS: "${OBSERVER_ALERT_MAX_ATTEMPTS:-5}"
       OBSERVER_ALERT_RETRY_BASE_SEC: "${OBSERVER_ALERT_RETRY_BASE_SEC:-10}"
       OBSERVER_ALERT_RETRY_MAX_SEC: "${OBSERVER_ALERT_RETRY_MAX_SEC:-300}"
+      # Storage & health (TOBS-33): the freshness target and raw-bucket lag threshold in seconds, and the health watcher
+      # that keeps the health-event log (on or off, how often it runs, how long a warning holds before it opens and is
+      # clear before it closes).
+      OBSERVER_HEALTH_FRESHNESS_TARGET_SEC: "${OBSERVER_HEALTH_FRESHNESS_TARGET_SEC:-10}"
+      OBSERVER_HEALTH_LAG_THRESHOLD_SEC: "${OBSERVER_HEALTH_LAG_THRESHOLD_SEC:-30}"
+      OBSERVER_HEALTH_WATCH_ENABLED: "${OBSERVER_HEALTH_WATCH_ENABLED:-1}"
+      OBSERVER_HEALTH_WATCH_INTERVAL_SEC: "${OBSERVER_HEALTH_WATCH_INTERVAL_SEC:-30}"
+      OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC: "${OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC:-60}"
+      OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC: "${OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC:-60}"
+      # Self-telemetry (ADR 0018): empty is off. OBSERVER_SELF_OTLP_HTTP (the browser relay alone) is deliberately not
+      # passed through: set but empty, it would stop the api deriving the relay from OBSERVER_SELF_OTLP.
+      OBSERVER_SELF_OTLP: "${OBSERVER_SELF_OTLP:-}"
+      OBSERVER_SELF_PROJECT: "${OBSERVER_SELF_PROJECT:-tamp-observer}"
+      OBSERVER_SELF_ENV: "${OBSERVER_SELF_ENV:-dev}"
     volumes:
       - observer-replay:/data/replay
     extra_hosts:

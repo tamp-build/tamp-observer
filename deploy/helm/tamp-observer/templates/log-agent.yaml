@@ -73,6 +73,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ $agentName }}
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       # The agent reads node log files owned by root; no app ports are exposed.
       securityContext:
         runAsUser: 0
@@ -100,6 +103,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- with .Values.logAgent.extraEnv }}
+            # logAgent.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: varlogpods
               mountPath: /var/log/pods
