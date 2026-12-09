@@ -177,6 +177,11 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
 ) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, session_id)
   TTL {Ttl("last_seen_nano", days)}";
 
+        // TOBS-85: deduplication window on every table the sink inserts into (directly or through a view), so a
+        // retried batch's insert tokens are honored.
+        foreach (var t in new[] { SignalTable, OperationTable, IssueTable, SessionTable })
+            yield return ClickHouseSchema.EnableDedup(t);
+
         // A changed retention window reaches tables created under the previous one.
         yield return $"ALTER TABLE {SignalTable} MODIFY TTL {Ttl("bucket_start", days)}";
         yield return $"ALTER TABLE {OperationTable} MODIFY TTL {Ttl("bucket_start", days)}";

@@ -75,11 +75,20 @@ CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     // The raw-bucket wait (received to admitted, TOBS-33) arrived after the table shipped: add it in place on
     // existing installs. admit_hist stays nullable so rows written before it read as "no samples". The
     // instance-wide health reads slice by time alone, which the (project, service, signal, bucket) key cannot serve,
-    // so each signal table (the live one and its backfill twin, TOBS-74) gets its own bucket_start index.
+    // so each signal table (the live one and its backfill twin, TOBS-74) gets its own bucket_start index, built
+    // separately and concurrently (TOBS-85, see BucketIndexSql).
     private static string AddAdmitColumns(string table) => $@"
 ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_hist bigint[];
-ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;
-CREATE INDEX IF NOT EXISTS {table}_bucket ON {Schema}.{table} (bucket_start);";
+ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;";
+
+    /// <summary>Name of the instance-wide bucket_start index on a signal rollup table.</summary>
+    public static string BucketIndexName(string table) => table + "_bucket";
+
+    /// <summary>Builds a signal table's bucket index without blocking rollup writes (TOBS-85). CONCURRENTLY cannot run
+    /// inside a transaction or a multi-statement batch, so it is always sent as its own statement on a plain
+    /// connection.</summary>
+    public static string BucketIndexSql(string table) =>
+        $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {BucketIndexName(table)} ON {Schema}.{table} (bucket_start)";
 
     private static string CreateOperation(string table) => $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{table} (
@@ -205,5 +214,36 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
             await using var cmd = new NpgsqlCommand(ddl, conn);
             await cmd.ExecuteNonQueryAsync(ct);
         }
+
+        foreach (var table in new[] { SignalTable, Backfill(SignalTable) })
+            await EnsureIndexConcurrentlyAsync(conn, BucketIndexName(table), BucketIndexSql(table), ct);
+    }
+
+    /// <summary>Create an index with CREATE INDEX CONCURRENTLY IF NOT EXISTS, as its own statement (TOBS-85). An
+    /// interrupted concurrent build leaves an INVALID index that IF NOT EXISTS then skips forever, so an invalid one
+    /// (pg_index.indisvalid false) is dropped, also concurrently, and rebuilt. The connection must not be inside a
+    /// transaction.</summary>
+    public static async Task EnsureIndexConcurrentlyAsync(
+        NpgsqlConnection conn, string indexName, string createSql, CancellationToken ct = default)
+    {
+        const string invalidSql = @"
+SELECT EXISTS (
+    SELECT 1 FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = @schema AND c.relname = @name AND NOT i.indisvalid)";
+        await using (var check = new NpgsqlCommand(invalidSql, conn))
+        {
+            check.Parameters.AddWithValue("schema", Schema);
+            check.Parameters.AddWithValue("name", indexName);
+            if ((bool)(await check.ExecuteScalarAsync(ct))!)
+            {
+                await using var drop = new NpgsqlCommand($"DROP INDEX CONCURRENTLY IF EXISTS {Schema}.{indexName}", conn);
+                await drop.ExecuteNonQueryAsync(ct);
+            }
+        }
+
+        await using var create = new NpgsqlCommand(createSql, conn);
+        await create.ExecuteNonQueryAsync(ct);
     }
 }

@@ -58,48 +58,74 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
 
         // A batch that carries rollup deltas has its telemetry counted by the live rollup: flag the rows so the
         // backfill (TOBS-66) never folds them a second time.
+        var batchId = batch.BatchId;
         var rolledUp = (byte)(rollups.IsEmpty ? 0 : 1);
         if (batch.Spans.Count > 0)
-            await BulkInsert(conn, ClickHouseSchema.SpansTable, SpanColumns, batch.Spans.Select(s => SpanRow(s, rolledUp)), ct);
+            await BulkInsert(conn, batchId, ClickHouseSchema.SpansTable, SpanColumns, batch.Spans.Select(s => SpanRow(s, rolledUp)), ct);
 
         if (batch.Logs.Count > 0)
-            await BulkInsert(conn, ClickHouseSchema.LogsTable, LogColumns, batch.Logs.Select(l => LogRow(l, rolledUp)), ct);
+            await BulkInsert(conn, batchId, ClickHouseSchema.LogsTable, LogColumns, batch.Logs.Select(l => LogRow(l, rolledUp)), ct);
 
         // The rollup lands after the telemetry it summarizes. Signal and operation rows go into Null-engine
         // input tables; their materialized views turn them into sumForEach states.
         if (rollups.Signals.Count > 0)
-            await BulkInsert(conn, ClickHouseRollupSchema.SignalInput, SignalRollupColumns, rollups.Signals.Select(r => new object?[]
+            await BulkInsert(conn, batchId, ClickHouseRollupSchema.SignalInput, SignalRollupColumns, rollups.Signals.Select(r => new object?[]
             {
                 r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
             }), ct);
         if (rollups.Operations.Count > 0)
-            await BulkInsert(conn, ClickHouseRollupSchema.OperationInput, OperationRollupColumns, rollups.Operations.Select(o => new object?[]
+            await BulkInsert(conn, batchId, ClickHouseRollupSchema.OperationInput, OperationRollupColumns, rollups.Operations.Select(o => new object?[]
             {
                 o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist,
             }), ct);
         if (rollups.Issues.Count > 0)
-            await BulkInsert(conn, ClickHouseRollupSchema.IssueTable, IssueRollupColumns, rollups.Issues.Select(i => new object?[]
+            await BulkInsert(conn, batchId, ClickHouseRollupSchema.IssueTable, IssueRollupColumns, rollups.Issues.Select(i => new object?[]
             {
                 i.ProjectId, i.ServiceId, i.Fingerprint, i.BucketStart, i.Count,
             }), ct);
         if (rollups.Sessions.Count > 0)
-            await BulkInsert(conn, ClickHouseRollupSchema.SessionTable, SessionRollupColumns, rollups.Sessions.Select(se => new object?[]
+            await BulkInsert(conn, batchId, ClickHouseRollupSchema.SessionTable, SessionRollupColumns, rollups.Sessions.Select(se => new object?[]
             {
                 se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano,
             }), ct);
     }
 
+    private const int InsertBlockRows = 100_000;
+
+    /// <summary>The deduplication token of one insert block (TOBS-85): the batch id, the destination table and the
+    /// block's position. Deterministic for a given batch, so a spool retry re-sends identical tokens and ClickHouse
+    /// drops the blocks that already landed; distinct per table and per block, so one batch's own inserts never
+    /// collide with each other.</summary>
+    internal static string DedupToken(string batchId, string table, int block) => $"{batchId}:{table}:{block}";
+
+    // ClickHouse has no multi-table transaction, so the spans, logs and rollup inserts are separate. A failure
+    // part-way followed by a spool retry would re-insert what already landed. With a batch id, every insert block
+    // carries a deterministic insert_deduplication_token and the tables keep a deduplication window
+    // (ClickHouseSchema.DedupWindow), so the retry only adds the blocks that did not land. Rollup inputs reach their
+    // tables through materialized views, hence deduplicate_blocks_in_dependent_materialized_views. Chosen over a
+    // staging table or a write-ahead marker because it needs no extra state or round trips. Without a batch id (a
+    // caller that has none) behavior is unchanged: no token, no deduplication.
     private static async Task BulkInsert(
-        ClickHouseConnection conn, string table, string[] columns, IEnumerable<object?[]> rows, CancellationToken ct)
+        ClickHouseConnection conn, string? batchId, string table, string[] columns, IEnumerable<object?[]> rows, CancellationToken ct)
     {
-        using var bulk = new ClickHouseBulkCopy(conn)
+        var block = 0;
+        foreach (var chunk in rows.Chunk(InsertBlockRows))
         {
-            DestinationTableName = table,
-            ColumnNames = columns,
-            BatchSize = 100_000,
-        };
-        await bulk.InitAsync();
-        await bulk.WriteToServerAsync(rows, ct);
+            if (batchId is not null)
+            {
+                conn.CustomSettings["insert_deduplication_token"] = DedupToken(batchId, table, block);
+                conn.CustomSettings["deduplicate_blocks_in_dependent_materialized_views"] = 1;
+            }
+            using var bulk = new ClickHouseBulkCopy(conn)
+            {
+                DestinationTableName = table,
+                ColumnNames = columns,
+                BatchSize = InsertBlockRows,
+            };
+            await bulk.InitAsync();
+            await bulk.WriteToServerAsync(chunk, ct);
+            block++;
+        }
     }
 
     private static object?[] SpanRow(IngestedSpan s, byte rolledUp) =>
