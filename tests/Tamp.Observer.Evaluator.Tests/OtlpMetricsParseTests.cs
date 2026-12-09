@@ -141,6 +141,26 @@ public sealed class OtlpMetricsParseTests
     }
 
     [Fact]
+    public void Points_that_set_no_value_are_dropped_but_an_explicit_zero_is_kept()
+    {
+        // TOBS-158: a point with neither as_double nor as_int set carries no value even without the flag, and used to
+        // parse as 0. The oneof keeps presence on the wire, so a 0 that was really sent still arrives.
+        var none = new NumberDataPoint { StartTimeUnixNano = 19, TimeUnixNano = 20 };
+        var noneSum = new NumberDataPoint { StartTimeUnixNano = 19, TimeUnixNano = 20 };
+        var sum = new Metric { Name = "requests", Sum = new Sum() };
+        sum.Sum.DataPoints.Add(Point(10, asInt: 3));
+        sum.Sum.DataPoints.Add(noneSum);
+        sum.Sum.DataPoints.Add(Point(30, asInt: 0));
+
+        var parsed = OtlpParser.Parse("metrics",
+            Payload(GaugeMetric("conn.open", Point(10, asDouble: 5), none, Point(30, asDouble: 0)), sum));
+
+        Assert.Equal(
+            [("conn.open", 10L, 5.0), ("conn.open", 30L, 0.0), ("requests", 10L, 3.0), ("requests", 30L, 0.0)],
+            parsed[0].Metrics.Select(p => (p.Name, p.TimeUnixNano, p.Value)));
+    }
+
+    [Fact]
     public void Histograms_and_summaries_are_dropped_without_disturbing_their_neighbours()
     {
         // Histogram (9), ExponentialHistogram (10) and Summary (11) are deferred (TOBS-43): the trimmed schema does not

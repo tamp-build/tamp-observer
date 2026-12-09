@@ -185,6 +185,10 @@ public static class OtlpParser
                         // reading. Stored, it would read as a real 0 and could become the latest value.
                         if ((dp.Flags & NoRecordedValueFlag) != 0)
                             continue;
+                        // Neither as_double nor as_int set (TOBS-158): the point has no value either, flag or not.
+                        // The oneof tracks presence on the wire, so a sent 0 still reads as AsDouble or AsInt.
+                        if (dp.ValueCase == NumberDataPoint.ValueOneofCase.None)
+                            continue;
                         var value = dp.ValueCase == NumberDataPoint.ValueOneofCase.AsInt ? dp.AsInt : dp.AsDouble;
                         var replaced = 0;
                         var name = TextSanitizer.Clean(m.Name, ref replaced);
