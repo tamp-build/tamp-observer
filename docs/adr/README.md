@@ -48,6 +48,8 @@ that supersedes it. Typo fixes and link repairs are fine.
 | 0019 | [CI source-map uploads as IdP machine identities, not stored upload tokens](0019-ci-symbol-uploads-idp-machine-identity.md) | Proposed | TOBS-71 |
 | 0020 | [OTLP ingest authentication starts as a shared-secret bearer token](0020-otlp-ingest-bearer-token.md) | Proposed | TOBS-86 |
 | 0021 | [Per-project indicators: declared queries over generic OTLP, pre-aggregated, shown before dashboards](0021-per-project-indicators.md) | Proposed | TOBS-93 |
+| 0024 | [Replay chunk-stream ingest: framing, idempotency, limits, retention, and a blob tier that can scale out](0024-replay-chunk-stream-ingest.md) | Proposed | TOBS-39 |
+| 0025 | [Cross-origin browser ingest: per-project origins, preflight, and abuse controls for a public key](0025-cross-origin-browser-ingest.md) | Proposed | TOBS-105 |
 
 ADR numbers are stable and gap-allowed: they correspond 1:1 with the YouTrack tracking issues
 (`TOBS-N`), so a deferred ADR keeps its slot until written. `Planned` rows are reserved slots with
