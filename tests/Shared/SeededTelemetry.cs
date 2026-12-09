@@ -1,6 +1,7 @@
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Tamp.Observer.Storage.Abstractions;
+using Xunit;
 
 namespace Tamp.Observer.Tests.Shared;
 
@@ -149,6 +150,16 @@ internal static class SeededTelemetry
     /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
     public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };
 
+    /// <summary>The batch as an evaluator released before TOBS-156 admitted it: its rollup holds every event at the
+    /// event's own time, however far its agent's clock was off (TOBS-170). Bytes are off, as for a backfill.</summary>
+    public static AdmittedBatch PreChartTime(AdmittedBatch batch)
+    {
+        var ownTime = new RollupAccumulator(clockSkew: new ClockSkewTolerance(ClockSkewTolerance.MaxBound, ClockSkewTolerance.MaxBound));
+        foreach (var s in batch.Spans) ownTime.AddStoredSpan(s);
+        foreach (var l in batch.Logs) ownTime.AddStoredLog(l);
+        return batch with { Rollups = ownTime.Build() };
+    }
+
     /// <summary>A batch whose rollup carries raw-bucket waits (received to admitted), as live admit records them, for
     /// the ingest-health reads (TOBS-33): spans, logs and metric points across several services and 60s buckets, each
     /// admitted a different, seeded, delay after it was received.</summary>
@@ -203,5 +214,47 @@ internal static class SeededTelemetry
                 .Select(o => $"{o.Operation}:{o.Count}:{o.ErrorCount}")),
             string.Join(";", issues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)
                 .Select(i => $"{i.Fingerprint}:{i.Sessions}:{string.Join(",", i.Buckets)}")));
+    }
+}
+
+/// <summary>
+/// The Overview's requests and error-rate tiles as the page reads them unscoped (TOBS-166, <c>overviewTotals</c> in
+/// <c>frontend/src/lib/overview.ts</c>): the span series the Overview's sparklines and error-rate chart draw, at the
+/// chart's resolution, summed over its buckets.
+/// </summary>
+internal static class OverviewTiles
+{
+    /// <summary>The buckets the Overview requests its span series in.</summary>
+    public const int ChartBuckets = 48;
+
+    /// <summary>The tiles' requests and failures over <paramref name="window"/>.</summary>
+    public static async Task<(long Requests, long Errors)> ReadAsync(IObservabilityStore store, Guid project, TimeWindow window)
+    {
+        var chart = await store.GetSpanSeriesAsync(new SpanQuery(project, window), ChartBuckets);
+        return (chart.Sum(b => b.Count), chart.Sum(b => b.ErrorCount));
+    }
+
+    /// <summary>
+    /// TOBS-166: over an Overview-shaped window (both ends inside a minute) holding every batch of
+    /// <see cref="SeededTelemetry.SkewedBatches"/>, the tiles count every span of the three agents, the honest one and
+    /// the two whose clocks are off, exactly as the chart does, while the raw latency read the tiles used to show finds
+    /// only the honest agent's. Returns the tiles, for the caller to compare across tiers.
+    /// </summary>
+    public static async Task<(long Requests, long Errors)> AssertTheyMatchTheChartAsync(
+        IObservabilityStore store, Guid project, long t0, int minutes, IReadOnlyList<AdmittedBatch> batches, Guid honest)
+    {
+        var window = new TimeWindow(t0 - 23_000_000_000, t0 + minutes * SeededTelemetry.Bucket + 41_000_000_000);
+        var spans = batches.SelectMany(b => b.Spans).ToList();
+        var tiles = await ReadAsync(store, project, window);
+
+        Assert.Equal((spans.Count, spans.Count(s => s.StatusCode == 2)), (tiles.Requests, tiles.Errors));
+        var whole = Assert.Single(await store.GetSpanSeriesAsync(new SpanQuery(project, window), 1));
+        Assert.Equal((whole.Count, whole.ErrorCount), tiles);
+
+        // Not vacuous: the skewed agents' spans are where their clocks put them for a raw read, outside the window.
+        var raw = await store.GetLatencyPercentilesAsync(new SpanQuery(project, window));
+        Assert.Equal(spans.Count(s => s.ServiceId == honest), raw.Count);
+        Assert.True(raw.Count < tiles.Requests);
+        return tiles;
     }
 }

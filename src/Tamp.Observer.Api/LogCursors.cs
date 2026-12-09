@@ -77,14 +77,31 @@ public static class LogCursors
 /// last stretch are served again on the next poll, and the client drops the ones it holds by id. A row is missed only
 /// if it became readable more than <see cref="Settle"/> after it was received and after a row received later than it
 /// was already served.</para>
+/// <para>A tail is live, so a poll never reaches further back than <see cref="MaxBehind"/> (TOBS-174). A cursor older
+/// than that (a tab that slept for hours, or one made by hand) resumes at <see cref="MaxBehind"/> ago: the rows
+/// received before then are skipped by the tail, and the explorer's window read is where they are found. Without the
+/// bound, such a cursor had the store walk everything received since it on every poll, to serve one page.</para>
 /// </summary>
 public static class LogTail
 {
     /// <summary>How far behind "now" the cursor is held, so a row that becomes readable late is still served.</summary>
     public static readonly TimeSpan Settle = TimeSpan.FromSeconds(10);
 
+    /// <summary>The furthest back a poll resumes (TOBS-174): an older cursor resumes here instead.</summary>
+    public static readonly TimeSpan MaxBehind = TimeSpan.FromMinutes(15);
+
     /// <summary>Where a tail with no cursor starts: everything received in the settle window.</summary>
     public static LogReceipt Start(DateTimeOffset now) => LogReceipt.StartingAt(now - Settle);
+
+    /// <summary>Where a poll reads from: the start of a new tail when there is no cursor, the cursor when it is within
+    /// <see cref="MaxBehind"/> of now, and otherwise everything received from <see cref="MaxBehind"/> ago on.</summary>
+    public static LogReceipt Resume(LogReceipt? after, DateTimeOffset now)
+    {
+        if (after is not { } cursor)
+            return Start(now);
+        var oldest = LogReceipt.StartingAt(now - MaxBehind);
+        return cursor.CompareTo(oldest) < 0 ? oldest : cursor;
+    }
 
     /// <summary>The cursor for the next poll. A full page resumes after its last row (or the settle horizon, if that is
     /// earlier); a short page has served everything readable, so it resumes at the horizon. Never moves backwards.</summary>

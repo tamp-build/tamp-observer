@@ -42,38 +42,36 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): sum calls/errors per
-        // operation over the window. The rollup has no environment or version dimension (TOBS-141).
+        // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): calls/errors per operation over
+        // the window, summed here and ranked by the order every tier shares (TOBS-172), not in the database's collation.
+        // The rollup has no environment or version dimension (TOBS-141).
         query.RequireUnscoped(nameof(GetTopOperationsAsync));
-        var result = new List<OperationStat>();
+        var rows = new List<(string, long, long)>();
         await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
+            rows.Clear();
             var sql = "SELECT operation, SUM(count), SUM(error_count) FROM "
                 + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, count, error_count", RollupScope(query.ServiceId is not null), withBackfill)
-                + " u GROUP BY operation ORDER BY SUM(count) DESC, operation LIMIT @lim";
+                + " u GROUP BY operation";
             await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
             AddScope(cmd, query);
-            cmd.Parameters.AddWithValue("lim", limit <= 0 ? 10 : limit);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
-                result.Add(new OperationStat(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
+                rows.Add((reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
         });
-        return result;
+        return OperationStat.Top(rows, limit);
     }
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetOperationSeriesAsync));
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = BucketWidth(query.Window, buckets);
-        limit = limit <= 0 ? 10 : limit;
-
-        // Per (operation, rollup bucket) rows, folded into the requested output buckets; top operations by total calls.
-        var byOp = new Dictionary<string, (long[] Counts, long[] Errors, long[][] Lat, long[] Max, long Total)>(StringComparer.Ordinal);
+        // Per (operation, rollup bucket) rows, folded into the requested output buckets by the fold every tier shares
+        // (TOBS-165); the top operations by total calls.
+        var fold = new OperationSeriesFold(query.Window, buckets);
         await WithLatMaxFallbackAsync(latMax => RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
-            byOp.Clear();
+            fold = new OperationSeriesFold(query.Window, buckets);
             var sql = "SELECT operation, bucket_start, count, error_count, lat_hist, lat_max FROM "
                 + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, bucket_start, count, error_count, lat_hist, " + latMax,
                     RollupScope(query.ServiceId is not null), withBackfill)
@@ -83,47 +81,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             AddScope(cmd, query);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
-            {
-                var op = reader.GetString(0);
-                var b = BucketIndex(reader.GetInt64(1), query.Window.StartUnixNano, width, buckets);
-                var count = reader.GetInt64(2);
-                if (!byOp.TryGetValue(op, out var agg))
-                {
-                    agg = (new long[buckets], new long[buckets], new long[buckets][], new long[buckets], 0);
-                    for (var i = 0; i < buckets; i++) agg.Lat[i] = LatencyHistogram.Empty();
-                    byOp[op] = agg;
-                }
-                agg.Counts[b] += count;
-                agg.Errors[b] += reader.GetInt64(3);
-                LatencyHistogram.AddInto(agg.Lat[b], reader.GetFieldValue<long[]>(4));
-                agg.Max[b] = Math.Max(agg.Max[b], reader.GetInt64(5));
-                byOp[op] = agg with { Total = agg.Total + count };
-            }
+                fold.Add(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),
+                    reader.GetFieldValue<long[]>(4), reader.GetInt64(5));
         }));
-
-        return byOp
-            .OrderByDescending(kv => kv.Value.Total)
-            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-            .Take(limit)
-            .Select(kv =>
-            {
-                var all = LatencyHistogram.Empty();
-                long allMax = 0;
-                var series = new List<SeriesBucket>(buckets);
-                long total = 0, errs = 0;
-                for (var i = 0; i < buckets; i++)
-                {
-                    LatencyHistogram.AddInto(all, kv.Value.Lat[i]);
-                    allMax = Math.Max(allMax, kv.Value.Max[i]);
-                    total += kv.Value.Counts[i];
-                    errs += kv.Value.Errors[i];
-                    series.Add(new SeriesBucket(
-                        query.Window.StartUnixNano + (long)i * width, kv.Value.Counts[i], kv.Value.Errors[i],
-                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95, kv.Value.Max[i])));
-                }
-                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95, allMax), series);
-            })
-            .ToList();
+        return fold.Top(limit);
     }
 
     public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
@@ -397,55 +358,27 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetSpanSeriesAsync));
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = BucketWidth(query.Window, buckets);
-        var counts = new long[buckets];
-        var errors = new long[buckets];
-        var bytes = new long[buckets];
-        var lat = new long[buckets][];
-        var max = new long[buckets];
-
-        // Served from the materialized rollup (TOBS-25) and its backfill twin (TOBS-74): fold the dense 60s rollup
-        // buckets into the requested output buckets and derive p95 per output bucket from the summed latency histogram,
-        // bounded by the slowest span the bucket saw (TOBS-143).
+        // Served from the materialized rollup (TOBS-25) and its backfill twin (TOBS-74): the dense 60s rollup buckets
+        // folded into the requested output buckets by the fold every tier shares (TOBS-165), with the p95 per output
+        // bucket from the summed latency histogram, bounded by the slowest span the bucket saw (TOBS-143). A rollup table
+        // not created yet (fresh install before the evaluator's first run) leaves the series empty.
+        var fold = new SeriesFold(query.Window, buckets);
         await WithLatMaxFallbackAsync(latMax => RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
-            Array.Clear(counts);
-            Array.Clear(errors);
-            Array.Clear(bytes);
-            Array.Clear(max);
-            for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
+            fold = new SeriesFold(query.Window, buckets);
             var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist, lat_max FROM "
                 + RollupSchema.LiveAndBackfill(RollupSchema.SignalTable, "bucket_start, event_count, error_count, bytes, lat_hist, " + latMax,
                     "signal = 'span' AND " + RollupScope(query.ServiceId is not null), withBackfill)
                 + " u";
-            await using var conn = new NpgsqlConnection(_connectionString);
-            await conn.OpenAsync(ct);
+            await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("p", query.ProjectId);
-            cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
-            cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
-            if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc);
+            AddScope(cmd, query);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
-            {
-                var bucketStart = reader.GetInt64(0);
-                var b = BucketIndex(bucketStart, query.Window.StartUnixNano, width, buckets);
-                counts[b] += reader.GetInt64(1);
-                errors[b] += reader.GetInt64(2);
-                bytes[b] += reader.GetInt64(3);
-                LatencyHistogram.AddInto(lat[b], reader.GetFieldValue<long[]>(4));
-                max[b] = Math.Max(max[b], reader.GetInt64(5));
-            }
+                fold.Add(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetFieldValue<long[]>(4),
+                    reader.GetInt64(5), bytes: reader.GetInt64(3));
         }));
-        // A rollup table not created yet (fresh install before the evaluator's first run) leaves the series empty.
-
-        var list = new List<SeriesBucket>(buckets);
-        for (var i = 0; i < buckets; i++)
-            list.Add(new SeriesBucket(
-                query.Window.StartUnixNano + (long)i * width, counts[i], errors[i],
-                (long)LatencyHistogram.Percentile(lat[i], 0.95, max[i]), bytes[i]));
-        return list;
+        return fold.Series();
     }
 
     /// <summary>Served from the signal rollup on this same Postgres (TOBS-33).</summary>
@@ -664,20 +597,31 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         if (versionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
     }
 
-    // The metric table, and the time and series of a row as Marten's computed indexes write them.
-    private const string MetricTable = ObserverStoreConfiguration.SchemaName + ".mt_doc_ingestedmetric";
-    private const string MetricTime = "CAST(data ->> 'TimeUnixNano' as bigint)";
+    // The metric table, and the project, time and series of a row. The project and time are the expressions the
+    // (project, time) index is built over (TelemetryIndexes, TOBS-167), so both reads below are a range over it rather
+    // than a walk over every project's points in the window.
+    private const string MetricTable = ObserverStoreConfiguration.SchemaName + "." + TelemetryIndexes.MetricTable;
+    private const string MetricProject = TelemetryIndexes.MetricProject;
+    private const string MetricTime = TelemetryIndexes.MetricTime;
     private const string MetricSeries = "data ->> 'ServiceId', data ->> 'EnvironmentId', data ->> 'InstanceId', data -> 'Attributes'";
 
     /// <summary>The rows <see cref="GetLatestMetricsAsync"/> reduces: per metric name and series, the points at its newest
     /// instant in the window, so at most one row per series unless an export was stored twice.</summary>
     internal Task<List<StoredMetricPoint>> LatestMetricPointsAsync(
-        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
-        ReadMetricPointsAsync($"""
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
+    {
+        var (sql, bind) = LatestMetricQuery(projectId, window, environmentId, versionId);
+        return ReadMetricPointsAsync(sql, bind, ct);
+    }
+
+    /// <summary>The SQL and parameters of <see cref="LatestMetricPointsAsync"/>. Exposed for the index test.</summary>
+    internal static (string Sql, Action<NpgsqlCommand> Bind) LatestMetricQuery(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null) =>
+        ($"""
             SELECT data FROM (
                 SELECT data, rank() OVER (PARTITION BY data ->> 'Name', {MetricSeries} ORDER BY {MetricTime} DESC) AS r
                 FROM {MetricTable}
-                WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND {MetricTime} >= @s AND {MetricTime} < @e{MetricScopeSql(environmentId, versionId)}
+                WHERE {MetricProject} = @p AND {MetricTime} >= @s AND {MetricTime} < @e{MetricScopeSql(environmentId, versionId)}
             ) latest WHERE r = 1
             """,
             cmd =>
@@ -686,7 +630,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 cmd.Parameters.AddWithValue("s", window.StartUnixNano);
                 cmd.Parameters.AddWithValue("e", window.EndUnixNano);
                 BindMetricScope(cmd, environmentId, versionId);
-            }, ct);
+            });
 
     /// <summary>The rows <see cref="GetMetricSeriesAsync"/> reduces: per series, the finite points at its newest finite
     /// instant in each bucket and in the staleness interval before the window (bucket -1), so at most series times
@@ -696,13 +640,22 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
         Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
+        var (sql, bind) = MetricSeriesQuery(projectId, name, window, buckets, serviceId, environmentId, versionId);
+        return ReadMetricPointsAsync(sql, bind, ct);
+    }
+
+    /// <summary>The SQL and parameters of <see cref="MetricSeriesPointsAsync"/>. Exposed for the index test.</summary>
+    internal static (string Sql, Action<NpgsqlCommand> Bind) MetricSeriesQuery(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null)
+    {
         var (count, width) = MetricReadings.Bucketing(window, buckets);
         var bucket = $"CASE WHEN {MetricTime} < @s THEN -1 ELSE LEAST(({MetricTime} - @s) / @w, @last) END";
-        return ReadMetricPointsAsync($"""
+        return ($"""
             SELECT data FROM (
                 SELECT data, rank() OVER (PARTITION BY {MetricSeries}, {bucket} ORDER BY {MetricTime} DESC) AS r
                 FROM {MetricTable}
-                WHERE CAST(data ->> 'ProjectId' as uuid) = @p AND data ->> 'Name' = @name
+                WHERE {MetricProject} = @p AND data ->> 'Name' = @name
                   AND {MetricTime} >= @from AND {MetricTime} < @e AND jsonb_typeof(data -> 'Value') = 'number'
                   {(serviceId is null ? "" : "AND CAST(data ->> 'ServiceId' as uuid) = @svc")}{MetricScopeSql(environmentId, versionId)}
             ) latest WHERE r = 1
@@ -718,7 +671,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 cmd.Parameters.AddWithValue("last", (long)count - 1);
                 if (serviceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc);
                 BindMetricScope(cmd, environmentId, versionId);
-            }, ct);
+            });
     }
 
     // The documents are read back through Marten's own serializer, exactly as a LINQ query reads them.

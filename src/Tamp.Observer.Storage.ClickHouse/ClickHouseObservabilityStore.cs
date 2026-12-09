@@ -16,16 +16,13 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// record, and the raw-bucket wait the ingest-health history needs exists only in the Postgres signal rollup, so
 /// those reads are answered by <paramref name="systemOfRecord"/> (the Postgres floor's store) rather than from an
 /// empty ClickHouse table (TOBS-135).</para>
-/// <para>Reads the rollup serves are windowed by chart time (TOBS-156): <paramref name="clockSkew"/> is the tolerance
-/// the evaluator bucketed the rollup with (null: the default), and the one read here answered from raw rows instead
-/// (top operations) keys on the same chart time.</para>
+/// <para>Reads the rollup serves (the span, operation and issue series and the top operations, TOBS-172) are windowed
+/// by chart time (TOBS-156) because the evaluator bucketed the rollup by it; none of them reads raw rows, so this tier
+/// needs no clock-skew tolerance of its own.</para>
 /// </summary>
-public sealed class ClickHouseObservabilityStore(
-    string connectionString, IObservabilityStore systemOfRecord, ClockSkewTolerance? clockSkew = null) : IObservabilityStore
+public sealed class ClickHouseObservabilityStore(string connectionString, IObservabilityStore systemOfRecord) : IObservabilityStore
 {
     private readonly IObservabilityStore _systemOfRecord = systemOfRecord ?? throw new ArgumentNullException(nameof(systemOfRecord));
-    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
-    private string SpanChartTime => ClickHouseSchema.ChartTimeSql("start_unix_nano", _clockSkew);
 
     // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch), so a
     // non-finite point reads exactly as on the floor: as reported in the latest read, skipped in a series (TOBS-149).
@@ -178,37 +175,23 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // Read from the spans here, but the Postgres floor serves it from its rollup, which has no environment or
-        // version dimension (TOBS-141): every tier refuses the same query rather than disagree.
+        // Served from the operation rollup and its backfill twin, as the operation series is and as the floor serves it
+        // (TOBS-172): raw spans are kept for the telemetry retention only, the rollup longer, so a read of the raw rows
+        // came back empty for a window the operation series still charted. The rollup has no environment or version
+        // dimension (TOBS-141). Summed and ranked by the order every tier shares.
         query.RequireUnscoped(nameof(GetTopOperationsAsync));
-        // The floor serves this from its operation rollup, which buckets each span by chart time (TOBS-156) and can only
-        // resolve that to the rollup grid, so the raw rows are windowed by the rollup bucket their chart time falls in,
-        // as DuckDB does (TOBS-159): on a window whose ends fall inside a minute, both count the same spans.
-        var where = SpanWhere(query, out var hasService, GridStartSql(SpanChartTime)) + " AND " + ClickHouseSchema.ReceivedBoundSql;
-        var top = Math.Clamp(limit, 1, 10_000);
-        var sql = $@"
-SELECT name, count() AS c, countIf(status_code = 2) AS e
-FROM {ClickHouseSchema.SpansTable} WHERE {where}
-GROUP BY name ORDER BY c DESC, name ASC LIMIT {{limit:UInt32}}";
-
-        await using var conn = new ClickHouseConnection(connectionString);
-        await conn.OpenAsync(ct);
-        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.AddParameter("limit", "UInt32", top);
-        BindSpanParams(cmd, query, hasService);
-        // A chart time whose bucket starts before the window end can lie up to a bucket past it.
-        var (rfrom, rto) = ClickHouseSchema.ReceivedBound(query.Window.StartUnixNano,
-            query.Window.EndUnixNano > long.MaxValue - RollupGrid.BucketNanos ? long.MaxValue : query.Window.EndUnixNano + RollupGrid.BucketNanos,
-            _clockSkew);
-        cmd.AddParameter("rfrom", "Int64", rfrom);
-        cmd.AddParameter("rto", "Int64", rto);
-
-        var result = new List<OperationStat>();
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            result.Add(new OperationStat((string)reader["name"], Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"])));
-        return result;
+        var where = RollupWhere(query.ServiceId is not null);
+        string Sql(bool withBackfill) => $@"
+SELECT operation, sum(count) AS c, sum(error_count) AS e
+FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation"
+            + (!withBackfill ? "" : $@"
+UNION ALL
+SELECT operation, sum(count) AS c, sum(error_count) AS e
+FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation");
+        var rows = new List<(string, long, long)>();
+        await ReadRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId),
+            reader => rows.Add(((string)reader["operation"], Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"]))), ct);
+        return OperationStat.Top(rows, limit);
     }
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
@@ -388,20 +371,12 @@ ORDER BY received_us ASC, toString(id) ASC LIMIT {{limit:UInt32}}";
     // Series reads are served from the materialized rollup (TOBS-25 stage 5, ClickHouseRollupSchema). Each query
     // re-aggregates by (key, rollup bucket) because merges are eventual, then the dense 60s rollup buckets are
     // folded into the requested output buckets in process, with p95 derived from the summed latency histogram.
-    // That fold is the Postgres floor's, line for line, so the two tiers answer the same input identically.
+    // That fold is the one every tier shares (SeriesFold, TOBS-165), so the tiers answer the same input identically.
     // Each read also adds the rollup's backfill twin (TOBS-66): history folded from pre-rollup telemetry.
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // the rollup has no environment or version (TOBS-141)
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = BucketWidth(query.Window, buckets);
-        var counts = new long[buckets];
-        var errors = new long[buckets];
-        var bytes = new long[buckets];
-        var lat = NewHistograms(buckets);
-        var max = new long[buckets];
-
         var where = $"{RollupWhere(query.ServiceId is not null)} AND signal = 'span'";
         string Sql(string latMax, bool withBackfill) => $@"
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat,
@@ -412,32 +387,16 @@ UNION ALL
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEach(lat_hist) AS lat,
        {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start");
+        var fold = new SeriesFold(query.Window, buckets);
         await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
-        {
-            var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
-            counts[b] += Convert.ToInt64(reader["c"]);
-            errors[b] += Convert.ToInt64(reader["e"]);
-            bytes[b] += Convert.ToInt64(reader["b"]);
-            LatencyHistogram.AddInto(lat[b], Histogram(reader["lat"]));
-            max[b] = Math.Max(max[b], Convert.ToInt64(reader["mx"]));
-        }, ct);
-
-        var list = new List<SeriesBucket>(buckets);
-        for (var i = 0; i < buckets; i++)
-            list.Add(new SeriesBucket(
-                query.Window.StartUnixNano + (long)i * width, counts[i], errors[i],
-                (long)LatencyHistogram.Percentile(lat[i], 0.95, max[i]), bytes[i]));
-        return list;
+            fold.Add(Convert.ToInt64(reader["bucket_start"]), Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"]),
+                Histogram(reader["lat"]), Convert.ToInt64(reader["mx"]), bytes: Convert.ToInt64(reader["b"])), ct);
+        return fold.Series();
     }
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // the rollup has no environment or version (TOBS-141)
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = BucketWidth(query.Window, buckets);
-        limit = limit <= 0 ? 10 : limit;
-        var byOp = new Dictionary<string, OperationAgg>(StringComparer.Ordinal);
-
         var where = RollupWhere(query.ServiceId is not null);
         string Sql(string latMax, bool withBackfill) => $@"
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat, {latMax} AS mx
@@ -446,42 +405,11 @@ FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, b
 UNION ALL
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat, {latMax} AS mx
 FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start");
+        var fold = new OperationSeriesFold(query.Window, buckets);
         await ReadLatencyRollupAsync(Sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
-        {
-            var op = (string)reader["operation"];
-            if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new OperationAgg(buckets);
-            var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
-            var count = Convert.ToInt64(reader["c"]);
-            agg.Counts[b] += count;
-            agg.Errors[b] += Convert.ToInt64(reader["e"]);
-            LatencyHistogram.AddInto(agg.Lat[b], Histogram(reader["lat"]));
-            agg.Max[b] = Math.Max(agg.Max[b], Convert.ToInt64(reader["mx"]));
-            agg.Total += count;
-        }, ct);
-
-        return byOp
-            .OrderByDescending(kv => kv.Value.Total)
-            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-            .Take(limit)
-            .Select(kv =>
-            {
-                var all = LatencyHistogram.Empty();
-                long allMax = 0;
-                var series = new List<SeriesBucket>(buckets);
-                long total = 0, errs = 0;
-                for (var i = 0; i < buckets; i++)
-                {
-                    LatencyHistogram.AddInto(all, kv.Value.Lat[i]);
-                    allMax = Math.Max(allMax, kv.Value.Max[i]);
-                    total += kv.Value.Counts[i];
-                    errs += kv.Value.Errors[i];
-                    series.Add(new SeriesBucket(
-                        query.Window.StartUnixNano + (long)i * width, kv.Value.Counts[i], kv.Value.Errors[i],
-                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95, kv.Value.Max[i])));
-                }
-                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95, allMax), series);
-            })
-            .ToList();
+            fold.Add((string)reader["operation"], Convert.ToInt64(reader["bucket_start"]), Convert.ToInt64(reader["c"]),
+                Convert.ToInt64(reader["e"]), Histogram(reader["lat"]), Convert.ToInt64(reader["mx"])), ct);
+        return fold.Top(limit);
     }
 
     /// <summary>
@@ -563,22 +491,6 @@ FROM (
         await ReadRollupAsync(DistinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
             reader => count = Convert.ToInt64(reader["n"]), ct);
         return count;
-    }
-
-    private sealed class OperationAgg(int buckets)
-    {
-        public long[] Counts { get; } = new long[buckets];
-        public long[] Errors { get; } = new long[buckets];
-        public long[][] Lat { get; } = NewHistograms(buckets);
-        public long[] Max { get; } = new long[buckets];
-        public long Total { get; set; }
-    }
-
-    private static long[][] NewHistograms(int buckets)
-    {
-        var lat = new long[buckets][];
-        for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
-        return lat;
     }
 
     private static string RollupWhere(bool hasService) =>
@@ -839,10 +751,10 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
 
     internal static int ClampBucket(long index, int buckets) => (int)Math.Clamp(index, 0, buckets - 1);
 
-    private static string SpanWhere(SpanQuery query, out bool hasService, string time = "start_unix_nano")
+    private static string SpanWhere(SpanQuery query, out bool hasService)
     {
         hasService = query.ServiceId is not null;
-        var where = $"project_id = {{projectId:UUID}} AND {time} >= {{start:Int64}} AND {time} < {{end:Int64}}";
+        var where = "project_id = {projectId:UUID} AND start_unix_nano >= {start:Int64} AND start_unix_nano < {end:Int64}";
         if (hasService)
             where += " AND service_id = {serviceId:UUID}";
         if (query.EnvironmentId is not null)
@@ -851,10 +763,6 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
             where += " AND version_id = {verId:UUID}";
         return where;
     }
-
-    // The start of the rollup bucket a time falls in, t - t % width, exactly as the evaluator's accumulator computes it
-    // (RollupGrid.BucketOf): ClickHouse's integer % truncates toward zero, as C#'s does.
-    private static string GridStartSql(string time) => $"({time} - {time} % {RollupGrid.BucketNanos})";
 
     private static void BindSpanParams(ClickHouseCommand cmd, SpanQuery query, bool hasService)
     {

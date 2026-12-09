@@ -236,15 +236,14 @@ public sealed class TierReadParityTests(ClickHouseFixture fx, PostgresFixture pg
     [Fact]
     public async Task Top_operations_count_what_the_floor_rollup_counts_on_windows_inside_a_minute()
     {
-        // TOBS-159: this tier reads top operations from raw rows, the floor from its operation rollup, which resolves time
-        // only to the minute. Windowed by exact start time, the two counted different spans whenever a window end fell
-        // inside an occupied minute, as a deploy time or "now" does.
+        // TOBS-159: the floor reads top operations from its operation rollup, which resolves time only to the minute, and
+        // this tier read them from raw rows windowed by exact start time, so the two counted different spans whenever a
+        // window end fell inside an occupied minute, as a deploy time or "now" does. Both read the rollup now (TOBS-172).
         var project = Guid.NewGuid();
         var (web, worker, v) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         const long m = RollupGrid.BucketNanos;
         var t0 = ClickHouseRollupTests.RecentBucket() - 30 * m;
         var rng = new Random(159);
-        // Lower-case names: the floor breaks a tie in the database's collation, this tier ordinally.
         var ops = new[] { "op-a", "op-b", "op-c", "op-d" };
         var spans = Enumerable.Range(0, 200).Select(_ => Span(project, rng.Next(2) == 0 ? web : worker, v, "t",
             ops[rng.Next(ops.Length)], t0 + rng.NextInt64(0, 12 * m), rng.Next(1_000, 5_000_000), rng.Next(100) < 20 ? 2 : 0)).ToList();
@@ -272,6 +271,64 @@ public sealed class TierReadParityTests(ClickHouseFixture fx, PostgresFixture pg
             Assert.Equal(floor, await _ch.GetTopOperationsAsync(query, limit));
         }
     }
+
+    [Fact]
+    public async Task Top_operations_outlive_raw_retention_and_break_ties_in_one_order_on_both_tiers()
+    {
+        // TOBS-172: the floor read top operations from its rollup, this tier from raw spans, which are kept for the
+        // telemetry retention only while the rollup is kept longer. For a window 60 days back the floor listed the
+        // operations and this tier none, while its operation series (from its rollup) still charted them, so the
+        // Overview's table was empty beside a populated chart. The floor also broke a tie in the database's collation.
+        var project = Guid.NewGuid();
+        var (web, worker, v) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        const long m = RollupGrid.BucketNanos;
+        var t0 = ClickHouseRollupTests.RecentBucket() - 60L * 24 * 60 * m;
+        var spans = new List<IngestedSpan>();
+        foreach (var (name, calls) in TiedOperations)
+            for (var i = 0; i < calls; i++)
+            {
+                // An honest clock: received when it happened, so the rollup charts it at its own time (TOBS-156).
+                var start = t0 + (spans.Count % 7) * m + (spans.Count * 7_919_000_000L) % m;
+                var span = Span(project, i % 2 == 0 ? web : worker, v, "t-old", name, start, 1_000_000 + i * 10_000, i == 0 ? 2 : 0);
+                span.ReceivedAt = DateTimeOffset.FromUnixTimeMilliseconds(start / 1_000_000);
+                spans.Add(span);
+            }
+        await WriteBoth(Telemetry(spans, [], rollup: true));
+
+        // Raw retention prunes the spans on both tiers; the rollup keeps them.
+        var all = new SpanQuery(project, new TimeWindow(t0, t0 + 7 * m));
+        Assert.Equal(spans.Count, (await _pg.GetLatencyPercentilesAsync(all)).Count);
+        await using (var session = _store.LightweightSession())
+        {
+            session.DeleteWhere<IngestedSpan>(x => x.ProjectId == project);
+            await session.SaveChangesAsync();
+        }
+        await ExecAsync(fx.ConnectionString, $"DELETE FROM {ClickHouseSchema.SpansTable} WHERE project_id = toUUID('{project}')");
+        Assert.Equal(0, (await _pg.GetLatencyPercentilesAsync(all)).Count);
+        Assert.Equal(0, (await _ch.GetLatencyPercentilesAsync(all)).Count);
+
+        // Ordinal order, whatever the collation: "A-op" < "B-op" < "_op" < "a_op" < "b-op", and the limit cuts the tie.
+        Assert.Equal([new("z-op", 5, 1), new("A-op", 3, 1), new("B-op", 3, 1)], await _ch.GetTopOperationsAsync(all, 3));
+        Assert.Equal(TiedOperations.Length, (await _ch.GetTopOperationsAsync(all, 0)).Count); // non-positive: the default
+        TimeWindow[] windows = [all.Window, new(t0 + 17_300_000_000, t0 + 4 * m + 2_000_000_000), new(t0 + m + 1, t0 + 6 * m - 1)];
+        foreach (var window in windows)
+        foreach (var service in new Guid?[] { null, web })
+        foreach (var limit in new[] { 10, 3, 2, int.MaxValue })
+        {
+            var query = new SpanQuery(project, window, service);
+            var floor = await _pg.GetTopOperationsAsync(query, limit);
+            Assert.NotEmpty(floor);
+            Assert.Equal(floor, await _ch.GetTopOperationsAsync(query, limit));
+            // The operations the Overview joins its p95 and sparkline from are the same rows, in the same order.
+            foreach (var tier in new IObservabilityStore[] { _pg, _ch })
+                Assert.Equal(floor, (await tier.GetOperationSeriesAsync(query, 4, limit)).Select(o => new OperationStat(o.Operation, o.Count, o.ErrorCount)));
+        }
+    }
+
+    // Five operations tied at three calls, whose names sort differently by a linguistic collation than ordinally, and one
+    // ahead of them. Each operation's first span failed.
+    internal static readonly (string Name, int Calls)[] TiedOperations =
+        [("b-op", 3), ("_op", 3), ("a_op", 3), ("z-op", 5), ("B-op", 3), ("A-op", 3)];
 
     [Fact]
     public async Task An_install_from_before_the_latency_maximum_and_document_id_is_upgraded_in_place()
@@ -381,7 +438,7 @@ INSERT INTO observer_logs (project_id, service_id, environment_id, version_id, t
 
     // The pre-TOBS-143 shapes of the tables the upgrade touches (ClickHouseSchema and ClickHouseRollupSchema as they
     // were): everything else is created by the ensure itself.
-    private static readonly string[] LegacyDdl =
+    internal static readonly string[] LegacyDdl =
     [
         @"CREATE TABLE observer_spans (
     project_id UUID, service_id UUID, environment_id Nullable(UUID), version_id UUID, trace_id String, span_id String,

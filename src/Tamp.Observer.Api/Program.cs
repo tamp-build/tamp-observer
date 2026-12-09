@@ -31,9 +31,8 @@ builder.Services.AddTampObserverStore(connectionString);
 // floor; only the Postgres read path is on by default, the analytical tiers are opt-in. The value matches
 // case-insensitively and an unknown one refuses to boot, read the same way as the evaluator's dials (TOBS-137).
 var storeTier = TierDials.Store(Environment.GetEnvironmentVariable(TierDials.StoreVariable));
-// The clock-skew tolerance the evaluator buckets the rollup with (TOBS-156). The tiers that answer rollup-shaped
-// reads from raw rows (DuckDB, and ClickHouse's top operations) chart those rows with it, so it must match the
-// evaluator's OBSERVER_CLOCK_SKEW_* settings.
+// The clock-skew tolerance the evaluator buckets the rollup with (TOBS-156). DuckDB answers the span and issue series
+// from raw rows and charts them with it, so it must match the evaluator's OBSERVER_CLOCK_SKEW_* settings.
 var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
 switch (storeTier)
 {
@@ -46,12 +45,13 @@ switch (storeTier)
         // Metrics and the ingest-health rollup stay in Postgres on this tier (ADR 0005): the ClickHouse store reads
         // those from the Postgres floor rather than answering empty (TOBS-135).
         builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
-            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString), clockSkew));
+            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
         break;
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
 // using rather than whatever the environment says at request time (TOBS-67).
-var clickHouseConfigured = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
+var clickHouseConn = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE");
+var clickHouseConfigured = !string.IsNullOrWhiteSpace(clickHouseConn);
 
 // AuthN: always external OIDC (ADR 0013). A configurable authority serves both the GitHub-OIDC MVP
 // (connected/dev) and the definable in-enclave IdP (Keycloak/AD) that air-gapped installs require. When no
@@ -187,7 +187,7 @@ if (healthWatch.Enabled && !generatingOpenApi)
             new PostgresHealthEventStore(connectionString),
             new PostgresSingleWriterLock(connectionString),
             async ct => new HealthObservation(
-                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, "1h", ct),
+                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConn, docs, store, "1h", ct),
                 await HealthReport.RetentionStatusAsync(docs, ct),
                 await HealthReport.RawBucketStatusAsync(docs, ct)),
             sp.GetRequiredService<ILogger<HealthWatcher>>());
@@ -679,7 +679,7 @@ api.MapGet("/health/overview", async (
         if (!string.IsNullOrWhiteSpace(window) && !HealthLogic.IsWindow(window))
             return ReadQuery.Check().Error("window", "window must be one of: 1h, 6h, 24h").Problem!;
         // The startup selection, not the environment at request time (TOBS-75, as /health/storage does since TOBS-67).
-        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, window, ct);
+        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConn, docs, store, window, ct);
         // The banner reflects every open warning in the health-event log (TOBS-147), so it never reads healthy above
         // an ongoing incident.
         var (status, message) = HealthLogic.WithOpenEvents((view.OverallStatus, view.OverallMessage), await HealthReport.OpenEventsAsync(log, ct));
@@ -1432,8 +1432,9 @@ api.MapGet("/projects/{projectId:guid}/logs", async (
 // (none on the first) and gets the logs RECEIVED since, oldest received first, plus the next cursor. Received order,
 // not event time, so a row that arrives late with an old timestamp still shows. The cursor trails "now" by a short
 // settle window (LogTail), so a row that becomes readable a moment late is served too; the client drops repeats by
-// id. No persistent connection (SSE/WebSocket) -- a plain polled GET survives the air-gap / CF-Access front door and
-// reconnects for free. The same narrowing filters as /logs apply so a tail can follow one service/category/search, and
+// id. A cursor more than LogTail.MaxBehind (15 minutes) old resumes at that bound instead (TOBS-174): a tail is live,
+// and the rows received before it are the explorer's to page through. No persistent connection (SSE/WebSocket) -- a
+// plain polled GET survives the air-gap / CF-Access front door and reconnects for free. The same narrowing filters as /logs apply so a tail can follow one service/category/search, and
 // the filter bar's environment and version (TOBS-141).
 api.MapGet("/projects/{projectId:guid}/logs/tail", async (
         Guid projectId, string? cursor, Guid? service, int? minSeverity, int? limit,
@@ -1449,7 +1450,7 @@ api.MapGet("/projects/{projectId:guid}/logs/tail", async (
         if (check.Problem is { } invalid)
             return invalid;
         var now = clock.GetUtcNow();
-        var from = after ?? LogTail.Start(now);
+        var from = LogTail.Resume(after, now);
         var size = Math.Min(limit ?? 200, LogCursors.MaxPage);
         var page = await store.TailLogsAsync(
             new LogTailQuery(projectId, from, service, minSeverity, size, Category: category, Search: q,

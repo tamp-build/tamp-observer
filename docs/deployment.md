@@ -191,6 +191,15 @@ live rollup, and it only writes what the live rollup has not already counted, so
   same series as running it once, and a window that is part backfilled and part live comes out the same as a
   clean run;
 * it is safe to run while the evaluator is admitting, and telemetry admitted after a run is never counted twice;
+* it does not count again what an earlier release's evaluator counted. Releases from before agent clocks were
+  checked (see [Agent clocks and the charts](#agent-clocks-and-the-charts)) counted an event from an agent whose
+  clock was far off at the agent's time, where it stays; today the same event charts when it was received. On the
+  Postgres floor the backfill treats such a live count as covering the event where it charts now, as far as the live
+  row at the agent's time holds more than the events charted there, so the event (its count, slowest span and
+  session sighting alike) is not written a second time; on ClickHouse the backfill never reads an event the live
+  rollup counted. The one case the floor cannot tell apart is a minute holding both such an event and an event
+  stored before the rollup existed, from the same service: the read total stays right, but the two can each show in
+  the other's minute;
 * a run is a single Postgres transaction: one that fails or is interrupted leaves the previous result in place,
   and a second run started while one is in progress is refused.
 
@@ -206,21 +215,28 @@ top of it, since the live rollup already covers those events.
 
 ### Agent clocks and the charts
 
-Every chart (span, operation and issue series, top operations, the Overview totals served from the rollup) is drawn
+Every chart (span, operation and issue series, top operations, the Overview's request and error-rate tiles) is drawn
 by when each event happened, as long as the agent's clock can be believed. The evaluator compares each event's own
 timestamp with the time the collector received it: within `OBSERVER_CLOCK_SKEW_PAST_MINUTES` (default 1440, a day)
 before receipt and `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` (default 15) after it, the event is charted at its own time,
 so telemetry an exporter queued through an outage or a browser sent after being offline still lands where it
 happened. Outside those bounds the agent's clock is taken to be wrong and the event is charted when it was received:
 an agent a year slow shows up now, not in a bucket that retention deletes on its next pass, and one a day fast shows
-up now, not in the future. Traces, logs and the percentile read still show each event's own timestamp.
+up now, not in the future. Traces, logs and the percentile read (the Overview latency tile) still show each event's
+own timestamp.
 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
-uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
-two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
+uses. The DuckDB tier charts the span and issue series from raw events itself, so the API must be given the same
+two values as the evaluator; Helm sets both from `clockSkew`. The Storage & health page judges the rollup row against
+the same allowance (the evaluator reports it with each retention pass), so a rollup a day older than its keep window is
+on schedule, not overdue. A value that is not a whole number of minutes from 0 to
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
-events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
+events admitted afterwards, and to backfilled history the next time the rollup is backfilled; what the live rollup
+already counted stays where it was charted. After narrowing them, the backfill reconciles those live counts as it does
+an earlier release's (see [Backfilling the rollup](#backfilling-the-rollup)). After widening them it does not: an event
+the live rollup counted at its received time that now charts at its own time would be written there again, so do not
+run the backfill over a window admitted under narrower bounds.
 
 ### Metric readings and the staleness window
 
@@ -281,9 +297,18 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   re-run after an upgrade.
   The Postgres `_backfill` tables are created by the startup schema step that the API and the evaluator both run
   (see [Configuration dials](#configuration-dials-env)); the ClickHouse ones only by the evaluator's ClickHouse
-  schema ensure step. An API upgraded before the evaluator has created the ClickHouse twins reads the live
+  schema ensure step, which the evaluator runs once it holds the writer lock (see
+  [One evaluator at a time](#one-evaluator-at-a-time)), before it drains, and which the ClickHouse `rollup-backfill`
+  also runs. An API upgraded before the evaluator has created the ClickHouse twins reads the live
   ClickHouse rollup alone (charts keep drawing, minus any not-yet-backfilled history), and a tier with no rollup
   tables at all reads as empty, so the roll order of the two does not matter.
+  With `OBSERVER_CLICKHOUSE` set on the API, the Storage & health retention section reads spans, logs and the
+  rollup copy from ClickHouse itself: size and rows from its active parts (`system.parts`), the oldest row by the
+  column each TTL keys on. Their keep windows are the evaluator's, applied there as TTL, which ClickHouse enforces
+  in a background merge at most every `merge_with_ttl_timeout` (4 hours by default), so the page allows two of
+  those before calling a row overdue. Postgres's own spans and logs rows are listed beside them only while
+  Postgres still holds rows from before the tier was dialed up; the Postgres rollup, metrics and everything else
+  Postgres keeps are listed as Postgres's. Each row then names the store it is held in.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install
@@ -355,10 +380,11 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
 
 * **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
   from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
-  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`), so a valid project's
-  data is never quarantined because another sender's resource shared its item. A whole item is quarantined only
-  when it does not parse, holds no resource, or keeps failing (below). The Storage & health page counts each
-  quarantined resource or item once under **rejected**, with the spans, logs and metric points in them beside it.
+  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`; an empty or blank
+  `service.name` counts as missing), so a valid project's data is never quarantined because another sender's
+  resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
+  failing (below). The Storage & health page counts each quarantined resource or item once under **rejected**,
+  with the spans, logs and metric points in them beside it.
 * **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
   (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
   as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
@@ -393,8 +419,9 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   so the **rejected** count of the last 24 hours is never cut short; **quarantined** counts the records held,
   so it falls as old ones are removed. The delete runs in batches of at most 5,000 records per statement, off
   the index on the quarantine time, so a first pass over a large backlog holds no long lock. The Storage &
-  health retention inventory lists it as "Quarantine (records + kept bytes)": the records' keep window, the
-  size of both tables, and the oldest record. With the Helm chart, set it as
+  health retention inventory lists the records as "Quarantine records" (their keep window, size and oldest
+  record) and the bytes kept for them as a row of their own, "Quarantine kept bytes" (their keep window, the
+  size cap from `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB`, their size and oldest kept payload). With the Helm chart, set it as
   `evaluator.retention.quarantineDays`, and the bytes' window and cap as
   `evaluator.retention.quarantinePayloadDays` and `evaluator.retention.quarantinePayloadMaxMb`. The bytes' age
   delete is batched the same way, off the index on their quarantine time.
@@ -462,8 +489,13 @@ standby or the holder.
 So a second evaluator is a hot standby, not extra throughput. Running several at once is not supported: the file spool
 has no claim (two evaluators would admit the same event twice), and version ordering, entity creation and the
 retention pass all assume one writer. The Helm chart keeps `replicas: 1` with the `Recreate` strategy; the lock is what
-makes a mistake there, or a stray `docker compose run evaluator`, safe. Admin one-shots (`create-project`,
-`allow-user`, `rollup-backfill`) do not take the lock and run beside a running evaluator as before. Advisory locks
+makes a mistake there, or a stray `docker compose run evaluator`, safe. On the ClickHouse tier the evaluator also
+ensures the ClickHouse schema only once it holds the lock, so a standby never changes it under the running
+evaluator's writes. An upgrade that changes a rollup materialized view rewrites it in place, which ClickHouse does
+atomically; on a server that refuses to alter a view's query, the view is dropped and recreated, and only the
+evaluator holding the lock does that, before it writes, because rollup rows inserted between the two would be lost.
+Admin one-shots (`create-project`, `allow-user`, `rollup-backfill`) do not take the lock and run beside a running
+evaluator as before; the ClickHouse `rollup-backfill` leaves a view it cannot alter in place to the evaluator. Advisory locks
 belong to a database, so two installations sharing one Postgres server do not wait on each other.
 
 **Version sequences.** A new version's sequence (ADR 0008) comes from a per-Service counter,

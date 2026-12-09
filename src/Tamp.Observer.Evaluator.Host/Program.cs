@@ -133,7 +133,9 @@ if (args.Length >= 2 && args[0] == "allow-user")
 // not blank before the rollup started being maintained on admit. Both tiers fold through the evaluator's own
 // RollupAccumulator into the rollup's backfill twins, never into the live rollup, so the run is idempotent: each
 // run rebuilds the twins from scratch and never refolds what the live rollup already counted, so it is safe to
-// re-run at any time, including while the evaluator is admitting. Events older than the rollup retention
+// re-run at any time, including while the evaluator is admitting. It does not take the writer lock, so its ClickHouse
+// schema ensure is not the sole writer: it never drops a rollup view, only alters one in place (TOBS-171), and leaves
+// one the server will not alter to the evaluator. Events older than the rollup retention
 // (OBSERVER_ROLLUP_RETENTION_DAYS) are skipped. Usage: rollup-backfill (Postgres floor), or
 // OBSERVER_SINK=clickhouse rollup-backfill (ClickHouse tier, where the raw spans/logs live in ClickHouse).
 RollupFold NewRollupFold()
@@ -174,6 +176,7 @@ builder.Services.AddSingleton<IAdmissionLedger>(sp => new PostgresAdmissionLedge
 // telemetry tier up to ClickHouse keeps entities/issues in Postgres (the system of record) and fans the
 // high-volume spans/logs to ClickHouse via a composite sink. Absent OBSERVER_SINK = postgres floor; the
 // loosening to a second tier is explicit, never defaulted on. The dial itself is read at the top.
+Func<CancellationToken, Task>? ensureClickHouse = null;
 if (sinkTier == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
@@ -185,25 +188,37 @@ if (sinkTier == "clickhouse")
         new ClickHouseEventSink(clickHouse),
         sp.GetRequiredService<IAdmissionLedger>()));
 
-    // The evaluator owns the telemetry-tier schema (it is the writer): create the tables before draining.
+    // The evaluator owns the telemetry-tier schema (it is the writer): the tables are created before draining, once
+    // this evaluator holds the writer lock (below, TOBS-171), so a standby never alters the schema under the active
+    // evaluator's inserts, and the ensure may replace a rollup view the server will not alter in place (soleWriter).
     // Retry briefly so a just-started ClickHouse that is healthy but not yet query-ready does not crash boot.
-    for (var attempt = 1; ; attempt++)
+    ensureClickHouse = async ct =>
     {
-        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew); break; }
-        catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
-    }
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew, soleWriter: true, ct);
+                return;
+            }
+            catch when (attempt < 15 && !ct.IsCancellationRequested) { await Task.Delay(TimeSpan.FromSeconds(2), ct); }
+        }
+    };
 }
 
 // One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
 // lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
 // database logs that it is standing by and takes over when the first stops. Boot work that writes data runs once the
-// lock is held, before the first drain: the Issue short numbers (TOBS-65), which the evaluator assigns as it creates
-// Issues, so it owns the counter and ledger. The backfill numbers any Issue written before numbering existed: existing
-// Issues take the low numbers in first-seen order, and new ones continue after them.
+// lock is held, before the first drain: the ClickHouse schema ensure on that tier (TOBS-171), and the Issue short
+// numbers (TOBS-65), which the evaluator assigns as it creates Issues, so it owns the counter and ledger. The backfill
+// numbers any Issue written before numbering existed: existing Issues take the low numbers in first-seen order, and new
+// ones continue after them.
 builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
     connectionString,
     async ct =>
     {
+        if (ensureClickHouse is not null)
+            await ensureClickHouse(ct);
         var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);
         if (backfilled > 0)
             sp.GetRequiredService<ILogger<EvaluatorWriterLock>>().LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);

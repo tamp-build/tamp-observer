@@ -148,8 +148,7 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             yield return SchemaStep.AddIndex(table, IdIndex, "id TYPE minmax GRANULARITY 1");
             // A min/max skip index on received_at. Rows land in received order, so each new part spans a short stretch
             // of received_at, and a read bounded by received time skips every part and granule wholly outside it: live
-            // tail's received-order poll on logs (TOBS-150) and the received bound of a chart-time window on spans and
-            // logs (TOBS-156, see ReceivedBoundSql). Parts written before the index existed carry none, so it is
+            // tail's received-order poll on logs (TOBS-150). Parts written before the index existed carry none, so it is
             // materialized for them once, as it is added (TOBS-159): until then each such read took them in full.
             yield return SchemaStep.AddIndex(table, "idx_received_at", "received_at TYPE minmax GRANULARITY 1");
         }
@@ -159,8 +158,7 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     /// A raw row's chart time (TOBS-156) as a ClickHouse expression over <paramref name="timeColumn"/> (the row's own
     /// event time) and <c>received_at</c>: exactly <see cref="ClockSkewTolerance.ChartTime(long, long)"/>, with the
     /// received time truncated to milliseconds as <see cref="ClockSkewTolerance.ReceivedNano"/> truncates it. The
-    /// rollup buckets every event at this time, so the reads that scan raw rows in place of the rollup, and the
-    /// rollup backfill, key on it too.
+    /// rollup buckets every event at this time, so the rollup backfill keys on it too.
     /// </summary>
     public static string ChartTimeSql(string timeColumn, ClockSkewTolerance skew)
     {
@@ -169,45 +167,26 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             + $"{timeColumn}, {received})";
     }
 
-    /// <summary>
-    /// A bound on <c>received_at</c> that every row charted in a window meets, over the <c>{rfrom:Int64}</c> and
-    /// <c>{rto:Int64}</c> parameters <see cref="ReceivedBound"/> computes: an event charted at its own time was
-    /// received at most <see cref="ClockSkewTolerance.Future"/> before and <see cref="ClockSkewTolerance.Past"/> after
-    /// it, and one charted at its received time was received in the window. A row with no received time charts at its
-    /// own time and is always let through. Not needed for correctness (the chart-time predicate decides), but it lets
-    /// the received_at skip index narrow a chart-time read that the event-time sort key cannot.
-    /// </summary>
-    public const string ReceivedBoundSql =
-        "(received_at < fromUnixTimestamp64Nano(toInt64(1000000), 'UTC') "
-        + "OR (received_at >= fromUnixTimestamp64Nano({rfrom:Int64}, 'UTC') AND received_at < fromUnixTimestamp64Nano({rto:Int64}, 'UTC')))";
-
-    /// <summary>The <see cref="ReceivedBoundSql"/> parameters for a chart-time window [start, end), widened by a
-    /// millisecond for the truncated received time and saturated so no bound overflows.</summary>
-    public static (long From, long To) ReceivedBound(long start, long end, ClockSkewTolerance skew)
-    {
-        const long slack = 1_000_000;
-        var from = start < long.MinValue + skew.FutureNano + slack ? 0 : Math.Max(0, start - skew.FutureNano - slack);
-        var to = end > long.MaxValue - skew.PastNano - slack ? long.MaxValue : end + skew.PastNano + slack;
-        return (from, to);
-    }
-
     /// <summary>Create the telemetry tables if they do not exist, and apply the retention TTL (TOBS-24) when a table
     /// does not carry it, so an existing table (created before TTL, or with a different window) adopts the configured
     /// retention. Also ensures the materialized rollup (TOBS-25, <see cref="ClickHouseRollupSchema"/>) under its own,
     /// longer, <paramref name="rollupRetentionDays"/>, extended by the past bound of <paramref name="clockSkew"/>
     /// (TOBS-156; null: the default). Catalog-first (TOBS-159): DDL is sent only for what is missing or different, so
-    /// an ensure on an up-to-date database sends none.</summary>
+    /// an ensure on an up-to-date database sends none. <paramref name="soleWriter"/> is true only for the evaluator
+    /// holding the writer lock, before it writes: nothing else can then be inserting, so a rollup view the server will
+    /// not alter in place may be dropped and recreated (TOBS-171, <see cref="ClickHouseRollupSchema.EnsureAsync"/>).</summary>
     public static async Task EnsureAsync(
         string connectionString, int retentionDays = 30,
         int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, ClockSkewTolerance? clockSkew = null,
-        CancellationToken ct = default) =>
-        await ApplyAsync(connectionString, retentionDays, rollupRetentionDays, clockSkew, ct);
+        bool soleWriter = false, CancellationToken ct = default) =>
+        await ApplyAsync(connectionString, retentionDays, rollupRetentionDays, clockSkew, soleWriter, ct);
 
-    /// <summary><see cref="EnsureAsync"/>, returning the DDL and mutations it sent.</summary>
+    /// <summary><see cref="EnsureAsync"/>, returning the DDL and mutations it sent. <paramref name="alterInPlace"/>
+    /// false stands in for a server that refuses to alter a view's query (tests).</summary>
     internal static async Task<IReadOnlyList<string>> ApplyAsync(
         string connectionString, int retentionDays = 30,
         int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, ClockSkewTolerance? clockSkew = null,
-        CancellationToken ct = default)
+        bool soleWriter = false, CancellationToken ct = default, bool alterInPlace = true)
     {
         var days = retentionDays > 0 ? retentionDays : 30;
         var sent = new List<string>();
@@ -220,7 +199,7 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
                     sent.Add(update);
             sent.AddRange(await SchemaStep.ApplyAsync(conn, IndexSteps(), ct));
         }
-        sent.AddRange(await ClickHouseRollupSchema.ApplyAsync(connectionString, rollupRetentionDays, clockSkew, ct));
+        sent.AddRange(await ClickHouseRollupSchema.ApplyAsync(connectionString, rollupRetentionDays, clockSkew, soleWriter, ct, alterInPlace));
         return sent;
     }
 

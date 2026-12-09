@@ -14,12 +14,14 @@ namespace Tamp.Observer.Storage.DuckDb;
 ///
 /// Note: the postgres extension and (first run) its download require network; an air-gapped deployment
 /// pre-bundles the extension. The span/log fields are read out of Marten's jsonb `data` column.
-/// <para>The reads the other tiers serve from the rollup (span, operation and issue series, top operations) are
-/// answered here from the raw events, keyed by the rollup bucket each event falls in (<see cref="RollupGrid"/>), so
-/// they count exactly what the rollup counts on any window (TOBS-143). Raw percentiles are nearest-rank
-/// (<see cref="NearestRank"/>), the one definition every tier computes identically; series p95s are the rollup's
-/// histogram estimate, built here from the raw durations on the same grid (TOBS-159).</para>
-/// <para>Those reads key on the same chart time the rollup is bucketed by (TOBS-156, <see cref="ClockSkewTolerance"/>):
+/// <para>The top operations and the operation series are read from the Postgres floor's operation rollup over the
+/// attach (TOBS-172), as the other tiers read their own, so they see as far back as the rollup is kept (longer than raw
+/// spans) and agree with each other on every window. The span and issue series are answered here from the raw events,
+/// keyed by the rollup bucket each event falls in (<see cref="RollupGrid"/>), so they count exactly what the rollup
+/// counts on any window inside raw retention (TOBS-143). Raw percentiles are nearest-rank (<see cref="NearestRank"/>),
+/// the one definition every tier computes identically; series p95s are the rollup's histogram estimate, read from the
+/// rollup or built here from the raw durations on the same grid (TOBS-159).</para>
+/// <para>The raw series key on the same chart time the rollup is bucketed by (TOBS-156, <see cref="ClockSkewTolerance"/>):
 /// <paramref name="clockSkew"/> must be the evaluator's tolerance (null: the default). Document reads (traces, logs,
 /// percentiles) stay on each event's own time.</para>
 /// </summary>
@@ -36,6 +38,9 @@ public sealed class DuckDbObservabilityStore(
     // The signal rollup and its backfill twin (RollupSchema on the Postgres floor): plain tables, not documents.
     private readonly string _signalRollup = $"pg.{schema}.observer_rollup_signal";
     private readonly string _signalRollupBackfill = $"pg.{schema}.observer_rollup_signal_backfill";
+    // The operation rollup and its backfill twin (TOBS-172): the top operations and the operation series read them.
+    private readonly string _operationRollup = $"pg.{schema}.observer_rollup_operation";
+    private readonly string _operationRollupBackfill = $"pg.{schema}.observer_rollup_operation_backfill";
 
     // One long-lived in-process DuckDB connection with the Postgres attach held open, reused across reads
     // (TOBS-34). The connection is single-threaded, so access is serialized through the gate; with the attach
@@ -92,24 +97,50 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // DuckDB scans the spans and could narrow this, but the other tiers serve it from the rollup, which cannot
-        // (TOBS-141): every tier refuses the same query rather than disagree. Served from the rollup on the other
-        // tiers, so keyed by rollup bucket here (TOBS-143).
+        // The operation rollup on the floor, as every tier reads its own (TOBS-172), so it refuses what the rollup cannot
+        // narrow (TOBS-141). Summed and ranked by the order every tier shares.
         query.RequireUnscoped(nameof(GetTopOperationsAsync));
-        var (where, bind) = SpanWhere(query, onGrid: true);
-        var top = Math.Clamp(limit, 1, 10_000);
-        var sql = $@"
-SELECT json_extract_string(data,'$.Name') AS name,
-       count(*) AS c,
-       count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e
-FROM {_spans} WHERE {where}
-GROUP BY name ORDER BY c DESC, name ASC LIMIT {top}";
+        var rows = new List<(string, long, long)>();
+        await ReadOperationRollupAsync(query, "operation, count, error_count", latMax: false,
+            r => rows.Add(((string)r["operation"], Convert.ToInt64(r["count"]), Convert.ToInt64(r["error_count"]))), ct);
+        return OperationStat.Top(rows, limit);
+    }
 
-        var result = new List<OperationStat>();
+    // The rows of the floor's operation rollup and its backfill twin in the query's scope (TOBS-172), the rows the floor's
+    // own operation reads fold. As on the floor, a twin that does not exist yet reads the live table alone and a rollup
+    // not created yet reads as empty (TOBS-79); with latMax, a rollup from before the latency maximum (TOBS-143) reads it
+    // as 0, "not recorded", which never clamps a percentile.
+    private async Task ReadOperationRollupAsync(
+        SpanQuery query, string columns, bool latMax, Action<DbDataReader> row, CancellationToken ct)
+    {
+        var where = "project_id = CAST($projectId AS UUID) AND bucket_start >= $start AND bucket_start < $end";
+        var bind = new List<(string, object)>
+        {
+            ("projectId", query.ProjectId.ToString()),
+            ("start", query.Window.StartUnixNano),
+            ("end", query.Window.EndUnixNano),
+        };
+        if (query.ServiceId is Guid serviceId)
+        {
+            where += " AND service_id = CAST($serviceId AS UUID)";
+            bind.Add(("serviceId", serviceId.ToString()));
+        }
+        string Sql(string max, bool withBackfill)
+        {
+            var select = columns + (latMax ? ", " + max : "");
+            return $"SELECT {select} FROM {_operationRollup} WHERE {where}"
+                + (withBackfill ? $" UNION ALL SELECT {select} FROM {_operationRollupBackfill} WHERE {where}" : "");
+        }
+
         await using var lease = await OpenAsync(ct);
-        await ReadAsync(lease.Conn, sql, bind,
-            r => result.Add(new OperationStat((string)r["name"], Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]))), ct);
-        return result;
+        foreach (var max in new[] { "lat_max", "CAST(0 AS BIGINT) AS lat_max" })
+        {
+            var read = await TryReadRollupAsync(lease.Conn, Sql(max, withBackfill: true), bind.ToArray(), row, ct);
+            if (read == RollupRead.MissingTable)
+                read = await TryReadRollupAsync(lease.Conn, Sql(max, withBackfill: false), bind.ToArray(), row, ct);
+            if (read != RollupRead.MissingColumn || !latMax)
+                return;
+        }
     }
 
     public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
@@ -282,21 +313,21 @@ ORDER BY time_nano {order}, id {order} LIMIT {LogLimit(query.Limit)}";
     {
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
-        var bind = new List<(string, object)> { ("after", query.After.ReceivedUnixMicros), ("afterId", query.After.Id.ToString()) };
-        var narrow = NarrowLogs(query.Filters, bind);
-        // The received-time bound runs inside Postgres (postgres_query), where the floor's index on ReceivedAt serves it,
-        // so a poll reads the rows that arrived since the cursor rather than scanning the table. The received time
-        // comes back as Postgres holds it, so the keys match the floor's exactly. The rest is filtered here.
+        // The whole poll runs inside Postgres (postgres_query): the cursor, the narrowing filters, the received order and
+        // the limit (TOBS-174). Postgres walks the floor's ReceivedAt index from the cursor and stops at the limit, so a
+        // poll copies at most a page of rows into DuckDB however old the cursor is; filtering, ordering and limiting here
+        // instead copied every row of the project received since the cursor, on every poll. The received time comes back
+        // as Postgres holds it, so the keys match the floor's exactly. Only the page is re-sorted here, since the rows of
+        // a table function carry no order.
         var sql = $@"
 SELECT {LogColumns}, epoch_us(received) AS received_us
 FROM postgres_query('pg', '{TailRemoteSql(query).Replace("'", "''")}')
-WHERE (epoch_us(received) > $after OR json_extract_string(data,'$.Id') > $afterId){narrow}
-ORDER BY received_us, id LIMIT {LogLimit(query.Limit)}";
+ORDER BY received_us, id";
         var logs = new List<IngestedLog>();
         LogReceipt? last = null;
         try
         {
-            await using var cmd = Command(conn, sql, bind.ToArray());
+            await using var cmd = Command(conn, sql, []);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
@@ -313,20 +344,57 @@ ORDER BY received_us, id LIMIT {LogLimit(query.Limit)}";
         return new LogTailPage(logs, last);
     }
 
-    /// <summary>The Postgres side of a tail poll: the project's logs received at or after the cursor's microsecond,
-    /// bounded through the same expression Marten builds its ReceivedAt index over. Every value in it is formatted
-    /// here from a typed one (a Guid, a timestamp), never caller text. Exposed for the index test.</summary>
+    /// <summary>
+    /// A tail poll as Postgres runs it (TOBS-150, TOBS-174): the project's logs received strictly after the cursor, narrowed
+    /// by the explorer's filters, in received order and then id order, at most a page of them. The same predicates, order
+    /// and limit as the floor's tail (MartenObservabilityStore.TailQuery), so both tiers serve the same rows. The received
+    /// bound and order go through the expression Marten builds its ReceivedAt index over, so the poll is a walk along that
+    /// index which stops at the limit.
+    /// <para>postgres_query takes no parameters, so every value is written into the text: a Guid, a timestamp and a
+    /// number are formatted here from typed values, and caller text (a trace id, category, session id or search) is
+    /// sent hex-encoded and decoded by Postgres (<see cref="PgText"/>), so no character of it can end the literal.</para>
+    /// Exposed for the index and bound tests.
+    /// </summary>
     internal string TailRemoteSql(LogTailQuery query)
     {
         var received = $"{schema}.mt_immutable_timestamptz(data ->> 'ReceivedAt')";
         var from = query.After.ReceivedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture);
+        var after = $"'{from}+00'::timestamptz";
+        var f = query.Filters;
+        var where = $"{received} >= {after} AND ({received} > {after} OR id > '{query.After.Id:D}'::uuid)"
+                  + $" AND data ->> 'ProjectId' = '{query.ProjectId:D}'";
+        if (f.ServiceId is Guid serviceId)
+            where += $" AND data ->> 'ServiceId' = '{serviceId:D}'";
+        if (f.EnvironmentId is Guid envId)
+            where += $" AND data ->> 'EnvironmentId' = '{envId:D}'";
+        if (f.VersionId is Guid verId)
+            where += $" AND data ->> 'VersionId' = '{verId:D}'";
+        if (f.MinSeverityNumber is int min)
+            where += $" AND CAST(data ->> 'SeverityNumber' as integer) >= {min.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        if (f.TraceId is { Length: > 0 } traceId)
+            where += $" AND data ->> 'TraceId' = {PgText(traceId)}";
+        if (f.Category is { Length: > 0 } category)
+            where += $" AND data -> 'Attributes' ->> 'log.category' = {PgText(category)}";
+        if (f.SessionId is { Length: > 0 } sessionId)
+            where += $" AND data -> 'Attributes' ->> 'tamp.session.id' = {PgText(sessionId)}";
+        if (f.Search is { Length: > 0 } search)
+            // Literal and case-insensitive, lowered the way the floor lowers it (ToLowerInvariant, then a substring of
+            // Postgres's lower() of the body): strpos has no wildcards, so '%', '_' and '\' match only themselves.
+            where += $" AND strpos(lower(data ->> 'Body'), {PgText(search.ToLowerInvariant())}) > 0";
         return $"SELECT data::text AS data, {received} AS received FROM {schema}.mt_doc_ingestedlog"
-             + $" WHERE {received} >= '{from}+00'::timestamptz AND data ->> 'ProjectId' = '{query.ProjectId:D}'";
+             + $" WHERE {where} ORDER BY {received}, id LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
     }
+
+    /// <summary>A text value as a Postgres expression that cannot be read any other way: its UTF-8 bytes in hex, decoded
+    /// by Postgres. Only hex digits sit inside the quotes, whatever the text holds and whatever the server's string
+    /// settings are.</summary>
+    private static string PgText(string value) =>
+        $"convert_from(decode('{Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(value))}', 'hex'), 'UTF8')";
 
     private static int LogLimit(int limit) => limit <= 0 ? 200 : limit;
 
-    // The explorer's narrowing filters as a WHERE suffix, binding each one used. Shared by the window read and the tail.
+    // The explorer's narrowing filters as a WHERE suffix, binding each one used, for the window read. The tail writes
+    // the same filters into its Postgres query instead (TailRemoteSql, TOBS-174).
     private static string NarrowLogs(LogQuery query, List<(string, object)> bind)
     {
         var where = "";
@@ -474,69 +542,44 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
         query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // as the rollup tiers must (TOBS-141)
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
+        var fold = new SeriesFold(query.Window, buckets);
         var (where, spanBind) = SpanWhere(query, onGrid: true);
-        var bind = spanBind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
+        var bind = spanBind.Append(("width", (object)fold.WidthNano)).Append(("lastBucket", (object)(long)(fold.Buckets - 1))).ToArray();
         // Volume, errors and the latency histogram per output bucket, keyed by rollup bucket so they match the rollup the
         // other tiers read (TOBS-143). The p95 is the rollup's estimate over the same histogram and maximum (TOBS-159),
-        // so it agrees with the other tiers to the nanosecond rather than being a different, exact statistic.
+        // so it agrees with the other tiers to the nanosecond rather than being a different, exact statistic. Folded by
+        // the fold every tier shares (TOBS-165), each row being the spans of one output bucket in one histogram band.
         var sql = $@"
 SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE err) AS e, max(d) AS mx FROM (
     SELECT {Bucket("StartUnixNano")} AS b, {SpanDuration} AS d, {SpanIsError} AS err
     FROM {_spans} WHERE {where}
 ) GROUP BY b, h";
-        var agg = new LatencyAgg(buckets);
         await using (var lease = await OpenAsync(ct))
-            await ReadAsync(lease.Conn, sql, bind, r => agg.Add(r), ct);
-
-        var list = new List<SeriesBucket>(buckets);
-        for (var i = 0; i < buckets; i++)
-            list.Add(new SeriesBucket(query.Window.StartUnixNano + (long)i * width, agg.Counts[i], agg.Errors[i], agg.P95(i)));
-        return list;
+            await ReadAsync(lease.Conn, sql, bind, r => fold.AddBand(Convert.ToInt32(r["b"]), Convert.ToInt32(r["h"]),
+                Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), Convert.ToInt64(r["mx"])), ct);
+        return fold.Series();
     }
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
-        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // as the rollup tiers must (TOBS-141)
-        buckets = Math.Clamp(buckets, 1, 500);
-        limit = limit <= 0 ? 10 : limit;
-        var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
-        // Keyed by rollup bucket, as the other tiers' rollup is (TOBS-143), with the latency histogram per (operation,
-        // output bucket) so both the sparkline p95s and the overall p95 are the rollup's estimate (TOBS-159). Every
-        // operation is folded and the top ones picked here, as the rollup tiers pick them: by calls, then name ordinally.
-        var (where, bind) = SpanWhere(query, onGrid: true);
-        var bindW = bind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
-        var sql = $@"
-SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE err) AS e, max(d) AS mx FROM (
-    SELECT json_extract_string(data,'$.Name') AS op, {Bucket("StartUnixNano")} AS b, {SpanDuration} AS d, {SpanIsError} AS err
-    FROM {_spans} WHERE {where}
-) GROUP BY op, b, h";
-        var byOp = new Dictionary<string, LatencyAgg>(StringComparer.Ordinal);
-        await using (var lease = await OpenAsync(ct))
-        {
-            await ReadAsync(lease.Conn, sql, bindW, r =>
-            {
-                var op = (string)r["op"];
-                if (!byOp.TryGetValue(op, out var agg)) byOp[op] = agg = new LatencyAgg(buckets);
-                agg.Add(r);
-            }, ct);
-        }
-
-        return byOp
-            .OrderByDescending(kv => kv.Value.Total)
-            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-            .Take(limit)
-            .Select(kv =>
-            {
-                var agg = kv.Value;
-                var series = new List<SeriesBucket>(buckets);
-                for (var i = 0; i < buckets; i++)
-                    series.Add(new SeriesBucket(query.Window.StartUnixNano + (long)i * width, agg.Counts[i], agg.Errors[i], agg.P95(i)));
-                return new OperationSeries(kv.Key, agg.Total, agg.Errors.Sum(), agg.OverallP95(), series);
-            })
-            .ToList();
+        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // the rollup has no environment or version (TOBS-141)
+        // The floor's operation rollup, as the top operations read it (TOBS-172): per (operation, rollup bucket) rows
+        // folded by the fold every tier shares (TOBS-165), so the sparkline p95s and the overall p95 are the rollup's
+        // estimate (TOBS-159) and the top operations are picked in the order every tier shares.
+        var fold = new OperationSeriesFold(query.Window, buckets);
+        await ReadOperationRollupAsync(query, "operation, bucket_start, count, error_count, lat_hist", latMax: true, r =>
+            fold.Add((string)r["operation"], Convert.ToInt64(r["bucket_start"]), Convert.ToInt64(r["count"]),
+                Convert.ToInt64(r["error_count"]), Histogram(r["lat_hist"]), Convert.ToInt64(r["lat_max"])), ct);
+        return fold.Top(limit);
     }
+
+    // A rollup latency histogram (a Postgres bigint[]) as the attach hands it over.
+    private static long[] Histogram(object value) => value switch
+    {
+        long[] longs => longs,
+        System.Collections.IEnumerable items => items.Cast<object>().Select(o => Convert.ToInt64(o)).ToArray(),
+        _ => [],
+    };
 
     // A span's duration as the rollup records it: negative durations count as 0 (RollupAccumulator).
     private const string SpanDuration = "greatest(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0)";
@@ -550,38 +593,6 @@ SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WH
         "(" + string.Join(" + ", Enumerable.Range(1, LatencyHistogram.Buckets - 1)
             .Select(i => $"CAST({duration} >= {LatencyHistogram.BucketFloorNano(i)} AS INTEGER)")) + ")";
 
-    // Per output bucket: calls, errors, the latency histogram and its maximum, folded from (bucket, histogram bucket)
-    // rows; the p95 is the one the rollup tiers derive from the same sums (LatencyHistogram.Percentile).
-    private sealed class LatencyAgg(int buckets)
-    {
-        public long[] Counts { get; } = new long[buckets];
-        public long[] Errors { get; } = new long[buckets];
-        private readonly long[][] _lat = Enumerable.Range(0, buckets).Select(_ => LatencyHistogram.Empty()).ToArray();
-        private readonly long[] _max = new long[buckets];
-        public long Total { get; private set; }
-
-        public void Add(DbDataReader r)
-        {
-            var b = Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1);
-            var h = Math.Clamp(Convert.ToInt32(r["h"]), 0, LatencyHistogram.Buckets - 1);
-            var c = Convert.ToInt64(r["c"]);
-            Counts[b] += c;
-            Errors[b] += Convert.ToInt64(r["e"]);
-            _lat[b][h] += c;
-            _max[b] = Math.Max(_max[b], Convert.ToInt64(r["mx"]));
-            Total += c;
-        }
-
-        public long P95(int b) => (long)LatencyHistogram.Percentile(_lat[b], 0.95, _max[b]);
-
-        public long OverallP95()
-        {
-            var all = LatencyHistogram.Empty();
-            foreach (var lat in _lat) LatencyHistogram.AddInto(all, lat);
-            return (long)LatencyHistogram.Percentile(all, 0.95, _max.Max());
-        }
-    }
-
     // Metric reads reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155), so instances
     // and attribute sets combine identically on both tiers (TOBS-158: each row carries the series it belongs to, built
     // by MetricReadings.SeriesKey from the environment, instance and attributes). DuckDB hands over only the rows the
@@ -590,6 +601,9 @@ SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WH
     // as text and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point
     // is stored as (TOBS-149) back to the same doubles the Marten reads return. The filter bar's Environment and Version
     // (TOBS-141) narrow the rows before they are ranked, as on the floor.
+    // These read the metric table through the attach, and every predicate is a JSON expression over the data column,
+    // which the attach does not push into Postgres (it pushes plain column comparisons only). So they do not use the
+    // floor's (project, time) index (TOBS-167): the scan copies the metric table into DuckDB and narrows it here.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
         Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
         MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, environmentId, versionId, ct));

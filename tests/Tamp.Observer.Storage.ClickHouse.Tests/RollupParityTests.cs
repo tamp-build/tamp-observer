@@ -118,8 +118,7 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
 
     /// <summary>
     /// TOBS-156: agents a year slow and two days fast chart when their data arrived on both tiers, through the live
-    /// rollup and through each tier's backfill, and every rollup-shaped read agrees, including ClickHouse's top
-    /// operations, which it answers from raw rows keyed on the same chart time.
+    /// rollup and through each tier's backfill, and every rollup-shaped read agrees, the top operations included.
     /// </summary>
     [Fact]
     public async Task Skewed_agent_clocks_chart_the_same_on_both_tiers_live_and_backfilled()
@@ -140,6 +139,11 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         var window = new TimeWindow(t0, t0 + 12 * Bucket);
         var spans = batches.Sum(b => b.Spans.Count);
         Assert.Equal(spans, (await fx.Reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        // The Overview's requests and error-rate tiles total the chart, skewed agents included, the same on both tiers
+        // (TOBS-166).
+        Assert.Equal(
+            await OverviewTiles.AssertTheyMatchTheChartAsync(_pg, project, t0, 12, batches, services[0]),
+            await OverviewTiles.AssertTheyMatchTheChartAsync(fx.Reads, project, t0, 12, batches, services[0]));
         Assert.Equal(spans, (await fx.Reads.GetTopOperationsAsync(new SpanQuery(project, window))).Sum(o => o.Count));
         foreach (var offset in AgentClockOffsets.Where(o => o != 0))
         {
@@ -165,6 +169,52 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         Assert.Equal(spans, (await chReads.GetSpanSeriesAsync(new SpanQuery(legacy, window), 1))[0].Count);
         await Optimize(ch);
         await AssertParity(chReads, legacy, services[2], t0);
+    }
+
+    /// <summary>
+    /// TOBS-170: live rollup rows an evaluator from before TOBS-156 wrote hold a skewed agent's events at their own
+    /// times. Neither tier's backfill may count those events again where they chart today: Postgres reconciles against
+    /// where the old rows put them, and ClickHouse folds only raw rows the live rollup never counted (rolled_up = 0).
+    /// </summary>
+    [Fact]
+    public async Task Live_rows_from_before_chart_time_are_counted_once_by_both_backfills()
+    {
+        var project = Guid.NewGuid();
+        var services = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        var t0 = Origin();
+        var ch = await fx.CreateEnsuredDatabaseAsync("skew_prechart");
+        var chSink = new ClickHouseEventSink(ch);
+        var chReads = new ClickHouseObservabilityStore(ch, _pg);
+        // Stored before the rollup existed, then admitted by an evaluator from before TOBS-156, then admitted today.
+        var legacy = SkewedBatches(project, services, t0, minutes: 4, attributeBytes: false, seed: 1701);
+        var old = SkewedBatches(project, services, t0 + 4 * Bucket, minutes: 4, attributeBytes: false, seed: 1702);
+        var today = SkewedBatches(project, services, t0 + 8 * Bucket, minutes: 4, attributeBytes: false, seed: 1703);
+        foreach (var batch in legacy.Select(Legacy).Concat(old.Select(PreChartTime)).Concat(today))
+        {
+            await _pgSink.WriteAsync(batch);
+            await chSink.WriteAsync(batch);
+        }
+
+        await PostgresRollupBackfill.RunAsync(_store, _conn, NewFold);
+        var folded = await ClickHouseRollupBackfill.RunAsync(ch, NewFold);
+        Assert.Equal(legacy.Sum(b => b.Spans.Count), folded.Spans);
+
+        // Charted now: the old history's honest agent, and all of the other two, each once.
+        var window = new TimeWindow(t0, t0 + 12 * Bucket);
+        var charted = old.Sum(b => b.Spans.Count(s => s.ServiceId == services[0]))
+                      + today.Sum(b => b.Spans.Count) + legacy.Sum(b => b.Spans.Count);
+        Assert.Equal(charted, (await _pg.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.Equal(charted, (await chReads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        // Every rollup read agrees across the tiers, issue sessions and the latency maximum included: neither backfill
+        // restates them for events the live rollup already holds at their own time.
+        await AssertParity(chReads, project, services[1], t0);
+        await AssertParity(chReads, project, services[2], t0);
+
+        // The old history's fast agent still sits two days ahead, where its live rows put it, on both tiers.
+        var ahead = new TimeWindow(t0 + AgentClockOffsets[2], t0 + AgentClockOffsets[2] + 12 * Bucket);
+        var fast = old.Sum(b => b.Spans.Count(s => s.ServiceId == services[2]));
+        Assert.Equal(fast, (await _pg.GetSpanSeriesAsync(new SpanQuery(project, ahead), 1))[0].Count);
+        Assert.Equal(fast, (await chReads.GetSpanSeriesAsync(new SpanQuery(project, ahead), 1))[0].Count);
     }
 
     internal static RollupFold NewFold()
@@ -214,16 +264,17 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
             }
         }
 
-        // Top operations: the floor serves them from the rollup, ClickHouse from an exact raw GROUP BY. Over a
-        // bucket-aligned window the two must agree. Ties are ordered by each engine's own string collation, so
-        // compare in one canonical order.
-        var aligned = new SpanQuery(project, windows[0]);
-        Assert.Equal(Canonical(await _pg.GetTopOperationsAsync(aligned)), Canonical(await ch.GetTopOperationsAsync(aligned)));
+        // Top operations: both tiers read them from the operation rollup and rank them in one order (TOBS-172), so they
+        // agree exactly on every window, aligned or not, at any limit.
+        foreach (var window in windows)
+        foreach (var svc in scopes)
+        foreach (var limit in new[] { 10, 2 })
+        {
+            var q = new SpanQuery(project, window, svc);
+            Assert.Equal(await _pg.GetTopOperationsAsync(q, limit), await ch.GetTopOperationsAsync(q, limit));
+        }
         Assert.Equal(windows.Length * 4 * scopes.Length, compared);
     }
-
-    private static List<OperationStat> Canonical(IEnumerable<OperationStat> ops) =>
-        ops.OrderByDescending(o => o.Count).ThenBy(o => o.Operation, StringComparer.Ordinal).ToList();
 
     private static List<string> Flatten(IEnumerable<OperationSeries> series) =>
         series.Select(o => $"{o.Operation}|{o.Count}|{o.ErrorCount}|{o.P95Nano}|{string.Join(",", o.Buckets)}").ToList();
