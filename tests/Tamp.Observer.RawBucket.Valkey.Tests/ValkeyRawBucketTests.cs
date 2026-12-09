@@ -43,6 +43,26 @@ public sealed class ValkeyRawBucketTests(ValkeyFixture valkey) : IClassFixture<V
         Assert.Empty(again);
     }
 
+    [Fact]
+    public async Task A_consumer_group_lost_by_the_server_is_recreated_without_a_restart()
+    {
+        // The lab evaluator logged NOGROUP on every pass after its Valkey lost the group: the reader only created it
+        // when it first connected. Losing the stream key (a restart without persistence) must not stall the drain.
+        const string stream = "test.nogroup";
+        await using var reader = new ValkeyRawBucketReader(_conn, streamKey: stream);
+        Assert.Empty(await reader.ReadReadyAsync(10)); // connects and creates the group
+
+        await using (var mux = await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(_conn))
+            await mux.GetDatabase().KeyDeleteAsync(stream);
+        await using (var writer = new ValkeyRawBucketWriter(_conn, streamKey: stream))
+            await writer.WriteAsync(Envelope("after-loss", "traces"), Encoding.UTF8.GetBytes("payload"));
+
+        var items = await reader.ReadReadyAsync(10);
+        Assert.Equal("after-loss", Assert.Single(items).Envelope.ReceiptId);
+        await reader.AcknowledgeAsync(items[0]);
+        Assert.Empty(await reader.ReadReadyAsync(10));
+    }
+
     private static RawEnvelope Envelope(string receiptId, string signal) => new()
     {
         ReceiptId = receiptId,
