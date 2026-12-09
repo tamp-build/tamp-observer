@@ -99,7 +99,10 @@ public sealed class AdminAndIngestEndpointTests
         var response = await client.PostAsJsonAsync("/api/users/allow", new AllowUserRequest("   ", "Admin"));
         var users = await client.GetFromJsonAsync<List<UserView>>("/api/users");
 
+        // A validation problem keyed by the field (TOBS-153), not a plain-text 400.
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<Microsoft.AspNetCore.Mvc.ValidationProblemDetails>();
+        Assert.Equal(["email is required"], problem!.Errors["email"]);
         Assert.Empty(users!);
     }
 
