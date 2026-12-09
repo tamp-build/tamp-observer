@@ -48,14 +48,31 @@ clickhouse:
   enabled: false
 
 # ---- Raw-bucket tier ----
-# Valkey is the chart's only raw bucket (TOBS-115): keep enabled true. With collector.rawBucket=valkey (the default) and
-# valkey.enabled=false the render fails, because there is no external Valkey setting to fall back on.
+# Valkey is the chart's only raw bucket (TOBS-115) and is always deployed. There is no valkey.enabled any more
+# (TOBS-122): it had one valid value, and the chart has no external Valkey setting, so a site file that still sets
+# valkey.enabled=false fails the render with that reason (true is accepted and ignored; delete it).
 valkey:
-  enabled: true
   image: valkey/valkey:8-alpine
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: 500m, memory: 1Gi }
+  # Pod securityContext (TOBS-122). The image starts as root and its entrypoint drops to its valkey user (uid 999,
+  # gid 1000), so the chart starts it as that user directly: the entrypoint then skips its root-only chown and the
+  # pod never holds root. A pinned uid also satisfies runAsNonRoot when the image declares no user. If you change
+  # valkey.image to one with a different user, set runAsUser/runAsGroup to match. Override like
+  # api.podSecurityContext: null the whole map (`podSecurityContext: null` in a values file, or
+  # --set valkey.podSecurityContext=null) or single keys; an empty {} merges with these defaults and changes nothing.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 1000
+  # Container securityContext (TOBS-122). Persistence is off (ADR 0004), so Valkey writes nothing to disk and runs on
+  # a read-only root filesystem. Same null/{} semantics as podSecurityContext.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
 
 # ---- Ingest: Go OTel collector ----
 collector:
@@ -68,6 +85,19 @@ collector:
   resources:
     requests: { cpu: 100m, memory: 128Mi }
     limits: { cpu: 500m, memory: 256Mi }
+  # Pod securityContext (TOBS-122). The image runs as distroless's nonroot user, uid 65532; runAsNonRoot makes the
+  # kubelet refuse to start it as root if an image ever regressed. Override like api.podSecurityContext: null the
+  # whole map (`podSecurityContext: null` in a values file, or --set collector.podSecurityContext=null) or single
+  # keys; an empty {} merges with these defaults and changes nothing.
+  podSecurityContext:
+    runAsNonRoot: true
+  # Container securityContext (TOBS-122). The collector is a static binary that writes nothing to disk on the Valkey
+  # raw bucket, so its root filesystem is read-only. Same null/{} semantics as podSecurityContext.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
   service:
     grpcPort: 4317
     httpPort: 4318
@@ -123,6 +153,20 @@ evaluator:
   resources:
     requests: { cpu: 150m, memory: 256Mi }
     limits: { cpu: "1", memory: 512Mi }    # CPU limit >=1 so Marten startup codegen is not throttled
+  # Pod securityContext (TOBS-122), also used by the logAgent.provisionProject Job, which runs this image. The image
+  # runs as its non-root app user, uid 1654; runAsNonRoot makes the kubelet refuse to start it as root if an image
+  # ever regressed. Override like api.podSecurityContext: null the whole map (`podSecurityContext: null` in a values
+  # file, or --set evaluator.podSecurityContext=null) or single keys; an empty {} merges with these defaults and
+  # changes nothing.
+  podSecurityContext:
+    runAsNonRoot: true
+  # Container securityContext (TOBS-122), also used by the provision Job. The evaluator keeps no files (Marten
+  # generates its code in memory), so its root filesystem is read-only. Same null/{} semantics as podSecurityContext.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
 
 # ---- API: read surface + served SPA; hosts DuckDB in-process ----
 api:
@@ -212,6 +256,23 @@ dex:
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: 200m, memory: 128Mi }
+  # Pod securityContext (TOBS-122). The image runs as its dex user, uid 1001 in group 1001, but names it rather than
+  # giving a number, and the kubelet cannot verify a named user against runAsNonRoot, so the chart pins the uid. If
+  # you change dex.image to one with a different user, set runAsUser/runAsGroup to match. Override like
+  # api.podSecurityContext: null the whole map (`podSecurityContext: null` in a values file, or
+  # --set dex.podSecurityContext=null) or single keys; an empty {} merges with these defaults and changes nothing.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+  # Container securityContext (TOBS-122). Dex keeps its state in memory and reads its config from a ConfigMap, but
+  # its entrypoint renders that config to a temporary file under /tmp first, so the chart mounts a small in-memory
+  # emptyDir there and the rest of the root filesystem is read-only. Same null/{} semantics as podSecurityContext.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
 
 # ---- Ingress (optional) ----
 # Off by default: some installs reach the Services another way (a tunnel or an existing proxy). Enable it on a

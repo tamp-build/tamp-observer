@@ -64,17 +64,18 @@ app.kubernetes.io/component: {{ .component }}
 {{/*
 Raw-bucket tier (ADR 0004, TOBS-115). On Kubernetes the raw bucket is Valkey and nothing else: the file spool is the
 single-host floor, and here the collector and evaluator are separate pods with no volume in common. Every template
-that needs the tier includes this one helper, so collector.rawBucket and valkey.enabled can never disagree in a
-render: an unsupported or contradictory pair fails the install with the reason instead.
+that needs the tier includes this one helper, so an unsupported tier fails the install with the reason instead.
+valkey.enabled was removed (TOBS-122): it had one valid value, so a values file that still sets it false is refused
+here with the change explained; true is what the chart does anyway and is ignored.
 */}}
 {{- define "tamp-observer.rawBucket" -}}
 {{- $tier := .Values.collector.rawBucket | toString -}}
 {{- if eq $tier "file" -}}
-{{- fail "collector.rawBucket=file is not supported by this chart: the file spool is the single-host (docker compose) raw bucket, and on Kubernetes the collector and evaluator are separate pods with no shared volume. Use collector.rawBucket=valkey with valkey.enabled=true (the defaults)." -}}
+{{- fail "collector.rawBucket=file is not supported by this chart: the file spool is the single-host (docker compose) raw bucket, and on Kubernetes the collector and evaluator are separate pods with no shared volume. Use collector.rawBucket=valkey (the default)." -}}
 {{- else if ne $tier "valkey" -}}
 {{- fail (printf "collector.rawBucket must be valkey (the only raw bucket this chart deploys), got %q." $tier) -}}
-{{- else if not .Values.valkey.enabled -}}
-{{- fail "collector.rawBucket=valkey needs valkey.enabled=true: the chart has no external Valkey setting, so with the bundled Valkey off the collector and evaluator would have no raw bucket. Leave valkey.enabled=true." -}}
+{{- else if and (hasKey .Values.valkey "enabled") (not .Values.valkey.enabled) -}}
+{{- fail "valkey.enabled was removed from this chart: Valkey is the only raw bucket and is always deployed, and the chart has no external Valkey setting, so valkey.enabled=false would leave the collector and evaluator with no raw bucket. Delete valkey.enabled from your values." -}}
 {{- end -}}
 {{- $tier -}}
 {{- end -}}
