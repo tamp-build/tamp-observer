@@ -154,6 +154,75 @@ public sealed class ReadInterfaceTests : IAsyncLifetime
         Assert.Empty(caughtUp);
     }
 
+    [Fact]
+    public async Task Session_occurrences_are_listed_oldest_first_across_signals()
+    {
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        const string session = "sess-occ";
+        await StoreSessionError(project, service, session, isSpan: true, at: 3000, fingerprint: "fp-b", trace: "t-3");
+        await StoreSessionError(project, service, session, isSpan: false, at: 2000, fingerprint: "fp-a", trace: null);
+        await StoreSessionError(project, service, session, isSpan: true, at: 1000, fingerprint: "fp-a", trace: "t-1");
+        await StoreSessionError(project, service, session, isSpan: true, at: 1500, fingerprint: null, trace: "t-ok"); // not an error
+        await StoreSessionError(project, service, "other", isSpan: true, at: 1200, fingerprint: "fp-a", trace: "t-x");
+
+        var all = await _reads.GetOccurrencesBySessionAsync(project, session);
+        Assert.Equal([1000L, 2000L, 3000L], all.Select(o => o.AtUnixNano));
+        Assert.Equal(["span", "log", "span"], all.Select(o => o.Source));
+        Assert.Equal("t-1", all[0].TraceId);
+        Assert.Equal("fp-b", all[2].Fingerprint);
+        Assert.All(all, o => Assert.Equal(session, o.SessionId));
+
+        var bounded = await _reads.GetOccurrencesBySessionAsync(project, session, limit: 2);
+        Assert.Equal([1000L, 2000L], bounded.Select(o => o.AtUnixNano));
+    }
+
+    [Fact]
+    public async Task Session_issue_counts_come_from_the_rollup_session_set()
+    {
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        // Seed the dedup set the way the evaluator's sink does (Marten-queued upserts).
+        await using (var s = _store.LightweightSession())
+        {
+            foreach (var (fp, sid) in new[] { ("fp-a", "s1"), ("fp-b", "s1"), ("fp-a", "s2"), ("fp-a", "s3") })
+                s.QueueSqlCommand(RollupSchema.UpsertSessionSql, project, service, fp, sid, 1000L);
+            await s.SaveChangesAsync();
+        }
+
+        var counts = await _reads.GetSessionIssueCountsAsync(project, ["s1", "s2", "s-none"]);
+
+        Assert.NotNull(counts);
+        Assert.Equal(2, counts!["s1"]);
+        Assert.Equal(1, counts["s2"]);
+        Assert.False(counts.ContainsKey("s-none"));
+        Assert.False(counts.ContainsKey("s3")); // not asked for
+        Assert.Empty((await _reads.GetSessionIssueCountsAsync(project, []))!);
+    }
+
+    private async Task StoreSessionError(
+        Guid project, Guid service, string session, bool isSpan, long at, string? fingerprint, string? trace)
+    {
+        var attrs = new Dictionary<string, string> { ["tamp.session.id"] = session };
+        await using var s = _store.LightweightSession();
+        if (isSpan)
+            s.Store(new IngestedSpan
+            {
+                ProjectId = project, ServiceId = service, VersionId = Guid.NewGuid(), TraceId = trace ?? "t",
+                SpanId = Guid.NewGuid().ToString("N")[..16], Name = "op", StartUnixNano = at, EndUnixNano = at + 1,
+                DurationNano = 1, StatusCode = fingerprint is null ? 0 : 2, Fingerprint = fingerprint, Attributes = attrs,
+                ReceiptId = Guid.NewGuid().ToString("N"), ReceivedAt = DateTimeOffset.UtcNow,
+            });
+        else
+            s.Store(new IngestedLog
+            {
+                ProjectId = project, ServiceId = service, VersionId = Guid.NewGuid(), TraceId = trace, TimeUnixNano = at,
+                SeverityNumber = 17, SeverityText = "ERROR", Body = "boom", Fingerprint = fingerprint, Attributes = attrs,
+                ReceiptId = Guid.NewGuid().ToString("N"), ReceivedAt = DateTimeOffset.UtcNow,
+            });
+        await s.SaveChangesAsync();
+    }
+
     private async Task StoreRichLog(
         Guid project, Guid service, long time, int severity, string category, string body, string session)
     {

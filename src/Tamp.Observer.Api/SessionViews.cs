@@ -1,0 +1,62 @@
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Api;
+
+/// <summary>
+/// Assembles the session-replay read views (TOBS-30, design 7.4): the session list enriched with how many
+/// Issues each session hit, and one session's metadata with its correlated server errors resolved to Issues.
+/// Kept out of Program.cs so the composition is unit-testable against store doubles.
+/// </summary>
+public static class SessionViews
+{
+    /// <summary>Upper bound on correlated errors returned for one session; a replay timeline cannot use more.</summary>
+    public const int MaxServerErrors = 200;
+
+    public static async Task<IReadOnlyList<SessionListItem>> ListAsync(
+        Guid projectId, int limit, IReplaySessionStore sessions, IObservabilityStore store, CancellationToken ct)
+    {
+        var rows = await sessions.ListAsync(projectId, limit, ct);
+        if (rows.Count == 0)
+            return [];
+
+        var counts = await store.GetSessionIssueCountsAsync(projectId, rows.Select(r => r.SessionId).ToList(), ct);
+        return rows.Select(r => new SessionListItem(
+            r.SessionId, r.StartedAtUtc, r.LastEventAtUtc, r.EventCount, r.PayloadBytes, r.StartUrl, r.UserAgent,
+            r.Attributes ?? new Dictionary<string, string>(),
+            counts is null ? null : counts.GetValueOrDefault(r.SessionId))).ToList();
+    }
+
+    /// <summary>One session's metadata plus its correlated server errors, or null when no metadata exists.</summary>
+    public static async Task<SessionDetailView?> DetailAsync(
+        Guid projectId, string sessionId,
+        IReplaySessionStore sessions, IObservabilityStore store, IIssueStore issues, CancellationToken ct)
+    {
+        var session = await sessions.FindAsync(projectId, sessionId, ct);
+        if (session is null)
+            return null;
+
+        var occurrences = await store.GetOccurrencesBySessionAsync(projectId, sessionId, MaxServerErrors, ct);
+        var byFingerprint = new Dictionary<string, Issue?>(StringComparer.Ordinal);
+        var errors = new List<SessionServerError>(occurrences.Count);
+        foreach (var occ in occurrences.OrderBy(o => o.AtUnixNano))
+        {
+            Issue? issue = null;
+            if (occ.Fingerprint is { } fp)
+            {
+                if (!byFingerprint.TryGetValue(fp, out issue))
+                {
+                    issue = await issues.GetByFingerprintAsync(projectId, fp, ct);
+                    byFingerprint[fp] = issue;
+                }
+            }
+            errors.Add(new SessionServerError(
+                occ.AtUnixNano, occ.Source, issue?.Id, issue is null ? null : issue.ErrorType ?? issue.Title,
+                occ.TraceId, occ.SpanId));
+        }
+
+        return new SessionDetailView(
+            session.SessionId, session.StartedAtUtc, session.LastEventAtUtc, session.EventCount, session.ChunkCount,
+            session.PayloadBytes, session.StartUrl, session.UserAgent, session.Attributes, errors);
+    }
+}

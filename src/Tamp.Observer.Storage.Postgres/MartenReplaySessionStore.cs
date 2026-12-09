@@ -38,6 +38,7 @@ public sealed class MartenReplaySessionStore(IDocumentStore store) : IReplaySess
             .ToListAsync(ct);
 
         return rows.Select(x => new ReplaySessionSummary(
-            x.SessionId, x.StartedAtUtc, x.LastEventAtUtc, x.EventCount, x.PayloadBytes, x.StartUrl, x.UserAgent)).ToList();
+            x.SessionId, x.StartedAtUtc, x.LastEventAtUtc, x.EventCount, x.PayloadBytes, x.StartUrl, x.UserAgent,
+            x.ChunkCount, x.Attributes)).ToList();
     }
 }

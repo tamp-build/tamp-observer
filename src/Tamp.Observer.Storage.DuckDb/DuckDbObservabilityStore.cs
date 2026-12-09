@@ -295,6 +295,75 @@ ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
         return span.AtUnixNano >= log.AtUnixNano ? span : log;
     }
 
+    public async Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(
+        Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default)
+    {
+        var take = limit <= 0 ? 100 : Math.Min(limit, 1000);
+        await using var lease = await OpenAsync(ct);
+        var conn = lease.Conn;
+        var found = new List<IssueOccurrence>();
+        foreach (var (table, timeField, source) in new[] { (_spans, "StartUnixNano", "span"), (_logs, "TimeUnixNano", "log") })
+        {
+            var sql = $@"
+SELECT json_extract_string(data,'$.TraceId') AS trace_id,
+       json_extract_string(data,'$.SpanId') AS span_id,
+       json_extract_string(data,'$.ServiceId') AS service_id,
+       json_extract_string(data,'$.Fingerprint') AS fingerprint,
+       CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
+FROM {table}
+WHERE json_extract_string(data,'$.ProjectId') = $projectId
+  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') = $session
+  AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+ORDER BY at_nano ASC LIMIT {take}";
+            await using var cmd = Command(conn, sql, [("projectId", projectId.ToString()), ("session", sessionId)]);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                found.Add(new IssueOccurrence(
+                    source,
+                    Convert.ToInt64(reader["at_nano"]),
+                    reader["trace_id"] as string,
+                    reader["span_id"] as string,
+                    sessionId,
+                    Guid.Parse((string)reader["service_id"]),
+                    reader["fingerprint"] as string));
+        }
+        return found.OrderBy(o => o.AtUnixNano).Take(take).ToList();
+    }
+
+    public async Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(
+        Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (sessionIds.Count == 0)
+            return counts;
+
+        // Distinct fingerprints per session, natively over both signals. The ids are bound, never inlined.
+        var bind = new List<(string, object)> { ("projectId", projectId.ToString()) };
+        var names = new List<string>();
+        foreach (var id in sessionIds)
+        {
+            var name = $"s{names.Count}";
+            names.Add("$" + name);
+            bind.Add((name, id));
+        }
+        var inList = string.Join(", ", names);
+        string Leg(string table) => $@"
+SELECT json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
+       json_extract_string(data,'$.Fingerprint') AS fp
+FROM {table}
+WHERE json_extract_string(data,'$.ProjectId') = $projectId
+  AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+  AND json_extract_string(data,'$.Attributes.""tamp.session.id""') IN ({inList})";
+        var sql = $"SELECT sid, count(DISTINCT fp) AS n FROM ({Leg(_spans)} UNION ALL {Leg(_logs)}) GROUP BY sid";
+
+        await using var lease = await OpenAsync(ct);
+        await using var cmd = Command(lease.Conn, sql, bind.ToArray());
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            counts[(string)reader["sid"]] = Convert.ToInt32(reader["n"]);
+        return counts;
+    }
+
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);

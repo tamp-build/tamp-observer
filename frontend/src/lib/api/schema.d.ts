@@ -436,6 +436,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{projectId}/sessions/{sessionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ReplaySessionDetail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{projectId}/sessions/{sessionId}/events": {
         parameters: {
             query?: never;
@@ -1001,19 +1017,6 @@ export interface components {
             /** Format: int32 */
             eventCount: number | string;
         };
-        ReplaySessionSummary: {
-            sessionId: string;
-            /** Format: date-time */
-            startedAtUtc: string;
-            /** Format: date-time */
-            lastEventAtUtc: string;
-            /** Format: int32 */
-            eventCount: number | string;
-            /** Format: int64 */
-            payloadBytes: number | string;
-            startUrl: null | string;
-            userAgent: null | string;
-        };
         RoutingRow: {
             kind: string;
             channels: string[];
@@ -1044,6 +1047,53 @@ export interface components {
             id: string;
             serviceName: string;
             namespace: null | string;
+        };
+        SessionDetailView: {
+            sessionId: string;
+            /** Format: date-time */
+            startedAtUtc: string;
+            /** Format: date-time */
+            lastEventAtUtc: string;
+            /** Format: int32 */
+            eventCount: number | string;
+            /** Format: int32 */
+            chunkCount: number | string;
+            /** Format: int64 */
+            payloadBytes: number | string;
+            startUrl: null | string;
+            userAgent: null | string;
+            attributes: {
+                [key: string]: string;
+            };
+            serverErrors: components["schemas"]["SessionServerError"][];
+        };
+        SessionListItem: {
+            sessionId: string;
+            /** Format: date-time */
+            startedAtUtc: string;
+            /** Format: date-time */
+            lastEventAtUtc: string;
+            /** Format: int32 */
+            eventCount: number | string;
+            /** Format: int64 */
+            payloadBytes: number | string;
+            startUrl: null | string;
+            userAgent: null | string;
+            attributes: {
+                [key: string]: string;
+            };
+            /** Format: int32 */
+            issueCount: null | number | string;
+        };
+        SessionServerError: {
+            /** Format: int64 */
+            atUnixNano: number | string;
+            source: string;
+            /** Format: uuid */
+            issueId: null | string;
+            errorType: null | string;
+            traceId: null | string;
+            spanId: null | string;
         };
         SlackUpdate: {
             enabled: boolean;
@@ -1901,7 +1951,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ReplaySessionSummary"][];
+                    "application/json": components["schemas"]["SessionListItem"][];
                 };
             };
             /** @description Unauthorized */
@@ -1913,6 +1963,50 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ReplaySessionDetail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionDetailView"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

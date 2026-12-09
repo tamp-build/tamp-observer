@@ -27,7 +27,7 @@
   type Issue = components["schemas"]["Issue"];
   type Counts = components["schemas"]["IssueCounts"];
   type Alerts = components["schemas"]["AlertsView"];
-  type Session = components["schemas"]["ReplaySessionSummary"];
+  type Session = components["schemas"]["SessionListItem"];
   type Series = components["schemas"]["IssueSeries"];
   type Bucket = components["schemas"]["SeriesBucket"];
   type OpSeries = components["schemas"]["OperationSeries"];

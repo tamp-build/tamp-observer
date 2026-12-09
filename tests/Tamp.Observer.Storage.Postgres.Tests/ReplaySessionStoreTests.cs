@@ -45,6 +45,7 @@ public sealed class ReplaySessionStoreTests : IAsyncLifetime
             ChunkCount = 1,
             EventCount = 2,
             PayloadBytes = 100,
+            Attributes = new Dictionary<string, string> { ["tamp.identity.mode"] = "off" },
         };
         await _sessions.UpsertAsync(first);
 
@@ -62,5 +63,7 @@ public sealed class ReplaySessionStoreTests : IAsyncLifetime
         Assert.Equal(sessionId, list[0].SessionId);
         Assert.Equal(5, list[0].EventCount);
         Assert.Equal(150, list[0].PayloadBytes);
+        Assert.Equal(2, list[0].ChunkCount);
+        Assert.Equal("off", list[0].Attributes!["tamp.identity.mode"]);
     }
 }

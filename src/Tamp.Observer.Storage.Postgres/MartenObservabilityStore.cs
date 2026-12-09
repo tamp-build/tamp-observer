@@ -202,6 +202,61 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return spanOcc.AtUnixNano >= logOcc.AtUnixNano ? spanOcc : logOcc;
     }
 
+    public async Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(
+        Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default)
+    {
+        // Every error occurrence (it carries a fingerprint) stamped with this session id, from both signals,
+        // merged oldest-first so the replay timeline can lay them out in order.
+        var take = limit <= 0 ? 100 : Math.Min(limit, 1000);
+        await using var session = _store.QuerySession();
+        var spans = await session.Query<IngestedSpan>()
+            .Where(s => s.ProjectId == projectId && s.Fingerprint != null && s.Attributes["tamp.session.id"] == sessionId)
+            .OrderBy(s => s.StartUnixNano)
+            .Take(take)
+            .ToListAsync(ct);
+        var logs = await session.Query<IngestedLog>()
+            .Where(l => l.ProjectId == projectId && l.Fingerprint != null && l.Attributes["tamp.session.id"] == sessionId)
+            .OrderBy(l => l.TimeUnixNano)
+            .Take(take)
+            .ToListAsync(ct);
+
+        return spans.Select(FromSpan).Concat(logs.Select(FromLog))
+            .OrderBy(o => o.AtUnixNano)
+            .Take(take)
+            .ToList();
+    }
+
+    public async Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(
+        Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (sessionIds.Count == 0)
+            return counts;
+
+        // Served from the issue/session dedup set the rollup maintains (TOBS-25): distinct fingerprints per
+        // session. The same set backs the issue list's per-issue session count, so the two views agree.
+        try
+        {
+            await using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(
+                "SELECT session_id, COUNT(DISTINCT fingerprint) FROM observer.observer_rollup_issue_session "
+                + "WHERE project_id = @p AND session_id = ANY(@ids) GROUP BY session_id", conn);
+            cmd.Parameters.AddWithValue("p", projectId);
+            cmd.Parameters.AddWithValue("ids", sessionIds.ToArray());
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                counts[reader.GetString(0)] = (int)reader.GetInt64(1);
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // The rollup schema is not created yet (fresh install before the evaluator ran): the count is
+            // unknown, not zero.
+            return null;
+        }
+        return counts;
+    }
+
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);

@@ -2,7 +2,9 @@ using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.Abstractions;
 
-/// <summary>A row in the session list: the metadata needed to decide what to replay, without the payload.</summary>
+/// <summary>A row in the session list: the metadata needed to decide what to replay, without the payload.
+/// <see cref="Attributes"/> carries whatever searchable metadata the capture stamped (environment, version,
+/// masking level, identity mode); empty when the capture stamped none.</summary>
 public sealed record ReplaySessionSummary(
     string SessionId,
     DateTimeOffset StartedAtUtc,
@@ -10,7 +12,9 @@ public sealed record ReplaySessionSummary(
     int EventCount,
     long PayloadBytes,
     string? StartUrl,
-    string? UserAgent);
+    string? UserAgent,
+    int ChunkCount = 0,
+    IReadOnlyDictionary<string, string>? Attributes = null);
 
 /// <summary>
 /// Read/write of session-replay metadata in the analytical store (ADR 0010 section 3). This is the queryable
