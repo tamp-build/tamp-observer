@@ -3,7 +3,8 @@
   // duration, browser, start URL, events, how many Issues the session hit, plus a search and a with-errors filter.
   // A chosen session shows its metadata header (masking and identity pills read from what the session actually
   // carries, links to the correlated issue and trace), the correlation walk, and the custom player with its
-  // event list. Presentation logic lives in ../replay/*.ts and is unit tested.
+  // event list. Presentation logic lives in ../replay/*.ts and is unit tested. The filter bar's environment and version
+  // narrow the list on the server to the sessions whose capture stamped them (TOBS-141); there is no time window.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -14,6 +15,8 @@
   import ErrorState from "../components/ui/ErrorState.svelte";
   import NotFoundState from "../components/ui/NotFoundState.svelte";
   import Icon from "../components/ui/Icon.svelte";
+  import FilterBar from "../components/shell/FilterBar.svelte";
+  import { filters } from "../stores/filters.svelte";
   import { int64, timeAgo } from "../format";
   import { nanos, nanosToMs } from "../nanos";
   import { guard, timeout } from "../net";
@@ -98,7 +101,7 @@
     error = null;
     error = await guard("load sessions", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/sessions", {
-        params: { path: { projectId } },
+        params: { path: { projectId }, query: { ...filters.scope } },
         ...timeout(),
       });
       if (data) sessions = data;
@@ -145,7 +148,11 @@
 
   $effect(() => {
     if (sessionId) loadSession(sessionId);
-    else loadList();
+    else {
+      void filters.env;
+      void filters.version;
+      loadList();
+    }
   });
 
   function offsetOf(e: ServerError | undefined): string | null {
@@ -207,7 +214,7 @@
     <ReplayPlayer {projectId} {events} {serverErrors} maskingNote={maskingNote(attrs)} {seekToMs} />
   {/if}
 {:else}
-  <header class="surface-head"><h1>Session replay</h1></header>
+  <header class="surface-head"><h1>Session replay</h1><FilterBar {projectId} showWindow={false} /></header>
   <div class="toolbar">
     <input class="search" type="search" placeholder="Search id, URL, browser, environment…" aria-label="Search sessions" bind:value={query} />
     <button class="chip" class:on={errorsOnly} aria-pressed={errorsOnly} onclick={() => (errorsOnly = !errorsOnly)}>With errors</button>
@@ -251,6 +258,7 @@
 
 <style>
   .crumbs { display: flex; align-items: center; gap: var(--gap-1); }
+  .surface-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--gap-4); flex-wrap: wrap; }
   .surface-head h1 { margin: 0; }
   .walk-panel { padding: var(--gap-3) var(--gap-4); display: flex; flex-direction: column; gap: var(--gap-3); }
   .pad { padding: var(--gap-3); }

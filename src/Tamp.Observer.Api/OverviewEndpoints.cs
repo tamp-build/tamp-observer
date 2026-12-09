@@ -10,18 +10,23 @@ public static class OverviewEndpoints
 {
     public static RouteGroupBuilder MapOverviewEndpoints(this RouteGroupBuilder api)
     {
-        // The issue each operation hits most in the window, from the error spans' fingerprints. ViewErrors.
+        // The issue each operation hits most in the window, from the error spans' fingerprints, narrowed by the filter
+        // bar's environment and version (TOBS-141). ViewErrors.
         api.MapGet("/projects/{projectId:guid}/operations/issues", async (
-                Guid projectId, long start, long end, Guid? service,
-                HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IIssueStore issues, CancellationToken ct) =>
+                Guid projectId, long start, long end, Guid? service, Guid? environment, Guid? version,
+                HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IIssueStore issues,
+                IScopeCatalog catalog, CancellationToken ct) =>
             {
                 var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
                 if (denied is not null)
                     return denied;
-                if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+                var check = ReadQuery.Check().Window(start, end);
+                var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
+                if (check.Problem is { } invalid)
                     return invalid;
                 var rows = await OverviewReads.TopIssuePerOperationAsync(
-                    new SpanQuery(projectId, new TimeWindow(start, end), service), store, issues, ct);
+                    new SpanQuery(projectId, new TimeWindow(start, end), service, scope.EnvironmentId, scope.VersionId),
+                    store, issues, ct);
                 return Results.Ok(rows);
             })
             .WithName("OperationTopIssues")
@@ -50,6 +55,7 @@ public static class OverviewEndpoints
                 return Results.Ok(rail);
             })
             .WithName("ListReleases")
+            .RefusesReadScope()
             .Produces<IReadOnlyList<ReleaseView>>()
             .ProducesValidationProblem()
             .Produces(StatusCodes.Status403Forbidden);

@@ -75,6 +75,9 @@ FROM {_spans} WHERE {where}";
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
+        // DuckDB scans the spans and could narrow this, but the other tiers serve it from the rollup, which cannot
+        // (TOBS-141): every tier refuses the same query rather than disagree.
+        query.RequireUnscoped(nameof(GetTopOperationsAsync));
         var (where, bind) = SpanWhere(query);
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
@@ -392,6 +395,7 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // as the rollup tiers must (TOBS-141)
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
         var where = "json_extract_string(data,'$.ProjectId') = $projectId"
@@ -437,6 +441,7 @@ FROM {_spans} WHERE {where} GROUP BY b";
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // as the rollup tiers must (TOBS-141)
         buckets = Math.Clamp(buckets, 1, 500);
         limit = limit <= 0 ? 10 : limit;
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
@@ -487,8 +492,10 @@ FROM {_spans} WHERE {where} GROUP BY op, b";
     // avoids DuckDB window/arg_max and DOUBLE-cast quirks over the Postgres json scanner. Value is read as text
     // and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point is
     // stored as (TOBS-149) back to the same doubles the Marten reads return.
-    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
+        var (scope, scopeBind) = MetricScope(environmentId, versionId);
         var sql = $@"
 SELECT json_extract_string(data,'$.Name') AS name,
        json_extract_string(data,'$.ServiceId') AS svc,
@@ -497,13 +504,13 @@ SELECT json_extract_string(data,'$.Name') AS name,
 FROM {_metrics}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
-  AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end";
+  AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end{scope}";
         // A metric table Marten has not created yet reads as no rows (ReadAsync); an unreachable Postgres throws.
         var latest = new Dictionary<(string, string), (double Val, long T)>();
         await using (var lease = await OpenAsync(ct))
         {
             await ReadAsync(lease.Conn, sql,
-                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)], r =>
+                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), .. scopeBind], r =>
                 {
                     var key = ((string)r["name"], (string)r["svc"]);
                     var t = Convert.ToInt64(r["t"]);
@@ -516,7 +523,9 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
             .ToList();
     }
 
-    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
@@ -534,6 +543,9 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
             where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
             bind.Add(("serviceId", svc.ToString()));
         }
+        var (scope, scopeBind) = MetricScope(environmentId, versionId);
+        where += scope;
+        bind.AddRange(scopeBind);
         var sql = $@"
 SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val
 FROM {_metrics} WHERE {where}";
@@ -775,6 +787,31 @@ GROUP BY fp, svc, sid";
         return span.Value.At >= log.Value.At ? span.Value.Detail : log.Value.Detail;
     }
 
+    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
+    {
+        if (environmentIds.Count == 0)
+            return [];
+        var envs = environmentIds.Distinct().ToList();
+        var inList = string.Join(", ", envs.Select((_, i) => $"$env{i}"));
+        var bind = envs.Select((e, i) => ($"env{i}", (object)e.ToString()))
+            .Prepend(("projectId", projectId.ToString()))
+            .ToArray();
+        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
+        await using var lease = await OpenAsync(ct);
+        // One read per signal, so a table not written yet reads as no rows without hiding the other (ReadAsync).
+        foreach (var table in new[] { _spans, _logs })
+        {
+            var sql = $@"
+SELECT DISTINCT json_extract_string(data,'$.Fingerprint') AS fp FROM {table}
+WHERE json_extract_string(data,'$.ProjectId') = $projectId
+  AND json_extract_string(data,'$.EnvironmentId') IN ({inList})
+  AND {HasIssueFingerprint}";
+            await ReadAsync(lease.Conn, sql, bind, r => fingerprints.Add((string)r["fp"]), ct);
+        }
+        return fingerprints.ToList();
+    }
+
     public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
         Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
     {
@@ -919,6 +956,34 @@ ORDER BY at_nano DESC LIMIT 1";
         {
             where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
             bind.Add(("serviceId", serviceId.ToString()));
+        }
+        if (query.EnvironmentId is Guid envId)
+        {
+            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
+            bind.Add(("envId", envId.ToString()));
+        }
+        if (query.VersionId is Guid verId)
+        {
+            where += " AND json_extract_string(data,'$.VersionId') = $verId";
+            bind.Add(("verId", verId.ToString()));
+        }
+        return (where, bind.ToArray());
+    }
+
+    // The Environment / Version narrowing of a metric read (TOBS-141), appended to its WHERE clause.
+    private static (string Where, (string Name, object Value)[] Bind) MetricScope(Guid? environmentId, Guid? versionId)
+    {
+        var where = "";
+        var bind = new List<(string, object)>();
+        if (environmentId is Guid env)
+        {
+            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
+            bind.Add(("envId", env.ToString()));
+        }
+        if (versionId is Guid ver)
+        {
+            where += " AND json_extract_string(data,'$.VersionId') = $verId";
+            bind.Add(("verId", ver.ToString()));
         }
         return (where, bind.ToArray());
     }

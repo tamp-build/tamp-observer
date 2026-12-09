@@ -23,12 +23,14 @@ public sealed class ClickHouseObservabilityStore(string connectionString, IObser
 
     // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch), so a
     // non-finite point reads exactly as on the floor: as reported in the latest read, skipped in a series (TOBS-149).
-    public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
-        _systemOfRecord.GetLatestMetricsAsync(projectId, window, ct);
+    public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        _systemOfRecord.GetLatestMetricsAsync(projectId, window, environmentId, versionId, ct);
 
     public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
-        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) =>
-        _systemOfRecord.GetMetricSeriesAsync(projectId, name, window, buckets, serviceId, ct);
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        _systemOfRecord.GetMetricSeriesAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct);
 
     // The ClickHouse signal rollup carries counts and latency, but not the raw-bucket wait; the instance-wide history
     // is the Postgres rollup's, which the evaluator maintains whatever the telemetry tier.
@@ -170,6 +172,9 @@ FROM {ClickHouseSchema.SpansTable} WHERE {where}";
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
+        // Read from the spans here, but the Postgres floor serves it from its rollup, which has no environment or
+        // version dimension (TOBS-141): every tier refuses the same query rather than disagree.
+        query.RequireUnscoped(nameof(GetTopOperationsAsync));
         var where = SpanWhere(query, out var hasService);
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
@@ -317,6 +322,7 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // the rollup has no environment or version (TOBS-141)
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
         var counts = new long[buckets];
@@ -351,6 +357,7 @@ FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // the rollup has no environment or version (TOBS-141)
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
         limit = limit <= 0 ? 10 : limit;
@@ -590,6 +597,36 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
             (Guid)reader["version_id"]);
     }
 
+    /// <summary>The distinct Issue fingerprints with an error occurrence (span or log) in any of the Environments
+    /// (TOBS-141), the same set the Postgres and DuckDB tiers answer. An empty fingerprint belongs to no Issue.</summary>
+    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
+    {
+        if (environmentIds.Count == 0)
+            return [];
+        var envs = environmentIds.Distinct().ToList();
+        var inList = string.Join(", ", envs.Select((_, i) => $"{{env{i}:UUID}}"));
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT DISTINCT fp FROM (
+    SELECT assumeNotNull(fingerprint) AS fp FROM {ClickHouseSchema.SpansTable}
+    WHERE project_id = {{projectId:UUID}} AND environment_id IN ({inList}) AND {HasIssueFingerprint}
+    UNION ALL
+    SELECT assumeNotNull(fingerprint) AS fp FROM {ClickHouseSchema.LogsTable}
+    WHERE project_id = {{projectId:UUID}} AND environment_id IN ({inList}) AND {HasIssueFingerprint}
+)";
+        cmd.AddParameter("projectId", "UUID", projectId);
+        for (var i = 0; i < envs.Count; i++)
+            cmd.AddParameter($"env{i}", "UUID", envs[i]);
+        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            fingerprints.Add((string)reader["fp"]);
+        return fingerprints.ToList();
+    }
+
     /// <summary>Occurrences (error spans + error logs) stamped with the Issue fingerprint over the window, counted
     /// per Environment, largest first, unattributed last on a tie (TOBS-26, TOBS-78). Same semantics as the
     /// Postgres and DuckDB tiers; the fingerprint column and its skip index make this a cheap GROUP BY.</summary>
@@ -708,7 +745,13 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
     {
         hasService = query.ServiceId is not null;
         var where = "project_id = {projectId:UUID} AND start_unix_nano >= {start:Int64} AND start_unix_nano < {end:Int64}";
-        return hasService ? where + " AND service_id = {serviceId:UUID}" : where;
+        if (hasService)
+            where += " AND service_id = {serviceId:UUID}";
+        if (query.EnvironmentId is not null)
+            where += " AND environment_id = {envId:UUID}";
+        if (query.VersionId is not null)
+            where += " AND version_id = {verId:UUID}";
+        return where;
     }
 
     private static void BindSpanParams(ClickHouseCommand cmd, SpanQuery query, bool hasService)
@@ -718,6 +761,10 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
         cmd.AddParameter("end", "Int64", query.Window.EndUnixNano);
         if (hasService)
             cmd.AddParameter("serviceId", "UUID", query.ServiceId!.Value);
+        if (query.EnvironmentId is { } env)
+            cmd.AddParameter("envId", "UUID", env);
+        if (query.VersionId is { } ver)
+            cmd.AddParameter("verId", "UUID", ver);
     }
 
     private static IngestedSpan MapSpan(DbDataReader r) => new()

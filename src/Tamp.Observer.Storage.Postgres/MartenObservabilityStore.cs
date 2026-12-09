@@ -40,7 +40,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
         // Served from the operation rollup (TOBS-25) and its backfill twin (TOBS-74): sum calls/errors per
-        // operation over the window.
+        // operation over the window. The rollup has no environment or version dimension (TOBS-141).
+        query.RequireUnscoped(nameof(GetTopOperationsAsync));
         var result = new List<OperationStat>();
         await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
@@ -60,6 +61,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetOperationSeriesAsync));
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
         limit = limit <= 0 ? 10 : limit;
@@ -129,6 +131,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
             + "AND data ->> 'ProjectId' = @p "
             + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
+            + (query.EnvironmentId is not null ? "AND data ->> 'EnvironmentId' = @env " : "")
+            + (query.VersionId is not null ? "AND data ->> 'VersionId' = @ver " : "")
             + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
             + "AND data ->> 'Name' IS NOT NULL "
             + "GROUP BY 1, 2";
@@ -141,6 +145,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
             cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
             if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
+            if (query.EnvironmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
+            if (query.VersionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
@@ -150,6 +156,37 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             // No span documents written yet: nothing to group.
         }
         return OperationIssue.TopPerOperation(rows);
+    }
+
+    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
+    {
+        if (environmentIds.Count == 0)
+            return [];
+        // Distinct in the database over both signals' error occurrences, so only the fingerprint set comes back. An
+        // empty fingerprint belongs to no Issue (TOBS-76/77).
+        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
+        await using var conn = await OpenAsync(ct);
+        foreach (var table in new[] { "mt_doc_ingestedspan", "mt_doc_ingestedlog" })
+        {
+            var sql = $"SELECT DISTINCT data ->> 'Fingerprint' FROM {ObserverStoreConfiguration.SchemaName}.{table} "
+                + "WHERE data ->> 'ProjectId' = @p AND data ->> 'EnvironmentId' = ANY(@envs) "
+                + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> ''";
+            try
+            {
+                await using var cmd = new NpgsqlCommand(sql, conn);
+                cmd.Parameters.AddWithValue("p", projectId.ToString());
+                cmd.Parameters.AddWithValue("envs", environmentIds.Select(e => e.ToString()).ToArray());
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                    fingerprints.Add(reader.GetString(0));
+            }
+            catch (PostgresException ex) when (ex.SqlState == "42P01")
+            {
+                // No documents of this kind written yet.
+            }
+        }
+        return fingerprints.ToList();
     }
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
@@ -297,6 +334,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetSpanSeriesAsync));
         buckets = Math.Clamp(buckets, 1, 500);
         var width = BucketWidth(query.Window, buckets);
         var counts = new long[buckets];
@@ -530,13 +568,16 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return stacks;
     }
 
-    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
-        var points = await session.Query<IngestedMetric>()
+        var q = session.Query<IngestedMetric>()
             .Where(m => m.ProjectId == projectId
-                && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano)
-            .ToListAsync(ct);
+                && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano);
+        if (environmentId is Guid env) q = q.Where(m => m.EnvironmentId == env);
+        if (versionId is Guid ver) q = q.Where(m => m.VersionId == ver);
+        var points = await q.ToListAsync(ct);
         return points
             .GroupBy(m => (m.Name, m.ServiceId))
             .Select(g => g.OrderByDescending(m => m.TimeUnixNano).First())
@@ -545,7 +586,9 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             .ToList();
     }
 
-    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);
         await using var session = _store.QuerySession();
@@ -553,6 +596,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             .Where(m => m.ProjectId == projectId && m.Name == name
                 && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano);
         if (serviceId is Guid svc) q = q.Where(m => m.ServiceId == svc);
+        if (environmentId is Guid env) q = q.Where(m => m.EnvironmentId == env);
+        if (versionId is Guid ver) q = q.Where(m => m.VersionId == ver);
         var points = await q.ToListAsync(ct);
 
         var width = BucketWidth(window, buckets);
@@ -634,6 +679,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 && s.StartUnixNano < query.Window.EndUnixNano);
         if (query.ServiceId is Guid serviceId)
             q = q.Where(s => s.ServiceId == serviceId);
+        if (query.EnvironmentId is Guid envId)
+            q = q.Where(s => s.EnvironmentId == envId);
+        if (query.VersionId is Guid verId)
+            q = q.Where(s => s.VersionId == verId);
         return q;
     }
 

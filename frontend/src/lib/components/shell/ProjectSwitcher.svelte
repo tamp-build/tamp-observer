@@ -1,7 +1,9 @@
 <script lang="ts">
   // Lists only the projects the viewer can access (README section 4). Switching carries the current global
-  // filters forward via preserveQuery.
+  // filters forward via preserveQuery, except the environment and version: their ids belong to the project being
+  // left, so they are cleared first (TOBS-141).
   import { instance } from "../../stores/instance.svelte";
+  import { filters } from "../../stores/filters.svelte";
   import { router } from "../../router.svelte";
   import Icon from "../ui/Icon.svelte";
 
@@ -16,6 +18,7 @@
 
   function pick(id: string) {
     open = false;
+    filters.forProject(id);
     router.navigate(router.projectHref(id, "/issues"), { preserveQuery: true });
   }
 </script>

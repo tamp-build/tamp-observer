@@ -6,8 +6,26 @@ namespace Tamp.Observer.Storage.Abstractions;
 /// <summary>A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano).</summary>
 public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
-/// <summary>Scope for an analytical span query: a Project, a window, and an optional Service filter.</summary>
-public sealed record SpanQuery(Guid ProjectId, TimeWindow Window, Guid? ServiceId = null);
+/// <summary>
+/// Scope for an analytical span query: a Project, a window, and optional Service, Environment and Version filters
+/// (TOBS-141). The Environment and Version narrow only the reads that scan the stored spans (latency percentiles and
+/// the top issue per operation). The reads served from the materialized rollup (span series, top operations, operation
+/// series) cannot honour them, because the rollup is keyed by (project, service, bucket) with no environment or
+/// version dimension: those reads refuse a scoped query (<see cref="RequireUnscoped"/>) on every tier rather than
+/// answer for all environments as if the filter had been applied.
+/// </summary>
+public sealed record SpanQuery(
+    Guid ProjectId, TimeWindow Window, Guid? ServiceId = null, Guid? EnvironmentId = null, Guid? VersionId = null)
+{
+    /// <summary>True when an Environment or Version narrows the query.</summary>
+    public bool IsScoped => EnvironmentId is not null || VersionId is not null;
+
+    /// <summary>Refuse an Environment or Version filter in a read that cannot apply it (a rollup read, TOBS-141).
+    /// </summary>
+    public SpanQuery RequireUnscoped(string read) => IsScoped
+        ? throw new NotSupportedException($"{read} is served from the rollup, which has no environment or version dimension.")
+        : this;
+}
 
 /// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
 /// many of those spans failed (OTLP status code 2). The Overview's requests and error-rate tiles both read Count and
@@ -144,10 +162,12 @@ public sealed record IssueOccurrence(
 /// </summary>
 public interface IObservabilityStore
 {
-    /// <summary>Latency percentiles (p50/p95/p99) of span duration over the query window.</summary>
+    /// <summary>Latency percentiles (p50/p95/p99) of span duration over the query window, narrowed by the query's
+    /// Service, Environment and Version.</summary>
     Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>Top operations (span names) by frequency over the window, with their error counts.</summary>
+    /// <summary>Top operations (span names) by frequency over the window, with their error counts. A rollup read: a
+    /// query scoped to an Environment or Version is refused (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
     Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default);
 
     /// <summary>All spans and logs for a trace within a Project (the error-to-trace-to-log walk).</summary>
@@ -161,7 +181,8 @@ public interface IObservabilityStore
     Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default);
 
     /// <summary>A dense time series of span volume + error count over the window, split into <paramref name="buckets"/>
-    /// equal buckets (TOBS-25). Drives the overview error-rate chart and request/error sparklines.</summary>
+    /// equal buckets (TOBS-25). Drives the overview error-rate chart and request/error sparklines. A rollup read: a
+    /// query scoped to an Environment or Version is refused (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
     Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default);
 
     /// <summary>Per-Issue occurrence series over the window: for each fingerprint, a dense bucket count plus the
@@ -175,19 +196,31 @@ public interface IObservabilityStore
     Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>Top operations over the window with calls/errors, p95 latency, and a dense call-volume series each
-    /// (TOBS-25). Providers back this from their rollup.</summary>
+    /// (TOBS-25). Providers back this from their rollup, so a query scoped to an Environment or Version is refused
+    /// (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
     Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default);
 
     /// <summary>For each operation (span name) with error occurrences in the window, the Issue fingerprint it hit
-    /// most often (TOBS-32).</summary>
+    /// most often (TOBS-32). Narrowed by the query's Environment and Version (TOBS-141).</summary>
     Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>Latest value per (metric name, service) over the window (TOBS-43).</summary>
-    Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
+    /// <summary>The distinct Issue fingerprints with at least one error occurrence (span or log) in any of the given
+    /// Environments, over everything stored (TOBS-141). Scopes the issue list and its counts to an Environment: an
+    /// Issue has no environment of its own, its occurrences do. A fingerprint is unique within the project (it hashes
+    /// the Service in), so the set identifies Issues. Empty when <paramref name="environmentIds"/> is empty.</summary>
+    Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default);
 
-    /// <summary>Dense per-bucket last value of a named gauge over the window (TOBS-43), optionally for one service.
-    /// </summary>
-    Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default);
+    /// <summary>Latest value per (metric name, service) over the window (TOBS-43), optionally only the points stamped
+    /// with one Environment and/or Version (TOBS-141).</summary>
+    Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);
+
+    /// <summary>Dense per-bucket last value of a named gauge over the window (TOBS-43), optionally for one service,
+    /// and optionally only the points stamped with one Environment and/or Version (TOBS-141).</summary>
+    Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);
 
     /// <summary>Instance-wide ingest-health history over the window (TOBS-33): per-signal event counts, errors,
     /// bytes and the raw-bucket wait (received to admitted), folded into <paramref name="buckets"/> dense buckets

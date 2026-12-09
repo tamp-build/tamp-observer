@@ -5,6 +5,10 @@
   // materialized rollup (TOBS-25). The operations table's top issue and the Releases rail come from TOBS-32: a
   // release is a discovered service version, deployed when it was first seen, with the span error rate either
   // side of that moment.
+  // The filter bar's environment and version (TOBS-141) narrow the reads that can be scoped: latency, the issue list
+  // and counts, sessions and metrics. The rollup-backed panels (sparklines, error-rate chart, operations, issue
+  // trends, sessions hit, releases) cannot be until the rollup carries an environment dimension; they are read
+  // unscoped and tagged "all environments" while a scope is selected.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -25,6 +29,8 @@
   import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
   import { versionText } from "../issueDetail";
   import ErrorState from "../components/ui/ErrorState.svelte";
+  import UnscopedTag from "../components/ui/UnscopedTag.svelte";
+  import { UNSCOPED_TITLE } from "../scope";
 
   interface Props {
     projectId: string;
@@ -93,17 +99,18 @@
   async function load() {
     loading = true;
     const { start, end } = filters.rangeNanos;
+    const scope = filters.scope;
     const [lat, op, iss, c, al, se, sr, isr, opsr, mt, opi, rel, ses] = await Promise.all([
-      api.GET("/api/projects/{projectId}/latency", { params: { path: { projectId }, query: { start, end } } }),
+      api.GET("/api/projects/{projectId}/latency", { params: { path: { projectId }, query: { start, end, ...scope } } }),
       api.GET("/api/projects/{projectId}/operations", { params: { path: { projectId }, query: { start, end, limit: 10 } } }),
-      api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { limit: 5 } } }),
-      api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId } } }),
+      api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { limit: 5, ...scope } } }),
+      api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId }, query: { ...scope } } }),
       api.GET("/api/projects/{projectId}/alerts", { params: { path: { projectId }, query: { limit: 5 } } }),
-      api.GET("/api/projects/{projectId}/sessions", { params: { path: { projectId } } }),
+      api.GET("/api/projects/{projectId}/sessions", { params: { path: { projectId }, query: { ...scope } } }),
       api.GET("/api/projects/{projectId}/series", { params: { path: { projectId }, query: { start, end, buckets: 48 } } }),
       api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24 } } }),
       api.GET("/api/projects/{projectId}/operations/series", { params: { path: { projectId }, query: { start, end, buckets: 24, limit: 10 } } }),
-      api.GET("/api/projects/{projectId}/metrics", { params: { path: { projectId }, query: { start, end } } }),
+      api.GET("/api/projects/{projectId}/metrics", { params: { path: { projectId }, query: { start, end, ...scope } } }),
       api.GET("/api/projects/{projectId}/operations/issues", { params: { path: { projectId }, query: { start, end } } }),
       api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 5, hours: 6 } } }),
       api.GET("/api/projects/{projectId}/issues/sessions", { params: { path: { projectId }, query: { start, end } } }),
@@ -132,7 +139,7 @@
     await Promise.all(
       names.map(async (name) => {
         const r = await api.GET("/api/projects/{projectId}/metrics/series", {
-          params: { path: { projectId }, query: { start, end, name, buckets: 48 } },
+          params: { path: { projectId }, query: { start, end, name, buckets: 48, ...scope } },
         });
         seriesMap[name] = finiteSeries(r.data);
       }),
@@ -143,14 +150,22 @@
   $effect(() => {
     void projectId;
     void filters.window;
+    void filters.env;
+    void filters.version;
     services.loadFor(projectId);
     load();
   });
 </script>
 
+<!-- A KPI trend comes from the rollup, which cannot be narrowed: rather than draw an all-environment line under a
+     scoped number, say why there is none (TOBS-141). -->
+{#snippet noTrend()}
+  <span class="muted small notrend" data-unscoped title={UNSCOPED_TITLE}>no trend for one environment or version</span>
+{/snippet}
+
 <header class="surface-head">
   <div><p class="h">{projectName}</p><h1>Overview</h1></div>
-  <FilterBar />
+  <FilterBar {projectId} />
 </header>
 
 {#if loading}
@@ -166,13 +181,13 @@
 
   <!-- KPI tiles -->
   <div class="tiles">
-    <div class="tile"><span class="h">Requests</span><span class="big">{totals.requests.toLocaleString()}</span><Sparkline values={reqSeries} /><span class="muted small">spans in window</span></div>
-    <div class="tile"><span class="h">Error rate</span><span class="big" class:up={errorRate >= 5}>{errorRate.toFixed(1)}%</span><Sparkline values={rateSeries} color="var(--err)" /><span class="muted small">{totals.errors.toLocaleString()} failed of {totals.requests.toLocaleString()}</span></div>
-    <div class="tile"><span class="h">Latency p95</span><span class="big">{ms(latency?.p95)}</span><Sparkline values={p95Series} color="var(--accent-2, var(--accent))" /><span class="muted small">p50 {ms(latency?.p50)} · p99 {ms(latency?.p99)}</span></div>
+    <div class="tile"><span class="h">Requests</span><span class="big">{totals.requests.toLocaleString()}</span>{#if filters.scoped}{@render noTrend()}{:else}<Sparkline values={reqSeries} />{/if}<span class="muted small">spans in window</span></div>
+    <div class="tile"><span class="h">Error rate</span><span class="big" class:up={errorRate >= 5}>{errorRate.toFixed(1)}%</span>{#if filters.scoped}{@render noTrend()}{:else}<Sparkline values={rateSeries} color="var(--err)" />{/if}<span class="muted small">{totals.errors.toLocaleString()} failed of {totals.requests.toLocaleString()}</span></div>
+    <div class="tile"><span class="h">Latency p95</span><span class="big">{ms(latency?.p95)}</span>{#if filters.scoped}{@render noTrend()}{:else}<Sparkline values={p95Series} color="var(--accent-2, var(--accent))" />{/if}<span class="muted small">p50 {ms(latency?.p50)} · p99 {ms(latency?.p99)}</span></div>
     <a class="tile linked" href={router.projectHref(projectId, "/issues")} use:link data-keep-filters="true">
       <span class="h">Open issues</span><span class="big">{openIssues}</span>
       <span class="pills">{#if counts && int64(counts.regressed) > 0}<span class="pill regr">{counts.regressed} regressed</span>{/if}<span class="pill unres">{counts?.unresolved ?? 0} unresolved</span></span>
-      {#if sessionsHitText}<span class="muted small">{sessionsHitText}</span>{/if}
+      {#if sessionsHitText && !filters.scoped}<span class="muted small">{sessionsHitText}</span>{/if}
     </a>
   </div>
 
@@ -184,7 +199,7 @@
         {#if issues.length === 0}
           <EmptyState message="No issues yet." />
         {:else}
-          <div class="att th"><span>Issue</span><span>24h</span><span class="num">Events</span><span class="num">Sessions</span></div>
+          <div class="att th"><span>Issue</span><span>24h <UnscopedTag /></span><span class="num">Events</span><span class="num">Sessions</span></div>
           {#each issues as issue (issue.id)}
             {@const lbl = issueStatusLabel(issue.status)}
             <a class="att row" href={router.projectHref(projectId, issuePath(issue))} use:link data-keep-filters="true">
@@ -202,7 +217,7 @@
 
       <!-- Error rate chart (TOBS-25) -->
       <section class="panel pad">
-        <div class="panel-head" style="padding:0 0 8px"><h2 class="h">Error rate · window</h2><span class="muted small">failed ÷ all requests per bucket</span></div>
+        <div class="panel-head" style="padding:0 0 8px"><h2 class="h">Error rate · window</h2><span class="muted small">failed ÷ all requests per bucket <UnscopedTag /></span></div>
         {#if spanSeries.length > 1}
           <div class="chart"><Sparkline values={rateSeries} color="var(--err)" fill width={600} height={120} /></div>
           <div class="axis mono muted"><span>start</span><span>now</span></div>
@@ -213,7 +228,7 @@
 
       <!-- Operations -->
       <section class="panel">
-        <div class="panel-head"><h2 class="h">Operations</h2><span class="muted small">sorted by calls · top issue from error spans</span></div>
+        <div class="panel-head"><h2 class="h">Operations</h2><span class="muted small">sorted by calls · top issue from error spans <UnscopedTag /></span></div>
         {#if opIssuesFailed}
           <ErrorState message="Could not load the top issue per operation. The top issue column is unavailable." onretry={load} />
         {/if}
@@ -296,7 +311,7 @@
 
       <!-- Releases (TOBS-32): deploy = version first seen; error rate 6h before vs after from the span rollup -->
       <section class="panel">
-        <div class="panel-head"><h2 class="h">Releases</h2><span class="muted small">error rate 6h before → after</span></div>
+        <div class="panel-head"><h2 class="h">Releases</h2><span class="muted small">error rate 6h before → after <UnscopedTag /></span></div>
         {#if releases === null}
           <div class="pad"><p class="muted small">Releases could not be loaded.</p></div>
         {:else if releases.length === 0}
@@ -330,6 +345,7 @@
   .callout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap-3) var(--gap-4); padding: 12px 16px; border: 1px solid var(--regr-border); border-radius: var(--r-panel); background: var(--regr-wash); }
   .callout .msg { margin: 0; flex: 1 1 320px; color: #f1dcc8; }
   .small { font-size: 12px; }
+  .notrend { min-height: 28px; display: flex; align-items: center; }
   .adeliv.ok { color: var(--res-fg); }
   .adeliv.err { color: var(--err); }
   .adeliv.warn { color: var(--warn); }

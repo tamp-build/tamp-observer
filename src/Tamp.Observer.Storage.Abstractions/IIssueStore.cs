@@ -33,6 +33,12 @@ public interface IIssueStore
     /// loading the Issues). Statuses with no Issues may be absent.</summary>
     Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default);
 
+    /// <summary>Issue counts per status for the Issues matching <paramref name="filter"/>'s constraints (TOBS-141: the
+    /// tab badges and Overview tiles scoped to the filter bar's Environment and Version), counted by the store. The
+    /// filter's statuses, sort and limit do not apply: every status is counted. A filter that matches nothing counts
+    /// nothing.</summary>
+    Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(IssueFilter filter, CancellationToken ct = default);
+
     /// <summary>Set an issue's status (resolve/reopen/ignore). Records the resolving version when provided.
     /// Returns false if the issue does not exist.</summary>
     Task<bool> SetStatusAsync(
