@@ -129,7 +129,8 @@ describe("startRecording", () => {
 
     const chunk = posted.find((p) => p.body.sessionId)!;
     const rows = (chunk.body.events as { data: { tag: string; payload: { url: string } } }[]).map((e) => e.data.payload.url);
-    expect(rows).toEqual(["/api/me"]);
+    // One row, its path masked segment by segment because this recording is strict.
+    expect(rows).toEqual(["/***/**"]);
   });
 
   it("scrubs the query string from startUrl and rrweb Meta hrefs", async () => {
@@ -193,6 +194,43 @@ describe("startRecording", () => {
     const events = body.events as { type: number; data: { node?: { attributes: Record<string, string> }; payload?: { message: string } } }[];
     expect(events[0].data.node!.attributes.alt).toBe("****");
     expect(events[1].data.payload!.message).toBe("***** ****");
+  });
+
+  it("under strict masks every path it records and keeps link state across events (TOBS-108)", async () => {
+    vi.stubGlobal("location", { href: `${ORIGIN}/customers/jane-doe?tab=1`, origin: ORIGIN });
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key", {}, { maskingLevel: "strict" });
+    expect(await rec.ready).toBe("strict");
+
+    rr.state.emit?.({ type: 4, timestamp: 1, data: { href: `${ORIGIN}/customers/jane-doe?tab=1`, width: 1, height: 1 } });
+    rr.state.emit?.({
+      type: 2,
+      timestamp: 2,
+      data: {
+        node: {
+          type: 0,
+          childNodes: [
+            { type: 2, id: 3, tagName: "link", attributes: { rel: "stylesheet", href: `${ORIGIN}/customers/jane.css` }, childNodes: [] },
+            { type: 2, id: 4, tagName: "a", attributes: { href: `${ORIGIN}/customers/jane-doe`, style: "background: url(/avatars/jane.png)" }, childNodes: [] },
+          ],
+        },
+      },
+    });
+    rr.state.emit?.({ type: 3, timestamp: 3, data: { source: 0, attributes: [{ id: 3, attributes: { href: `${ORIGIN}/customers/jane-2.css` } }] } });
+    await fetch(`${ORIGIN}/api/customers/jane-doe?x=1`);
+    rec.stop();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    const body = posted[0].body;
+    expect(body.startUrl).toBe("/*********/********");
+    const events = body.events as { type: number; data: Record<string, unknown> }[];
+    expect(events[0].data.href).toBe("/*********/********");
+    const [link, anchor] = (events[1].data.node as { childNodes: { attributes: Record<string, string> }[] }).childNodes;
+    expect(link.attributes).toEqual({ rel: "stylesheet" });
+    expect(anchor.attributes).toEqual({ href: `${ORIGIN}/`, style: 'background: url("data:,")' });
+    expect(events[2].data.attributes).toEqual([{ id: 3, attributes: {} }]);
+    expect((events[3].data.payload as { url: string }).url).toBe("/***/*********/********");
+    expect(JSON.stringify(body)).not.toMatch(/jane|customers|avatars/);
   });
 
   it("keeps the level asked for when the floor is lower, and asks nothing when strict was asked for", async () => {

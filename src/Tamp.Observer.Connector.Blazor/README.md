@@ -208,15 +208,53 @@ entirely and is the simplest setup.
 Masking happens in the browser at record time, before a chunk is sent, so nothing unmasked ever reaches the observer
 and nothing masked can be recovered there. `MaskingLevel` chooses how much:
 
-| Level | Page text | Images, video, canvas, SVG | Inputs | Text attributes (`title`, `alt`, `placeholder`, ARIA labels) | Console breadcrumbs |
-|---|---|---|---|---|---|
-| `Strict` | every visible character replaced by `*` (whitespace kept, so the layout still wraps) | replaced by a placeholder of the same size | masked | masked, and `value` too | masked |
-| `Default` (the default) | scrubbed of pattern-matched PII: emails, long numbers, tokens, JWTs, secret-shaped `key=value` pairs | recorded | masked | scrubbed the same way | scrubbed |
-| `Inputs` | recorded | recorded | masked | recorded | scrubbed |
+| Level | Page text | Images, video, canvas, SVG | Inputs | Attributes | URLs in CSS | Page and network paths | Console breadcrumbs |
+|---|---|---|---|---|---|---|---|
+| `Strict` | every visible character replaced by `*` (whitespace kept, so the layout still wraps), HTML comments too | replaced by a placeholder of the same size | masked | allowlist (below): everything else masked, URL-valued ones removed, link targets reduced to their origin | replaced by an empty data URI | each segment masked | masked |
+| `Default` (the default) | scrubbed of pattern-matched PII: emails, long numbers, tokens, JWTs, secret-shaped `key=value` pairs | recorded | masked | text attributes (`title`, `alt`, `placeholder`, ARIA labels) scrubbed the same way, the rest recorded | recorded | recorded | scrubbed |
+| `Inputs` | recorded | recorded | masked | recorded | recorded | recorded | scrubbed |
 
 `Default` is best effort: patterns miss names, addresses, free text and anything drawn rather than written. **Strict is
 the only hard guarantee.** Canvas recording and image inlining are off at every level, and network bodies and headers
-are never recorded. Every level still records page paths (without query strings) in the page URL and network rows.
+are never recorded. Query strings and fragments are never recorded at any level; `Default` and `Inputs` record page
+paths in the page URL and network rows, `Strict` masks every segment of them (`/customers/42` is recorded as
+`/*********/**`).
+
+### What strict keeps
+
+Strict treats attributes as an allowlist, not a blocklist. An attribute survives only when replay needs it to lay the
+page out, and only in the shape that need implies; a value of any other shape is masked, because a page can put
+anything in any attribute.
+
+| Attributes | Kept as | Why replay needs them |
+|---|---|---|
+| `class`, `id` | recorded | the page's own stylesheets select on them; without them the replay is unstyled |
+| `style` | recorded, every URL replaced by an empty data URI | inline layout and colors |
+| `rel`, `type`, `role` | a keyword | how an element renders (an input's type, a list's numbering) and the selectors that match on them |
+| `width`, `height`, `colspan`, `rowspan`, `span`, `cols`, `rows`, `size`, `tabindex` | a number | sizes and table structure |
+| `dir`, `lang` | `ltr`/`rtl`/`auto`, a language tag | text direction, hyphenation, `:lang()` selectors |
+| `hidden`, `disabled`, `checked`, `selected`, `open`, `multiple`, `readonly` | present or absent | what is shown, open, checked or disabled |
+| `aria-expanded`, `aria-hidden`, `aria-selected`, `aria-checked`, `aria-pressed`, `aria-current`, `aria-disabled`, `aria-invalid`, `aria-busy`, `aria-modal`, `aria-readonly`, `aria-required` | `true`, `false`, `mixed` and the other ARIA state keywords | menus, tabs and dialogs are commonly shown and hidden by selectors on these |
+| rrweb's `rr_width`, `rr_height`, `rr_scrollLeft`, `rr_scrollTop`, `rr_open_mode` | a number, `modal`/`non-modal` | a blocked element's placeholder size, scroll positions, a dialog's modality |
+
+Everything else is masked character by character (`data-*`, `title`, `alt`, `value`, `name`, `content`, ARIA labels
+and descriptions, ...). Attributes whose value is a URL (`src`, `srcset`, `action`, `formaction`, `poster`,
+`background`, `data`, `cite`, `ping`, `xlink:href`, `srcdoc` and the like, and rrweb's own `rr_src` and `rr_dataURL`)
+are removed, as are event handler attributes. An `href` is reduced to its origin (`https://app.example/`, or just
+`mailto:` for a URL without one), and a `<link>` element's `href` is removed outright, so the replay viewer never
+requests it.
+
+Every URL in recorded CSS is replaced by an empty data URI (`url("data:,")`), in every place rrweb records CSS: inline
+`style` attributes and their changes, stylesheet text, `<style>` elements, rules the page inserts through the CSSOM,
+and adopted stylesheets. That covers background and list images, cursors, masks, border images, `content` images,
+`@font-face` sources, `image-set()` candidates and `@import` targets. The CSS stays parseable and keeps its rule count,
+so the replay lays out the same; images and web fonts are simply absent.
+
+What strict cannot hide: the page's structure (which elements exist, their nesting and sizes), the values of `class`
+and `id` (keep personal data out of them, or mark the element `tamp-block`), attribute names, the length of masked
+text and path segments, string literals in CSS (`content: "..."` on a pseudo-element), and the origins of link
+targets and cross-origin requests. One known gap in rrweb itself: text placed directly in a shadow root (not inside an
+element there) that is added or changed after the first snapshot is recorded unmasked; wrap such text in an element.
 
 The session states the level it was actually recorded at (`tamp.masking.level`), and the replay header shows it.
 

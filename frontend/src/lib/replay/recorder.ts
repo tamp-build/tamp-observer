@@ -3,8 +3,8 @@ import { captureAttributes, type CaptureContext } from "./session-attributes";
 import { CONSOLE_TAG, NETWORK_TAG, scrubUrl, hookConsole, hookFetch, type ConsoleTarget, type FetchHolder } from "./capture";
 import {
   consoleText,
+  createEventMasker,
   DEFAULT_MASKING_LEVEL,
-  maskEventAttributes,
   maskingOptions,
   resolveMaskingLevel,
   type MaskingLevel,
@@ -22,11 +22,12 @@ const FLUSH_MS = 5000;
 
 const META_EVENT = 4;
 
-// rrweb Meta events carry the page href including its query string; scrub it like network rows (TOBS-82).
-function scrubMeta(event: unknown): unknown {
+// rrweb Meta events carry the page href including its query string; scrub it like network rows (TOBS-82), and
+// under strict mask its path segments (TOBS-108).
+function scrubMeta(event: unknown, maskSegments: boolean): unknown {
   const e = event as { type?: number; data?: { href?: unknown } };
   if (e?.type === META_EVENT && typeof e.data?.href === "string") {
-    return { ...e, data: { ...e.data, href: scrubUrl(e.data.href, location.origin) } };
+    return { ...e, data: { ...e.data, href: scrubUrl(e.data.href, location.origin, maskSegments) } };
   }
   return event;
 }
@@ -75,6 +76,7 @@ export function startRecording(
   activeSessionId = sessionId;
   let buffer: unknown[] = [];
   let attributes: Record<string, string> = {};
+  let maskPaths = false;
   let stopped = false;
   let teardown: (() => void) | null = null;
 
@@ -84,7 +86,7 @@ export function startRecording(
     buffer = [];
     const body = JSON.stringify({
       sessionId,
-      startUrl: scrubUrl(location.href, location.origin),
+      startUrl: scrubUrl(location.href, location.origin, maskPaths),
       userAgent: navigator.userAgent,
       attributes,
       events,
@@ -120,9 +122,12 @@ export function startRecording(
       viewportHeight: window.innerHeight,
     });
 
+    // Strict masks page and network paths segment by segment; the other levels keep the path.
+    maskPaths = level === "strict";
+    const mask = createEventMasker(level);
     const stopRecord = record({
       emit(event) {
-        buffer.push(maskEventAttributes(scrubMeta(event), level));
+        buffer.push(mask(scrubMeta(event, maskPaths)));
       },
       ...maskingOptions(level),
     });
@@ -134,6 +139,7 @@ export function startRecording(
         origin: location.origin,
         base: location.href,
         unrecorded: [url, ...(options.unrecorded ?? [])],
+        maskPaths,
       }),
       hookConsole(console as unknown as ConsoleTarget, (lvl, message) =>
         record.addCustomEvent(CONSOLE_TAG, { level: lvl, message: consoleText(message, level) }),

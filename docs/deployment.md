@@ -40,9 +40,14 @@ container.
 Masking is client-side, at record time, before any chunk ships (ADR 0010 section 5). The recorder has three
 levels:
 
-* `strict`: every visible character of page text is replaced by `*`; images, video, audio, canvas, SVG and
-  iframes are replaced by placeholders; text-bearing attributes (`title`, `alt`, `placeholder`, ARIA labels,
-  `value`) and console breadcrumb text are masked; all inputs are masked. The only hard guarantee.
+* `strict`: every visible character of page text and HTML comments is replaced by `*`; images, video, audio,
+  canvas, SVG and iframes are replaced by placeholders; console breadcrumb text is masked; all inputs are masked.
+  Attributes are an allowlist: only those replay needs for layout survive (`class`, `id`, `style`, keyword and
+  numeric layout attributes, boolean state, ARIA state), each only in its expected shape; every other attribute
+  value is masked, URL-valued attributes (`src`, `srcset`, `action`, `poster` and the like) are removed, and a link's
+  `href` keeps only its origin. Every URL in recorded CSS (inline styles, stylesheets, `@import`, `@font-face`) is
+  replaced by an empty data URI, so the replay viewer fetches nothing the page named. The page URL and network rows
+  record each path segment masked (`/*********/********`). The only hard guarantee.
 * `default`: all inputs masked; page text, text-bearing attributes and console text scrubbed of pattern-matched
   PII (emails, long numbers, tokens, secret-shaped values). Best effort: it misses names and anything that is not
   text.

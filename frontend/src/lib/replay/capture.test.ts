@@ -6,6 +6,7 @@ import {
   consoleMessage,
   hookConsole,
   hookFetch,
+  maskPath,
   mintTraceparent,
   scrubText,
   scrubUrl,
@@ -25,6 +26,14 @@ describe("url scrubbing", () => {
     expect(scrubUrl(`${ORIGIN}/api/x?q=1`, ORIGIN)).toBe("/api/x");
     expect(scrubUrl("https://user:pw@idp.example/token?code=secret", ORIGIN)).toBe("https://idp.example/token");
     expect(scrubUrl("http://[bad", ORIGIN)).toBe("(invalid url)");
+  });
+  it("masks every path segment under strict, keeping the separators and the cross-origin origin (TOBS-108)", () => {
+    expect(maskPath("/p/42/issues/")).toBe("/*/**/******/");
+    expect(maskPath("/")).toBe("/");
+    expect(scrubUrl("/customers/jane-doe/orders?id=7#x", ORIGIN, true)).toBe("/*********/********/******");
+    expect(scrubUrl("https://user:pw@idp.example/users/jane?code=1", ORIGIN, true)).toBe("https://idp.example/*****/****");
+    expect(scrubUrl("/customers/jane-doe", ORIGIN, false)).toBe("/customers/jane-doe");
+    expect(scrubUrl("http://[bad", ORIGIN, true)).toBe("(invalid url)");
   });
   it("skips the telemetry relays", () => {
     expect(shouldRecord("/ingest/replay", ORIGIN)).toBe(false);
@@ -125,6 +134,17 @@ describe("hookFetch", () => {
 
     expect(seen[0].headers.has("traceparent")).toBe(false);
     expect(out[0]).toEqual({ method: "GET", url: "https://idp.example/oauth/token", status: 200, durationMs: 0, traceId: undefined });
+  });
+
+  it("masks each path segment when asked (strict)", async () => {
+    const { holder } = fetchHolder(async () => new Response(null, { status: 200 }));
+    const out: NetworkRecord[] = [];
+    hookFetch(holder, (r) => out.push(r), { origin: ORIGIN, now: clock(0, 0), maskPaths: true, mint: () => ({ header: `00-${TRACE}-00f067aa0ba902b7-01`, traceId: TRACE }) });
+
+    await holder.fetch(`${ORIGIN}/api/customers/jane-doe?x=1`);
+    await holder.fetch("https://cdn.example/avatars/jane.png");
+
+    expect(out.map((r) => r.url)).toEqual(["/***/*********/********", "https://cdn.example/*******/********"]);
   });
 
   it("resolves relative urls against the page", async () => {
