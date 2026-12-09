@@ -468,5 +468,11 @@ class Build : TampBuild
             ["collector.ingestAuth.existingSecret"] = "observer-ingest-auth",
             ["logAgent.enabled"] = "true",
         }),
+        // CI source-map upload clients (ADR 0019): the value is rendered into the API container env. Commas
+        // would need escaping for helm --set, so use a single client with a single project here.
+        ("symbol-upload-clients", new()
+        {
+            ["api.symbolUploadClients"] = "lint-ci=lint-project",
+        }),
     ];
 }

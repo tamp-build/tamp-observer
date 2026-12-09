@@ -325,8 +325,27 @@ mapped, or not mapped to that project. A `401` usually means the token's audienc
 5. Store the client secret in your CI system's secret store, fetch a token from your IdP's token endpoint in the
    release job, and `PUT` each map as above. Revoke or rotate the secret at the IdP; nothing to change here.
 
-Remove the dev default from `docker-compose.yml` (and the `tamp-observer-ci-dev` client from the Dex config)
-when you point at a real IdP.
+**Clear the dev default when you point at a real IdP.** `docker-compose.yml` ships a dev CI client
+(`tamp-observer-ci-dev`) mapped to the `demo` project, with a published dev secret. Set
+`OBSERVER_SYMBOL_UPLOAD_CLIENTS` to your own mapping, or to an empty string to close uploads, and remove the
+`tamp-observer-ci-dev` client from the Dex config. Leaving the default in place lets anyone who knows the
+published dev secret upload to `demo` if the bundled Dex is still your authority.
+
+#### Kubernetes (Helm)
+
+The chart exposes the mapping as `api.symbolUploadClients`, rendered into the API container as
+`OBSERVER_SYMBOL_UPLOAD_CLIENTS`. It defaults to empty, so a fresh install admits no machine identity and CI
+uploads stay closed. The format is the same: `clientId=projectKey[,projectKey...]`, entries separated by `;`.
+
+```yaml
+api:
+  symbolUploadClients: "ci-client=web-frontend,admin;other-ci=mobile"
+```
+
+With `--set`, escape the separators (`--set 'api.symbolUploadClients=ci-client=web-frontend\,admin'`) or use a
+values file. Changing the value rolls the API pods; a malformed value fails API startup rather than being
+half-applied. The chart does not create the IdP client; register it as described above.
+
 ## Ingest authentication
 
 The OTLP front door (gRPC `4317`, HTTP `4318`) can require a **shared-secret bearer token** (ADR 0020). It is
