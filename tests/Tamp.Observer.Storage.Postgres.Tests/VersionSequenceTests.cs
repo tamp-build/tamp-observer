@@ -1,4 +1,5 @@
 using Marten;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
@@ -180,6 +181,41 @@ public sealed class VersionSequenceTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(8, await new VersionSequenceAllocator(_store).NextAsync(s));
         using (var again = ObserverStore.For(_conn))
             Assert.Equal(SequenceRepair.None, await ObserverSchema.ApplyAsync(again, _conn));
+    }
+
+    [Fact]
+    public async Task A_repair_is_logged_by_every_process_that_applies_the_schema()
+    {
+        // TOBS-157: the hosts and the admin one-shots all apply the schema through ApplyAndLogAsync, so whichever
+        // starts first after an upgrade and does the repair says so; a start with nothing to repair warns of nothing.
+        await _store.Storage.Database.EnsureStorageExistsAsync(typeof(ServiceVersion));
+        await ExecAsync($"DROP INDEX {Schema}.uq_service_version_sequence");
+        var s = Guid.NewGuid();
+        await StoreAsync(_store, Version(s, "a", 1), Version(s, "b", 1, DateTimeOffset.UtcNow.AddMinutes(1)));
+
+        var log = new CapturingLogger();
+        using (var boot = ObserverStore.For(_conn))
+            Assert.Equal(1, (await ObserverSchemaStartup.ApplyAndLogAsync(boot, _conn, log)).Versions);
+        var warning = Assert.Single(log.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Contains("renumbered 1 version(s) of 1 service(s)", warning.Message);
+
+        var again = new CapturingLogger();
+        using (var restarted = ObserverStore.For(_conn))
+            Assert.Equal(SequenceRepair.None, await ObserverSchemaStartup.ApplyAndLogAsync(restarted, _conn, again));
+        Assert.DoesNotContain(again.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.Contains(again.Entries, e => e.Message.StartsWith("Database schema applied", StringComparison.Ordinal));
+    }
+
+    private sealed class CapturingLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Entries.Add((logLevel, formatter(state, exception)));
     }
 
     [Fact]

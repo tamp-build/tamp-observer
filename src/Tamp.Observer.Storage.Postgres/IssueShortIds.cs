@@ -48,18 +48,22 @@ public static class IssueShortIds
     // first use): two concurrent CREATE ... IF NOT EXISTS can still collide on the catalog.
     private const long DdlLockKey = 0x746F_6273_5F69_7369; // "tobs_isi"
 
-    private static readonly string Ddl = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateCounter = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{CounterTable} (
     project_id  uuid   PRIMARY KEY,
     last_number bigint NOT NULL
-);
+);";
+
+    private static readonly string CreateLedger = $@"
 CREATE TABLE IF NOT EXISTS {Schema}.{LedgerTable} (
     issue_id   uuid   PRIMARY KEY,
     project_id uuid   NOT NULL,
     short_id   bigint NOT NULL,
     UNIQUE (project_id, short_id)
-);
+);";
+
+    // Replaced only when the stored body differs (TOBS-157), so a restart does not rewrite the catalog row.
+    private static readonly string CreateAssign = $@"
 CREATE OR REPLACE FUNCTION {Schema}.{AssignFunction}(p_project uuid, p_issue uuid) RETURNS bigint AS $$
 DECLARE
     n bigint;
@@ -84,8 +88,8 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql VOLATILE;";
 
-    /// <summary>Create the counter, the ledger and the assign function if they do not exist (idempotent, safe to
-    /// race).</summary>
+    /// <summary>Create the counter, the ledger and the assign function where they do not exist or differ
+    /// (idempotent, safe to race). On an up-to-date database it only reads the catalog (TOBS-157).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
@@ -94,18 +98,14 @@ $$ LANGUAGE plpgsql VOLATILE;";
     }
 
     /// <summary>Create the schema objects on an open connection (see <see cref="EnsureAsync(string, CancellationToken)"/>).</summary>
-    public static async Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default)
+    public static Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(conn);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
-        {
-            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
-            await lockCmd.ExecuteNonQueryAsync(ct);
-        }
-        await using (var cmd = new NpgsqlCommand(Ddl, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+        return SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan => plan
+            .EnsureSchema()
+            .Table(CounterTable, CreateCounter)
+            .Table(LedgerTable, CreateLedger)
+            .Function(AssignFunction, CreateAssign), ct);
     }
 
     /// <summary>
