@@ -81,6 +81,25 @@ public sealed class StartupConfigTests
     }
 
     [Fact]
+    public async Task Health_overview_reports_the_clickhouse_selection_made_at_startup()
+    {
+        // Same guarantee as the storage report (TOBS-67), for the full overview (TOBS-75). The database is the
+        // unreachable test address, so the report degrades instead of touching a developer's local Postgres.
+        using var env = new EnvScope(
+            ("OBSERVER_STORE", "duckdb"), ("OBSERVER_CLICKHOUSE", null), ("OBSERVER_DB", ApiFactory.UnreachableDb));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+        _ = app.Services;
+
+        Environment.SetEnvironmentVariable("OBSERVER_CLICKHOUSE", "Host=127.0.0.1;Port=1");
+        var view = await client.GetFromJsonAsync<HealthView>("/api/health/overview");
+
+        Assert.NotNull(view);
+        Assert.False(view.ClickHouseConfigured);
+    }
+
+    [Fact]
     public void The_duckdb_tier_reads_through_duckdb()
     {
         using var env = new EnvScope(("OBSERVER_STORE", "duckdb"));
