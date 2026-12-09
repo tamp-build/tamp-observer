@@ -76,17 +76,27 @@ export function deliverySummary(deliveries: readonly DeliveryLike[] | null | und
   return { text: parts.join(" · "), tone };
 }
 
-/** A health alert as GET /api/health/events returns it beside its event (TOBS-101). */
+/** A health alert as GET /api/health/events returns it beside its event (TOBS-101). A manual one is an admin's "send
+ *  to a channel" from the event log (TOBS-102), with who sent it. */
 export interface HealthAlertLike {
   resolved: boolean;
   severity?: string | null;
+  manual?: boolean;
+  sentBy?: string | null;
 }
 
-/** Which of a health event's alerts this is: the one sent when the warning opened (naming its severity) or the one
- *  sent when it resolved. */
+/** Which of a health event's alerts this is: an admin's manual send, or the watcher's own, sent when the warning
+ *  opened (naming its severity) or when it resolved. */
 export function healthAlertLabel(a: HealthAlertLike): string {
+  if (a.manual) return "Manual send";
   if (a.resolved) return "Resolved alert";
   if (a.severity === "crit") return "Critical alert";
   if (a.severity === "warn") return "Warning alert";
   return "Alert";
+}
+
+/** The tooltip on a health alert's line: when it fired, in local time, and for a manual send who sent it. */
+export function healthAlertTitle(a: HealthAlertLike & { atUtc: string }): string {
+  const at = new Date(a.atUtc).toLocaleString();
+  return a.manual && a.sentBy ? `${at}, sent by ${a.sentBy}` : at;
 }

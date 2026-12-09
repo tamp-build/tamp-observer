@@ -162,7 +162,7 @@ if (healthWatch.Enabled && !generatingOpenApi)
                     await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings(), null);
             },
             new ChannelSettingsAlertDispatcher(docs, new HttpClient { Timeout = TimeSpan.FromSeconds(15) },
-                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>(), new PostgresAlertRecorder(connectionString)),
+                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>(), sp.GetRequiredService<IAlertRecorder>()),
             sp.GetRequiredService<ILogger<HealthWatcher>>());
     });
 }
@@ -173,6 +173,8 @@ builder.Services.AddSingleton<IAlertHistoryReader>(sp =>
     new PostgresAlertHistoryReader(connectionString, sp.GetRequiredService<IDocumentStore>()));
 // The health-event log with the alerts each event raised (TOBS-101), for the Storage and health page.
 builder.Services.AddSingleton<IHealthEventReader>(new PostgresHealthEventReader(connectionString));
+// The API's alert history writer: the health watcher's alerts and the event log's manual sends (TOBS-102).
+builder.Services.AddSingleton<IAlertRecorder>(new PostgresAlertRecorder(connectionString));
 
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
@@ -563,36 +565,37 @@ api.MapGet("/health/events", async (
 // Send one health event to one channel on demand (the panel's "send to a channel" action). Same rules as the
 // channel send-test: a reachback channel is refused under enforcing/locked, an unconfigured one says so. The
 // result comes back as a test result so the UI shows it inline; the routing matrix is not consulted, since the
-// admin picked the channel.
+// admin picked the channel. Every attempt on a known event and channel is recorded in the alert history as a manual
+// alert linked to the event, with that channel's outcome and the caller's email (TOBS-102), so the event log lists it;
+// a recording failure is logged and the result still returned, as the dispatcher does for the watcher's alerts.
 api.MapPost("/health/events/{id:long}/send/{type}", async (
-        long id, string type, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
+        long id, string type, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IHealthEventReader log,
+        IAlertRecorder recorder, ILogger<HealthWatcher> logger, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
         if (!ChannelFactory.Types.Contains(type))
             return Results.NotFound();
-        if (await HealthEventLog.GetAsync(connectionString, id, ct) is not { } row)
+        if (await log.GetAsync(id, ct) is not { } row)
             return Results.NotFound();
         await using var session = docs.QuerySession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
-        if (ChannelFactory.IsReachback(type) && mode != EnforcementMode.Advisory)
-            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, $"Refused under {mode} mode: reachback channel."));
-        if (!ChannelFactory.Configured(type, settings))
-            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, "Channel is not configured."));
 
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var channel = ChannelFactory.Build(type, settings, client)!;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var alert = AlertEvent.ForHealth(HealthWatcher.Alert(row));
+        var firedAt = DateTimeOffset.UtcNow;
+        var (delivery, ms) = await ManualHealthSend.DeliverAsync(
+            type, mode, settings, alert, () => ChannelFactory.Build(type, settings, client)!, ct);
         try
         {
-            await channel.SendAsync(AlertEvent.ForHealth(HealthWatcher.Alert(row)), ct);
-            return Results.Ok(new ChannelTestView(DateTime.UtcNow, true, sw.ElapsedMilliseconds, null));
+            await recorder.RecordAsync([ManualHealthSend.Record(alert, firedAt, delivery, http.User.Email())], ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, sw.ElapsedMilliseconds, ex.Message));
+            logger.LogWarning(ex, "Recording the manual send of health event {EventId} to {Channel} failed", id, type);
         }
+        return Results.Ok(ManualHealthSend.View(delivery, DateTime.UtcNow, ms));
     })
     .WithName("SendHealthEvent")
     .Produces<ChannelTestView>()
