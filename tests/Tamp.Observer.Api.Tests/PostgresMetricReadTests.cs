@@ -63,6 +63,54 @@ public sealed class PostgresMetricReadTests(PostgresApiFixture fx)
         Assert.Equal([10.0, 0, 0, 25], apiOnly!.Select(b => b.Value));
     }
 
+    /// <summary>
+    /// TOBS-149: a gauge whose newest point is NaN or +/-Infinity. JSON has no number for those, and the API's
+    /// serializer refuses to write one, so a single such point failed the whole metrics response with a 500. The latest
+    /// read now carries it as the string "NaN", "Infinity" or "-Infinity" (finite values stay numbers), and the series
+    /// skips it, so the panel's sparkline is drawn from the finite points alone.
+    /// </summary>
+    [Fact]
+    public async Task Non_finite_points_are_named_in_the_latest_read_and_skipped_in_the_series()
+    {
+        var project = await fx.NewProjectAsync();
+        var api = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "api" };
+        await fx.StoreAsync(
+            api,
+            Point(project.Id, api.Id, "cache.hit_ratio", 0.75, T0 + 100),
+            Point(project.Id, api.Id, "cache.hit_ratio", double.NaN, T0 + 200), // newer, same bucket
+            Point(project.Id, api.Id, "rate.max", double.PositiveInfinity, T0 + 1_100),
+            Point(project.Id, api.Id, "rate.min", double.NegativeInfinity, T0 + 1_200),
+            Point(project.Id, api.Id, "up", 1, T0 + 3_000));
+        using var client = fx.As(PostgresApiFixture.ViewerEmail);
+        var range = $"start={T0}&end={End}";
+
+        var response = await client.GetAsync($"/api/projects/{project.Id}/metrics?{range}");
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        using (var raw = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            var values = raw.RootElement.EnumerateArray().ToDictionary(
+                r => r.GetProperty("name").GetString()!, r => r.GetProperty("value").GetRawText());
+            Assert.Equal("\"NaN\"", values["cache.hit_ratio"]);
+            Assert.Equal("\"Infinity\"", values["rate.max"]);
+            Assert.Equal("\"-Infinity\"", values["rate.min"]);
+            Assert.Equal("1", values["up"]);
+        }
+
+        // The typed client reads them back as the doubles they were.
+        var latest = await client.GetFromJsonAsync<List<MetricLatest>>($"/api/projects/{project.Id}/metrics?{range}");
+        Assert.Equal(
+            [("cache.hit_ratio", double.NaN), ("rate.max", double.PositiveInfinity), ("rate.min", double.NegativeInfinity), ("up", 1.0)],
+            latest!.Select(m => (m.Name, m.Value)));
+
+        // The NaN is the newest point of its bucket, and is skipped rather than becoming the bucket's value.
+        var ratio = await client.GetFromJsonAsync<List<MetricBucket>>(
+            $"/api/projects/{project.Id}/metrics/series?{range}&name=cache.hit_ratio&buckets=4");
+        Assert.Equal([0.75, 0, 0, 0], ratio!.Select(b => b.Value));
+        var max = await client.GetFromJsonAsync<List<MetricBucket>>(
+            $"/api/projects/{project.Id}/metrics/series?{range}&name=rate.max&buckets=4");
+        Assert.Equal([0.0, 0, 0, 0], max!.Select(b => b.Value));
+    }
+
     private static IngestedMetric Point(Guid projectId, Guid serviceId, string name, double value, long at) => new()
     {
         Id = Guid.NewGuid(),

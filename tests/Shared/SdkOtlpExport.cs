@@ -9,9 +9,10 @@ using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
+using Tamp.Observer.Evaluator;
 using Xunit;
 
-namespace Tamp.Observer.Evaluator.Tests;
+namespace Tamp.Observer.Tests.Shared;
 
 /// <summary>
 /// Runs the real OpenTelemetry .NET SDK and its OTLP exporter (HTTP/protobuf) and returns the request body it sends,

@@ -1359,7 +1359,7 @@ export interface components {
             /** Format: uuid */
             serviceId: string;
             /** Format: double */
-            value: number | string;
+            value: (number | string) | ("NaN" | "Infinity" | "-Infinity");
             /** Format: int64 */
             timeUnixNano: number | string;
         };

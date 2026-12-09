@@ -21,7 +21,8 @@ public sealed class ClickHouseObservabilityStore(string connectionString, IObser
 {
     private readonly IObservabilityStore _systemOfRecord = systemOfRecord ?? throw new ArgumentNullException(nameof(systemOfRecord));
 
-    // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch).
+    // Metric points are written to Postgres only (CompositeTieredEventSink strips them from the telemetry batch), so a
+    // non-finite point reads exactly as on the floor: as reported in the latest read, skipped in a series (TOBS-149).
     public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
         _systemOfRecord.GetLatestMetricsAsync(projectId, window, ct);
 
