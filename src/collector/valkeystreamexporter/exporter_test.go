@@ -11,6 +11,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -191,8 +192,8 @@ func TestLandFailureIsReturnedSoTheQueueRetries(t *testing.T) {
 	e, srv := startedExporter(t)
 	srv.Close()
 
-	// Returning nil would ack a batch that never landed; the error is what makes the collector's
-	// queue/retry resend it.
+	// Returning nil would ack a batch that never landed; the error is what makes the exporterhelper
+	// retry stage resend it.
 	if err := e.pushTraces(context.Background(), ptrace.NewTraces()); err == nil {
 		t.Fatal("pushTraces against a closed server returned nil, which would ack a lost batch")
 	}
@@ -217,8 +218,8 @@ func TestMarshalFailureIsReturnedAndNothingLands(t *testing.T) {
 		"metrics": func() error { return e.pushMetrics(ctx, pmetric.NewMetrics()) },
 		"logs":    func() error { return e.pushLogs(ctx, plog.NewLogs()) },
 	} {
-		if err := push(); !errors.Is(err, errMarshal) {
-			t.Fatalf("%s: err = %v, want the marshal error", name, err)
+		if err := push(); !errors.Is(err, errMarshal) || !consumererror.IsPermanent(err) {
+			t.Fatalf("%s: err = %v, want the marshal error marked permanent (retrying cannot fix it)", name, err)
 		}
 	}
 	if srv.Exists(testStream) {
@@ -263,9 +264,9 @@ func TestShutdownClosesTheClient(t *testing.T) {
 func TestReceiptIDsAreUnique(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 100; i++ {
-		id, err := receiptID()
+		id, err := newReceiptID()
 		if err != nil {
-			t.Fatalf("receiptID: %v", err)
+			t.Fatalf("newReceiptID: %v", err)
 		}
 		if len(id) != 32 {
 			t.Fatalf("receipt id length = %d, want 32", len(id))
@@ -301,6 +302,15 @@ func TestDefaultConfig(t *testing.T) {
 	// land data where nothing reads it.
 	if c.StreamKey != "tamp.observer.raw" {
 		t.Fatalf("default stream_key = %q", c.StreamKey)
+	}
+	if c.TimeoutConfig.Timeout != 5*time.Second {
+		t.Fatalf("default timeout = %v, want 5s", c.TimeoutConfig.Timeout)
+	}
+	if !c.RetryConfig.Enabled || c.RetryConfig.MaxElapsedTime <= 0 || c.RetryConfig.MaxElapsedTime > 5*time.Minute {
+		t.Fatalf("default retry must be on and bounded: %+v", c.RetryConfig)
+	}
+	if !c.QueueConfig.HasValue() || c.QueueConfig.Get().QueueSize <= 0 || c.QueueConfig.Get().NumConsumers != 1 {
+		t.Fatalf("default queue must be on, bounded and single-consumer: %+v", c.QueueConfig)
 	}
 }
 

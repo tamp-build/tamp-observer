@@ -450,6 +450,26 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   the window, or raise it. The table holds one small row per raw item admitted in the window (a raw item is one
   collector batch, not one span).
 
+### Landing retries in the collector
+
+The collector's raw-bucket exporters (`rawfile` for the spool, `valkeystream` for Valkey) retry a landing that fails,
+instead of dropping the batch on the first error (TOBS-190). They take the collector's standard exporter settings,
+with these defaults:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `timeout` | `5s` | Limit on one landing attempt. |
+| `retry_on_failure` | on, `initial_interval: 1s`, `max_interval: 10s`, `max_elapsed_time: 60s` | Backoff between attempts, and when to give up on a batch. |
+| `sending_queue` | on, in memory, `queue_size: 100` batches, `num_consumers: 1` | Holds batches while one is being retried, so the batch processor is not blocked. One consumer keeps batches landing one at a time and in order. |
+
+Every attempt at one batch carries the same receipt id, so a batch landed twice (a Valkey write that timed out after
+it took effect, then its retry) is admitted once by the ledger above. A timed-out Valkey write is logged as
+`XADD outcome unknown`, not as a failure, for that reason. `sending_queue.storage` (a persistent queue) and
+`sending_queue.batch` are refused at startup: both would lose the receipt id. A batch that still fails after
+`max_elapsed_time` is dropped and logged (`Exporting failed. Dropping data.`), and one that arrives while the queue
+is full is dropped by the batch processor (`Sender failed` with `sending queue is full`).
+Raise `max_elapsed_time` or `queue_size` to ride out a longer raw-bucket outage, at the cost of memory in the collector.
+
 ## One evaluator at a time
 
 One evaluator writes to an installation's database at a time (TOBS-136, ADR 0004 section 6). At boot each evaluator
