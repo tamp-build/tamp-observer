@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, servingSentence, duckDbCard, clickHouseCard, kpiTiles, bannerLink, type StorageTiers } from "./health";
+import { age, mixedStores, storeName, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, servingSentence, duckDbCard, clickHouseCard, kpiTiles, bannerLink, type StorageTiers } from "./health";
 
 // The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
 // sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
@@ -112,6 +112,14 @@ describe("retention labels", () => {
     expect(keep(30)).toBe("30 days");
     expect(keep("1")).toBe("1 day");
     expect(keep(null)).toBe("not reported");
+  });
+  it("names the store a row is held in, and tags rows only when they span stores (TOBS-173)", () => {
+    expect(storeName("clickhouse")).toBe("ClickHouse");
+    expect(storeName("postgres")).toBe("Postgres");
+    expect(storeName(undefined)).toBe("Postgres");
+    expect(mixedStores([{ store: "postgres" }, {}])).toBe(false);
+    expect(mixedStores([{ store: "clickhouse" }, { store: "postgres" }])).toBe(true);
+    expect(mixedStores([])).toBe(false);
   });
 });
 
