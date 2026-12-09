@@ -77,19 +77,17 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
             await off.ExecuteNonQueryAsync();
 
         var from = LogReceipt.StartingAt(LogCursorCases.Received.AddMinutes(-1));
-        // Every filter set, caller text included, so the plan is the one a fully narrowed poll gets; and none.
+        // Every filter no index serves, caller text included, so the plan is the one such a narrowed poll gets; and
+        // none. A service or version filter can read through that id's own index instead (TOBS-197), when the planner
+        // finds it cheaper, as it does for an id no row carries; that is covered by the id filter test below.
         foreach (var query in new[]
                  {
                      new LogTailQuery(quiet[0].ProjectId, from, Limit: 50),
-                     new LogTailQuery(quiet[0].ProjectId, from, ServiceId: Guid.NewGuid(), MinSeverityNumber: 9, Limit: 50,
-                         Category: "c'at", Search: "it's 100%", EnvironmentId: Guid.NewGuid(), VersionId: Guid.NewGuid()),
+                     new LogTailQuery(quiet[0].ProjectId, from, MinSeverityNumber: 9, Limit: 50,
+                         Category: "c'at", Search: "it's 100%", EnvironmentId: Guid.NewGuid()),
                  })
         {
-            await using var explain = new NpgsqlCommand("EXPLAIN " + db.Reads.TailRemoteSql(query), conn);
-            var lines = new List<string>();
-            await using (var reader = await explain.ExecuteReaderAsync())
-                while (await reader.ReadAsync())
-                    lines.Add(reader.GetString(0));
+            var lines = await ExplainAsync(conn, db.Reads.TailRemoteSql(query));
             var plan = string.Join("\n", lines);
 
             Assert.Contains(Postgres.TelemetryIndexes.LogProjectReceivedIndex, plan, StringComparison.Ordinal);
@@ -101,6 +99,100 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
         var expected = (await floor.TailLogsAsync(new LogTailQuery(quiet[0].ProjectId, from))).Logs.Select(l => l.Id).ToList();
         Assert.Equal(quiet.Select(l => l.Id).Order(), expected.Order());
         Assert.Equal(expected, (await db.Reads.TailLogsAsync(new LogTailQuery(quiet[0].ProjectId, from))).Logs.Select(l => l.Id));
+    }
+
+    [Fact]
+    public async Task The_tail_id_filters_use_the_floors_id_indexes_and_serve_the_floors_rows()
+    {
+        // TOBS-197: a loud project whose rows nearly all share one service, version and environment, with a few rows in
+        // rare ones. The id filters reach Postgres compared as uuid, as Marten compares a Guid member and as its
+        // ServiceId and VersionId indexes are built, so a poll narrowed to a rare id reads those few rows through that
+        // index. Compared as text, neither index matched and the poll walked the whole project to fill its page.
+        var project = Guid.NewGuid();
+        var (service, version) = (Guid.NewGuid(), Guid.NewGuid());
+        var (rareService, rareVersion, rareEnv) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var rows = new List<IngestedLog>();
+        for (var i = 0; i < 1500; i++)
+        {
+            var log = LogCursorCases.Seed(project, service, version)[0];
+            log.ReceivedAt = LogCursorCases.Received.AddMilliseconds(i);
+            // Overlapping rare sets, so each filter selects different rows: of every 300 rows, the service of rows 0 to
+            // 3, the version of rows 2 to 5 and the environment of rows 4 to 7 are the rare ones.
+            var k = i % 300;
+            if (k < 4)
+                log.ServiceId = rareService;
+            if (k is >= 2 and < 6)
+                log.VersionId = rareVersion;
+            if (k is >= 4 and < 8)
+                log.EnvironmentId = rareEnv;
+            rows.Add(log);
+        }
+        await db.Store.BulkInsertAsync(rows);
+        await using var conn = new NpgsqlConnection(db.ConnectionString);
+        await conn.OpenAsync();
+        await using (var analyze = new NpgsqlCommand("ANALYZE observer.mt_doc_ingestedlog", conn))
+            await analyze.ExecuteNonQueryAsync();
+        await using (var off = new NpgsqlCommand("SET enable_seqscan = off", conn))
+            await off.ExecuteNonQueryAsync();
+        var serviceIndex = await IndexOverAsync(conn, "ServiceId");
+        var versionIndex = await IndexOverAsync(conn, "VersionId");
+
+        var from = LogReceipt.StartingAt(LogCursorCases.Received.AddMinutes(-1));
+        var floor = new Postgres.MartenObservabilityStore(db.Store, db.ConnectionString);
+        foreach (var (query, index, matching) in new (LogTailQuery, string?, int)[]
+                 {
+                     (new LogTailQuery(project, from, ServiceId: rareService, Limit: 50), serviceIndex,
+                         rows.Count(l => l.ServiceId == rareService)),
+                     (new LogTailQuery(project, from, Limit: 50, VersionId: rareVersion), versionIndex,
+                         rows.Count(l => l.VersionId == rareVersion)),
+                     // No index is built over EnvironmentId on either tier: it compares as the floor compares it, so the
+                     // two serve the same rows.
+                     (new LogTailQuery(project, from, Limit: 50, EnvironmentId: rareEnv), null,
+                         rows.Count(l => l.EnvironmentId == rareEnv)),
+                     // Every filter at once, caller text included.
+                     (new LogTailQuery(project, from, ServiceId: rareService, MinSeverityNumber: 9, Limit: 50, Category: "c'at",
+                         Search: "it's 100%", EnvironmentId: rareEnv, VersionId: rareVersion), null, 0),
+                     (new LogTailQuery(project, from, ServiceId: rareService, Limit: 50, VersionId: rareVersion), null,
+                         rows.Count(l => l.ServiceId == rareService && l.VersionId == rareVersion)),
+                 })
+        {
+            var lines = await ExplainAsync(conn, db.Reads.TailRemoteSql(query));
+            var plan = string.Join("\n", lines);
+            Assert.StartsWith("Limit", lines[0], StringComparison.Ordinal);
+            if (index is not null)
+                Assert.True(plan.Contains(index, StringComparison.Ordinal), $"the poll must read through {index}:\n{plan}");
+
+            var expected = (await floor.TailLogsAsync(query)).Logs.Select(l => l.Id).ToList();
+            var actual = (await db.Reads.TailLogsAsync(query)).Logs.Select(l => l.Id).ToList();
+            Assert.Equal(matching, expected.Count);
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    // The one index on the log table built over a Guid member, which Marten builds over a uuid cast of the member.
+    private static async Task<string> IndexOverAsync(NpgsqlConnection conn, string member)
+    {
+        await using var cmd = new NpgsqlCommand(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'observer' AND tablename = 'mt_doc_ingestedlog'"
+            + " AND strpos(indexdef, @member) > 0", conn);
+        cmd.Parameters.AddWithValue("member", $"'{member}'");
+        var found = new List<(string Name, string Def)>();
+        await using (var reader = await cmd.ExecuteReaderAsync())
+            while (await reader.ReadAsync())
+                found.Add((reader.GetString(0), reader.GetString(1)));
+        var (name, def) = Assert.Single(found);
+        Assert.Contains("uuid", def, StringComparison.Ordinal);
+        return name;
+    }
+
+    private static async Task<List<string>> ExplainAsync(NpgsqlConnection conn, string sql)
+    {
+        await using var explain = new NpgsqlCommand("EXPLAIN " + sql, conn);
+        var lines = new List<string>();
+        await using var reader = await explain.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            lines.Add(reader.GetString(0));
+        return lines;
     }
 
     [Fact]
