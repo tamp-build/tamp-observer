@@ -3,7 +3,8 @@
   // /api/channels/routing, POST /api/channels/{type}/test. AdministerInstance only. A reachback channel (one that
   // reaches an outside host) is shown disabled with the reason under enforcing/locked, never hidden. Secrets
   // (Slack webhook, Telegram bot token) are never sent to the browser: the field shows only whether one is set,
-  // and a blank value on save keeps the stored secret.
+  // and a blank value on save keeps the stored secret. A save the server refuses (TOBS-148) is a 400 keyed by field:
+  // nothing is stored, the form keeps what was typed, and each message shows next to its field.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
   import LoadingState from "../../components/ui/LoadingState.svelte";
@@ -12,6 +13,7 @@
   import { router } from "../../router.svelte";
   import { guard, timeout } from "../../net";
   import { timeAgo } from "../../format";
+  import { errorKey, saveOutcome, type FieldErrors } from "../../channels";
 
   type ChannelsView = components["schemas"]["ChannelsView"];
   type ChannelConfigView = components["schemas"]["ChannelConfigView"];
@@ -32,6 +34,8 @@
   let savingRouting = $state(false);
   let testing = $state<string | null>(null);
   let notice = $state<string | null>(null);
+  let noticeBad = $state(false);
+  let fieldErrors = $state<FieldErrors>({});
 
   function field(ch: ChannelConfigView, key: string): ChannelFieldView | undefined {
     return ch.fields.find((f) => f.key === key);
@@ -72,8 +76,9 @@
   async function saveConfig() {
     savingConfig = true;
     notice = null;
+    let problem: unknown = undefined;
     const err = await guard("save channel config", async () => {
-      const { data, response } = await api.PUT("/api/channels/config", {
+      const { data, error: body, response } = await api.PUT("/api/channels/config", {
         body: {
           smtp: { enabled: smtp.enabled, host: smtp.host, from: smtp.from, to: smtp.to },
           slack: { enabled: slack.enabled, webhookUrl: slack.webhookUrl || null },
@@ -81,11 +86,16 @@
         },
         ...timeout(),
       });
+      // Only a saved write re-hydrates; on a refusal the inputs keep what the admin typed.
       if (data) hydrate(data);
+      problem = body;
       return response;
     });
     savingConfig = false;
-    notice = err ? `Could not save (${err}).` : "Configuration saved.";
+    const outcome = saveOutcome(err, problem);
+    fieldErrors = outcome.errors;
+    notice = outcome.notice;
+    noticeBad = err !== null;
   }
 
   async function saveRouting() {
@@ -99,6 +109,7 @@
     });
     savingRouting = false;
     notice = err ? `Could not save routing (${err}).` : "Routing saved.";
+    noticeBad = err !== null;
   }
 
   async function sendTest(type: string) {
@@ -115,7 +126,10 @@
       return response;
     });
     testing = null;
-    if (err) notice = `Test failed to run (${err}).`;
+    if (err) {
+      notice = `Test failed to run (${err}).`;
+      noticeBad = true;
+    }
   }
 
   function enabledFor(type: string): boolean {
@@ -144,6 +158,12 @@
     load();
   });
 </script>
+
+{#snippet fieldError(type: string, key: string)}
+  {#if fieldErrors[errorKey(type, key)]}
+    <small class="ferr" id={`err-${type}-${key}`} data-field-error={errorKey(type, key)}>{fieldErrors[errorKey(type, key)]}</small>
+  {/if}
+{/snippet}
 
 <header class="surface-head"><h1>Notification channels</h1></header>
 
@@ -195,27 +215,34 @@
           />
           Enabled
         </label>
+        {@render fieldError(ch.type, "enabled")}
 
         {#if ch.type === "smtp"}
           <label class="fl"><span>Relay host</span>
-            <div class="field"><input class="mono" bind:value={smtp.host} placeholder={field(ch, "host")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="smtp.host" aria-invalid={fieldErrors[errorKey("smtp", "host")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("smtp", "host")] ? "err-smtp-host" : undefined} bind:value={smtp.host} placeholder={field(ch, "host")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            {@render fieldError("smtp", "host")}
           </label>
           <label class="fl"><span>From</span>
-            <div class="field"><input class="mono" bind:value={smtp.from} placeholder={field(ch, "from")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="smtp.from" aria-invalid={fieldErrors[errorKey("smtp", "from")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("smtp", "from")] ? "err-smtp-from" : undefined} bind:value={smtp.from} placeholder={field(ch, "from")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            {@render fieldError("smtp", "from")}
           </label>
           <label class="fl"><span>To</span>
-            <div class="field"><input class="mono" bind:value={smtp.to} placeholder={field(ch, "to")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="smtp.to" aria-invalid={fieldErrors[errorKey("smtp", "to")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("smtp", "to")] ? "err-smtp-to" : undefined} bind:value={smtp.to} placeholder={field(ch, "to")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            {@render fieldError("smtp", "to")}
           </label>
         {:else if ch.type === "slack"}
           <label class="fl"><span>Webhook URL {#if field(ch, "webhookUrl")?.set}<span class="tag">configured</span>{/if}</span>
-            <div class="field"><input class="mono" type="password" bind:value={slack.webhookUrl} placeholder={field(ch, "webhookUrl")?.set ? "•••••••• (leave blank to keep)" : field(ch, "webhookUrl")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="slack.webhookUrl" aria-invalid={fieldErrors[errorKey("slack", "webhookUrl")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("slack", "webhookUrl")] ? "err-slack-webhookUrl" : undefined} type="password" bind:value={slack.webhookUrl} placeholder={field(ch, "webhookUrl")?.set ? "•••••••• (leave blank to keep)" : field(ch, "webhookUrl")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            {@render fieldError("slack", "webhookUrl")}
           </label>
         {:else if ch.type === "telegram"}
           <label class="fl"><span>Bot token {#if field(ch, "botToken")?.set}<span class="tag">configured</span>{/if}</span>
-            <div class="field"><input class="mono" type="password" bind:value={telegram.botToken} placeholder={field(ch, "botToken")?.set ? "•••••••• (leave blank to keep)" : field(ch, "botToken")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="telegram.botToken" aria-invalid={fieldErrors[errorKey("telegram", "botToken")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "botToken")] ? "err-telegram-botToken" : undefined} type="password" bind:value={telegram.botToken} placeholder={field(ch, "botToken")?.set ? "•••••••• (leave blank to keep)" : field(ch, "botToken")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            {@render fieldError("telegram", "botToken")}
           </label>
           <label class="fl"><span>Chat id</span>
-            <div class="field"><input class="mono" bind:value={telegram.chatId} placeholder={field(ch, "chatId")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="telegram.chatId" aria-invalid={fieldErrors[errorKey("telegram", "chatId")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "chatId")] ? "err-telegram-chatId" : undefined} bind:value={telegram.chatId} placeholder={field(ch, "chatId")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            {@render fieldError("telegram", "chatId")}
           </label>
         {/if}
 
@@ -235,7 +262,7 @@
 
   <div class="save-row">
     <button class="btn pri" disabled={savingConfig} onclick={saveConfig}>{savingConfig ? "Saving…" : "Save configuration"}</button>
-    {#if notice}<span class="muted notice">{notice}</span>{/if}
+    {#if notice}<span class="muted notice" class:bad={noticeBad} role="status">{notice}</span>{/if}
   </div>
 
   <section class="panel routing">
@@ -354,6 +381,16 @@
   }
   .notice {
     font-size: var(--fs-label);
+  }
+  .notice.bad {
+    color: var(--err);
+  }
+  .ferr {
+    color: var(--err);
+    font-size: 12px;
+  }
+  .fl input[aria-invalid="true"] {
+    border-color: var(--err);
   }
   .routing {
     overflow: hidden;

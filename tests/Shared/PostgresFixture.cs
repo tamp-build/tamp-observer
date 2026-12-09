@@ -19,7 +19,7 @@ public sealed class PostgresFixture : IAsyncLifetime
     private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
 
     /// <summary>The server's default database, shared by every test in the class.</summary>
-    public string ConnectionString => _postgres.GetConnectionString();
+    public string ConnectionString => TestPostgres.ConnectionString(_postgres);
 
     public Task InitializeAsync() => _postgres.StartAsync();
 

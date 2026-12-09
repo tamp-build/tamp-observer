@@ -30,7 +30,7 @@ public sealed class PostgresApiFixture : IAsyncLifetime
     public IDocumentStore Docs => _factory.Services.GetRequiredService<IDocumentStore>();
 
     /// <summary>The shared database, for the plain tables the API reads directly (the alert history).</summary>
-    public string ConnectionString => _postgres.GetConnectionString();
+    public string ConnectionString => TestPostgres.ConnectionString(_postgres);
 
     /// <summary>The shared host's services, for reading process-wide state such as the parsed source-map cache.</summary>
     public IServiceProvider Services => _factory.Services;
@@ -55,7 +55,7 @@ public sealed class PostgresApiFixture : IAsyncLifetime
     public WebApplicationFactory<Program> Boot(params (string Name, string? Value)[] extra)
     {
         using var env = new EnvScope(
-            [("OBSERVER_DB", _postgres.GetConnectionString()), ("OBSERVER_REPLAY_BLOB", _blobDir), .. extra]);
+            [("OBSERVER_DB", ConnectionString), ("OBSERVER_REPLAY_BLOB", _blobDir), .. extra]);
         var factory = new Factory();
         try
         {

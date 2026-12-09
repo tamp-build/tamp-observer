@@ -1,0 +1,221 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+
+// Channel config validation on save (TOBS-148). The API answers a bad write with a 400 ValidationProblem keyed by
+// field and stores nothing; the admin page shows each message next to its field and a notice, and keeps what the
+// admin typed. The typed client is replaced with a fake, so each test states what the backend answered.
+
+const { GET, PUT, POST } = vi.hoisted(() => ({ GET: vi.fn(), PUT: vi.fn(), POST: vi.fn() }));
+vi.mock("./api/client", () => ({ api: { GET, PUT, POST } }));
+
+import { INVALID_NOTICE, errorKey, saveOutcome, validationErrors } from "./channels";
+
+function view() {
+  const f = (key: string, value: string | null, secret = false, set = false) => ({
+    key,
+    label: key,
+    value,
+    secret,
+    set,
+    placeholder: null,
+  });
+  const ch = (type: string, reachback: boolean, fields: ReturnType<typeof f>[]) => ({
+    type,
+    label: type,
+    reachback,
+    outsideHost: null,
+    allowedUnderMode: true,
+    enabled: false,
+    configured: false,
+    fields,
+    lastTest: null,
+  });
+  return {
+    mode: "Advisory",
+    reachbackAllowed: true,
+    channels: [
+      ch("smtp", false, [f("host", "relay.internal"), f("from", "o@x.internal"), f("to", "ops@x.internal")]),
+      ch("slack", true, [f("webhookUrl", null, true)]),
+      ch("telegram", true, [f("botToken", null, true), f("chatId", null)]),
+    ],
+    alertKinds: [],
+    routing: [],
+  };
+}
+
+const ok = (data: unknown) => ({ data, error: undefined, response: { ok: true, status: 200, statusText: "OK" } });
+const refused = (errors: Record<string, string[]>) => ({
+  data: undefined,
+  error: { title: "The channel configuration was not saved.", status: 400, errors },
+  response: { ok: false, status: 400, statusText: "Bad Request" },
+});
+
+describe("validationErrors", () => {
+  it("reads the first message of each field", () => {
+    expect(validationErrors({ errors: { "smtp.host": ["bad host", "ignored"], "slack.webhookUrl": ["bad url"] } })).toEqual({
+      "smtp.host": "bad host",
+      "slack.webhookUrl": "bad url",
+    });
+  });
+
+  it("is null for anything that is not a ValidationProblem with a message", () => {
+    for (const body of [undefined, null, "oops", {}, { errors: null }, { errors: {} }, { errors: { a: [] } }, { errors: { a: ["  "] } }])
+      expect(validationErrors(body)).toBeNull();
+  });
+
+  it("keys a channel field as type.field", () => {
+    expect(errorKey("telegram", "chatId")).toBe("telegram.chatId");
+  });
+});
+
+describe("saveOutcome", () => {
+  it("reports a save", () => {
+    expect(saveOutcome(null, undefined)).toEqual({ errors: {}, notice: "Configuration saved." });
+  });
+
+  it("reports a refusal with its field errors", () => {
+    expect(saveOutcome("400 Bad Request", { errors: { "smtp.to": ["bad"] } })).toEqual({
+      errors: { "smtp.to": "bad" },
+      notice: INVALID_NOTICE,
+    });
+  });
+
+  it("reports any other failure by status", () => {
+    expect(saveOutcome("500 Internal Server Error", { title: "boom" })).toEqual({
+      errors: {},
+      notice: "Could not save (500 Internal Server Error).",
+    });
+  });
+});
+
+describe("Channels page", () => {
+  let host: HTMLElement;
+  let component: ReturnType<typeof mount> | null = null;
+
+  async function render(): Promise<void> {
+    const Channels = (await import("./routes/admin/Channels.svelte")).default;
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    component = mount(Channels, { target: host, props: {} });
+    flushSync();
+    await vi.waitFor(() => {
+      flushSync();
+      if (!host.querySelector('input[name="smtp.host"]')) throw new Error("not loaded yet");
+    });
+  }
+
+  const input = (name: string) => host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+
+  function type(name: string, value: string): void {
+    const el = input(name);
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+
+  async function save(): Promise<void> {
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Save configuration"))!;
+    button.click();
+    await vi.waitFor(() => {
+      flushSync();
+      if (!host.querySelector(".notice")) throw new Error("no notice yet");
+    });
+  }
+
+  beforeEach(() => {
+    GET.mockReset();
+    PUT.mockReset();
+    POST.mockReset();
+    GET.mockResolvedValue(ok(view()));
+  });
+
+  afterEach(() => {
+    if (component) unmount(component);
+    component = null;
+    host?.remove();
+  });
+
+  it("shows each refused field's message next to it and keeps what was typed", async () => {
+    PUT.mockResolvedValue(
+      refused({
+        "smtp.host": ["The port must be a number from 1 to 65535."],
+        "smtp.to": ["Enter email addresses separated by commas."],
+        "slack.webhookUrl": ["Enter an absolute http or https URL."],
+      }),
+    );
+    await render();
+
+    type("smtp.host", "relay.internal:");
+    type("smtp.to", "not-an-email");
+    type("slack.webhookUrl", "not a url");
+    type("telegram.chatId", "-100123");
+    await save();
+
+    const notice = host.querySelector(".notice")!;
+    expect(notice.textContent).toBe(INVALID_NOTICE);
+    expect(notice.classList.contains("bad")).toBe(true);
+
+    const hostError = host.querySelector('[data-field-error="smtp.host"]')!;
+    expect(hostError.textContent).toContain("1 to 65535");
+    // The message sits in the same field label as its input, and the input points at it.
+    expect(hostError.closest("label")?.querySelector('input[name="smtp.host"]')).not.toBeNull();
+    expect(input("smtp.host").getAttribute("aria-invalid")).toBe("true");
+    expect(input("smtp.host").getAttribute("aria-describedby")).toBe(hostError.id);
+    expect(host.querySelector('[data-field-error="smtp.to"]')?.textContent).toContain("separated by commas");
+    expect(host.querySelector('[data-field-error="slack.webhookUrl"]')?.textContent).toContain("http or https");
+    expect(host.querySelector('[data-field-error="smtp.from"]')).toBeNull();
+    expect(input("smtp.from").getAttribute("aria-invalid")).toBeNull();
+
+    // Nothing the admin typed is cleared, the secret included.
+    expect(input("smtp.host").value).toBe("relay.internal:");
+    expect(input("smtp.to").value).toBe("not-an-email");
+    expect(input("slack.webhookUrl").value).toBe("not a url");
+    expect(input("telegram.chatId").value).toBe("-100123");
+
+    expect(PUT).toHaveBeenCalledTimes(1);
+    expect(PUT.mock.calls[0][1].body.smtp.host).toBe("relay.internal:");
+  });
+
+  it("shows an enabled-but-unconfigured refusal beside the toggle", async () => {
+    PUT.mockResolvedValue(refused({ "telegram.enabled": ["Enter a bot token and chat id before enabling Telegram."] }));
+    await render();
+
+    await save();
+
+    const err = host.querySelector('[data-field-error="telegram.enabled"]')!;
+    expect(err.textContent).toContain("before enabling Telegram");
+    expect(err.closest("section")?.querySelector('input[name="telegram.chatId"]')).not.toBeNull();
+  });
+
+  it("clears the field errors once a save goes through", async () => {
+    const saved = view();
+    saved.channels[0].fields[0].value = "relay.internal:587";
+    PUT.mockResolvedValueOnce(refused({ "smtp.host": ["bad"] })).mockResolvedValueOnce(ok(saved));
+    await render();
+
+    type("smtp.host", "relay.internal:");
+    await save();
+    expect(host.querySelector('[data-field-error="smtp.host"]')).not.toBeNull();
+
+    type("smtp.host", "relay.internal:587");
+    await save();
+    await vi.waitFor(() => {
+      flushSync();
+      if (host.querySelector(".notice")?.textContent !== "Configuration saved.") throw new Error("not saved yet");
+    });
+
+    expect(host.querySelector("[data-field-error]")).toBeNull();
+    expect(host.querySelector(".notice")?.classList.contains("bad")).toBe(false);
+    expect(input("smtp.host").value).toBe("relay.internal:587");
+  });
+
+  it("names the status for a failure that is not a validation problem", async () => {
+    PUT.mockResolvedValue({ data: undefined, error: undefined, response: { ok: false, status: 503, statusText: "Service Unavailable" } });
+    await render();
+
+    await save();
+
+    expect(host.querySelector(".notice")?.textContent).toBe("Could not save (503 Service Unavailable).");
+    expect(host.querySelector("[data-field-error]")).toBeNull();
+  });
+});

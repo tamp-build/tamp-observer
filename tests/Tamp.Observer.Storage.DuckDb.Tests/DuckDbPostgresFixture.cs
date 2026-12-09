@@ -22,7 +22,7 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
     /// <summary>The long-lived DuckDB reader shared across the class, as in production (TOBS-34).</summary>
     public DuckDbObservabilityStore Reads { get; private set; } = null!;
 
-    public string ConnectionString => _postgres.GetConnectionString();
+    public string ConnectionString => TestPostgres.ConnectionString(_postgres);
 
     public async Task InitializeAsync()
     {
