@@ -99,13 +99,17 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         ReceivedAt = DateTimeOffset.UtcNow,
     };
 
+    /// <summary>A stored metric point. <paramref name="attribute"/>, when given, is the point's one data point attribute
+    /// (<c>set</c>), which makes it a series of its own beside the metric's other attribute sets (TOBS-158).</summary>
     public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time,
-        string kind = MetricKinds.Gauge) => new()
+        string kind = MetricKinds.Gauge, string? attribute = null, string instance = "instance-1") => new()
     {
         ProjectId = project,
         ServiceId = service,
         Name = name,
         Kind = kind,
+        InstanceId = instance,
+        Attributes = attribute is null ? [] : new Dictionary<string, string> { ["set"] = attribute },
         Value = value,
         TimeUnixNano = time,
         ReceiptId = Guid.NewGuid().ToString("N"),

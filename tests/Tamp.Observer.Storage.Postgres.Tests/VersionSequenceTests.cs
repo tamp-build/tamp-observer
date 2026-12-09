@@ -40,13 +40,19 @@ public sealed class VersionSequenceTests(PostgresFixture pg) : IClassFixture<Pos
         var other = Guid.NewGuid();
         await StoreAsync(_store, Version(service, "1.0", 1), Version(service, "1.1", 2), Version(service, "1.2", 3), Version(other, "9", 7));
 
-        const int writers = 12;
+        // Eight writers released together, each taking ten numbers: a read-the-maximum-and-add-one allocation (the
+        // duplicate-sequence bug) collides many times over at this contention. Each writer's pool is held to one
+        // connection, which is all an allocation uses (the storage check closes its connection before the allocation
+        // opens one), so the test opens at most eight at once: twelve writers on default pools opened enough, beside
+        // the suite's other classes, to exhaust the Docker host's connection allowance (TOBS-158).
+        const int writers = 8;
         const int each = 10;
+        var bounded = TestPostgres.WithMaxPoolSize(_conn, 1);
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var runs = Enumerable.Range(0, writers).Select(_ => Task.Run(async () =>
         {
             // A store of its own per writer, as each evaluator process has.
-            using var store = ObserverStore.For(_conn);
+            using var store = ObserverStore.For(bounded);
             var allocator = new VersionSequenceAllocator(store);
             var taken = new List<long>();
             await start.Task;

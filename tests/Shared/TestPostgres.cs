@@ -40,4 +40,14 @@ internal static class TestPostgres
             ConnectionPruningInterval = 1,
             MaxPoolSize = 10,
         }.ConnectionString;
+
+    /// <summary>
+    /// <paramref name="connectionString"/> with a pool that opens at most <paramref name="maxPoolSize"/> connections
+    /// (TOBS-158), for a test that fans out concurrent workers. Every worker that builds a store of its own (as a
+    /// separate process would) gets a pool of its own, so the test's connections add up per worker: bounded here, a
+    /// worker waits for its pool rather than opening one more connection past the host's allowance described on
+    /// <see cref="ConnectionString"/>, and the test keeps its contention on the database within a known footprint.
+    /// </summary>
+    public static string WithMaxPoolSize(string connectionString, int maxPoolSize) =>
+        new NpgsqlConnectionStringBuilder(connectionString) { MaxPoolSize = maxPoolSize }.ConnectionString;
 }

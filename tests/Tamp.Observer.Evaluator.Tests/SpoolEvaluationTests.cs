@@ -311,6 +311,29 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         await SdkMetricIngest.AssertTieReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
     }
 
+    /// <summary>
+    /// TOBS-158: each instance's points are stored with the instance they came from, which is what lets the reads
+    /// combine instances reporting at different times, and a point that set neither value field is not stored at all:
+    /// it would otherwise be a 0 newer than the real reading, just like a flagged one.
+    /// </summary>
+    [Fact]
+    public async Task Instances_are_stored_apart_and_points_without_a_value_are_not_stored()
+    {
+        var admitted = await SdkMetricIngest.AdmitInstancesAsync(_store, new MartenEventSink(_store), "acme-instances");
+
+        await using (var q = _store.QuerySession())
+        {
+            var rows = await q.Query<IngestedMetric>().Where(m => m.ProjectId == admitted.ProjectId).ToListAsync();
+            Assert.Equal([4.0], rows.Where(m => m.Name == SdkMetricIngest.Idle).Select(m => m.Value));
+            Assert.Equal(
+                [("instance-1", 10.0), ("instance-2", 20.0), ("instance-gone", 100.0)],
+                rows.Where(m => m.Name == SdkMetricIngest.Done && m.ServiceId == admitted.ApiId)
+                    .Select(m => (m.InstanceId, m.Value)).OrderBy(r => r.InstanceId, StringComparer.Ordinal));
+        }
+
+        await SdkMetricIngest.AssertInstanceReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
+    }
+
     private static string ValueJson(string? document)
     {
         using var doc = JsonDocument.Parse(document!);

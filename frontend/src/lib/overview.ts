@@ -59,9 +59,9 @@ export function finiteSeries(buckets: readonly { value?: number | string | null 
   });
 }
 
-/** How a latest reading was combined (TOBS-155), when it combined more than one point: several attribute sets of the
- *  metric reported at the same instant, which the API adds for a sum and averages for a gauge. Null for one point,
- *  where the reading is simply that point's value. */
+/** How a latest reading was combined (TOBS-155), when it combined more than one point: the latest points of several
+ *  series of the metric (instances and attribute sets) live at the reading's instant (TOBS-158), which the API adds for
+ *  a sum and averages for a gauge. Null for one point, where the reading is simply that point's value. */
 export function metricCombination(kind: string | null | undefined, points: number | string | null | undefined): string | null {
   const n = Number(points ?? 1);
   if (!Number.isFinite(n) || n <= 1) return null;

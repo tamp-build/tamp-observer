@@ -493,7 +493,8 @@ FROM {_spans} WHERE {where} GROUP BY op, b";
     }
 
     // Metric reads fetch rows and reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155),
-    // so ties between attribute sets at one instant combine identically on both tiers. The gauge count is low-volume,
+    // so instances and attribute sets combine identically on both tiers (TOBS-158: each row carries the series it belongs
+    // to, built by MetricReadings.SeriesKey from the environment, instance and attributes). The gauge count is low-volume,
     // and it avoids DuckDB window/arg_max and DOUBLE-cast quirks over the Postgres json scanner. Value is read as text
     // and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point is
     // stored as (TOBS-149) back to the same doubles the Marten reads return.
@@ -504,7 +505,8 @@ SELECT json_extract_string(data,'$.Name') AS name,
        json_extract_string(data,'$.ServiceId') AS svc,
        json_extract_string(data,'$.Value') AS val,
        CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
-       json_extract_string(data,'$.Kind') AS kind
+       json_extract_string(data,'$.Kind') AS kind,
+       {SeriesColumns}
 FROM {_metrics}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
@@ -517,13 +519,14 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)], r =>
                     points.Add(new StoredMetricPoint(
                         (string)r["name"], Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]),
-                        r["kind"] as string)), ct);
+                        r["kind"] as string, SeriesKey(r))), ct);
         }
         return MetricReadings.Latest(points);
     }
 
     public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
     {
+        // From the staleness interval before the window, so a series live at its start counts in the first buckets.
         var where = "json_extract_string(data,'$.ProjectId') = $projectId"
             + " AND json_extract_string(data,'$.Name') = $name"
             + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start"
@@ -531,7 +534,7 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         var bind = new List<(string, object)>
         {
             ("projectId", projectId.ToString()), ("name", name),
-            ("start", window.StartUnixNano), ("end", window.EndUnixNano),
+            ("start", window.StartUnixNano - MetricReadings.StalenessNano), ("end", window.EndUnixNano),
         };
         if (serviceId is Guid svc)
         {
@@ -540,17 +543,30 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         }
         var sql = $@"
 SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val,
-       json_extract_string(data,'$.Kind') AS kind
+       json_extract_string(data,'$.Kind') AS kind, json_extract_string(data,'$.ServiceId') AS svc,
+       {SeriesColumns}
 FROM {_metrics} WHERE {where}";
         var points = new List<StoredMetricPoint>();
         await using (var lease = await OpenAsync(ct))
         {
             await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
                 points.Add(new StoredMetricPoint(
-                    name, serviceId ?? Guid.Empty, ParseDouble(r["val"]), Convert.ToInt64(r["t"]), r["kind"] as string)), ct);
+                    name, Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]), r["kind"] as string,
+                    SeriesKey(r))), ct);
         }
         return MetricReadings.Series(points, window, buckets);
     }
+
+    // The columns a metric row's series is built from (TOBS-158), read back by SeriesKey.
+    private const string SeriesColumns =
+        "json_extract_string(data,'$.EnvironmentId') AS env, json_extract_string(data,'$.InstanceId') AS inst, "
+        + "CAST(json_extract(data,'$.Attributes') AS VARCHAR) AS attrs";
+
+    private static string SeriesKey(IDataRecord r) => MetricReadings.SeriesKey(
+        r["env"] as string, r["inst"] as string,
+        r["attrs"] is string { Length: > 0 } attrs
+            ? System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(attrs)
+            : null);
 
     /// <summary>
     /// The instance-wide ingest-health history (TOBS-33) from the Postgres signal rollup, read through the attach and

@@ -560,7 +560,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     }
 
     // Both metric reads load the window's points and reduce them with MetricReadings, the definition every tier shares
-    // (TOBS-155), so a tie between attribute sets at one instant reads the same here as on DuckDB.
+    // (TOBS-155, TOBS-158), so instances and attribute sets combine the same here as on DuckDB. The series read starts
+    // the staleness interval early, so a series live at the window start counts in the first buckets.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
@@ -574,9 +575,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
+        var from = window.StartUnixNano - MetricReadings.StalenessNano;
         var q = session.Query<IngestedMetric>()
             .Where(m => m.ProjectId == projectId && m.Name == name
-                && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano);
+                && m.TimeUnixNano >= from && m.TimeUnixNano < window.EndUnixNano);
         if (serviceId is Guid svc) q = q.Where(m => m.ServiceId == svc);
         var points = await q.ToListAsync(ct);
         return MetricReadings.Series(points.Select(Stored), window, buckets);
@@ -594,7 +596,9 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         }
     }
 
-    private static StoredMetricPoint Stored(IngestedMetric m) => new(m.Name, m.ServiceId, m.Value, m.TimeUnixNano, m.Kind);
+    private static StoredMetricPoint Stored(IngestedMetric m) => new(
+        m.Name, m.ServiceId, m.Value, m.TimeUnixNano, m.Kind,
+        MetricReadings.SeriesKey(m.EnvironmentId?.ToString(), m.InstanceId, m.Attributes));
 
     private async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
