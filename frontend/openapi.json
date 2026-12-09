@@ -2361,6 +2361,33 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int32"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
           }
         ],
         "responses": {
@@ -2370,6 +2397,52 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AlertsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/issues/{issueId}/last-alert": {
+      "get": {
+        "tags": [
+          "Tamp.Observer.Api"
+        ],
+        "operationId": "IssueLastAlert",
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "issueId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLastAlertView"
                 }
               }
             }
@@ -2827,28 +2900,60 @@
   },
   "components": {
     "schemas": {
-      "AlertEventView": {
+      "AlertDeliveryView": {
         "required": [
-          "kind",
-          "issueId",
-          "title",
-          "atUtc"
+          "channel",
+          "outcome",
+          "reason"
         ],
         "type": "object",
         "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "AlertEventView": {
+        "required": [
+          "id",
+          "kind",
+          "issueId",
+          "issueShortId",
+          "title",
+          "errorType",
+          "atUtc",
+          "serviceId",
+          "serviceName",
+          "versionSequence",
+          "version",
+          "count",
+          "deliveries"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
           "kind": {
             "type": "string"
           },
           "issueId": {
             "type": "string",
             "format": "uuid"
-          },
-          "title": {
-            "type": "string"
-          },
-          "atUtc": {
-            "type": "string",
-            "format": "date-time"
           },
           "issueShortId": {
             "pattern": "^-?(?:0|[1-9]\\d*)$",
@@ -2858,6 +2963,57 @@
               "string"
             ],
             "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          },
+          "errorType": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "atUtc": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "serviceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "serviceName": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "versionSequence": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "version": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "count": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertDeliveryView"
+            }
           }
         }
       },
@@ -2917,6 +3073,12 @@
             "items": {
               "$ref": "#/components/schemas/AlertEventView"
             }
+          },
+          "nextCursor": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -4210,6 +4372,29 @@
               "string"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "IssueLastAlertView": {
+        "required": [
+          "issueId",
+          "latest"
+        ],
+        "type": "object",
+        "properties": {
+          "issueId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AlertEventView"
+              }
+            ]
           }
         }
       },

@@ -90,12 +90,37 @@ public sealed record IssueStatusRequest(string Status, long? ResolvedInVersionSe
 /// <summary>An alert rule (ADR 0016).</summary>
 public sealed record AlertRuleView(string Id, string Name, bool Enabled);
 
-/// <summary>A fired alert (history; not persisted yet). <see cref="IssueShortId"/> is the Issue's per-project number
-/// (TOBS-65), null until it has one, so the row links to /issues/ISS-n (TOBS-98).</summary>
-public sealed record AlertEventView(string Kind, Guid IssueId, string Title, DateTimeOffset AtUtc, long? IssueShortId = null);
+/// <summary>What one enabled channel did with a fired alert (TOBS-99). <see cref="Outcome"/> is <c>sent</c>,
+/// <c>failed</c>, <c>skipped</c> (policy: a reachback channel refused under enforcement) or <c>not-routed</c> (the
+/// routing matrix leaves the channel out); <see cref="Reason"/> says why for anything but sent.</summary>
+public sealed record AlertDeliveryView(string Channel, string Outcome, string? Reason);
 
-/// <summary>Alert rules + recent history for a project.</summary>
-public sealed record AlertsView(IReadOnlyList<AlertRuleView> Rules, IReadOnlyList<AlertEventView> History);
+/// <summary>A fired alert from the alert history (TOBS-99). <see cref="Kind"/> is NewIssue or RegressedIssue.
+/// <see cref="IssueShortId"/> is the Issue's per-project number (TOBS-65), null until it has one, so the row links to
+/// /issues/ISS-n (TOBS-98). <see cref="ServiceName"/> and <see cref="Version"/> are resolved when the history is read
+/// (null once the service or version is gone); <see cref="Count"/> is the Issue's count when the alert fired. An
+/// empty <see cref="Deliveries"/> means no channel was enabled.</summary>
+public sealed record AlertEventView(
+    long Id,
+    string Kind,
+    Guid IssueId,
+    long? IssueShortId,
+    string Title,
+    string? ErrorType,
+    DateTimeOffset AtUtc,
+    Guid ServiceId,
+    string? ServiceName,
+    long VersionSequence,
+    string? Version,
+    long Count,
+    IReadOnlyList<AlertDeliveryView> Deliveries);
+
+/// <summary>Alert rules + recent history for a project, newest first. <see cref="NextCursor"/> fetches the next
+/// (older) page; null on the last.</summary>
+public sealed record AlertsView(IReadOnlyList<AlertRuleView> Rules, IReadOnlyList<AlertEventView> History, string? NextCursor = null);
+
+/// <summary>The latest alert recorded for one Issue (TOBS-99), or null when none was.</summary>
+public sealed record IssueLastAlertView(Guid IssueId, AlertEventView? Latest);
 
 /// <summary>Runtime OIDC settings the SPA fetches at startup (ADR 0014), so the image is deployment-portable.</summary>
 public sealed record SpaConfig(

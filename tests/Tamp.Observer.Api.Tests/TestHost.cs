@@ -320,6 +320,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
     public FakeReplaySessionStore Replays { get; } = new();
     public FakeReplayBlobStore Blobs { get; } = new();
     public FakeAllowedIdentityStore Allowlist { get; } = new(allowlisted, role);
+    public FakeAlertHistoryReader AlertHistory { get; } = new();
 
     /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
     public HttpClient CreateAuthedClient(string subject = "user-123")
@@ -345,6 +346,25 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
             services.AddSingleton<IIssueStore>(Issues);
             services.AddSingleton<IReplaySessionStore>(Replays);
             services.AddSingleton<IReplayBlobStore>(Blobs);
+            services.AddSingleton<IAlertHistoryReader>(AlertHistory);
         });
     }
+}
+
+/// <summary>A canned alert history (TOBS-99): serves the views a test seeded and records the paging each read asked
+/// for, so a fast-lane test can check how the endpoint translated its query string.</summary>
+public sealed class FakeAlertHistoryReader : IAlertHistoryReader
+{
+    public List<AlertEventView> History { get; } = [];
+    public string? NextCursor { get; set; }
+    public (Guid ProjectId, int Limit, string? Cursor, DateTimeOffset? Before)? LastPage { get; private set; }
+
+    public Task<AlertHistoryViewPage> ProjectAsync(Guid projectId, int limit, string? cursor, DateTimeOffset? before, CancellationToken ct)
+    {
+        LastPage = (projectId, limit, cursor, before);
+        return Task.FromResult(new AlertHistoryViewPage([.. History.Take(limit)], NextCursor));
+    }
+
+    public Task<AlertEventView?> LatestForIssueAsync(Guid projectId, Guid issueId, CancellationToken ct) =>
+        Task.FromResult(History.Where(h => h.IssueId == issueId).OrderByDescending(h => h.AtUtc).FirstOrDefault());
 }

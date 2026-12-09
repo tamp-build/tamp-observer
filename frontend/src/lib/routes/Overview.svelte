@@ -22,6 +22,7 @@
   import { issueKey, issuePath } from "../issueKey";
   import IssueKey from "../components/issue/IssueKey.svelte";
   import { requestFailed, topIssueCell } from "../overview";
+  import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
   import ErrorState from "../components/ui/ErrorState.svelte";
 
   interface Props {
@@ -94,7 +95,7 @@
       api.GET("/api/projects/{projectId}/operations", { params: { path: { projectId }, query: { start, end, limit: 10 } } }),
       api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { limit: 5 } } }),
       api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId } } }),
-      api.GET("/api/projects/{projectId}/alerts", { params: { path: { projectId } } }),
+      api.GET("/api/projects/{projectId}/alerts", { params: { path: { projectId }, query: { limit: 5 } } }),
       api.GET("/api/projects/{projectId}/sessions", { params: { path: { projectId } } }),
       api.GET("/api/projects/{projectId}/series", { params: { path: { projectId }, query: { start, end, buckets: 48 } } }),
       api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24 } } }),
@@ -275,12 +276,13 @@
       <section class="panel">
         <div class="panel-head"><h2 class="h">Alerts</h2><a href={router.projectHref(projectId, "/alerts")} use:link data-keep-filters="true">All</a></div>
         {#if !alerts || alerts.history.length === 0}
-          <div class="pad"><p class="muted small">No alerts fired in this window.</p></div>
+          <div class="pad"><p class="muted small">No alerts recorded yet.</p></div>
         {:else}
-          {#each alerts.history.slice(0, 5) as ev (ev.issueId + ev.atUtc)}
+          {#each alerts.history.slice(0, 5) as ev (ev.id)}
+            {@const sent = deliverySummary(ev.deliveries)}
             <a class="srow" href={router.projectHref(projectId, issuePath({ id: ev.issueId, shortId: ev.issueShortId }))} use:link data-keep-filters="true">
               <span class="atitle">{#if issueKey(ev.issueShortId)}<IssueKey id={ev.issueId} shortId={ev.issueShortId} />{" · "}{/if}{ev.title}</span>
-              <span class="muted small">{ev.kind} · {timeAgo(ev.atUtc)}</span>
+              <span class="muted small">{alertKindLabel(ev.kind)} · <span class="adeliv {sent.tone}" title={ev.deliveries.map(deliveryTitle).join("\n")}>{sent.text}</span> · {timeAgo(ev.atUtc)}</span>
             </a>
           {/each}
         {/if}
@@ -322,6 +324,9 @@
   .callout { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap-3) var(--gap-4); padding: 12px 16px; border: 1px solid var(--regr-border); border-radius: var(--r-panel); background: var(--regr-wash); }
   .callout .msg { margin: 0; flex: 1 1 320px; color: #f1dcc8; }
   .small { font-size: 12px; }
+  .adeliv.ok { color: var(--res-fg); }
+  .adeliv.err { color: var(--err); }
+  .adeliv.warn { color: var(--warn); }
 
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--gap-3); }
   .tile { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-panel); }

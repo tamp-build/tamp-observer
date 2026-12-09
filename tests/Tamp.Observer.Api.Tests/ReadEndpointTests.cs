@@ -337,6 +337,87 @@ public sealed class ReadEndpointTests
         Assert.Empty(alerts.History);
     }
 
+    private static AlertEventView Fired(long id, Guid issue, DateTimeOffset at, string kind = "NewIssue") =>
+        new(id, kind, issue, 42, "Boom", "TimeoutException", at, Service, "api", 3, "1.4.2", 7,
+            [new AlertDeliveryView("smtp", "sent", null), new AlertDeliveryView("slack", "failed", "502")]);
+
+    [Fact]
+    public async Task Alerts_returns_the_recorded_history_and_the_next_cursor()
+    {
+        using var app = new ApiFactory(role: Role.Viewer);
+        var issue = Guid.NewGuid();
+        var at = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+        app.AlertHistory.History.AddRange([Fired(2, issue, at.AddMinutes(1)), Fired(1, issue, at)]);
+        app.AlertHistory.NextCursor = "123.1";
+        using var client = app.CreateAuthedClient();
+
+        var alerts = await client.GetFromJsonAsync<AlertsView>($"/api/projects/{Project}/alerts");
+
+        Assert.Equal([2L, 1L], alerts!.History.Select(h => h.Id));
+        Assert.Equal("123.1", alerts.NextCursor);
+        var first = alerts.History[0];
+        Assert.Equal(("api", "1.4.2", 42L), (first.ServiceName, first.Version, first.IssueShortId!.Value));
+        Assert.Equal(["sent", "failed"], first.Deliveries.Select(d => d.Outcome));
+        Assert.Equal((Project, AlertHistoryViews.DefaultLimit, (string?)null, (DateTimeOffset?)null), app.AlertHistory.LastPage!.Value);
+    }
+
+    [Fact]
+    public async Task Alerts_passes_the_paging_through_and_bounds_the_limit()
+    {
+        using var app = new ApiFactory(role: Role.Viewer);
+        using var client = app.CreateAuthedClient();
+
+        await client.GetFromJsonAsync<AlertsView>(
+            $"/api/projects/{Project}/alerts?limit=5000&cursor=1765274400000000.9&before=2026-12-09T10:00:00Z");
+        Assert.Equal((Project, 200, "1765274400000000.9", new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero)),
+            app.AlertHistory.LastPage!.Value);
+
+        await client.GetFromJsonAsync<AlertsView>($"/api/projects/{Project}/alerts?limit=0");
+        Assert.Equal(1, app.AlertHistory.LastPage!.Value.Limit);
+    }
+
+    [Fact]
+    public async Task Alerts_refuses_a_cursor_it_did_not_hand_out()
+    {
+        using var app = new ApiFactory(role: Role.Viewer);
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.GetAsync($"/api/projects/{Project}/alerts?cursor=not-a-cursor");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Null(app.AlertHistory.LastPage);
+    }
+
+    [Fact]
+    public async Task Last_alert_is_the_issues_newest_or_null()
+    {
+        using var app = new ApiFactory(role: Role.Viewer);
+        var issue = Guid.NewGuid();
+        var at = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+        app.AlertHistory.History.AddRange([Fired(1, issue, at), Fired(2, issue, at.AddHours(1), "RegressedIssue")]);
+        using var client = app.CreateAuthedClient();
+
+        var last = await client.GetFromJsonAsync<IssueLastAlertView>($"/api/projects/{Project}/issues/{issue}/last-alert");
+        var none = await client.GetFromJsonAsync<IssueLastAlertView>($"/api/projects/{Project}/issues/{Guid.NewGuid()}/last-alert");
+
+        Assert.Equal((issue, 2L, "RegressedIssue"), (last!.IssueId, last.Latest!.Id, last.Latest.Kind));
+        Assert.Null(none!.Latest);
+    }
+
+    [Theory]
+    [InlineData("/alerts")]
+    [InlineData("/issues/00000000-0000-0000-0000-000000000001/last-alert")]
+    public async Task Alert_history_is_closed_without_view_errors(string path)
+    {
+        using var app = new ApiFactory(role: (Role)99);
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.GetAsync($"/api/projects/{Project}{path}");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Null(app.AlertHistory.LastPage);
+    }
+
     [Fact]
     public async Task Me_reports_the_role_and_its_capabilities_sorted()
     {

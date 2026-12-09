@@ -214,6 +214,34 @@ helm upgrade --install observer deploy/helm/tamp-observer \
 Health alerts reach a channel only through the routing matrix: on an installation that already saved a matrix,
 tick the "Health warning" row on the Notification channels page to start receiving them.
 
+## Alert history
+
+Every alert that is fanned out to the notification channels is recorded (TOBS-99) in a plain Postgres table,
+`observer.observer_alert`, whatever the telemetry tier: new and regressed Issue alerts from the evaluator, and health
+alerts from the API's health watcher. Each row keeps the kind, project, Issue (with its short id), service, version,
+title and when it fired, and for every enabled channel what happened to it: **sent**, **failed** (with the error,
+a timeout included), **skipped** (a reachback channel refused under enforcing mode) or **not routed** (the routing
+matrix leaves that channel out for the kind). An alert raised with no channel enabled is recorded with no
+deliveries. Recording is best-effort like delivery (ADR 0016): a failed write is logged and never fails an ingest
+pass or a health tick, and there is no redelivery. Every replica reads the same table.
+
+The Alerts page and the Overview rail show a project's history newest first (`GET /api/projects/{id}/alerts`, paged
+with `limit` and the returned `nextCursor`, or `before=<instant>`), and an Issue's detail shows its last alert
+(`GET /api/projects/{id}/issues/{issueId}/last-alert`). The evaluator's hourly retention pass prunes alerts by when
+they fired, with its own keep window, and the Storage & health retention inventory lists the table as "Alert
+history".
+
+| Variable                                | Host      | Values     | Default | Meaning                                         |
+|-----------------------------------------|-----------|------------|---------|-------------------------------------------------|
+| `OBSERVER_ALERT_HISTORY_RETENTION_DAYS` | evaluator | days (> 0) | `30`    | Keep window for recorded alerts, by fire time. |
+
+A missing or invalid value falls back to the default. With the Helm chart, set it as
+`evaluator.retention.alertDays`:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer --set evaluator.retention.alertDays=90
+```
+
 ## Authentication
 
 Authentication is **always external** (ADR 0013): tamp-observer never stores passwords. It validates OIDC

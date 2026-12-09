@@ -772,6 +772,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{projectId}/issues/{issueId}/last-alert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["IssueLastAlert"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{projectId}/issues/triage": {
         parameters: {
             query?: never;
@@ -888,15 +904,32 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AlertDeliveryView: {
+            channel: string;
+            outcome: string;
+            reason: null | string;
+        };
         AlertEventView: {
+            /** Format: int64 */
+            id: number | string;
             kind: string;
             /** Format: uuid */
             issueId: string;
+            /** Format: int64 */
+            issueShortId: null | number | string;
             title: string;
+            errorType: null | string;
             /** Format: date-time */
             atUtc: string;
+            /** Format: uuid */
+            serviceId: string;
+            serviceName: null | string;
             /** Format: int64 */
-            issueShortId?: null | number | string;
+            versionSequence: number | string;
+            version: null | string;
+            /** Format: int64 */
+            count: number | string;
+            deliveries: components["schemas"]["AlertDeliveryView"][];
         };
         AlertKindView: {
             key: string;
@@ -911,6 +944,7 @@ export interface components {
         AlertsView: {
             rules: components["schemas"]["AlertRuleView"][];
             history: components["schemas"]["AlertEventView"][];
+            nextCursor?: null | string;
         };
         AllowUserRequest: {
             email: string;
@@ -1203,6 +1237,11 @@ export interface components {
             muted: number | string;
             /** Format: int32 */
             total: number | string;
+        };
+        IssueLastAlertView: {
+            /** Format: uuid */
+            issueId: string;
+            latest: null | components["schemas"]["AlertEventView"];
         };
         IssueSeries: {
             fingerprint: string;
@@ -3210,7 +3249,11 @@ export interface operations {
     };
     ProjectAlerts: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number | string;
+                cursor?: string;
+                before?: string;
+            };
             header?: never;
             path: {
                 projectId: string;
@@ -3226,6 +3269,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AlertsView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    IssueLastAlert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+                issueId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueLastAlertView"];
                 };
             };
             /** @description Forbidden */

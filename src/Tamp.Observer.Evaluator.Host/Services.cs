@@ -1,6 +1,7 @@
 using Marten;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Tamp.Observer.Alerting;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
@@ -35,9 +36,11 @@ sealed class RetentionService(string connectionString, IDocumentStore store, Ret
 /// <see cref="ChannelSettings"/> and builds the enabled channels and routing matrix from it, so admin edits in the
 /// UI take effect without restarting the evaluator. Falls back to env-configured channels when the saved config
 /// enables none (a fresh install). With the installation's public URL known, each Issue alert carries the short link
-/// to its Issue (TOBS-98, see <see cref="AlertLinks"/>).</summary>
+/// to its Issue (TOBS-98, see <see cref="AlertLinks"/>). Every alert and its per-channel outcomes go to the alert
+/// history (TOBS-99); a channel or recording failure is logged and never reaches ingest.</summary>
 sealed class DbChannelAlertDispatcher(
-    IDocumentStore store, HttpClient http, IReadOnlyList<INotificationChannel> envFallback, Uri? publicUrl = null)
+    IDocumentStore store, HttpClient http, IReadOnlyList<INotificationChannel> envFallback, Uri? publicUrl = null,
+    IAlertRecorder? recorder = null, ILogger? log = null)
     : IAlertDispatcher
 {
     public async Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
@@ -45,6 +48,10 @@ sealed class DbChannelAlertDispatcher(
         await using var session = store.QuerySession();
         var settings = await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId, ct);
         var linked = alerts.Select(a => AlertLinks.Apply(a, publicUrl)).ToList();
-        await ChannelFactory.Dispatcher(settings, http, envFallback).DispatchAsync(linked, gate, ct);
+        await ChannelFactory.Dispatcher(settings, http, envFallback,
+                (channel, ex) => log?.LogWarning(ex, "Alert delivery to {Channel} failed", channel),
+                recorder,
+                ex => log?.LogWarning(ex, "Recording {Count} alert(s) in the alert history failed", linked.Count))
+            .DispatchAsync(linked, gate, ct);
     }
 }

@@ -80,6 +80,9 @@ services:
       OBSERVER_DB: "Host=postgres;Port=5432;Database=observer;Username=observer;Password=observer"
       OBSERVER_SPOOL: /spool
       OBSERVER_RAWBUCKET: file
+      # Keep window of the alert history (TOBS-99): recorded alerts fired longer ago than this many days are pruned
+      # by the hourly retention pass, which also prunes telemetry, the rollup and closed health events.
+      OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
     volumes:
       - observer-spool:/spool
     depends_on:

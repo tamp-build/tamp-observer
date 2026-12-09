@@ -235,6 +235,7 @@ public static class HealthLogic
         ["metrics"] = "Metric points",
         ["rollup"] = "Rollup (charts, sparklines)",
         ["health-events"] = "Health events",
+        ["alerts"] = "Alert history",
     };
 
     /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
@@ -270,6 +271,8 @@ public static class HealthLogic
                 "rollup" => status.RollupRetentionDays,
                 // 0 means the reporting evaluator predates the health-event log: not reported, not "keep 0 days".
                 "health-events" => status.HealthEventRetentionDays > 0 ? status.HealthEventRetentionDays : null,
+                // Likewise for an evaluator that predates the alert history (TOBS-99).
+                "alerts" => status.AlertRetentionDays > 0 ? status.AlertRetentionDays : null,
                 _ => status.TelemetryRetentionDays,
             };
             var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
@@ -287,7 +290,7 @@ public static class HealthLogic
 
         return new RetentionView(
             schedulerStatus, schedulerNote, status?.IntervalMinutes, status?.LastRunAt, next,
-            status is null ? null : status.LastTelemetryRemoved + status.LastRollupRemoved + status.LastHealthEventsRemoved,
+            status is null ? null : RetentionRunner.Removed(status),
             rows, VolumeNote);
     }
 

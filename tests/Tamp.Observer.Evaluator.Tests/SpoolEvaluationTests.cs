@@ -202,6 +202,97 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(1, dispatcher.Alerts[1].ShortId);
     }
 
+    private sealed class TestChannel(string name, bool reachback = false, Exception? fails = null) : Tamp.Observer.Alerting.INotificationChannel
+    {
+        public string Name => name;
+        public bool IsReachback => reachback;
+        public int Sent { get; private set; }
+
+        public Task SendAsync(Tamp.Observer.Alerting.AlertEvent alert, CancellationToken ct = default)
+        {
+            if (fails is not null)
+                throw fails;
+            Sent++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ThrowingRecorder : Tamp.Observer.Alerting.IAlertRecorder
+    {
+        public Task RecordAsync(IReadOnlyList<Tamp.Observer.Alerting.DispatchedAlert> alerts, CancellationToken ct = default) =>
+            throw new Npgsql.NpgsqlException("the alert history is unreachable");
+    }
+
+    /// <summary>TOBS-99: the alert a pass raises is recorded with what each enabled channel did, including a channel
+    /// that failed, and the failing channel does not fail the pass.</summary>
+    [Fact]
+    public async Task An_alert_fired_by_an_ingest_pass_is_recorded_with_each_channels_outcome()
+    {
+        await SeedProjectAsync("acme");
+        await using (var s = _store.LightweightSession())
+        {
+            s.Store(new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing });
+            await s.SaveChangesAsync();
+        }
+        var smtp = new TestChannel("smtp");
+        var slack = new TestChannel("slack", reachback: true);
+        var telegram = new TestChannel("telegram", reachback: true);
+        var webhook = new TestChannel("webhook", fails: new HttpRequestException("Response status code does not indicate success: 502 (Bad Gateway)."));
+        var routing = new Dictionary<Tamp.Observer.Alerting.AlertKind, IReadOnlySet<string>>
+        {
+            [Tamp.Observer.Alerting.AlertKind.NewIssue] = new HashSet<string> { "smtp", "slack", "webhook" },
+        };
+        var dispatcher = new Tamp.Observer.Alerting.AlertDispatcher(
+            [smtp, slack, telegram, webhook], routing: routing, recorder: new PostgresAlertRecorder(_conn));
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher);
+
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        var before = DateTimeOffset.UtcNow;
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        var project = await ProjectIdAsync("acme");
+        Issue issue;
+        await using (var q = _store.QuerySession())
+            issue = await q.Query<Issue>().SingleAsync();
+        var row = Assert.Single((await AlertHistory.ProjectPageAsync(_conn, project, 10)).Rows);
+        Assert.Equal(
+            ("NewIssue", (Guid?)issue.Id, (long?)1, (Guid?)issue.ServiceId, (long?)1, "Boom", 1L),
+            (row.Kind, row.IssueId, row.IssueShortId, row.ServiceId, row.VersionSequence, row.Title, row.Count));
+        Assert.InRange(row.FiredAt, before.AddSeconds(-1), DateTimeOffset.UtcNow.AddSeconds(1));
+        Assert.Equal(
+            [
+                new AlertDeliveryRow("smtp", "sent", null),
+                new AlertDeliveryRow("slack", "skipped", "Reachback channel refused under Enforcing mode."),
+                new AlertDeliveryRow("telegram", "not-routed", Tamp.Observer.Alerting.AlertDispatcher.NotRoutedReason),
+                new AlertDeliveryRow("webhook", "failed", "Response status code does not indicate success: 502 (Bad Gateway)."),
+            ],
+            row.Deliveries);
+        Assert.Equal((1, 0, 0), (smtp.Sent, slack.Sent, telegram.Sent));
+        Assert.Equal(row.Id, (await AlertHistory.LatestForIssueAsync(_conn, project, issue.Id))!.Id);
+    }
+
+    /// <summary>TOBS-99: recording is best-effort (ADR 0016). A history write that fails is reported, and the pass that
+    /// raised the alert still admits its event and delivers the alert.</summary>
+    [Fact]
+    public async Task A_recording_failure_never_fails_ingest()
+    {
+        await SeedProjectAsync("acme");
+        var smtp = new TestChannel("smtp");
+        var reported = new List<Exception>();
+        var dispatcher = new Tamp.Observer.Alerting.AlertDispatcher(
+            [smtp], recorder: new ThrowingRecorder(), onRecordError: reported.Add);
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher);
+
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        Assert.Empty(Directory.GetFiles(_spoolDir)); // acknowledged, not left for a retry
+        Assert.Equal(1, smtp.Sent);
+        Assert.IsType<Npgsql.NpgsqlException>(Assert.Single(reported));
+        await using var q = _store.QuerySession();
+        Assert.Equal(1, (await q.Query<Issue>().SingleAsync()).Count);
+    }
+
     [Fact]
     public async Task Error_spans_create_and_increment_an_issue()
     {

@@ -48,6 +48,8 @@ Reminders:
     until an object-storage blob tier exists.
   - Telemetry retention (TOBS-24): raw spans/logs/metrics are pruned after {{ .Values.evaluator.retention.telemetryDays }}d, rollup
     aggregates after {{ .Values.evaluator.retention.rollupDays }}d (evaluator, hourly; ClickHouse uses native TTL). Issues/entities are kept.
+  - The alert history (TOBS-99) is pruned after {{ .Values.evaluator.retention.alertDays }}d, closed health events after
+    {{ .Values.evaluator.retention.healthEventDays }}d.
   {{- if and .Values.dex.enabled (not .Values.dex.github.clientId) }}
   - WARNING: dex.enabled but dex.github.clientId is empty. Set it (and secrets.dexGithubClientSecret) or logins fail.
   {{- end }}
