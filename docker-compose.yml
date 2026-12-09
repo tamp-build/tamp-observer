@@ -113,6 +113,13 @@ services:
       # Keep window of the alert history (TOBS-99): recorded alerts fired longer ago than this many days are pruned
       # by the hourly retention pass, which also prunes telemetry, the rollup and closed health events.
       OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
+      # Alert delivery (TOBS-128): alerts go through a transactional outbox and a delivery worker, off the ingest path.
+      # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
+      # to the cap, for at most the given attempts, then recorded as failed in the alert history.
+      OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC: "${OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC:-10}"
+      OBSERVER_ALERT_MAX_ATTEMPTS: "${OBSERVER_ALERT_MAX_ATTEMPTS:-5}"
+      OBSERVER_ALERT_RETRY_BASE_SEC: "${OBSERVER_ALERT_RETRY_BASE_SEC:-10}"
+      OBSERVER_ALERT_RETRY_MAX_SEC: "${OBSERVER_ALERT_RETRY_MAX_SEC:-300}"
     volumes:
       - observer-spool:/spool
     # Reads and deletes in the spool through the spool group (see spool-init).
@@ -147,11 +154,24 @@ services:
       # for parsed maps cached between stack-trace views, in MB (0 turns the cache off).
       OBSERVER_SYMBOLS_MAX_UPLOAD_MB: "${OBSERVER_SYMBOLS_MAX_UPLOAD_MB:-20}"
       OBSERVER_SYMBOLS_CACHE_MB: "${OBSERVER_SYMBOLS_CACHE_MB:-128}"
+      # Browser front-door caps (TOBS-125): the largest replay chunk in MB and browser-telemetry batch in KB (larger
+      # gets 413), the most events per batch (more gets 413), and the longest string kept in a batch (longer is cut).
+      OBSERVER_REPLAY_MAX_CHUNK_MB: "${OBSERVER_REPLAY_MAX_CHUNK_MB:-16}"
+      OBSERVER_CLIENT_MAX_BATCH_KB: "${OBSERVER_CLIENT_MAX_BATCH_KB:-1024}"
+      OBSERVER_CLIENT_MAX_EVENTS: "${OBSERVER_CLIENT_MAX_EVENTS:-100}"
+      OBSERVER_CLIENT_MAX_FIELD_CHARS: "${OBSERVER_CLIENT_MAX_FIELD_CHARS:-16384}"
       # OTLP ingest auth (ADR 0020): the same token the collector requires. The API sends it as a bearer header on
       # its own self-telemetry and its browser-telemetry relay; empty sends nothing, matching an auth-off collector.
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
       # Replay blobs (TOBS-117) on a named volume, so recordings survive the container being recreated.
       OBSERVER_REPLAY_BLOB: /data/replay
+      # Alert delivery (TOBS-128), for the health watcher's alerts: they go through a transactional outbox and a delivery worker, off the ingest path.
+      # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
+      # to the cap, for at most the given attempts, then recorded as failed in the alert history.
+      OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC: "${OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC:-10}"
+      OBSERVER_ALERT_MAX_ATTEMPTS: "${OBSERVER_ALERT_MAX_ATTEMPTS:-5}"
+      OBSERVER_ALERT_RETRY_BASE_SEC: "${OBSERVER_ALERT_RETRY_BASE_SEC:-10}"
+      OBSERVER_ALERT_RETRY_MAX_SEC: "${OBSERVER_ALERT_RETRY_MAX_SEC:-300}"
     volumes:
       - observer-replay:/data/replay
     extra_hosts:

@@ -42,6 +42,8 @@ describe("startRecording", () => {
       innerHeight: 720,
       setInterval: vi.fn(() => 1),
       clearInterval: vi.fn(),
+      setTimeout: vi.fn(() => 2),
+      clearTimeout: vi.fn(),
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     });
@@ -280,5 +282,154 @@ describe("startRecording", () => {
     await vi.waitFor(() => expect(rr.state.stopped).toBe(true));
     expect(window.clearInterval).toHaveBeenCalled();
     rec.stop();
+  });
+  // Delivery (TOBS-125): a chunk the front door could not take is retried with capped backoff, never one it refused
+  // for good, and a backlog that cannot be delivered is bounded, dropping its oldest chunks and counting them.
+  describe("delivery", () => {
+    type Mock = { mock: { calls: unknown[][] } };
+    const intervalTick = () => (window.setInterval as unknown as Mock).mock.calls[0][0] as () => void;
+    const timeouts = () => (window.setTimeout as unknown as Mock).mock.calls as [() => void, number][];
+    const lastTimeout = () => timeouts()[timeouts().length - 1];
+    let answer: () => Response;
+    let replayPosts: number[][];
+
+    function event(n: number): void {
+      rr.state.emit?.({ type: 3, timestamp: n, data: { source: 2, n } });
+    }
+
+    async function started() {
+      const { startRecording, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS } = await import("./recorder");
+      const rec = startRecording("key", {}, { maskingLevel: "strict" });
+      await rec.ready;
+      replayPosts = [];
+      // Every post from here on (the recorder's own fetch goes through the network hook, so it may be a Request).
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
+        const body = JSON.parse(text) as { events: { data: { n: number } }[] };
+        replayPosts.push(body.events.map((e) => e.data.n));
+        return answer();
+      });
+      return { rec, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS };
+    }
+
+    it.each([408, 429, 500, 502, 503])("retries a chunk answered %i and delivers it before newer events", async (status) => {
+      const { rec, RETRY_BASE_MS } = await started();
+      answer = () => new Response("{}", { status });
+
+      event(1);
+      intervalTick()();
+      await vi.waitFor(() => expect(replayPosts).toHaveLength(1));
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(1));
+      expect(lastTimeout()[1]).toBeLessThanOrEqual(RETRY_BASE_MS);
+
+      // While backing off, the timer only seals what was captured; nothing is sent.
+      answer = () => new Response("{}", { status: 202 });
+      event(2);
+      intervalTick()();
+      await Promise.resolve();
+      expect(replayPosts).toHaveLength(1);
+
+      lastTimeout()[0]();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1], [2]]));
+      expect(rec.droppedChunks).toBe(0);
+      rec.stop();
+    });
+
+    it("retries a network failure", async () => {
+      const { rec } = await started();
+      let fail = true;
+      answer = () => {
+        if (fail) throw new TypeError("network down");
+        return new Response("{}", { status: 202 });
+      };
+
+      event(1);
+      intervalTick()();
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(1));
+      fail = false;
+      lastTimeout()[0]();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1]]));
+      expect(rec.droppedChunks).toBe(0);
+      rec.stop();
+    });
+
+    it.each([400, 401, 404, 413, 422])("never retries a chunk answered %i, and counts it as dropped", async (status) => {
+      const { rec } = await started();
+      answer = () => new Response("{}", { status });
+
+      event(1);
+      intervalTick()();
+      await vi.waitFor(() => expect(rec.droppedChunks).toBe(1));
+      expect(timeouts()).toHaveLength(0);
+
+      answer = () => new Response("{}", { status: 202 });
+      event(2);
+      intervalTick()();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [2]]));
+      expect(rr.state.stopped).toBe(false);
+      rec.stop();
+    });
+
+    it("backs off exponentially, capped, and honours Retry-After", async () => {
+      const { rec, RETRY_BASE_MS, RETRY_MAX_MS } = await started();
+      answer = () => new Response("{}", { status: 503 });
+
+      event(1);
+      intervalTick()();
+      for (let attempt = 1; attempt <= 12; attempt++) {
+        await vi.waitFor(() => expect(timeouts()).toHaveLength(attempt));
+        const delay = lastTimeout()[1];
+        const ceiling = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1));
+        expect(delay).toBeGreaterThanOrEqual(ceiling / 2);
+        expect(delay).toBeLessThanOrEqual(ceiling);
+        lastTimeout()[0]();
+      }
+
+      answer = () => new Response("{}", { status: 429, headers: { "Retry-After": "7" } });
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(13));
+      lastTimeout()[0]();
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(14));
+      expect(lastTimeout()[1]).toBeGreaterThanOrEqual(7000);
+      rec.stop();
+    });
+
+    it("keeps a bounded backlog while delivery fails, dropping the oldest chunks and counting them", async () => {
+      const { rec, MAX_PENDING_CHUNKS } = await started();
+      answer = () => {
+        throw new TypeError("network down");
+      };
+      const total = MAX_PENDING_CHUNKS + 7;
+
+      // One chunk per timer tick. The first is in flight when it fails, then waits at the head of the backlog.
+      for (let n = 1; n <= total; n++) {
+        event(n);
+        intervalTick()();
+        await Promise.resolve();
+      }
+      await vi.waitFor(() => expect(rec.droppedChunks).toBe(total - MAX_PENDING_CHUNKS));
+
+      answer = () => new Response("{}", { status: 202 });
+      replayPosts = [];
+      lastTimeout()[0]();
+      await vi.waitFor(() => expect(replayPosts).toHaveLength(MAX_PENDING_CHUNKS));
+      // The newest chunks survive, in capture order.
+      expect(replayPosts.flat()).toEqual(Array.from({ length: MAX_PENDING_CHUNKS }, (_, i) => total - MAX_PENDING_CHUNKS + 1 + i));
+      rec.stop();
+    });
+
+    it("stops retrying once stopped, sending what is left in one final flush", async () => {
+      const { rec } = await started();
+      answer = () => new Response("{}", { status: 503 });
+
+      event(1);
+      intervalTick()();
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(1));
+      event(2);
+      answer = () => new Response("{}", { status: 202 });
+      rec.stop();
+
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1, 2]]));
+      expect(window.clearTimeout).toHaveBeenCalled();
+    });
   });
 });

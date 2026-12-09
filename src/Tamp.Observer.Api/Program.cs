@@ -40,7 +40,10 @@ switch (storeTier)
     case "clickhouse":
         var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
             ?? throw new InvalidOperationException("OBSERVER_STORE=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
-        builder.Services.AddSingleton<IObservabilityStore>(new ClickHouseObservabilityStore(clickHouse));
+        // Metrics and the ingest-health rollup stay in Postgres on this tier (ADR 0005): the ClickHouse store reads
+        // those from the Postgres floor rather than answering empty (TOBS-135).
+        builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
+            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
         break;
     default:
         throw new InvalidOperationException($"OBSERVER_STORE '{storeTier}' is not one of: postgres, duckdb, clickhouse.");
@@ -99,6 +102,9 @@ var symbolLimits = SymbolLimits.From(key => builder.Configuration[key]);
 builder.Services.AddSingleton(symbolLimits);
 builder.Services.AddSingleton(new Tamp.Observer.Symbolication.SourceMapCache(symbolLimits.CacheBytes));
 builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceMapSymbolicator>();
+// Browser front-door caps (TOBS-125): the replay chunk body (OBSERVER_REPLAY_MAX_CHUNK_MB) and the browser-telemetry
+// batch (OBSERVER_CLIENT_MAX_BATCH_KB, OBSERVER_CLIENT_MAX_EVENTS, OBSERVER_CLIENT_MAX_FIELD_CHARS).
+builder.Services.AddSingleton(IngestLimits.From(key => builder.Configuration[key]));
 
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
 // connector. Off unless a collector endpoint is configured, so the floor is unaffected.
@@ -136,7 +142,8 @@ var valkeyConn = Environment.GetEnvironmentVariable("OBSERVER_VALKEY");
 
 // Health watcher (TOBS-33, design 7.8): evaluates the Storage & health rules every 30 s (configurable) and keeps
 // the persisted health-event log, one writer across replicas via a Postgres advisory lock. Opening and resolving
-// an event sends a Health alert through the saved channel routing (ADR 0016). OBSERVER_HEALTH_WATCH_ENABLED=0
+// an event writes a Health alert to the alert outbox with it (TOBS-128), sent through the saved channel routing
+// (ADR 0016) by the delivery worker registered alongside. OBSERVER_HEALTH_WATCH_ENABLED=0
 // turns it off; the log stays readable. Read through the configuration (environment variables included) so a test
 // host can turn it off with a setting: the fast lane must never touch a real database.
 var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
@@ -156,16 +163,20 @@ if (healthWatch.Enabled && !generatingOpenApi)
                 await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, "1h", ct),
                 await HealthReport.RetentionStatusAsync(docs, ct),
                 await HealthReport.RawBucketStatusAsync(docs, ct)),
-            async ct =>
-            {
-                await using var session = docs.QuerySession();
-                return EnforcementGate.Resolve(
-                    await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings(), null);
-            },
-            new ChannelSettingsAlertDispatcher(docs, new HttpClient { Timeout = TimeSpan.FromSeconds(15) },
-                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>(), sp.GetRequiredService<IAlertRecorder>()),
             sp.GetRequiredService<ILogger<HealthWatcher>>());
     });
+
+    // The API's alert delivery worker (TOBS-128): sends the Health alerts the watcher writes to the outbox with their
+    // events, through the saved channel settings and routing (no environment fallback channels: those are the
+    // evaluator's), each channel bounded by OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC and retried with a capped backoff, and
+    // records each alert once in the alert history (TOBS-99). Every replica runs one; claims never overlap.
+    var alertHttp = new HttpClient();
+    builder.Services.AddSingleton(sp => new AlertDelivery(
+        new PostgresAlertOutbox(connectionString, AlertSources.Api),
+        AlertChannels.Resolver(sp.GetRequiredService<IDocumentStore>(), alertHttp, []),
+        AlertDeliveryOptions.From(key => builder.Configuration[key]),
+        sp.GetRequiredService<ILogger<AlertDelivery>>()));
+    builder.Services.AddHostedService<AlertDeliveryWorker>();
 }
 
 // The alert history (TOBS-99): the evaluator records issue alerts and the health watcher health alerts, in Postgres
@@ -241,17 +252,22 @@ app.MapOpenApi();
 // key the browser SDK holds (not an OIDC user token), accepting bursty rrweb event chunks over the session's
 // life. Metadata advances in the analytical store; the event firehose goes to the blob store.
 app.MapPost("/ingest/replay", async (
-        ReplayChunkRequest body,
         HttpContext http,
         IDocumentStore docs,
         IReplayBlobStore blobs,
         IReplaySessionStore sessions,
+        IngestLimits limits,
         CancellationToken ct) =>
     {
+        // Read under the chunk cap (TOBS-125) before anything else: an oversize body is refused with 413, never held.
+        var (body, unreadable) = await CappedBody.ReadJsonAsync<ReplayChunkRequest>(
+            http, limits.ReplayMaxChunkBytes, "Replay chunk too large", ct);
+        if (unreadable is not null)
+            return unreadable;
         var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
         if (string.IsNullOrEmpty(key))
             return Results.Unauthorized();
-        if (ReplayIngest.Validate(body) is { } invalid)
+        if (ReplayIngest.Validate(body!) is { } invalid)
             return Results.BadRequest(invalid);
 
         await using var qs = docs.QuerySession();
@@ -260,18 +276,31 @@ app.MapPost("/ingest/replay", async (
         // Masking below strict is a loosening (ADR 0002/0010, TOBS-107): under enforcing (or a locked floor) a chunk
         // that does not state strict is refused before anything is stored. 403, not 422: the chunk is well-formed and
         // the key is valid; the project's posture forbids it, and no edit of this payload can make its events strict.
-        if (ReplayMaskingPolicy.Refusal(front.Gate, body.Attributes) is { } refused)
+        if (ReplayMaskingPolicy.Refusal(front.Gate, body!.Attributes) is { } refused)
             return Results.Problem(refused, statusCode: StatusCodes.Status403Forbidden, title: "Replay masking below strict is refused");
 
-        await ReplayIngest.AcceptAsync(front.Project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, ct);
+        try
+        {
+            await ReplayIngest.AcceptAsync(front.Project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, ct);
+        }
+        catch (ReplaySessionContendedException)
+        {
+            // Other chunks of this session kept saving first (TOBS-125). Nothing was kept; the recorder retries 503.
+            http.Response.Headers.RetryAfter = "1";
+            return Results.Problem("Other chunks of this session are being recorded; send this one again.",
+                statusCode: StatusCodes.Status503ServiceUnavailable, title: "Replay session busy");
+        }
         return Results.Accepted();
     })
     .AllowAnonymous()
     .WithName("IngestReplay")
+    .Accepts<ReplayChunkRequest>("application/json")
     .Produces(StatusCodes.Status202Accepted)
     .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status401Unauthorized)
-    .ProducesProblem(StatusCodes.Status403Forbidden);
+    .ProducesProblem(StatusCodes.Status403Forbidden)
+    .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
+    .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
 // The replay masking floor for the project behind a front-door key (TOBS-107): the recorder asks before it records
 // and never records below it. Anonymous like the front door itself and keyed the same way; it reveals only whether
@@ -297,18 +326,27 @@ app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs
 // and environment (TOBS-104), used only when the project already has them (the browser key is public, so it can
 // attribute but never create); otherwise tamp-observer-web and this deployment's environment, as before.
 app.MapPost("/ingest/client", async (
-        ClientTelemetryRequest body,
         HttpContext http,
         IDocumentStore docs,
         IHttpClientFactory httpFactory,
         ClientTelemetryRelay relay,
+        IngestLimits limits,
         CancellationToken ct) =>
     {
+        // Capped (TOBS-125): the body by size and the batch by event count, both 413; over-long strings are cut below.
+        var (read, unreadable) = await CappedBody.ReadJsonAsync<ClientTelemetryRequest>(
+            http, limits.ClientMaxBatchBytes, "Client batch too large", ct);
+        if (unreadable is not null)
+            return unreadable;
         var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
         if (string.IsNullOrEmpty(key))
             return Results.Unauthorized();
-        if (body.Events is null || body.Events.Length == 0)
+        if (read!.Events is null || read.Events.Length == 0)
             return Results.NoContent();
+        if (read.Events.Length > limits.ClientMaxEvents)
+            return Results.Problem($"this server accepts at most {limits.ClientMaxEvents} events per batch; this one has {read.Events.Length}",
+                statusCode: StatusCodes.Status413PayloadTooLarge, title: "Client batch too large");
+        var body = ClientTelemetryLimits.Clip(read, limits.ClientMaxFieldChars);
         if (!relay.Enabled)
             return Results.Accepted(); // relay not configured; drop quietly so the floor is unaffected
 
@@ -333,6 +371,13 @@ app.MapPost("/ingest/client", async (
         }
     })
     .AllowAnonymous()
+    .Accepts<ClientTelemetryRequest>("application/json")
+    .Produces(StatusCodes.Status202Accepted)
+    .Produces(StatusCodes.Status204NoContent)
+    .Produces(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status401Unauthorized)
+    .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
+    .Produces(StatusCodes.Status502BadGateway)
     .WithName("IngestClient");
 
 var api = app.MapGroup("/api").RequireAuthorization(AllowlistedHandler.PolicyName);

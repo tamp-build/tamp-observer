@@ -1,5 +1,3 @@
-using System.Buffers;
-using Microsoft.AspNetCore.Http.Features;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Symbolication;
 
@@ -124,34 +122,10 @@ public static class SymbolUpload
         if (!request.HasJsonContentType())
             return (null, Results.Problem(statusCode: StatusCodes.Status415UnsupportedMediaType, title: "Unsupported media type",
                 detail: "send the source map as application/json"));
-        if (request.ContentLength > maxBytes)
+        if (await CappedBody.ReadAsync(request, maxBytes, ct) is not { } body)
             return (null, TooLarge(maxBytes));
 
-        if (request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } serverLimit)
-            serverLimit.MaxRequestBodySize = maxBytes;
-
-        using var buffer = new MemoryStream(request.ContentLength is { } declared ? (int)declared : 0);
-        var chunk = ArrayPool<byte>.Shared.Rent(64 * 1024);
-        try
-        {
-            int read;
-            while ((read = await request.Body.ReadAsync(chunk, ct)) > 0)
-            {
-                if (buffer.Length + read > maxBytes)
-                    return (null, TooLarge(maxBytes));
-                buffer.Write(chunk, 0, read);
-            }
-        }
-        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
-        {
-            return (null, TooLarge(maxBytes));
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(chunk);
-        }
-
-        var bytes = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
+        var bytes = body.AsSpan();
         if (bytes.StartsWith(System.Text.Encoding.UTF8.Preamble))
             bytes = bytes[System.Text.Encoding.UTF8.Preamble.Length..];
         return (System.Text.Encoding.UTF8.GetString(bytes), null);

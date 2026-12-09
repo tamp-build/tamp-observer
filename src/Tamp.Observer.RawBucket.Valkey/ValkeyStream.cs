@@ -21,6 +21,13 @@ public static class ValkeyStream
     public const string DefaultConsumerGroup = "evaluator";
 
     /// <summary>
+    /// Default consumer name within the group. Fixed rather than the host name (TOBS-132): a pod or container gets a
+    /// new host name when it is recreated, and its predecessor's pending entries then waited for an idle claim instead
+    /// of being redelivered at once.
+    /// </summary>
+    public const string DefaultConsumerName = "evaluator";
+
+    /// <summary>
     /// Parse a connection string into options that retry quietly rather than throw when Valkey is not yet
     /// reachable. On a cold start (k8s or <c>docker compose up</c>) the evaluator reliably comes up before
     /// Valkey is accepting connections; <c>AbortOnConnectFail=false</c> lets the multiplexer reconnect in the

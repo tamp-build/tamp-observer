@@ -111,6 +111,15 @@ spec:
               value: {{ .Values.api.symbols.maxUploadMb | toString | quote }}
             - name: OBSERVER_SYMBOLS_CACHE_MB
               value: {{ .Values.api.symbols.cacheMb | toString | quote }}
+            # Browser front-door caps (TOBS-125): replay chunk (MB), browser-telemetry batch (KB, events, field chars).
+            - name: OBSERVER_REPLAY_MAX_CHUNK_MB
+              value: {{ .Values.api.ingest.replayMaxChunkMb | toString | quote }}
+            - name: OBSERVER_CLIENT_MAX_BATCH_KB
+              value: {{ .Values.api.ingest.clientMaxBatchKb | toString | quote }}
+            - name: OBSERVER_CLIENT_MAX_EVENTS
+              value: {{ .Values.api.ingest.clientMaxEvents | toString | quote }}
+            - name: OBSERVER_CLIENT_MAX_FIELD_CHARS
+              value: {{ .Values.api.ingest.clientMaxFieldChars | toString | quote }}
             - name: OBSERVER_REPLAY_BLOB
               value: /data/replay
             # Storage & health chart thresholds in seconds (TOBS-33): freshness target and raw-bucket lag threshold.
@@ -143,6 +152,15 @@ spec:
               value: {{ .Values.api.healthEvents.openAfterSec | toString | quote }}
             - name: OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC
               value: {{ .Values.api.healthEvents.closeAfterSec | toString | quote }}
+            {{- /* Alert delivery (TOBS-128): the outbox worker's per-channel timeout and retry policy. */}}
+            - name: OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC
+              value: {{ .Values.alerting.channelTimeoutSec | toString | quote }}
+            - name: OBSERVER_ALERT_MAX_ATTEMPTS
+              value: {{ .Values.alerting.maxAttempts | toString | quote }}
+            - name: OBSERVER_ALERT_RETRY_BASE_SEC
+              value: {{ .Values.alerting.retryBaseSec | toString | quote }}
+            - name: OBSERVER_ALERT_RETRY_MAX_SEC
+              value: {{ .Values.alerting.retryMaxSec | toString | quote }}
           ports:
             - name: http
               containerPort: 8080

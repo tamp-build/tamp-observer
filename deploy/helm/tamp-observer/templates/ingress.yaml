@@ -2,9 +2,9 @@
 {{- $fullName := include "tamp-observer.fullname" . }}
 {{- /*
   ingress-nginx refuses a request body over 1m by default, below the API's source-map upload cap
-  (api.symbols.maxUploadMb, TOBS-97). On an nginx ingress, raise proxy-body-size to the cap the API enforces: the
-  same 1 to 256 range and fallback to 20 as OBSERVER_SYMBOLS_MAX_UPLOAD_MB. An annotation set in
-  ingress.annotations always wins.
+  (api.symbols.maxUploadMb, TOBS-97) and replay chunk cap (api.ingest.replayMaxChunkMb, TOBS-125). On an nginx
+  ingress, raise proxy-body-size to the larger cap the API enforces, each read with the API's own 1 to 256 range and
+  fallback (20 for source maps, 16 for replay chunks). An annotation set in ingress.annotations always wins.
 */}}
 {{- $userAnnotations := .Values.ingress.annotations | default dict }}
 {{- $annotations := dict }}
@@ -17,7 +17,15 @@
 {{- $uploadMb = atoi $raw }}
 {{- end }}
 {{- end }}
-{{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-body-size" (printf "%dm" $uploadMb) }}
+{{- $rawChunk := .Values.api.ingest.replayMaxChunkMb | toString }}
+{{- $chunkMb := 16 }}
+{{- if regexMatch "^[0-9]{1,3}$" $rawChunk }}
+{{- if and (ge (atoi $rawChunk) 1) (le (atoi $rawChunk) 256) }}
+{{- $chunkMb = atoi $rawChunk }}
+{{- end }}
+{{- end }}
+{{- $bodyMb := max $uploadMb $chunkMb }}
+{{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-body-size" (printf "%dm" $bodyMb) }}
 {{- end }}
 {{- $annotations = mergeOverwrite $annotations $userAnnotations }}
 apiVersion: networking.k8s.io/v1
