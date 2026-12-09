@@ -459,14 +459,18 @@ func TestFactoryBuildsAllThreeSignals(t *testing.T) {
 // record's time from it then, so the landed payload has to keep it (OTLP LogRecord field 11) exactly as received.
 func TestPushLogsKeepsObservedTime(t *testing.T) {
 	dir := t.TempDir()
-	e := &rawExporter{cfg: &Config{Directory: dir, Source: "otlp"}, logsM: &plog.ProtoMarshaler{}}
+	e := testExporter(dir)
 
 	ld := plog.NewLogs()
 	rec := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	observed := pcommon.Timestamp(1_765_000_000_123_456_789)
 	rec.SetObservedTimestamp(observed)
 	rec.Body().SetStr("observed only")
-	if err := e.pushLogs(context.Background(), ld); err != nil {
+	ctx, err := withReceipt(context.Background())
+	if err != nil {
+		t.Fatalf("receipt: %v", err)
+	}
+	if err := e.pushLogs(ctx, ld); err != nil {
 		t.Fatalf("pushLogs: %v", err)
 	}
 
