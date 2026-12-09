@@ -1,0 +1,108 @@
+using Marten;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Postgres;
+using Testcontainers.PostgreSql;
+using Xunit;
+
+namespace Tamp.Observer.Storage.DuckDb.Tests;
+
+/// <summary>
+/// One Postgres container shared by every read-path test in a class, with the Marten schema applied up front
+/// so all three telemetry tables exist before DuckDB first attaches (the postgres extension caches the
+/// catalog per attach). Tests isolate themselves by using a fresh project id each, so they never see each
+/// other's rows.
+/// </summary>
+public sealed class DuckDbPostgresFixture : IAsyncLifetime
+{
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+
+    public IDocumentStore Store { get; private set; } = null!;
+
+    /// <summary>The long-lived DuckDB reader shared across the class, as in production (TOBS-34).</summary>
+    public DuckDbObservabilityStore Reads { get; private set; } = null!;
+
+    public string ConnectionString => _postgres.GetConnectionString();
+
+    public async Task InitializeAsync()
+    {
+        await _postgres.StartAsync();
+        Store = ObserverStore.For(ConnectionString);
+        await Store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+        Reads = new DuckDbObservabilityStore(ConnectionString);
+    }
+
+    public async Task DisposeAsync()
+    {
+        Reads.Dispose();
+        Store.Dispose();
+        await _postgres.DisposeAsync();
+    }
+
+    /// <summary>Persist spans, logs and metrics in one Marten unit of work.</summary>
+    public async Task Save(params object[] docs)
+    {
+        await using var s = Store.LightweightSession();
+        foreach (var doc in docs)
+        {
+            switch (doc)
+            {
+                case IngestedSpan span: s.Store(span); break;
+                case IngestedLog log: s.Store(log); break;
+                case IngestedMetric metric: s.Store(metric); break;
+                default: throw new ArgumentException($"Unsupported document {doc.GetType().Name}", nameof(docs));
+            }
+        }
+        await s.SaveChangesAsync();
+    }
+
+    public static IngestedSpan Span(Guid project, Guid service, string name, long start, long duration,
+        int status = 0, string trace = "trace", string? fingerprint = null, Dictionary<string, string>? attrs = null,
+        string? spanId = null) => new()
+    {
+        ProjectId = project,
+        ServiceId = service,
+        VersionId = Guid.Empty,
+        TraceId = trace,
+        SpanId = spanId ?? Guid.NewGuid().ToString("N")[..16],
+        Name = name,
+        Kind = 2,
+        StartUnixNano = start,
+        EndUnixNano = start + duration,
+        DurationNano = duration,
+        StatusCode = status,
+        Fingerprint = fingerprint,
+        Attributes = attrs ?? [],
+        InstanceId = "host-1",
+        ReceiptId = Guid.NewGuid().ToString("N"),
+        ReceivedAt = DateTimeOffset.UtcNow,
+    };
+
+    public static IngestedLog Log(Guid project, Guid service, long time, string body,
+        int severity = 9, string? trace = null, string? fingerprint = null, Dictionary<string, string>? attrs = null) => new()
+    {
+        ProjectId = project,
+        ServiceId = service,
+        VersionId = Guid.Empty,
+        TimeUnixNano = time,
+        SeverityNumber = severity,
+        SeverityText = "INFO",
+        Body = body,
+        TraceId = trace,
+        Fingerprint = fingerprint,
+        Attributes = attrs ?? [],
+        InstanceId = "host-1",
+        ReceiptId = Guid.NewGuid().ToString("N"),
+        ReceivedAt = DateTimeOffset.UtcNow,
+    };
+
+    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time) => new()
+    {
+        ProjectId = project,
+        ServiceId = service,
+        Name = name,
+        Value = value,
+        TimeUnixNano = time,
+        ReceiptId = Guid.NewGuid().ToString("N"),
+        ReceivedAt = DateTimeOffset.UtcNow,
+    };
+}

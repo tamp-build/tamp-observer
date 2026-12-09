@@ -30,6 +30,10 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
     private readonly SemaphoreSlim _gate = new(1, 1);
     private DuckDBConnection? _shared;
 
+    /// <summary>The current shared connection, or null before the first read. Test seam for the gate's
+    /// rebuild-on-broken path; production code never touches it.</summary>
+    internal DuckDBConnection? SharedConnection => _shared;
+
     private sealed class Lease(SemaphoreSlim gate, DuckDBConnection conn) : IAsyncDisposable
     {
         public DuckDBConnection Conn => conn;
