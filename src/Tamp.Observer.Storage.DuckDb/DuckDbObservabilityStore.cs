@@ -9,11 +9,15 @@ namespace Tamp.Observer.Storage.DuckDb;
 /// <summary>
 /// The DuckDB on-demand analytical accelerator (ADR 0005 middle tier). Postgres stays the quiet system of
 /// record; this provider spins an embedded DuckDB per query, attaches Postgres via DuckDB's postgres
-/// extension, runs the heavy columnar aggregation (quantile_cont / GROUP BY) in DuckDB's engine, and goes
+/// extension, runs the heavy columnar aggregation (sorted-list percentiles / GROUP BY) in DuckDB's engine, and goes
 /// idle again. Zero standing infra, zero idle cost. Third translator of the capability interface (ADR 0006).
 ///
 /// Note: the postgres extension and (first run) its download require network; an air-gapped deployment
 /// pre-bundles the extension. The span/log fields are read out of Marten's jsonb `data` column.
+/// <para>The reads the other tiers serve from the rollup (span, operation and issue series, top operations) are
+/// answered here from the raw events, keyed by the rollup bucket each event falls in (<see cref="RollupGrid"/>), so
+/// they count exactly what the rollup counts on any window (TOBS-143). Percentiles are nearest-rank
+/// (<see cref="NearestRank"/>), the one definition every tier computes identically.</para>
 /// </summary>
 public sealed class DuckDbObservabilityStore(string postgresConnectionString, string schema = "observer")
     : IObservabilityStore, IDisposable
@@ -37,6 +41,10 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
     /// rebuild-on-broken path; production code never touches it.</summary>
     internal DuckDBConnection? SharedConnection => _shared;
 
+    /// <summary>The rollup bucket width the rollup-shaped reads key events by (TOBS-143): the evaluator's, 60s, in
+    /// production. Test seam: the read-path suites seed nanosecond timestamps and set 1, an exact grid.</summary>
+    internal long RollupBucketNanos { get; init; } = RollupGrid.BucketNanos;
+
     /// <summary>Builds the in-process DuckDB connection. Test seam to observe the half-opened connection when the
     /// attach fails.</summary>
     internal Func<DuckDBConnection> ConnectionFactory { get; init; } = static () => new DuckDBConnection("DataSource=:memory:");
@@ -53,14 +61,16 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
 
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
+        // Raw spans in the exact window, percentiles nearest-rank (TOBS-143) over the sorted durations.
         var (where, bind) = SpanWhere(query);
         var sql = $@"
-SELECT count(*) AS c,
-       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.5) AS p50,
-       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.95) AS p95,
-       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.99) AS p99,
-       count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e
-FROM {_spans} WHERE {where}";
+SELECT c, e, {NearestRankSql("s", "c", 50)} AS p50, {NearestRankSql("s", "c", 95)} AS p95, {NearestRankSql("s", "c", 99)} AS p99
+FROM (
+    SELECT count(*) AS c,
+           count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e,
+           list_sort(list(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT))) AS s
+    FROM {_spans} WHERE {where}
+)";
 
         var result = new LatencyPercentiles(0, 0, 0, 0);
         await using var lease = await OpenAsync(ct);
@@ -75,7 +85,8 @@ FROM {_spans} WHERE {where}";
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        var (where, bind) = SpanWhere(query);
+        // Served from the rollup on the other tiers, so keyed by rollup bucket here (TOBS-143).
+        var (where, bind) = SpanWhere(query, onGrid: true);
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
 SELECT json_extract_string(data,'$.Name') AS name,
@@ -115,11 +126,28 @@ GROUP BY name, fp";
     {
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
+        (string, object)[] bind = [("projectId", projectId.ToString()), ("traceId", traceId)];
+        const string match = "json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.TraceId') = $traceId";
 
+        // Every field of the document (TOBS-143), in the order every tier uses: spans by start, then span id, then
+        // document id; logs by time, then document id. Ids compare as their canonical text, as a Postgres uuid does.
         var spans = new List<IngestedSpan>();
-        var spanSql = $@"
-SELECT json_extract_string(data,'$.ProjectId') AS project_id,
+        await ReadAsync(conn, $"SELECT {SpanColumns} FROM {_spans} WHERE {match} ORDER BY start_nano, span_id, id", bind,
+            r => spans.Add(MapSpan(r)), ct);
+
+        var logs = new List<IngestedLog>();
+        await ReadAsync(conn, $"SELECT {LogColumns} FROM {_logs} WHERE {match} ORDER BY time_nano, id", bind,
+            r => logs.Add(MapLog(r)), ct);
+
+        return new TraceView(spans, logs);
+    }
+
+    // The span document's fields, by the names MapSpan reads.
+    private const string SpanColumns = @"
+       json_extract_string(data,'$.Id') AS id,
+       json_extract_string(data,'$.ProjectId') AS project_id,
        json_extract_string(data,'$.ServiceId') AS service_id,
+       json_extract_string(data,'$.EnvironmentId') AS environment_id,
        json_extract_string(data,'$.VersionId') AS version_id,
        json_extract_string(data,'$.TraceId') AS trace_id,
        json_extract_string(data,'$.SpanId') AS span_id,
@@ -132,62 +160,78 @@ SELECT json_extract_string(data,'$.ProjectId') AS project_id,
        CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) AS status_code,
        json_extract_string(data,'$.StatusMessage') AS status_message,
        json_extract(data,'$.Attributes')::VARCHAR AS attributes,
+       json_extract_string(data,'$.Fingerprint') AS fingerprint,
        json_extract_string(data,'$.InstanceId') AS instance_id,
-       json_extract_string(data,'$.ReceiptId') AS receipt_id
-FROM {_spans}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.TraceId') = $traceId";
-        await ReadAsync(conn, spanSql, [("projectId", projectId.ToString()), ("traceId", traceId)], reader =>
-                spans.Add(new IngestedSpan
-                {
-                    ProjectId = Guid.Parse((string)reader["project_id"]),
-                    ServiceId = Guid.Parse((string)reader["service_id"]),
-                    VersionId = Guid.Parse((string)reader["version_id"]),
-                    TraceId = (string)reader["trace_id"],
-                    SpanId = (string)reader["span_id"],
-                    ParentSpanId = reader["parent_span_id"] as string,
-                    Name = (string)reader["name"],
-                    Kind = Convert.ToInt32(reader["kind"]),
-                    StartUnixNano = Convert.ToInt64(reader["start_nano"]),
-                    EndUnixNano = Convert.ToInt64(reader["end_nano"]),
-                    DurationNano = Convert.ToInt64(reader["duration_nano"]),
-                    StatusCode = Convert.ToInt32(reader["status_code"]),
-                    StatusMessage = reader["status_message"] as string,
-                    Attributes = ParseAttrs(reader["attributes"] as string),
-                    InstanceId = (string)reader["instance_id"],
-                    ReceiptId = (string)reader["receipt_id"],
-                }), ct);
+       json_extract_string(data,'$.ReceiptId') AS receipt_id,
+       json_extract_string(data,'$.ReceivedAt') AS received_at";
 
-        var logs = new List<IngestedLog>();
-        var logSql = $@"
-SELECT json_extract_string(data,'$.ProjectId') AS project_id,
+    // The log document's fields, by the names MapLog reads.
+    private const string LogColumns = @"
+       json_extract_string(data,'$.Id') AS id,
+       json_extract_string(data,'$.ProjectId') AS project_id,
        json_extract_string(data,'$.ServiceId') AS service_id,
+       json_extract_string(data,'$.EnvironmentId') AS environment_id,
        json_extract_string(data,'$.VersionId') AS version_id,
        CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS time_nano,
        CAST(json_extract_string(data,'$.SeverityNumber') AS INTEGER) AS sev_num,
        json_extract_string(data,'$.SeverityText') AS sev_text,
        json_extract_string(data,'$.Body') AS body,
        json_extract_string(data,'$.TraceId') AS trace_id,
+       json_extract_string(data,'$.SpanId') AS span_id,
+       json_extract(data,'$.Attributes')::VARCHAR AS attributes,
+       json_extract_string(data,'$.Fingerprint') AS fingerprint,
        json_extract_string(data,'$.InstanceId') AS instance_id,
-       json_extract_string(data,'$.ReceiptId') AS receipt_id
-FROM {_logs}
-WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.TraceId') = $traceId";
-        await ReadAsync(conn, logSql, [("projectId", projectId.ToString()), ("traceId", traceId)], reader =>
-                logs.Add(new IngestedLog
-                {
-                    ProjectId = Guid.Parse((string)reader["project_id"]),
-                    ServiceId = Guid.Parse((string)reader["service_id"]),
-                    VersionId = Guid.Parse((string)reader["version_id"]),
-                    TimeUnixNano = Convert.ToInt64(reader["time_nano"]),
-                    SeverityNumber = Convert.ToInt32(reader["sev_num"]),
-                    SeverityText = reader["sev_text"] as string,
-                    Body = reader["body"] as string,
-                    TraceId = reader["trace_id"] as string,
-                    InstanceId = (string)reader["instance_id"],
-                    ReceiptId = (string)reader["receipt_id"],
-                }), ct);
+       json_extract_string(data,'$.ReceiptId') AS receipt_id,
+       json_extract_string(data,'$.ReceivedAt') AS received_at";
 
-        return new TraceView(spans, logs);
-    }
+    private static IngestedSpan MapSpan(DbDataReader r) => new()
+    {
+        Id = ParseGuid(r["id"] as string) ?? Guid.Empty,
+        ProjectId = Guid.Parse((string)r["project_id"]),
+        ServiceId = Guid.Parse((string)r["service_id"]),
+        EnvironmentId = ParseGuid(r["environment_id"] as string),
+        VersionId = Guid.Parse((string)r["version_id"]),
+        TraceId = (string)r["trace_id"],
+        SpanId = (string)r["span_id"],
+        ParentSpanId = r["parent_span_id"] as string,
+        Name = (string)r["name"],
+        Kind = Convert.ToInt32(r["kind"]),
+        StartUnixNano = Convert.ToInt64(r["start_nano"]),
+        EndUnixNano = Convert.ToInt64(r["end_nano"]),
+        DurationNano = Convert.ToInt64(r["duration_nano"]),
+        StatusCode = Convert.ToInt32(r["status_code"]),
+        StatusMessage = r["status_message"] as string,
+        Attributes = ParseAttrs(r["attributes"] as string),
+        Fingerprint = r["fingerprint"] as string,
+        InstanceId = (string)r["instance_id"],
+        ReceiptId = (string)r["receipt_id"],
+        ReceivedAt = ParseTime(r["received_at"] as string),
+    };
+
+    private static IngestedLog MapLog(DbDataReader r) => new()
+    {
+        Id = ParseGuid(r["id"] as string) ?? Guid.Empty,
+        ProjectId = Guid.Parse((string)r["project_id"]),
+        ServiceId = Guid.Parse((string)r["service_id"]),
+        EnvironmentId = ParseGuid(r["environment_id"] as string),
+        VersionId = Guid.Parse((string)r["version_id"]),
+        TimeUnixNano = Convert.ToInt64(r["time_nano"]),
+        SeverityNumber = Convert.ToInt32(r["sev_num"]),
+        SeverityText = r["sev_text"] as string,
+        Body = r["body"] as string,
+        TraceId = r["trace_id"] as string,
+        SpanId = r["span_id"] as string,
+        Attributes = ParseAttrs(r["attributes"] as string),
+        Fingerprint = r["fingerprint"] as string,
+        InstanceId = (string)r["instance_id"],
+        ReceiptId = (string)r["receipt_id"],
+        ReceivedAt = ParseTime(r["received_at"] as string),
+    };
+
+    // The document's receive time as Marten wrote it (an ISO 8601 string with its offset), or the default when absent.
+    private static DateTimeOffset ParseTime(string? value) =>
+        DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var t) ? t : default;
 
     public async Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default)
     {
@@ -255,43 +299,14 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_stri
             where += " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) > $after";
             bind.Add(("after", after));
         }
+        // Ties on time break on the document id, the same way on every tier (TOBS-143).
         var order = query.Ascending ? "ASC" : "DESC";
         var sql = $@"
-SELECT json_extract_string(data,'$.ProjectId') AS project_id,
-       json_extract_string(data,'$.ServiceId') AS service_id,
-       json_extract_string(data,'$.EnvironmentId') AS environment_id,
-       json_extract_string(data,'$.VersionId') AS version_id,
-       CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS time_nano,
-       CAST(json_extract_string(data,'$.SeverityNumber') AS INTEGER) AS sev_num,
-       json_extract_string(data,'$.SeverityText') AS sev_text,
-       json_extract_string(data,'$.Body') AS body,
-       json_extract_string(data,'$.TraceId') AS trace_id,
-       json_extract_string(data,'$.SpanId') AS span_id,
-       json_extract(data,'$.Attributes')::VARCHAR AS attributes,
-       json_extract_string(data,'$.Fingerprint') AS fingerprint,
-       json_extract_string(data,'$.InstanceId') AS instance_id,
-       json_extract_string(data,'$.ReceiptId') AS receipt_id
+SELECT {LogColumns}
 FROM {_logs} WHERE {where}
-ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
+ORDER BY time_nano {order}, id {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
         var logs = new List<IngestedLog>();
-        await ReadAsync(conn, sql, bind.ToArray(), reader =>
-            logs.Add(new IngestedLog
-            {
-                ProjectId = Guid.Parse((string)reader["project_id"]),
-                ServiceId = Guid.Parse((string)reader["service_id"]),
-                EnvironmentId = reader["environment_id"] is string e && Guid.TryParse(e, out var eg) ? eg : null,
-                VersionId = Guid.Parse((string)reader["version_id"]),
-                TimeUnixNano = Convert.ToInt64(reader["time_nano"]),
-                SeverityNumber = Convert.ToInt32(reader["sev_num"]),
-                SeverityText = reader["sev_text"] as string,
-                Body = reader["body"] as string,
-                TraceId = reader["trace_id"] as string,
-                SpanId = reader["span_id"] as string,
-                Attributes = ParseAttrs(reader["attributes"] as string),
-                Fingerprint = reader["fingerprint"] as string,
-                InstanceId = (string)reader["instance_id"],
-                ReceiptId = (string)reader["receipt_id"],
-            }), ct);
+        await ReadAsync(conn, sql, bind.ToArray(), r => logs.Add(MapLog(r)), ct);
         return logs;
     }
 
@@ -394,28 +409,19 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
     {
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
-        var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) >= $start"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) < $end";
-        var bind = new List<(string, object)>
-        {
-            ("projectId", query.ProjectId.ToString()), ("start", query.Window.StartUnixNano),
-            ("end", query.Window.EndUnixNano), ("width", width), ("lastBucket", (long)(buckets - 1)),
-        };
-        if (query.ServiceId is Guid svc)
-        {
-            where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
-            bind.Add(("serviceId", svc.ToString()));
-        }
-        // DuckDB is the columnar accelerator: compute volume/errors AND an exact per-bucket p95 natively
-        // (quantile_cont over span duration). The materialized rollup (TOBS-25) is the Postgres-floor
-        // optimization; here native exact quantiles are cheaper and more precise than folding histograms.
+        var (where, spanBind) = SpanWhere(query, onGrid: true);
+        var bind = spanBind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToList();
+        // DuckDB is the columnar accelerator: volume and errors per bucket, keyed by rollup bucket so they match the
+        // rollup the other tiers read (TOBS-143), and an exact nearest-rank p95 over the bucket's raw durations, where
+        // the rollup tiers can only estimate one from a histogram.
         var sql = $@"
-SELECT {Bucket("StartUnixNano")} AS b,
-       count(*) AS c,
-       count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e,
-       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.95) AS p95
-FROM {_spans} WHERE {where} GROUP BY b";
+SELECT b, c, e, {NearestRankSql("s", "c", 95)} AS p95 FROM (
+    SELECT {Bucket("StartUnixNano")} AS b,
+           count(*) AS c,
+           count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e,
+           list_sort(list(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT))) AS s
+    FROM {_spans} WHERE {where} GROUP BY b
+)";
         var counts = new long[buckets];
         var errors = new long[buckets];
         var p95 = new long[buckets];
@@ -440,7 +446,8 @@ FROM {_spans} WHERE {where} GROUP BY b";
         buckets = Math.Clamp(buckets, 1, 500);
         limit = limit <= 0 ? 10 : limit;
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
-        var (where, bind) = SpanWhere(query);
+        // Keyed by rollup bucket, as the other tiers' rollup is (TOBS-143).
+        var (where, bind) = SpanWhere(query, onGrid: true);
         var bindW = bind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
         const string dur = "CAST(json_extract_string(data,'$.DurationNano') AS BIGINT)";
         const string isErr = "CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2";
@@ -448,12 +455,14 @@ FROM {_spans} WHERE {where} GROUP BY b";
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
 
-        // Top operations with exact overall p95.
+        // Top operations with an exact nearest-rank overall p95.
         var top = new List<(string Op, long Count, long Err, long P95)>();
         var topSql = $@"
-SELECT json_extract_string(data,'$.Name') AS op, count(*) AS c,
-       count(*) FILTER (WHERE {isErr}) AS e, quantile_cont({dur}, 0.95) AS p95
-FROM {_spans} WHERE {where} GROUP BY op ORDER BY c DESC, op LIMIT {limit}";
+SELECT op, c, e, {NearestRankSql("s", "c", 95)} AS p95 FROM (
+    SELECT json_extract_string(data,'$.Name') AS op, count(*) AS c,
+           count(*) FILTER (WHERE {isErr}) AS e, list_sort(list({dur})) AS s
+    FROM {_spans} WHERE {where} GROUP BY op
+) ORDER BY c DESC, op LIMIT {limit}";
         await ReadAsync(conn, topSql, bind,
             r => top.Add(((string)r["op"], Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), (long)Dbl(r["p95"]))), ct);
 
@@ -671,6 +680,7 @@ FROM (
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
 
+        // Occurrences keyed by rollup bucket, as the other tiers' issue rollup is (TOBS-143).
         async Task Bucketize(string table, string timeField)
         {
             var sql = $@"
@@ -680,12 +690,12 @@ SELECT json_extract_string(data,'$.Fingerprint') AS fp,
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {HasIssueFingerprint}
-  AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) >= $start
-  AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) < $end
+  AND {GridStart(timeField)} >= $start
+  AND {GridStart(timeField)} < $end
 GROUP BY fp, b";
             await ReadAsync(conn, sql,
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
-                 ("lastBucket", (long)(buckets - 1))], r =>
+                 ("lastBucket", (long)(buckets - 1)), ("grid", RollupBucketNanos)], r =>
                 {
                     var fp = (string)r["fp"];
                     if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
@@ -892,24 +902,40 @@ ORDER BY at_nano DESC LIMIT 1";
     // false, for a missing fingerprint too.
     private const string HasIssueFingerprint = "json_extract_string(data,'$.Fingerprint') <> ''";
 
-    // The bucket a row falls in: floor((t - start) / width), clamped to the last bucket so rows past the final
+    // The bucket a row falls in: floor((g - start) / width) where g is the start of the row's rollup bucket (the
+    // grid the other tiers' rollup is keyed by, TOBS-143), clamped to the last bucket so rows past the final
     // even-width boundary fold into it before aggregation (keeping per-bucket quantiles exact). Same rule as the
-    // Postgres provider's BucketIndex. DuckDB's "/" is float division and CAST rounds to nearest, so the integer
-    // "//" is required: "/" pushed every row in the upper half of a bucket into the next one (TOBS-58).
-    private static string Bucket(string timeField) =>
-        $"least((CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) - $start) // $width, $lastBucket)";
+    // Postgres provider's BucketIndex over its rollup rows. DuckDB's "/" is float division and CAST rounds to
+    // nearest, so the integer "//" is required: "/" pushed every row in the upper half of a bucket into the next one
+    // (TOBS-58). Binds $grid.
+    private static string Bucket(string timeField) => $"least(({GridStart(timeField)} - $start) // $width, $lastBucket)";
 
-    private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query)
+    // The start of the rollup bucket a row's time falls in, t - t % $grid, exactly as the evaluator's accumulator
+    // computes it (RollupGrid.BucketOf): DuckDB's integer "%" truncates toward zero, as C#'s does.
+    private static string GridStart(string timeField) =>
+        $"(CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) - CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) % $grid)";
+
+    // The nearest-rank percentile (NearestRank, TOBS-143) of an ascending-sorted list of `count` values: the element at
+    // 1-based rank (p * count + 99) // 100, integer arithmetic exactly as NearestRank.Rank computes it. NULL for none.
+    private static string NearestRankSql(string sortedList, string count, int percent) =>
+        $"{sortedList}[({percent} * {count} + 99) // 100]";
+
+    // The span scope: project, window and optional service. onGrid windows by the row's rollup bucket rather than its
+    // exact start, for the reads the other tiers serve from the rollup (TOBS-143); it binds $grid.
+    private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query, bool onGrid = false)
     {
+        var time = onGrid ? GridStart("StartUnixNano") : "CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT)";
         var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) >= $start"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) < $end";
+                  + $" AND {time} >= $start"
+                  + $" AND {time} < $end";
         var bind = new List<(string, object)>
         {
             ("projectId", query.ProjectId.ToString()),
             ("start", query.Window.StartUnixNano),
             ("end", query.Window.EndUnixNano),
         };
+        if (onGrid)
+            bind.Add(("grid", RollupBucketNanos));
         if (query.ServiceId is Guid serviceId)
         {
             where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";

@@ -188,6 +188,49 @@ public sealed class OverviewReadsTests
     }
 
     [Fact]
+    public async Task Release_windows_are_half_open_and_lie_on_the_rollup_grid()
+    {
+        // TOBS-143: a deploy and a "now" inside a minute. The rollup tiers hold whole minutes, so each window must start
+        // and end on a minute boundary for every tier to count the same spans: the deploy minute opens After, the two
+        // windows meet without overlap, and After runs to the end of the minute in progress.
+        var deploy = Deploy.AddSeconds(37.5);
+        var now = Deploy.AddMinutes(90).AddSeconds(12);
+        var version = new ServiceVersion { Id = Guid.NewGuid(), ProjectId = Project, ServiceId = Svc, VersionString = "1.0", Sequence = 1, FirstSeenAtUtc = deploy };
+        var store = new StubStore(_ => (10, 1));
+
+        var r = Assert.Single(await OverviewReads.ReleasesAsync(
+            Project, [version], [], [], store, now, TimeSpan.FromHours(6)));
+
+        var minute = Nanos(Deploy);
+        Assert.Equal(minute - TimeSpan.FromHours(6).Ticks * 100, r.Before!.StartUnixNano);
+        Assert.Equal(minute, r.Before.EndUnixNano);
+        Assert.Equal(minute, r.After!.StartUnixNano);
+        Assert.Equal(Nanos(Deploy.AddMinutes(91)), r.After.EndUnixNano);
+        Assert.All(store.SeriesQueries, q =>
+        {
+            Assert.Equal(0, q.Window.StartUnixNano % RollupGrid.BucketNanos);
+            Assert.Equal(0, q.Window.EndUnixNano % RollupGrid.BucketNanos);
+        });
+        // The reported deploy time is still the one the version was first seen at.
+        Assert.Equal(deploy, r.DeployedAtUtc);
+    }
+
+    [Fact]
+    public void Rollup_grid_floors_and_ceilings_to_whole_buckets()
+    {
+        const long m = RollupGrid.BucketNanos;
+        Assert.Equal(m, RollupGrid.Floor(m));
+        Assert.Equal(m, RollupGrid.Floor(m + 1));
+        Assert.Equal(-m, RollupGrid.Floor(-1));
+        Assert.Equal(m, RollupGrid.Ceiling(m));
+        Assert.Equal(2 * m, RollupGrid.Ceiling(m + 1));
+        Assert.Equal(0, RollupGrid.Ceiling(-1));
+        // The bucket an event falls in is the accumulator's t - t % width.
+        Assert.Equal(m, RollupGrid.BucketOf(m + 59_999_999_999));
+        Assert.Equal(7, RollupGrid.BucketOf(7, bucketNanos: 1));
+    }
+
+    [Fact]
     public void Regressed_in_is_the_first_affected_version_after_the_resolve()
     {
         Assert.Equal(6, OverviewReads.RegressedIn(NewIssue("a", IssueStatus.Regressed, resolvedIn: 4, affected: [2, 4, 7, 6])));

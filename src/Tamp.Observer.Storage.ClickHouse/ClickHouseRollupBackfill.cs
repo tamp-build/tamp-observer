@@ -157,14 +157,14 @@ WHERE rolled_up = 0 AND time_unix_nano >= {{from:Int64}} AND time_unix_nano < {{
     private static async Task<long> WriteAsync(ClickHouseConnection conn, RollupDelta delta, CancellationToken ct)
     {
         await BulkAsync(conn, ClickHouseRollupSchema.SignalTable,
-            ["project_id", "service_id", "signal", "bucket_start", "event_count", "error_count", "bytes", "lat_hist", "fresh_hist"],
+            ["project_id", "service_id", "signal", "bucket_start", "event_count", "error_count", "bytes", "lat_hist", "fresh_hist", "lat_max"],
             delta.Signals.Select(r => new object?[]
-                { r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist }),
+                { r.ProjectId, r.ServiceId, r.Signal, r.BucketStart, r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist, r.LatMaxNano }),
             delta.Signals.Count, ct);
         await BulkAsync(conn, ClickHouseRollupSchema.OperationTable,
-            ["project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist"],
+            ["project_id", "service_id", "operation", "bucket_start", "count", "error_count", "lat_hist", "lat_max"],
             delta.Operations.Select(o => new object?[]
-                { o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist }),
+                { o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist, o.LatMaxNano }),
             delta.Operations.Count, ct);
         await BulkAsync(conn, ClickHouseRollupSchema.IssueTable,
             ["project_id", "service_id", "fingerprint", "bucket_start", "count"],

@@ -9,7 +9,7 @@ namespace Tamp.Observer.Storage.ClickHouse.Tests;
 /// <summary>
 /// Proves the ClickHouse top tier (ADR 0005) behind the same capability interface (ADR 0006): a batch
 /// written via the ClickHouse sink is read back through the same IObservabilityStore intents, with the
-/// analytical reductions pushed down natively (quantileExact, GROUP BY). Mirrors the Postgres store's
+/// analytical reductions pushed down natively (nearest-rank percentiles, GROUP BY). Mirrors the Postgres store's
 /// read-interface coverage. Runs against a real ClickHouse via Testcontainers.
 /// </summary>
 [Trait("Category", "Integration")]

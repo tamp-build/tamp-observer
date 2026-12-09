@@ -29,6 +29,7 @@
     <Compile Include="..\Shared\SpanExceptionIngest.cs" Link="Shared\SpanExceptionIngest.cs" />
     <Compile Include="..\Shared\LogSearchCases.cs" Link="Shared\LogSearchCases.cs" />
     <Compile Include="..\Shared\SeededTelemetry.cs" Link="Shared\SeededTelemetry.cs" />
+    <Compile Include="..\Shared\TelemetryShape.cs" Link="Shared\TelemetryShape.cs" />
   </ItemGroup>
 
   <ItemGroup>

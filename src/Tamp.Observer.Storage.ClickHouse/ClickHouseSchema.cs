@@ -13,6 +13,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// created before it existed are upgraded in place by an idempotent ADD COLUMN / ADD INDEX.
 /// <c>rolled_up</c> (TOBS-66) is 1 on rows whose contribution the live rollup already holds (the sink sets it when
 /// the batch carried rollup deltas) and 0 on everything older, which is exactly the set the rollup backfill folds.
+/// <c>id</c> (TOBS-143) is the document id the other tiers carry, so a span or log read back from this tier is the
+/// same object; rows stored before it existed read the empty id.
 /// </summary>
 public static class ClickHouseSchema
 {
@@ -30,6 +32,7 @@ public static class ClickHouseSchema
 
     private static string CreateSpans(int retentionDays) => $@"
 CREATE TABLE IF NOT EXISTS {SpansTable} (
+    id UUID,
     project_id UUID,
     service_id UUID,
     environment_id Nullable(UUID),
@@ -56,6 +59,7 @@ CREATE TABLE IF NOT EXISTS {SpansTable} (
 
     private static string CreateLogs(int retentionDays) => $@"
 CREATE TABLE IF NOT EXISTS {LogsTable} (
+    id UUID,
     project_id UUID,
     service_id UUID,
     environment_id Nullable(UUID),
@@ -81,6 +85,10 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
 
     private static string AddRolledUp(string table) =>
         $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS rolled_up UInt8 DEFAULT 0 AFTER fingerprint";
+
+    // FIRST keeps the column order identical to a freshly created table.
+    private static string AddId(string table) =>
+        $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS id UUID FIRST";
 
     private static string AddFingerprintIndex(string table) =>
         $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4";
@@ -111,6 +119,9 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             // TOBS-66: rows from before the live rollup read as 0 (not rolled up), which is what the backfill folds.
             AddRolledUp(SpansTable),
             AddRolledUp(LogsTable),
+            // TOBS-143: the document id, which tables created before it existed read as the empty id.
+            AddId(SpansTable),
+            AddId(LogsTable),
             // TOBS-85: let a retried insert (same deduplication token) be dropped instead of duplicated.
             EnableDedup(SpansTable),
             EnableDedup(LogsTable),

@@ -9,8 +9,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// The Postgres/Marten translator for <see cref="IObservabilityStore"/> (ADR 0006). This is the
 /// baseline provider. Point and recent-slice reads translate cleanly to Marten LINQ; the analytical
 /// percentile/top-N reductions are computed here for the baseline tier. A columnar provider
-/// (DuckDB/ClickHouse) would instead push these down as native <c>percentile_cont</c> / <c>quantile</c>
-/// and <c>GROUP BY</c>, which is exactly why the interface is capability-based intent, not shared SQL.
+/// (DuckDB/ClickHouse) instead pushes these down natively (a sorted-array percentile and <c>GROUP BY</c>), which
+/// is exactly why the interface is capability-based intent, not shared SQL. Every tier computes the same
+/// nearest-rank percentile (<see cref="NearestRank"/>, TOBS-143).
 /// </summary>
 public sealed class MartenObservabilityStore(IDocumentStore store, string connectionString) : IObservabilityStore
 {
@@ -29,11 +30,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         if (durations.Length == 0)
             return new LatencyPercentiles(0, 0, 0, 0);
 
+        // Nearest-rank, the definition every tier shares (TOBS-143).
         return new LatencyPercentiles(
             durations.Length,
-            Percentile(durations, 50),
-            Percentile(durations, 95),
-            Percentile(durations, 99),
+            NearestRank.Of(durations, 50),
+            NearestRank.Of(durations, 95),
+            NearestRank.Of(durations, 99),
             spans.Count(s => s.StatusCode == 2));
     }
 
@@ -65,11 +67,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         limit = limit <= 0 ? 10 : limit;
 
         // Per (operation, rollup bucket) rows, folded into the requested output buckets; top operations by total calls.
-        var byOp = new Dictionary<string, (long[] Counts, long[] Errors, long[][] Lat, long Total)>(StringComparer.Ordinal);
-        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
+        var byOp = new Dictionary<string, (long[] Counts, long[] Errors, long[][] Lat, long[] Max, long Total)>(StringComparer.Ordinal);
+        await WithLatMaxFallbackAsync(latMax => RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
-            var sql = "SELECT operation, bucket_start, count, error_count, lat_hist FROM "
-                + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, bucket_start, count, error_count, lat_hist",
+            byOp.Clear();
+            var sql = "SELECT operation, bucket_start, count, error_count, lat_hist, lat_max FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.OperationTable, "operation, bucket_start, count, error_count, lat_hist, " + latMax,
                     RollupScope(query.ServiceId is not null), withBackfill)
                 + " u";
             await using var conn = await OpenAsync(ct);
@@ -83,16 +86,17 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 var count = reader.GetInt64(2);
                 if (!byOp.TryGetValue(op, out var agg))
                 {
-                    agg = (new long[buckets], new long[buckets], new long[buckets][], 0);
+                    agg = (new long[buckets], new long[buckets], new long[buckets][], new long[buckets], 0);
                     for (var i = 0; i < buckets; i++) agg.Lat[i] = LatencyHistogram.Empty();
                     byOp[op] = agg;
                 }
                 agg.Counts[b] += count;
                 agg.Errors[b] += reader.GetInt64(3);
                 LatencyHistogram.AddInto(agg.Lat[b], reader.GetFieldValue<long[]>(4));
+                agg.Max[b] = Math.Max(agg.Max[b], reader.GetInt64(5));
                 byOp[op] = agg with { Total = agg.Total + count };
             }
-        });
+        }));
 
         return byOp
             .OrderByDescending(kv => kv.Value.Total)
@@ -101,18 +105,20 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             .Select(kv =>
             {
                 var all = LatencyHistogram.Empty();
+                long allMax = 0;
                 var series = new List<SeriesBucket>(buckets);
                 long total = 0, errs = 0;
                 for (var i = 0; i < buckets; i++)
                 {
                     LatencyHistogram.AddInto(all, kv.Value.Lat[i]);
+                    allMax = Math.Max(allMax, kv.Value.Max[i]);
                     total += kv.Value.Counts[i];
                     errs += kv.Value.Errors[i];
                     series.Add(new SeriesBucket(
                         query.Window.StartUnixNano + (long)i * width, kv.Value.Counts[i], kv.Value.Errors[i],
-                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95)));
+                        (long)LatencyHistogram.Percentile(kv.Value.Lat[i], 0.95, kv.Value.Max[i])));
                 }
-                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95), series);
+                return new OperationSeries(kv.Key, total, errs, (long)LatencyHistogram.Percentile(all, 0.95, allMax), series);
             })
             .ToList();
     }
@@ -154,12 +160,16 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
     {
+        // The same order on every tier (TOBS-143): spans by start, then span id, then document id; logs by time, then
+        // document id. A uuid sorts as its canonical text does, so the order is the one the other tiers produce.
         await using var session = _store.QuerySession();
         var spans = await session.Query<IngestedSpan>()
             .Where(s => s.ProjectId == projectId && s.TraceId == traceId)
+            .OrderBy(s => s.StartUnixNano).ThenBy(s => s.SpanId).ThenBy(s => s.Id)
             .ToListAsync(ct);
         var logs = await session.Query<IngestedLog>()
             .Where(l => l.ProjectId == projectId && l.TraceId == traceId)
+            .OrderBy(l => l.TimeUnixNano).ThenBy(l => l.Id)
             .ToListAsync(ct);
         return new TraceView(spans, logs);
     }
@@ -197,7 +207,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             q = q.Where(l => l.TimeUnixNano < before);
         if (query.AfterUnixNano is long after)
             q = q.Where(l => l.TimeUnixNano > after);
-        var ordered = query.Ascending ? q.OrderBy(l => l.TimeUnixNano) : q.OrderByDescending(l => l.TimeUnixNano);
+        // Ties on time break on the document id, the same way on every tier (TOBS-143).
+        var ordered = query.Ascending
+            ? q.OrderBy(l => l.TimeUnixNano).ThenBy(l => l.Id)
+            : q.OrderByDescending(l => l.TimeUnixNano).ThenByDescending(l => l.Id);
         return await ordered.Take(query.Limit <= 0 ? 200 : query.Limit).ToListAsync(ct);
     }
 
@@ -271,26 +284,35 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         if (sessionIds.Count == 0)
             return counts;
 
-        // Served from the issue/session dedup set the rollup maintains (TOBS-25): distinct fingerprints per
-        // session. The same set backs the issue list's per-issue session count, so the two views agree.
-        try
+        // Served from the issue/session dedup set the rollup maintains (TOBS-25) and its backfill twin (TOBS-74):
+        // distinct fingerprints per session. The same set backs the issue list's per-issue session count, which adds
+        // the twin too, so the two views agree once history is backfilled (TOBS-143).
+        async Task Read(bool withBackfill)
         {
-            await using var conn = new NpgsqlConnection(_connectionString);
-            await conn.OpenAsync(ct);
+            counts.Clear();
+            await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(
-                "SELECT session_id, COUNT(DISTINCT fingerprint) FROM observer.observer_rollup_issue_session "
-                + "WHERE project_id = @p AND session_id = ANY(@ids) GROUP BY session_id", conn);
+                "SELECT session_id, COUNT(DISTINCT fingerprint) FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.SessionTable, "session_id, fingerprint",
+                    "project_id = @p AND session_id = ANY(@ids)", withBackfill)
+                + " u GROUP BY session_id", conn);
             cmd.Parameters.AddWithValue("p", projectId);
             cmd.Parameters.AddWithValue("ids", sessionIds.ToArray());
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 counts[reader.GetString(0)] = (int)reader.GetInt64(1);
         }
+
+        try
+        {
+            await Read(withBackfill: true);
+        }
         catch (PostgresException ex) when (ex.SqlState == "42P01")
         {
-            // The rollup schema is not created yet (fresh install before the evaluator ran): the count is
-            // unknown, not zero.
-            return null;
+            // The twin is missing (TOBS-79): count from the live set alone. If that is missing too, the rollup schema
+            // is not created yet (fresh install before the evaluator ran): the count is unknown, not zero.
+            try { await Read(withBackfill: false); }
+            catch (PostgresException ex2) when (ex2.SqlState == "42P01") { return null; }
         }
         return counts;
     }
@@ -303,14 +325,20 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         var errors = new long[buckets];
         var bytes = new long[buckets];
         var lat = new long[buckets][];
-        for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
+        var max = new long[buckets];
 
         // Served from the materialized rollup (TOBS-25) and its backfill twin (TOBS-74): fold the dense 60s rollup
-        // buckets into the requested output buckets and derive p95 per output bucket from the summed latency histogram.
-        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
+        // buckets into the requested output buckets and derive p95 per output bucket from the summed latency histogram,
+        // bounded by the slowest span the bucket saw (TOBS-143).
+        await WithLatMaxFallbackAsync(latMax => RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
         {
-            var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist FROM "
-                + RollupSchema.LiveAndBackfill(RollupSchema.SignalTable, "bucket_start, event_count, error_count, bytes, lat_hist",
+            Array.Clear(counts);
+            Array.Clear(errors);
+            Array.Clear(bytes);
+            Array.Clear(max);
+            for (var i = 0; i < buckets; i++) lat[i] = LatencyHistogram.Empty();
+            var sql = "SELECT bucket_start, event_count, error_count, bytes, lat_hist, lat_max FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.SignalTable, "bucket_start, event_count, error_count, bytes, lat_hist, " + latMax,
                     "signal = 'span' AND " + RollupScope(query.ServiceId is not null), withBackfill)
                 + " u";
             await using var conn = new NpgsqlConnection(_connectionString);
@@ -329,15 +357,16 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 errors[b] += reader.GetInt64(2);
                 bytes[b] += reader.GetInt64(3);
                 LatencyHistogram.AddInto(lat[b], reader.GetFieldValue<long[]>(4));
+                max[b] = Math.Max(max[b], reader.GetInt64(5));
             }
-        });
+        }));
         // A rollup table not created yet (fresh install before the evaluator's first run) leaves the series empty.
 
         var list = new List<SeriesBucket>(buckets);
         for (var i = 0; i < buckets; i++)
             list.Add(new SeriesBucket(
                 query.Window.StartUnixNano + (long)i * width, counts[i], errors[i],
-                (long)LatencyHistogram.Percentile(lat[i], 0.95), bytes[i]));
+                (long)LatencyHistogram.Percentile(lat[i], 0.95, max[i]), bytes[i]));
         return list;
     }
 
@@ -569,6 +598,18 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return series;
     }
 
+    // Read the latency maximum (TOBS-143) where the rollup has it. An API upgraded before the evaluator's schema
+    // ensure added the column (TOBS-79) reads it as 0, "not recorded", which never clamps a percentile. The missing
+    // column is reported while the statement is planned, before any row is read.
+    private static async Task WithLatMaxFallbackAsync(Func<string, Task> read)
+    {
+        try { await read("lat_max"); }
+        catch (PostgresException ex) when (ex.SqlState == "42703")
+        {
+            await read("0::bigint AS lat_max");
+        }
+    }
+
     private async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
         var conn = new NpgsqlConnection(_connectionString);
@@ -633,11 +674,4 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return q;
     }
 
-    /// <summary>Nearest-rank percentile over an ascending-sorted array.</summary>
-    private static double Percentile(long[] sortedAscending, double percentile)
-    {
-        var rank = (int)Math.Ceiling(percentile / 100.0 * sortedAscending.Length);
-        var index = Math.Clamp(rank - 1, 0, sortedAscending.Length - 1);
-        return sortedAscending[index];
-    }
 }

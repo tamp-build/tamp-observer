@@ -52,6 +52,45 @@ public sealed class LatencyHistogramTests
     }
 
     [Fact]
+    public void Percentile_never_exceeds_the_observed_maximum()
+    {
+        // TOBS-143: 100 spans at 4.1ms all sit near the floor of the [4096us, 8192us) band, so interpolating across
+        // the band put p95 near 8ms, twice the slowest span seen. With the maximum it reads 4.1ms.
+        var h = LatencyHistogram.Empty();
+        for (var i = 0; i < 100; i++) LatencyHistogram.Observe(h, 4_100_000);
+        Assert.True(LatencyHistogram.Percentile(h, 0.95) > 4_100_000);
+        Assert.Equal(4_100_000, LatencyHistogram.Percentile(h, 0.95, maxNano: 4_100_000));
+        // A percentile already under the maximum is left alone.
+        Assert.Equal(LatencyHistogram.Percentile(h, 0.5), LatencyHistogram.Percentile(h, 0.5, maxNano: 8_000_000));
+    }
+
+    [Fact]
+    public void A_maximum_that_did_not_see_every_sample_is_ignored()
+    {
+        var h = LatencyHistogram.Empty();
+        for (var i = 0; i < 10; i++) LatencyHistogram.Observe(h, 1_000_000);
+        LatencyHistogram.Observe(h, 900_000_000);
+        var unclamped = LatencyHistogram.Percentile(h, 0.99);
+        // 0 is "not recorded" (a rollup row older than the maximum), and a maximum below the top occupied band cannot
+        // be the true one (it missed the 900ms span), so neither may pull p99 under a duration that was observed.
+        Assert.Equal(unclamped, LatencyHistogram.Percentile(h, 0.99, maxNano: 0));
+        Assert.Equal(unclamped, LatencyHistogram.Percentile(h, 0.99, maxNano: 1_000_000));
+        Assert.Equal(0, LatencyHistogram.Percentile(LatencyHistogram.Empty(), 0.95, maxNano: 5));
+    }
+
+    [Fact]
+    public void Merged_histograms_clamp_to_the_larger_maximum()
+    {
+        // The maximum merges by taking the larger, exactly as the rollup tiers fold rows.
+        var a = LatencyHistogram.Empty();
+        var b = LatencyHistogram.Empty();
+        for (var i = 0; i < 50; i++) LatencyHistogram.Observe(a, 4_100_000);
+        for (var i = 0; i < 50; i++) LatencyHistogram.Observe(b, 4_300_000);
+        LatencyHistogram.AddInto(a, b);
+        Assert.Equal(4_300_000, LatencyHistogram.Percentile(a, 0.95, Math.Max(4_100_000, 4_300_000)));
+    }
+
+    [Fact]
     public void AddInto_sums_element_wise()
     {
         var a = LatencyHistogram.Empty();

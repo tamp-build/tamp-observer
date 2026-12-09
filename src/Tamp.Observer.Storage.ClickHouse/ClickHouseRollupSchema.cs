@@ -19,6 +19,10 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// </list>
 /// Merges are eventual, so every read re-aggregates (<c>sum</c>, <c>sumForEachMerge</c>, <c>max</c>); it never
 /// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time.
+/// <para>The signal and operation rollups also keep <c>lat_max</c>, the longest duration in <c>lat_hist</c>
+/// (TOBS-143), a <c>max</c> that merges as the histogram does and bounds the percentile read from it. Installs that
+/// predate it gain the column in place and have their materialized views rewritten to fill it
+/// (<see cref="EnsureAsync"/>); their earlier rows read 0, "not recorded".</para>
 /// <para>Each rollup has a <c>_backfill</c> twin (TOBS-66) holding what <see cref="ClickHouseRollupBackfill"/>
 /// folded from telemetry stored before the live rollup existed. The twins are plain MergeTree tables with plain
 /// arrays, rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), and every
@@ -46,6 +50,31 @@ public static class ClickHouseRollupSchema
     private static string Ttl(string nanoColumn, int days) =>
         $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY";
 
+    private const string SignalView = SignalTable + "_mv";
+    private const string OperationView = OperationTable + "_mv";
+
+    // What the views select from their input tables into the aggregating tables. lat_max (TOBS-143) merges by max.
+    private const string SignalViewQuery = $@"
+SELECT project_id, service_id, signal, bucket_start,
+       sum(event_count) AS event_count, sum(error_count) AS error_count, sum(bytes) AS bytes,
+       sumForEachState(lat_hist) AS lat_hist, sumForEachState(fresh_hist) AS fresh_hist, max(lat_max) AS lat_max
+FROM {SignalInput}
+GROUP BY project_id, service_id, signal, bucket_start";
+
+    private const string OperationViewQuery = $@"
+SELECT project_id, service_id, operation, bucket_start,
+       sum(count) AS count, sum(error_count) AS error_count, sumForEachState(lat_hist) AS lat_hist, max(lat_max) AS lat_max
+FROM {OperationInput}
+GROUP BY project_id, service_id, operation, bucket_start";
+
+    // TOBS-143: the latency maximum, added in place to an aggregating table and its input on an install that predates
+    // it. The view is rewritten after the statements run (EnsureAsync), once both columns exist.
+    private static IEnumerable<string> AddLatMax(string table, string input) =>
+    [
+        $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0",
+        $"ALTER TABLE {input} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0",
+    ];
+
     private static IEnumerable<string> Statements(int days)
     {
         // Signal rollup: (project, signal, service, bucket) -> counts, bytes, latency + freshness histograms.
@@ -59,7 +88,8 @@ CREATE TABLE IF NOT EXISTS {SignalTable} (
     error_count SimpleAggregateFunction(sum, Int64),
     bytes SimpleAggregateFunction(sum, Int64),
     lat_hist AggregateFunction(sumForEach, Array(Int64)),
-    fresh_hist AggregateFunction(sumForEach, Array(Int64))
+    fresh_hist AggregateFunction(sumForEach, Array(Int64)),
+    lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0
 ) ENGINE = AggregatingMergeTree ORDER BY (project_id, signal, service_id, bucket_start)
   TTL {Ttl("bucket_start", days)}";
         yield return $@"
@@ -72,15 +102,12 @@ CREATE TABLE IF NOT EXISTS {SignalInput} (
     error_count Int64,
     bytes Int64,
     lat_hist Array(Int64),
-    fresh_hist Array(Int64)
+    fresh_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
 ) ENGINE = Null";
-        yield return $@"
-CREATE MATERIALIZED VIEW IF NOT EXISTS {SignalTable}_mv TO {SignalTable} AS
-SELECT project_id, service_id, signal, bucket_start,
-       sum(event_count) AS event_count, sum(error_count) AS error_count, sum(bytes) AS bytes,
-       sumForEachState(lat_hist) AS lat_hist, sumForEachState(fresh_hist) AS fresh_hist
-FROM {SignalInput}
-GROUP BY project_id, service_id, signal, bucket_start";
+        foreach (var ddl in AddLatMax(SignalTable, SignalInput))
+            yield return ddl;
+        yield return $"CREATE MATERIALIZED VIEW IF NOT EXISTS {SignalView} TO {SignalTable} AS {SignalViewQuery}";
 
         // Operation rollup: (project, service, operation, bucket) -> calls, errors, latency histogram.
         yield return $@"
@@ -91,7 +118,8 @@ CREATE TABLE IF NOT EXISTS {OperationTable} (
     bucket_start Int64,
     count SimpleAggregateFunction(sum, Int64),
     error_count SimpleAggregateFunction(sum, Int64),
-    lat_hist AggregateFunction(sumForEach, Array(Int64))
+    lat_hist AggregateFunction(sumForEach, Array(Int64)),
+    lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0
 ) ENGINE = AggregatingMergeTree ORDER BY (project_id, service_id, operation, bucket_start)
   TTL {Ttl("bucket_start", days)}";
         yield return $@"
@@ -102,14 +130,12 @@ CREATE TABLE IF NOT EXISTS {OperationInput} (
     bucket_start Int64,
     count Int64,
     error_count Int64,
-    lat_hist Array(Int64)
+    lat_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
 ) ENGINE = Null";
-        yield return $@"
-CREATE MATERIALIZED VIEW IF NOT EXISTS {OperationTable}_mv TO {OperationTable} AS
-SELECT project_id, service_id, operation, bucket_start,
-       sum(count) AS count, sum(error_count) AS error_count, sumForEachState(lat_hist) AS lat_hist
-FROM {OperationInput}
-GROUP BY project_id, service_id, operation, bucket_start";
+        foreach (var ddl in AddLatMax(OperationTable, OperationInput))
+            yield return ddl;
+        yield return $"CREATE MATERIALIZED VIEW IF NOT EXISTS {OperationView} TO {OperationTable} AS {OperationViewQuery}";
 
         // Issue occurrence rollup: (project, fingerprint, service, bucket) -> count.
         yield return $@"
@@ -144,9 +170,11 @@ CREATE TABLE IF NOT EXISTS {Backfill(SignalTable)} (
     error_count Int64,
     bytes Int64,
     lat_hist Array(Int64),
-    fresh_hist Array(Int64)
+    fresh_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
 ) ENGINE = MergeTree ORDER BY (project_id, signal, service_id, bucket_start)
   TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {Backfill(SignalTable)} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0";
         yield return $@"
 CREATE TABLE IF NOT EXISTS {Backfill(OperationTable)} (
     project_id UUID,
@@ -155,9 +183,11 @@ CREATE TABLE IF NOT EXISTS {Backfill(OperationTable)} (
     bucket_start Int64,
     count Int64,
     error_count Int64,
-    lat_hist Array(Int64)
+    lat_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, operation, bucket_start)
   TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {Backfill(OperationTable)} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0";
         yield return $@"
 CREATE TABLE IF NOT EXISTS {Backfill(IssueTable)} (
     project_id UUID,
@@ -201,10 +231,40 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
         foreach (var ddl in Statements(days))
+            await ExecAsync(conn, ddl, ct);
+
+        foreach (var (view, table, query) in new[] { (SignalView, SignalTable, SignalViewQuery), (OperationView, OperationTable, OperationViewQuery) })
+            await UpgradeViewAsync(conn, view, table, query, ct);
+    }
+
+    // A view created before lat_max existed (TOBS-143) never fills it: rewrite its query in place, which swaps it
+    // atomically. Should the server refuse to alter a view's query, drop and recreate it instead; the evaluator ensures
+    // the schema at startup, before it writes, so no insert falls between the two.
+    private static async Task UpgradeViewAsync(ClickHouseConnection conn, string view, string table, string query, CancellationToken ct)
+    {
+        await using (var check = conn.CreateCommand())
         {
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = ddl;
-            await cmd.ExecuteNonQueryAsync(ct);
+            check.CommandText = $@"
+SELECT count() FROM system.columns
+WHERE database = currentDatabase() AND table = '{view}' AND name = 'lat_max'";
+            if (Convert.ToInt64(await check.ExecuteScalarAsync(ct)) > 0)
+                return;
         }
+        try
+        {
+            await ExecAsync(conn, $"ALTER TABLE {view} MODIFY QUERY {query}", ct);
+        }
+        catch (global::ClickHouse.Client.ClickHouseServerException)
+        {
+            await ExecAsync(conn, $"DROP VIEW IF EXISTS {view}", ct);
+            await ExecAsync(conn, $"CREATE MATERIALIZED VIEW IF NOT EXISTS {view} TO {table} AS {query}", ct);
+        }
+    }
+
+    private static async Task ExecAsync(ClickHouseConnection conn, string sql, CancellationToken ct)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 }

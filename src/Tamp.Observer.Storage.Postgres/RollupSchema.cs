@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     fresh_hist   bigint[] NOT NULL,
     admit_hist   bigint[],
     admit_max    bigint NOT NULL DEFAULT 0,
+    lat_max      bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, service_id, signal, bucket_start)
 );";
 
@@ -80,6 +81,11 @@ CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     private static string AddAdmitColumns(string table) => $@"
 ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_hist bigint[];
 ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;";
+
+    // The longest duration in lat_hist (TOBS-143), which bounds the percentile read back from it. Added in place on
+    // existing installs; rows written before it read 0, "not recorded", which never clamps.
+    private static string AddLatMax(string table) =>
+        $"ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS lat_max bigint NOT NULL DEFAULT 0;";
 
     /// <summary>Name of the instance-wide bucket_start index on a signal rollup table.</summary>
     public static string BucketIndexName(string table) => table + "_bucket";
@@ -99,6 +105,7 @@ CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     count        bigint NOT NULL DEFAULT 0,
     error_count  bigint NOT NULL DEFAULT 0,
     lat_hist     bigint[] NOT NULL,
+    lat_max      bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, service_id, operation, bucket_start)
 );";
 
@@ -131,11 +138,11 @@ $$ LANGUAGE sql IMMUTABLE;";
 
     /// <summary>Upsert one signal bucket. Placeholders are '?' for Marten's <c>QueueSqlCommand</c>; parameter
     /// order: project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist,
-    /// admit_hist, admit_max. A NULL stored admit_hist (a pre-TOBS-33 row) adds as zeros.</summary>
+    /// admit_hist, admit_max, lat_max. A NULL stored admit_hist (a pre-TOBS-33 row) adds as zeros.</summary>
     public const string UpsertSignalSql = @"
 INSERT INTO observer.observer_rollup_signal
-    (project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, admit_hist, admit_max)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, admit_hist, admit_max, lat_max)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (project_id, service_id, signal, bucket_start) DO UPDATE SET
     event_count = observer_rollup_signal.event_count + excluded.event_count,
     error_count = observer_rollup_signal.error_count + excluded.error_count,
@@ -143,18 +150,20 @@ ON CONFLICT (project_id, service_id, signal, bucket_start) DO UPDATE SET
     lat_hist    = observer.observer_hist_add(observer_rollup_signal.lat_hist, excluded.lat_hist),
     fresh_hist  = observer.observer_hist_add(observer_rollup_signal.fresh_hist, excluded.fresh_hist),
     admit_hist  = observer.observer_hist_add(observer_rollup_signal.admit_hist, excluded.admit_hist),
-    admit_max   = GREATEST(observer_rollup_signal.admit_max, excluded.admit_max);";
+    admit_max   = GREATEST(observer_rollup_signal.admit_max, excluded.admit_max),
+    lat_max     = GREATEST(observer_rollup_signal.lat_max, excluded.lat_max);";
 
     /// <summary>Upsert one operation bucket. Order: project_id, service_id, operation, bucket_start, count,
-    /// error_count, lat_hist.</summary>
+    /// error_count, lat_hist, lat_max.</summary>
     public const string UpsertOperationSql = @"
 INSERT INTO observer.observer_rollup_operation
-    (project_id, service_id, operation, bucket_start, count, error_count, lat_hist)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+    (project_id, service_id, operation, bucket_start, count, error_count, lat_hist, lat_max)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (project_id, service_id, operation, bucket_start) DO UPDATE SET
     count       = observer_rollup_operation.count       + excluded.count,
     error_count = observer_rollup_operation.error_count + excluded.error_count,
-    lat_hist    = observer.observer_hist_add(observer_rollup_operation.lat_hist, excluded.lat_hist);";
+    lat_hist    = observer.observer_hist_add(observer_rollup_operation.lat_hist, excluded.lat_hist),
+    lat_max     = GREATEST(observer_rollup_operation.lat_max, excluded.lat_max);";
 
     /// <summary>Upsert one issue-occurrence bucket. Order: project_id, service_id, fingerprint, bucket_start, count.</summary>
     public const string UpsertIssueSql = @"
@@ -201,11 +210,11 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
         await conn.OpenAsync(ct);
         var ddls = new[]
         {
-            CreateSignal(SignalTable), AddAdmitColumns(SignalTable),
-            CreateOperation(OperationTable), CreateIssue(IssueTable), CreateIssueSession(SessionTable),
+            CreateSignal(SignalTable), AddAdmitColumns(SignalTable), AddLatMax(SignalTable),
+            CreateOperation(OperationTable), AddLatMax(OperationTable), CreateIssue(IssueTable), CreateIssueSession(SessionTable),
             // Backfill twins (TOBS-74): same key and columns, rebuilt by every backfill run.
-            CreateSignal(Backfill(SignalTable)), AddAdmitColumns(Backfill(SignalTable)),
-            CreateOperation(Backfill(OperationTable)), CreateIssue(Backfill(IssueTable)),
+            CreateSignal(Backfill(SignalTable)), AddAdmitColumns(Backfill(SignalTable)), AddLatMax(Backfill(SignalTable)),
+            CreateOperation(Backfill(OperationTable)), AddLatMax(Backfill(OperationTable)), CreateIssue(Backfill(IssueTable)),
             CreateIssueSession(Backfill(SessionTable)),
             HistAddFn,
         };
