@@ -71,7 +71,7 @@ class Build : TampBuild
 
     AbsolutePath Chart => RootDirectory / "deploy" / "helm" / "tamp-observer";
 
-    const string OcbVersion = "v0.162.0";
+    const string OcbVersion = "v0.166.0";
 
     AbsolutePath Collector => RootDirectory / "src" / "collector";
     AbsolutePath CollectorDist => Collector / "_dist";
