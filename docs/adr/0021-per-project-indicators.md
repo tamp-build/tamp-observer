@@ -11,7 +11,7 @@ Ingestion is generic OTLP (ADR 0009): any counter, histogram, span or log a send
 unchanged. That is the right ingest shape, but it leaves the product question open. A project's useful views
 are not "every metric anyone ever emitted"; they are the handful of numbers its owners care about: games
 finished per hour, hint purchases, move latency p95, client errors per game. Today those exist only as raw
-signals behind the Metrics page and ad-hoc queries.
+signals behind the Overview page's metrics panel, the metrics API and ad-hoc queries.
 
 The first outside adopter (a product backend reporting server and game telemetry, TOBS-87) makes this concrete,
 and TOBS-36 (dashboards) has been parked waiting for a design. The questions are: how does a project declare what
@@ -90,7 +90,7 @@ over retained raw data on request, never silently rewriting history.
 * **Indicators page:** every indicator, grouped by category, each with sparkline, target state and owner.
 * **Indicator page:** a large chart with version markers ("did 1.4.2 change this?"), the breakdown table by
   `groupBy`, and drill-down from any point to example traces, logs and sessions.
-* **Metric explorer:** the existing Metrics page becomes the place to browse the signal catalog, with
+* **Metric explorer:** a Metrics page (none exists yet; metrics appear only in an Overview panel and the API) becomes the place to browse the signal catalog, with
   **Track this** turning a signal into an indicator draft.
 * **Dashboards (TOBS-36), later:** boards that arrange indicators and raw charts with a shared time range.
 
