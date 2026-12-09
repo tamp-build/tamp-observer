@@ -113,6 +113,28 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Contains(ResourceKeys.ProjectKey, quarantined.Reason);
     }
 
+    /// <summary>A blank service.name names no service, exactly like a missing one: the resource is quarantined
+    /// with the same reason, as docs/deployment.md promises, rather than admitted under a blank Service.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\t\n")]
+    public async Task A_blank_service_name_is_quarantined_as_missing(string service)
+    {
+        await SeedProjectAsync("acme");
+        LandTraces("acme", service, "1.0", "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var quarantined = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.Equal(($"missing {ResourceKeys.ServiceName}", "acme", (string?)null),
+            (quarantined.Reason, quarantined.ClaimedProjectKey, quarantined.ClaimedServiceName));
+        Assert.Empty(await q.Query<Service>().ToListAsync());
+        Assert.Empty(await q.Query<IngestedSpan>().ToListAsync());
+    }
+
     [Fact]
     public async Task Repeated_versions_get_monotonic_sequences_per_service()
     {
@@ -278,6 +300,30 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
     }
 
     /// <summary>
+    /// TOBS-169: a metric point's attributes are stored, so a credential-bearing one is gated to "not captured" like a
+    /// span's or a log record's (TOBS-28): the key stays, the value is never written. Other attributes are kept.
+    /// </summary>
+    [Fact]
+    public async Task A_credential_bearing_metric_attribute_is_stored_as_not_captured()
+    {
+        await SeedProjectAsync("acme");
+        Land("metrics", SdkOtlpExport.Metrics(SdkOtlpExport.Resource("acme", "api", "v1", "prod"), meter =>
+            meter.CreateGauge<double>("queue.depth").Record(42.5,
+                new KeyValuePair<string, object?>("http.request.header.authorization", "Bearer secret-metric-token"),
+                new KeyValuePair<string, object?>("queue", "orders"))));
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var row = await q.Query<IngestedMetric>().SingleAsync();
+        Assert.Equal(AttributeRedaction.NotCaptured, row.Attributes["http.request.header.authorization"]);
+        Assert.Equal("orders", row.Attributes["queue"]);
+        Assert.Equal(42.5, row.Value);
+        Assert.DoesNotContain("secret-metric-token", await q.Json.FindByIdAsync<IngestedMetric>(row.Id));
+    }
+
+    /// <summary>
     /// TOBS-149: an SDK can export NaN or +/-Infinity (an observable gauge with no defined value reports NaN). JSON has
     /// no number for them, so before the fix the document serializer threw on the admitted batch: the whole payload,
     /// finite points included, failed on every delivery and held the raw bucket behind it. Now each point is stored
@@ -309,6 +355,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
             Assert.Equal("42.5", ValueJson(await q.Json.FindByIdAsync<IngestedMetric>(finite.Id)));
         }
 
+        await SdkMetricIngest.AssertCredentialGatedAsync(_store, admitted);
         await SdkMetricIngest.AssertReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
     }
 

@@ -359,10 +359,11 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
 
 * **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
   from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
-  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`), so a valid project's
-  data is never quarantined because another sender's resource shared its item. A whole item is quarantined only
-  when it does not parse, holds no resource, or keeps failing (below). The Storage & health page counts each
-  quarantined resource or item once under **rejected**, with the spans, logs and metric points in them beside it.
+  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`; an empty or blank
+  `service.name` counts as missing), so a valid project's data is never quarantined because another sender's
+  resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
+  failing (below). The Storage & health page counts each quarantined resource or item once under **rejected**,
+  with the spans, logs and metric points in them beside it.
 * **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
   (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
   as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
