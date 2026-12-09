@@ -92,7 +92,10 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        // Served from the rollup on the other tiers, so keyed by rollup bucket here (TOBS-143).
+        // DuckDB scans the spans and could narrow this, but the other tiers serve it from the rollup, which cannot
+        // (TOBS-141): every tier refuses the same query rather than disagree. Served from the rollup on the other
+        // tiers, so keyed by rollup bucket here (TOBS-143).
+        query.RequireUnscoped(nameof(GetTopOperationsAsync));
         var (where, bind) = SpanWhere(query, onGrid: true);
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
@@ -470,6 +473,7 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetSpanSeriesAsync)); // as the rollup tiers must (TOBS-141)
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
         var (where, spanBind) = SpanWhere(query, onGrid: true);
@@ -494,6 +498,7 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
 
     public async Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
     {
+        query.RequireUnscoped(nameof(GetOperationSeriesAsync)); // as the rollup tiers must (TOBS-141)
         buckets = Math.Clamp(buckets, 1, 500);
         limit = limit <= 0 ? 10 : limit;
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
@@ -583,17 +588,24 @@ SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WH
     // reduction uses (TOBS-163): each series' newest points, per bucket for the series read, every point tied at that
     // instant kept (rank, not arg_max, so a redelivery still averages and the kinds of a tie still decide). Value is read
     // as text and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point
-    // is stored as (TOBS-149) back to the same doubles the Marten reads return.
-    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) =>
-        MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, ct));
+    // is stored as (TOBS-149) back to the same doubles the Marten reads return. The filter bar's Environment and Version
+    // (TOBS-141) narrow the rows before they are ranked, as on the floor.
+    public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, environmentId, versionId, ct));
 
-    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) =>
-        MetricReadings.Series(await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, ct), window, buckets);
+    public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
+        MetricReadings.Series(
+            await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct), window, buckets);
 
     /// <summary>The rows <see cref="GetLatestMetricsAsync"/> reduces: per metric name and series, the points at its newest
     /// instant in the window, so at most one row per series unless an export was stored twice.</summary>
-    internal async Task<List<StoredMetricPoint>> LatestMetricPointsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    internal async Task<List<StoredMetricPoint>> LatestMetricPointsAsync(
+        Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
+        var (scope, scopeBind) = MetricScope(environmentId, versionId);
         var sql = $@"
 SELECT * FROM (
     SELECT json_extract_string(data,'$.Name') AS name,
@@ -605,14 +617,14 @@ SELECT * FROM (
     FROM {_metrics}
     WHERE json_extract_string(data,'$.ProjectId') = $projectId
       AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
-      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end
+      AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end{scope}
 ) QUALIFY rank() OVER (PARTITION BY name, svc, env, inst, attrs ORDER BY t DESC) = 1";
         // A metric table Marten has not created yet reads as no rows (ReadAsync); an unreachable Postgres throws.
         var points = new List<StoredMetricPoint>();
         await using (var lease = await OpenAsync(ct))
         {
             await ReadAsync(lease.Conn, sql,
-                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)], r =>
+                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), .. scopeBind], r =>
                     points.Add(new StoredMetricPoint(
                         (string)r["name"], Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]),
                         r["kind"] as string, SeriesKey(r))), ct);
@@ -625,7 +637,8 @@ SELECT * FROM (
     /// (buckets + 1) rows unless an export was stored twice. A non-finite value is stored as a JSON string (TOBS-149),
     /// every finite one as a number, and a series skips non-finite points, so they are left out before ranking.</summary>
     internal async Task<List<StoredMetricPoint>> MetricSeriesPointsAsync(
-        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
+        Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
+        Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default)
     {
         var (count, width) = MetricReadings.Bucketing(window, buckets);
         // From the staleness interval before the window, so a series live at its start counts in the first buckets.
@@ -645,6 +658,9 @@ SELECT * FROM (
             where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
             bind.Add(("serviceId", svc.ToString()));
         }
+        var (scope, scopeBind) = MetricScope(environmentId, versionId);
+        where += scope;
+        bind.AddRange(scopeBind);
         var sql = $@"
 SELECT * FROM (
     SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val,
@@ -893,6 +909,31 @@ GROUP BY fp, svc, sid";
         return span.Value.At >= log.Value.At ? span.Value.Detail : log.Value.Detail;
     }
 
+    public async Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
+        Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default)
+    {
+        if (environmentIds.Count == 0)
+            return [];
+        var envs = environmentIds.Distinct().ToList();
+        var inList = string.Join(", ", envs.Select((_, i) => $"$env{i}"));
+        var bind = envs.Select((e, i) => ($"env{i}", (object)e.ToString()))
+            .Prepend(("projectId", projectId.ToString()))
+            .ToArray();
+        var fingerprints = new SortedSet<string>(StringComparer.Ordinal);
+        await using var lease = await OpenAsync(ct);
+        // One read per signal, so a table not written yet reads as no rows without hiding the other (ReadAsync).
+        foreach (var table in new[] { _spans, _logs })
+        {
+            var sql = $@"
+SELECT DISTINCT json_extract_string(data,'$.Fingerprint') AS fp FROM {table}
+WHERE json_extract_string(data,'$.ProjectId') = $projectId
+  AND json_extract_string(data,'$.EnvironmentId') IN ({inList})
+  AND {HasIssueFingerprint}";
+            await ReadAsync(lease.Conn, sql, bind, r => fingerprints.Add((string)r["fp"]), ct);
+        }
+        return fingerprints.ToList();
+    }
+
     public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
         Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
     {
@@ -1072,6 +1113,34 @@ ORDER BY at_nano DESC LIMIT 1";
         {
             where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
             bind.Add(("serviceId", serviceId.ToString()));
+        }
+        if (query.EnvironmentId is Guid envId)
+        {
+            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
+            bind.Add(("envId", envId.ToString()));
+        }
+        if (query.VersionId is Guid verId)
+        {
+            where += " AND json_extract_string(data,'$.VersionId') = $verId";
+            bind.Add(("verId", verId.ToString()));
+        }
+        return (where, bind.ToArray());
+    }
+
+    // The Environment / Version narrowing of a metric read (TOBS-141), appended to its WHERE clause.
+    private static (string Where, (string Name, object Value)[] Bind) MetricScope(Guid? environmentId, Guid? versionId)
+    {
+        var where = "";
+        var bind = new List<(string, object)>();
+        if (environmentId is Guid env)
+        {
+            where += " AND json_extract_string(data,'$.EnvironmentId') = $envId";
+            bind.Add(("envId", env.ToString()));
+        }
+        if (versionId is Guid ver)
+        {
+            where += " AND json_extract_string(data,'$.VersionId') = $verId";
+            bind.Add(("verId", ver.ToString()));
         }
         return (where, bind.ToArray());
     }

@@ -384,4 +384,37 @@ public sealed class IssueQueryIntegrationTests(PostgresFixture pg) : IClassFixtu
 
         public void RecordSavedChanges(IDocumentSession session, IChangeSet commit) { }
     }
+
+    [Fact]
+    public async Task Scoped_counts_count_exactly_what_the_scoped_list_shows()
+    {
+        // TOBS-141: the filter bar's environment (as its fingerprints) and version (as AffectedBy), counted per status.
+        var project = Guid.NewGuid();
+        var api = Guid.NewGuid();
+        var worker = Guid.NewGuid();
+        var a = NewIssue(project, api, "sc-a", "a", null, IssueStatus.Unresolved, 1, 1, 1, 1, 2);
+        var b = NewIssue(project, api, "sc-b", "b", null, IssueStatus.Regressed, 1, 1, 1, 2, 3);
+        var c = NewIssue(project, api, "sc-c", "c", null, IssueStatus.Resolved, 1, 1, 1, 3);
+        var d = NewIssue(project, worker, "sc-d", "d", null, IssueStatus.Unresolved, 1, 1, 1, 2);
+        await Seed(a, b, c, d, NewIssue(Guid.NewGuid(), api, "sc-a", "a", null, IssueStatus.Unresolved, 1, 1, 1, 2));
+
+        async Task<(string List, int Unresolved, int Regressed, int Resolved)> Both(IssueFilter f)
+        {
+            var list = string.Join(",", (await _issues.QueryAsync(f)).Select(i => i.Fingerprint).Order());
+            var counts = await _issues.CountByStatusAsync(f);
+            return (list, counts[IssueStatus.Unresolved], counts[IssueStatus.Regressed], counts[IssueStatus.Resolved]);
+        }
+
+        Assert.Equal(("sc-a,sc-b,sc-c,sc-d", 2, 1, 1), await Both(new IssueFilter(project)));
+        Assert.Equal(("sc-a,sc-c", 1, 0, 1), await Both(new IssueFilter(project, Fingerprints: ["sc-a", "sc-c"])));
+        // api version 2: a and b; worker's version 2 (d) is another Service's release.
+        Assert.Equal(("sc-a,sc-b", 1, 1, 0), await Both(new IssueFilter(project, AffectedBy: new IssueVersionRef(api, 2))));
+        // AffectedBy ANDs with version: terms, which OR among themselves.
+        var both = new IssueFilter(project, Versions: [new IssueVersionRef(api, 3), new IssueVersionRef(worker, 2)],
+            AffectedBy: new IssueVersionRef(api, 2));
+        Assert.Equal(("sc-b", 0, 1, 0), await Both(both));
+        Assert.Equal(("", 0, 0, 0), await Both(new IssueFilter(project, Fingerprints: [])));
+        // The counts ignore the list's statuses: every tab is counted.
+        Assert.Equal(2, (await _issues.CountByStatusAsync(new IssueFilter(project, Statuses: [IssueStatus.Resolved])))[IssueStatus.Unresolved]);
+    }
 }

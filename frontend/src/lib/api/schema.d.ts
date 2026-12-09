@@ -2507,6 +2507,8 @@ export interface operations {
                 start: number | string;
                 end: number | string;
                 service?: string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2829,6 +2831,8 @@ export interface operations {
             query: {
                 start: number | string;
                 end: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2882,6 +2886,8 @@ export interface operations {
                 name: string;
                 service?: string;
                 buckets?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -2977,6 +2983,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number | string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -3125,6 +3133,8 @@ export interface operations {
                 limit?: number | string;
                 q?: string;
                 sort?: string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -3176,6 +3186,8 @@ export interface operations {
                 start: number | string;
                 end: number | string;
                 service?: string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {
@@ -3357,7 +3369,10 @@ export interface operations {
     };
     IssueCounts: {
         parameters: {
-            query?: never;
+            query?: {
+                environment?: string;
+                version?: string;
+            };
             header?: never;
             path: {
                 projectId: string;
@@ -3373,6 +3388,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IssueCounts"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
                 };
             };
             /** @description Forbidden */
@@ -3853,6 +3877,8 @@ export interface operations {
                 limit?: number | string;
                 category?: string;
                 q?: string;
+                environment?: string;
+                version?: string;
             };
             header?: never;
             path: {

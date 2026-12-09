@@ -35,7 +35,9 @@ public sealed record IssueAreaFilter(IReadOnlyList<Guid> AreaIds, IReadOnlyList<
 /// Constraints AND together; values inside one list OR together. A null list means "no constraint"; an EMPTY
 /// list means the term matched nothing (e.g. <c>service:nope</c>), so the query honestly returns no rows rather
 /// than silently dropping the term. <see cref="ShortIds"/> narrows to Issues by their per-project number
-/// (TOBS-65, an <c>ISS-1042</c> or <c>id:1042</c> term).
+/// (TOBS-65, an <c>ISS-1042</c> or <c>id:1042</c> term). <see cref="AffectedBy"/> is the filter bar's version
+/// (TOBS-141): it ANDs with any <c>version:</c> terms in <see cref="Versions"/>, which OR among themselves. An
+/// Environment scope arrives as <see cref="Fingerprints"/>: the Issues with an occurrence in it.
 /// </summary>
 public sealed record IssueFilter(
     Guid ProjectId,
@@ -47,7 +49,8 @@ public sealed record IssueFilter(
     IssueAreaFilter? Areas = null,
     IssueSort Sort = IssueSort.LastSeen,
     int Limit = 100,
-    IReadOnlyList<long>? ShortIds = null)
+    IReadOnlyList<long>? ShortIds = null,
+    IssueVersionRef? AffectedBy = null)
 {
     /// <summary>True when some constraint resolved to an empty set, so no issue can match.</summary>
     public bool MatchesNothing =>

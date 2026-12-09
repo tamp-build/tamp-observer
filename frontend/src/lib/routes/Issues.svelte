@@ -8,7 +8,8 @@
   // (BulkActions) resolves, assigns, tags and mutes the selection through the per-issue endpoints. At phone width
   // (README 7.7, TOBS-31) rows are triage cards: tapping one opens the card detail sheet (Resolve / Mute / Assign)
   // instead of the desktop page, and the bottom bar's Search tab lands here with `?search=1`, focusing the query
-  // field.
+  // field. The filter bar's environment and version narrow the list and the tab counts on the server (TOBS-141); the
+  // per-issue trend and sessions come from the rollup, which cannot be narrowed, and say so while a scope is set.
   import { untrack } from "svelte";
   import { api } from "../api/client";
   import type { components } from "../api/schema";
@@ -26,6 +27,7 @@
   import IssueSheet from "../components/IssueSheet.svelte";
   import BulkActions from "../components/issue/BulkActions.svelte";
   import IssueKey from "../components/issue/IssueKey.svelte";
+  import UnscopedTag from "../components/ui/UnscopedTag.svelte";
   import { issuePath } from "../issueKey";
   import { filters } from "../stores/filters.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
@@ -81,7 +83,7 @@
   const activeArea = $derived(termValues(applied, "area")[0] ?? null);
   const hasMore = $derived(issues.length >= limit);
   const regrRelease = $derived(regressionRelease(releases));
-  const SEARCH_HINTS = ["is:regressed", "is:open", "service:", "area:", "version:", "id:"];
+  const SEARCH_HINTS = ["is:regressed", "is:open", "service:", "area:", "version:", "env:", "id:"];
 
   // A tap on a card at phone width opens the detail sheet; elsewhere (and with modifier keys) the row is a link.
   function openRow(e: MouseEvent, issue: Issue) {
@@ -184,9 +186,10 @@
     const status = TABS.find((t) => t.label === activeTab)?.status;
     const { start, end } = filters.rangeNanos;
     const q = applied.trim() || undefined;
+    const scope = filters.scope;
     const [list, c, series] = await Promise.all([
-      api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { status, limit, q, sort: sortBy } } }),
-      api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId } } }),
+      api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { status, limit, q, sort: sortBy, ...scope } } }),
+      api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId }, query: { ...scope } } }),
       api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24 } } }),
     ]);
     if (list.data) issues = list.data;
@@ -196,8 +199,9 @@
       queryError = problemMessage(list.error) ?? "The query could not be understood.";
     } else error = `${list.response.status} ${list.response.statusText}`;
     if (c.data) counts = c.data;
-    // Name the release behind the regressions in the callout, when one accounts for them.
-    if (counts && int64(counts.regressed) > 0 && releases === null) {
+    // Name the release behind the regressions in the callout, when one accounts for them. Releases are counted over
+    // every environment, so a scoped list does not name one beside its own count.
+    if (counts && int64(counts.regressed) > 0 && releases === null && !filters.scoped) {
       const rel = await api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 10 } } });
       releases = rel.data ?? [];
     }
@@ -217,6 +221,22 @@
     limit = PAGE;
     load();
   }
+
+  // A new environment or version reloads the list (the first run is the route effect's own load).
+  let scopeSeen = false;
+  $effect(() => {
+    void filters.env;
+    void filters.version;
+    untrack(() => {
+      if (!scopeSeen) {
+        scopeSeen = true;
+        return;
+      }
+      limit = PAGE;
+      selected = new Set();
+      load();
+    });
+  });
 
   // ?q= belongs to this list, not to the global filters: drop it when leaving, so links that carry the filters
   // forward do not re-apply an old query later.
@@ -255,7 +275,7 @@
 
 <header class="surface-head">
   <div><p class="h">{projectName}</p><h1>Issues</h1></div>
-  <FilterBar />
+  <FilterBar {projectId} />
 </header>
 
 {#if counts && int64(counts.regressed) > 0}
@@ -335,7 +355,7 @@
   {:else}
     <div class="scroll-x"><div class="grid-wrap">
       <div class="tr th">
-        <span></span><span>Issue</span><span>Last 24h</span><span class="num">Events</span>
+        <span></span><span>Issue</span><span>Last 24h <UnscopedTag /></span><span class="num">Events</span>
         <span class="num">Sessions</span><span>Last / first seen</span><span>Versions</span>
       </div>
       {#each issues as issue (issue.id)}

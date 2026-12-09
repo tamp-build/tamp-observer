@@ -86,11 +86,17 @@ public sealed class MartenReplaySessionStore(IDocumentStore store) : IReplaySess
             .FirstOrDefaultAsync(ct);
     }
 
-    public async Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default)
+    public async Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(
+        Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default)
     {
         await using var s = _store.QuerySession();
-        var rows = await s.Query<ReplaySession>()
-            .Where(x => x.ProjectId == projectId)
+        var q = s.Query<ReplaySession>().Where(x => x.ProjectId == projectId);
+        // The stamped labels, compared in the database (TOBS-141), the rule ReplaySessionFilter.Matches states.
+        if (filter?.Environment is { } env)
+            q = q.Where(x => x.Attributes[ReplaySessionFilter.EnvironmentAttribute] == env);
+        if (filter?.Version is { } ver)
+            q = q.Where(x => x.Attributes[ReplaySessionFilter.VersionAttribute] == ver);
+        var rows = await q
             .OrderByDescending(x => x.LastEventAtUtc)
             .Take(limit <= 0 ? 50 : limit)
             .ToListAsync(ct);

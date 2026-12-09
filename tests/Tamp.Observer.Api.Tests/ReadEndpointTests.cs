@@ -252,8 +252,8 @@ public sealed class ReadEndpointTests
         using var app = new ApiFactory();
         app.Store.Logs.Add(Log("t-9", 17, "boom"));
         using var client = app.CreateAuthedClient();
-        var env = Guid.NewGuid();
-        var ver = Guid.NewGuid();
+        var env = app.Catalog.AddEnvironment(Project, "staging").Id;
+        var ver = app.Catalog.AddVersion(Project, Service, "1.2.3", 4).Id;
 
         var page = await client.GetFromJsonAsync<LogPageView>(
             $"/api/projects/{Project}/logs?start=10&end=20&service={Service}&minSeverity=13&category=App.Db&q=timeout" +

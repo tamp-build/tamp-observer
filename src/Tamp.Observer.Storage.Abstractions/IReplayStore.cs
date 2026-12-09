@@ -17,6 +17,26 @@ public sealed record ReplaySessionSummary(
     IReadOnlyDictionary<string, string>? Attributes = null);
 
 /// <summary>
+/// The filter bar's scope over the session list (TOBS-141). A session carries no Environment or Version entity, only
+/// the labels its capture stamped (<c>deployment.environment</c>, <c>service.version</c>), so the scope is those labels:
+/// a session matches when it stamped exactly this value. A session that stamped none matches no scope. Null means no
+/// constraint.
+/// </summary>
+public sealed record ReplaySessionFilter(string? Environment = null, string? Version = null)
+{
+    /// <summary>The session attribute the Environment label is read from.</summary>
+    public const string EnvironmentAttribute = "deployment.environment";
+
+    /// <summary>The session attribute the Version label is read from.</summary>
+    public const string VersionAttribute = "service.version";
+
+    /// <summary>True when the session's stamped labels satisfy the filter. The rule each store applies.</summary>
+    public bool Matches(IReadOnlyDictionary<string, string>? attributes) =>
+        (Environment is null || (attributes?.TryGetValue(EnvironmentAttribute, out var e) == true && e == Environment))
+        && (Version is null || (attributes?.TryGetValue(VersionAttribute, out var v) == true && v == Version));
+}
+
+/// <summary>
 /// Read/write of session-replay metadata in the analytical store (ADR 0010 section 3). This is the queryable
 /// half of the metadata/blob split; it never holds the DOM firehose. Kept separate from
 /// <see cref="IObservabilityStore"/> because the replay session is its own archetype (ADR 0009), not a span
@@ -44,8 +64,10 @@ public interface IReplaySessionStore
     /// <summary>Fetch one session's metadata, or null.</summary>
     Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default);
 
-    /// <summary>List a project's sessions, most recent first.</summary>
-    Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default);
+    /// <summary>List a project's sessions, most recent first, optionally only those stamped with the filter's
+    /// Environment and Version labels (TOBS-141).</summary>
+    Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(
+        Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default);
 }
 
 /// <summary>

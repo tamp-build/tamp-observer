@@ -9,7 +9,8 @@ namespace Tamp.Observer.Api;
 /// The parsed terms of an issue-list query (TOBS-32). Values within one key OR together; keys AND together.
 /// <see cref="Errors"/> holds human-readable problems (an unknown status, a key with no value); a query with
 /// errors is refused rather than half-applied. <see cref="ShortIds"/> are Issue short numbers (TOBS-65) from
-/// <c>ISS-1042</c> and <c>id:1042</c> terms.
+/// <c>ISS-1042</c> and <c>id:1042</c> terms. <see cref="Environments"/> are Environment names from <c>env:</c> terms
+/// (TOBS-141), the query-syntax spelling of the filter bar's Environment.
 /// </summary>
 public sealed record IssueQueryTerms(
     IReadOnlyList<IssueStatus> Statuses,
@@ -18,7 +19,8 @@ public sealed record IssueQueryTerms(
     IReadOnlyList<string> Areas,
     IReadOnlyList<string> Text,
     IReadOnlyList<string> Errors,
-    IReadOnlyList<long> ShortIds)
+    IReadOnlyList<long> ShortIds,
+    IReadOnlyList<string> Environments)
 {
     public bool IsValid => Errors.Count == 0;
 }
@@ -29,12 +31,13 @@ public sealed record IssueQueryTerms(
 /// <code>
 /// query := term*                     (whitespace separated)
 /// term  := key ':' values | short-id | text
-/// key   := is | service | version | area | id (case-insensitive)
+/// key   := is | service | version | area | env | id (case-insensitive)
 /// values:= value (',' value)*                  (OR within a key)
 /// value := bare-word | '"' quoted text '"'
 /// is    := unresolved | regressed | resolved | muted | ignored | open   (open = unresolved + regressed)
 /// id    := number | 'ISS-' number              (the Issue short number, TOBS-65)
 /// short-id := 'ISS-' number                     (case-insensitive; the same as id:number)
+/// env   := an Environment name                  (an Issue with an occurrence in it, TOBS-141)
 /// </code>
 /// A token whose prefix is not one of the keys (a URL, "57014: canceling") is free text, so ordinary error
 /// messages never need escaping. Free text matches the title / error type as a case-insensitive substring.
@@ -51,7 +54,7 @@ public static class IssueQueryParser
         ["open"] = [IssueStatus.Unresolved, IssueStatus.Regressed],
     };
 
-    private static readonly string[] Keys = ["is", "service", "version", "area", "id"];
+    private static readonly string[] Keys = ["is", "service", "version", "area", "env", "id"];
 
     public static IssueQueryTerms Parse(string? query)
     {
@@ -62,6 +65,7 @@ public static class IssueQueryParser
         var text = new List<string>();
         var errors = new List<string>();
         var shortIds = new List<long>();
+        var environments = new List<string>();
 
         foreach (var token in Tokenize(query ?? ""))
         {
@@ -103,6 +107,9 @@ public static class IssueQueryParser
                     case "version":
                         AddDistinct(versions, v);
                         break;
+                    case "env":
+                        AddDistinct(environments, v);
+                        break;
                     case "id" when IssueShortId.TryParse(v, out var n, allowBare: true):
                         if (!shortIds.Contains(n)) shortIds.Add(n);
                         break;
@@ -116,7 +123,7 @@ public static class IssueQueryParser
             }
         }
 
-        return new IssueQueryTerms(statuses, services, versions, areas, text, errors, shortIds);
+        return new IssueQueryTerms(statuses, services, versions, areas, text, errors, shortIds, environments);
     }
 
     /// <summary>The sort query parameter: <c>last</c> (default), <c>first</c> or <c>events</c>.</summary>
@@ -198,15 +205,15 @@ public static class IssueQueryResolver
 {
     /// <summary>True when resolving the terms needs the project's services/versions catalog.</summary>
     public static bool NeedsCatalog(IssueQueryTerms terms) =>
-        terms.Services.Count > 0 || terms.Versions.Count > 0 || terms.Areas.Count > 0;
+        terms.Services.Count > 0 || terms.Versions.Count > 0 || terms.Areas.Count > 0 || terms.Environments.Count > 0;
 
     /// <summary>Load the catalog the issue query resolves names against, only when the terms need it: the
-    /// Services always, the versions for a <c>version:</c> term and the Area vocabulary for an <c>area:</c> term.</summary>
-    public static async Task<(IReadOnlyList<Service> Services, IReadOnlyList<ServiceVersion> Versions, IReadOnlyList<Area> Areas)>
-        LoadCatalogAsync(IDocumentStore docs, Guid projectId, IssueQueryTerms terms, CancellationToken ct)
+    /// Services always, the versions for a <c>version:</c> term, the Area vocabulary for an <c>area:</c> term and the
+    /// Environments for an <c>env:</c> term.</summary>
+    public static async Task<IssueQueryCatalog> LoadCatalogAsync(IDocumentStore docs, Guid projectId, IssueQueryTerms terms, CancellationToken ct)
     {
         if (!NeedsCatalog(terms))
-            return ([], [], []);
+            return IssueQueryCatalog.Empty;
         await using var s = docs.QuerySession();
         var services = await s.Query<Service>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
         IReadOnlyList<ServiceVersion> versions = terms.Versions.Count > 0
@@ -215,8 +222,55 @@ public static class IssueQueryResolver
         IReadOnlyList<Area> areas = terms.Areas.Count > 0
             ? await s.Query<Area>().Where(a => a.ProjectId == projectId).ToListAsync(ct)
             : [];
-        return (services, versions, areas);
+        IReadOnlyList<DeploymentEnvironment> environments = terms.Environments.Count > 0
+            ? await s.Query<DeploymentEnvironment>().Where(e => e.ProjectId == projectId).ToListAsync(ct)
+            : [];
+        return new IssueQueryCatalog(services, versions, areas, environments);
     }
+
+    /// <summary>The Environment ids the query's <c>env:</c> terms name (case-insensitive, as every name term matches),
+    /// or null when it has none. Empty when the names matched no Environment, so the list is honestly empty.</summary>
+    public static IReadOnlyList<Guid>? EnvironmentIds(IssueQueryTerms terms, IReadOnlyList<DeploymentEnvironment> environments)
+    {
+        ArgumentNullException.ThrowIfNull(terms);
+        if (terms.Environments.Count == 0)
+            return null;
+        return environments
+            .Where(e => terms.Environments.Contains(e.Name, StringComparer.OrdinalIgnoreCase))
+            .Select(e => e.Id)
+            .Distinct()
+            .ToList();
+    }
+
+    /// <summary>
+    /// Narrow a resolved filter to the Environments of the query's <c>env:</c> terms and to the filter bar's scope
+    /// (TOBS-141). Within the <c>env:</c> terms the names OR together; the filter bar's Environment ANDs with them. An
+    /// Issue has no environment of its own, so an Environment becomes the set of fingerprints with an occurrence in it
+    /// (<see cref="IObservabilityStore.GetEnvironmentFingerprintsAsync"/>). The filter bar's Version becomes
+    /// <see cref="IssueFilter.AffectedBy"/>: the Issue's Service must be that version's and list it as affected, the
+    /// same test a <c>version:</c> term applies.
+    /// </summary>
+    public static async Task<IssueFilter> ScopeAsync(
+        IssueFilter filter, IReadOnlyList<Guid>? termEnvironments, ReadScope scope, IObservabilityStore store, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(store);
+        IReadOnlyList<string>? fingerprints = filter.Fingerprints;
+        if (termEnvironments is not null)
+            fingerprints = Narrow(fingerprints, termEnvironments.Count == 0
+                ? [] : await store.GetEnvironmentFingerprintsAsync(filter.ProjectId, termEnvironments, ct));
+        if (scope.EnvironmentId is { } env && fingerprints is not { Count: 0 })
+            fingerprints = Narrow(fingerprints, await store.GetEnvironmentFingerprintsAsync(filter.ProjectId, [env], ct));
+        return filter with
+        {
+            Fingerprints = fingerprints,
+            AffectedBy = scope.Version is { } v ? new IssueVersionRef(v.ServiceId, v.Sequence) : filter.AffectedBy,
+        };
+    }
+
+    private static IReadOnlyList<string> Narrow(IReadOnlyList<string>? current, IReadOnlyList<string> next) =>
+        current is null ? next : current.Intersect(next, StringComparer.Ordinal).ToList();
 
     public static IssueFilter Resolve(
         Guid projectId,
@@ -298,4 +352,15 @@ public static class IssueQueryResolver
             set.IntersectWith(current);
         return set;
     }
+}
+
+/// <summary>The project catalog an issue query resolves its names against (TOBS-32, TOBS-141). Only what the query's
+/// terms need is loaded; the rest stays empty.</summary>
+public sealed record IssueQueryCatalog(
+    IReadOnlyList<Service> Services,
+    IReadOnlyList<ServiceVersion> Versions,
+    IReadOnlyList<Area> Areas,
+    IReadOnlyList<DeploymentEnvironment> Environments)
+{
+    public static readonly IssueQueryCatalog Empty = new([], [], [], []);
 }

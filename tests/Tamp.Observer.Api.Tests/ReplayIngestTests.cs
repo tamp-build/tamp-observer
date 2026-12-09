@@ -317,7 +317,7 @@ public sealed class ReplayIngestTests
         public Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
             Task.FromResult(Saved is { } s && s.ProjectId == projectId && s.SessionId == sessionId ? s : null);
 
-        public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default) =>
+        public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<ReplaySessionSummary>>([]);
     }
 

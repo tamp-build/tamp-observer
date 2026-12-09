@@ -248,8 +248,9 @@ public sealed class IssueTriageApiTests
         public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) => _inner.GetLatestOccurrenceByTraceAsync(projectId, traceId, ct);
         public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default) => _inner.GetOperationSeriesAsync(query, buckets, limit, ct);
         public Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default) => _inner.GetOperationIssuesAsync(query, ct);
-        public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) => _inner.GetLatestMetricsAsync(projectId, window, ct);
-        public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) => _inner.GetMetricSeriesAsync(projectId, name, window, buckets, serviceId, ct);
+        public Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default) => _inner.GetEnvironmentFingerprintsAsync(projectId, environmentIds, ct);
+        public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => _inner.GetLatestMetricsAsync(projectId, window, environmentId, versionId, ct);
+        public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) => _inner.GetMetricSeriesAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct);
         public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) => _inner.GetIngestHealthSeriesAsync(window, buckets, ct);
         public Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default) => _inner.GetExceptionStacktracesAsync(projectId, versionId, limit, ct);
         public Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default) => _inner.GetOccurrencesBySessionAsync(projectId, sessionId, limit, ct);
@@ -280,6 +281,7 @@ public sealed class IssueTriageApiTests
         public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
             Task.FromResult<Issue?>(null);
         public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(IssueFilter filter, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default) =>
             Task.FromResult(false);
     }
