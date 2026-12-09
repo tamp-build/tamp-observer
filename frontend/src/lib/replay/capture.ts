@@ -35,10 +35,21 @@ export function scrubUrl(url: string, origin: string): string {
 // The telemetry relays themselves: recording them would record the recorder.
 const UNRECORDED = ["/ingest/replay", "/ingest/client"];
 
-export function shouldRecord(url: string, origin: string): boolean {
+/** Whether a request is recorded as a network row. Never the same-origin telemetry relays, and never a URL under
+ *  one of `unrecorded` (origin and path prefix, resolved against `origin`): a recorder that ships to another
+ *  origin lists its own endpoints there, or each flush would record itself and keep the next flush busy. */
+export function shouldRecord(url: string, origin: string, unrecorded: readonly string[] = []): boolean {
   try {
     const u = new URL(url, origin);
-    return !(u.origin === origin && UNRECORDED.some((p) => u.pathname.startsWith(p)));
+    if (u.origin === origin && UNRECORDED.some((p) => u.pathname.startsWith(p))) return false;
+    return !unrecorded.some((x) => {
+      try {
+        const v = new URL(x, origin);
+        return u.origin === v.origin && u.pathname.startsWith(v.pathname);
+      } catch {
+        return false;
+      }
+    });
   } catch {
     return true;
   }
@@ -84,6 +95,8 @@ export interface FetchHookOptions {
   base?: string;
   now?: () => number;
   mint?: () => { header: string; traceId: string };
+  /** URLs never recorded (see shouldRecord), e.g. the recorder's own cross-origin ingest endpoints. */
+  unrecorded?: readonly string[];
 }
 
 /** Wrap holder.fetch so each request is recorded once it settles. Returns the unhook function. */
@@ -95,7 +108,7 @@ export function hookFetch(holder: FetchHolder, emit: (r: NetworkRecord) => void,
   const wrapped = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const target = input instanceof Request ? input : new URL(String(input), opts.base ?? opts.origin);
     const req = new Request(target, init);
-    if (!shouldRecord(req.url, opts.origin)) return original(req);
+    if (!shouldRecord(req.url, opts.origin, opts.unrecorded)) return original(req);
 
     let traceId = req.headers.get("traceparent")?.match(TRACEPARENT)?.[1]?.toLowerCase();
     if (!traceId && shouldPropagate(req.url, opts.origin)) {

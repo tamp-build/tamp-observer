@@ -73,6 +73,7 @@ Every option is optional in code; the environment fills what is unset, and a val
 | `ServiceInstanceId` | OTel `service.instance.id`: which running instance sent the telemetry (see below). | `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES` | a random id per process |
 | `DeploymentEnvironment` | OTel `deployment.environment`. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none |
 | `CaptureUnhandledExceptions` | Record unhandled exceptions (see below). | none | `true` |
+| `CaptureSessionId` | Stamp the browser session id on server spans and logs (see "Session correlation"). | none | `true` |
 | `IncludeFormattedMessage` | Export the rendered log message as the log body (see "Log privacy"). | none | `false` |
 | `IncludeScopes` | Export logger scopes as log attributes (see "Log privacy"). | none | `false` |
 
@@ -230,3 +231,25 @@ Where they appear:
 
 The span event and the log record use the same `exception.type` spelling (the full type name), so the same
 exception groups the same way whichever signal it arrives on.
+
+## Session correlation
+
+A browser running a tamp-observer session (an app using the Blazor connector,
+`Tamp.Observer.Connector.Blazor`, or the tamp-observer UI itself) sends
+its opaque session id with its requests: in the `X-Tamp-Session-Id` header where the calling code sets it, and in the
+`tamp_session_id` cookie on every same-origin request. With `CaptureSessionId` on (the default), the connector reads
+the header first, then the cookie, and while that request runs stamps the id as `tamp.session.id` on:
+
+- the request span;
+- every span started inside the request (your own `ActivitySource` spans, outgoing `HttpClient` calls);
+- every log record written inside the request, including the exception logs of a Blazor Server circuit, whose work
+  runs inside its connection request.
+
+tamp-observer links any span or log carrying `tamp.session.id` to that session's replay, so a server error opens the
+exact replay of the user who hit it. A value that is not a well-formed session id (8 to 128 letters, digits, `.`, `_`
+or `-`) is ignored. The attribute is added before your `ConfigureTracing` / `ConfigureLogging` processors run, so a
+scrubber there can drop it.
+
+For a Blazor app, install both connectors in the server project: this one for server telemetry and the server half of
+the correlation, the Blazor one for replay, browser errors and the browser half. See the Blazor connector's README for
+both render modes.

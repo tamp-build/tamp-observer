@@ -33,6 +33,13 @@ describe("url scrubbing", () => {
     expect(shouldRecord("/api/me", ORIGIN)).toBe(true);
     expect(shouldRecord("http://[bad", ORIGIN)).toBe(true);
   });
+  it("skips the embedder's own endpoints on any origin", () => {
+    const own = ["https://other.example/observer/ingest/replay", "/relay/client", "http://[bad"];
+    expect(shouldRecord("https://other.example/observer/ingest/replay", ORIGIN, own)).toBe(false);
+    expect(shouldRecord(`${ORIGIN}/relay/client?x=1`, ORIGIN, own)).toBe(false);
+    expect(shouldRecord("https://other.example/observer/api", ORIGIN, own)).toBe(true);
+    expect(shouldRecord("https://third.example/observer/ingest/replay", ORIGIN, own)).toBe(true);
+  });
   it("propagates trace context to our own API only", () => {
     expect(shouldPropagate("/api/me", ORIGIN)).toBe(true);
     expect(shouldPropagate("/config.json", ORIGIN)).toBe(false);

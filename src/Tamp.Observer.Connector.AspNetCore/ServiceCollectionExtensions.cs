@@ -78,6 +78,8 @@ public static class ServiceCollectionExtensions
                     .AddHttpClientInstrumentation()
                     // tamp ADR 0018: subscribe to the build ActivitySources so a tamp build in-process is observed.
                     .AddSource("Tamp.Build*");
+                if (options.CaptureSessionId)
+                    t.AddProcessor(new SessionIdSpanProcessor());
                 foreach (var c in options.TracingConfigurators)
                     c(t);
                 t.AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Traces));
@@ -96,6 +98,8 @@ public static class ServiceCollectionExtensions
             .WithLogging(
                 l =>
                 {
+                    if (options.CaptureSessionId)
+                        l.AddProcessor(new SessionIdLogProcessor());
                     foreach (var c in options.LoggingConfigurators)
                         c(l);
                     l.AddOtlpExporter(e => settings.ApplyTo(e, OtlpSignal.Logs));
@@ -110,6 +114,11 @@ public static class ServiceCollectionExtensions
                     o.IncludeFormattedMessage = options.IncludeFormattedMessage;
                     o.IncludeScopes = options.IncludeScopes;
                 });
+
+        // Registered before the exception capture so its middleware is the outer one: everything after it, the
+        // exception capture included, runs with the request's session as the ambient one.
+        if (options.CaptureSessionId)
+            services.TryAddEnumerable(ServiceDescriptor.Transient<IStartupFilter, SessionCorrelationStartupFilter>());
 
         if (options.CaptureUnhandledExceptions)
         {

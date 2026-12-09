@@ -89,6 +89,34 @@ describe("startRecording", () => {
     expect(currentSessionId()).toBeNull();
   });
 
+  it("records under a given session, to a given endpoint, without recording its own posts", async () => {
+    const other = "https://collector.example";
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
+      if (url.startsWith(other)) posted.push({ url, body: JSON.parse(text) });
+      return new Response("{}", { status: 200 });
+    });
+    const { startRecording, currentSessionId } = await import("./recorder");
+    const rec = startRecording("key", {}, {
+      sessionId: "tab-session-1",
+      ingestUrl: `${other}/ingest/replay`,
+      unrecorded: [`${other}/ingest/client`],
+    });
+
+    expect(rec.sessionId).toBe("tab-session-1");
+    expect(currentSessionId()).toBe("tab-session-1");
+    await fetch(`${other}/ingest/client`, { method: "POST", body: "{}" });
+    await fetch(`${other}/ingest/replay`, { method: "POST", body: "{}" });
+    await fetch(`${ORIGIN}/api/me`);
+    rec.stop();
+    await vi.waitFor(() => expect(posted.filter((p) => p.url === `${other}/ingest/replay` && p.body.sessionId)).toHaveLength(1));
+
+    const chunk = posted.find((p) => p.body.sessionId)!;
+    const rows = (chunk.body.events as { data: { tag: string; payload: { url: string } } }[]).map((e) => e.data.payload.url);
+    expect(rows).toEqual(["/api/me"]);
+  });
+
   it("scrubs the query string from startUrl and rrweb Meta hrefs", async () => {
     vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues?token=abc#frag`, origin: ORIGIN });
     const { startRecording } = await import("./recorder");

@@ -192,11 +192,12 @@ class Build : TampBuild
 
     // ----- NuGet release (the .NET connector, ADR 0018) -----
 
-    // Only the connector ships as a package; every other project is IsPackable=false. Listed explicitly so a
+    // Only the connectors ship as packages; every other project is IsPackable=false. Listed explicitly so a
     // project that forgets IsPackable=false can never ride along into a release.
     static readonly string[] PackableProjects =
     [
         "src/Tamp.Observer.Connector.AspNetCore/Tamp.Observer.Connector.AspNetCore.csproj",
+        "src/Tamp.Observer.Connector.Blazor/Tamp.Observer.Connector.Blazor.csproj",
     ];
 
     [Secret("NuGet API key", EnvironmentVariable = "NUGET_API_KEY")]
@@ -209,7 +210,7 @@ class Build : TampBuild
     // match). Unset, the central <Version> applies.
     Target Pack => _ => _
         .DependsOn(nameof(Compile))
-        .Description("Pack the publishable package(s) (the .NET connector) into artifacts/packages.")
+        .Description("Pack the publishable packages (the ASP.NET Core and Blazor connectors) into artifacts/packages.")
         .Executes(() =>
         {
             foreach (var old in PackagesDir.GlobFiles("*.nupkg", "*.snupkg"))
@@ -261,7 +262,9 @@ class Build : TampBuild
                 //                       and static/*.html are two renderings of the SAME page, so they
                 //                       duplicate each other 40-90% BY CONSTRUCTION. Measuring code
                 //                       duplication across design mockups answers no question anyone has.
-                "build/**,src/Tamp.Observer.TestIngestor/**,design/**")
+                // Connector.Blazor/wwwroot/** : the generated browser bundle (ConnectorBundle). Its sources
+                //                       (frontend/src/lib/connector, frontend/src/lib/replay) are analyzed.
+                "build/**,src/Tamp.Observer.TestIngestor/**,design/**,src/Tamp.Observer.Connector.Blazor/wwwroot/**")
             .SetProperty("sonar.cs.opencover.reportsPaths", $"{CoverageDir.Value}/**/coverage.opencover.xml")
             .SetProperty("sonar.go.coverage.reportPaths",
                 string.Join(",", CollectorModules.Select(m => GoCoverageOf(m).Value)))
@@ -399,6 +402,44 @@ class Build : TampBuild
             s.SetWorkingDirectory(Frontend);
             s.Script = "build";
         }));
+
+    // ----- Blazor connector browser module (TOBS-22) -----
+
+    // The bundle is committed (frontend/vite.connector.config.ts says why): the .NET lanes and the release pack it
+    // without Node. ConnectorBundle regenerates it after a change under frontend/src/lib/connector or
+    // frontend/src/lib/replay; ConnectorBundleCheck, run by the frontend CI lane, fails when the committed copy is stale.
+    AbsolutePath ConnectorBundleFile => RootDirectory / "src" / "Tamp.Observer.Connector.Blazor" / "wwwroot"
+        / "Tamp.Observer.Connector.Blazor.lib.module.js";
+
+    CommandPlan ConnectorBundlePlan() => Npm.Run(NpmBin, s =>
+    {
+        s.SetWorkingDirectory(Frontend);
+        s.Script = "build:connector";
+    });
+
+    Target ConnectorBundle => _ => _
+        .DependsOn(nameof(FrontendRestore))
+        .Description("Bundle the Blazor connector's browser module (the SPA's rrweb recorder plus error capture) into its package's wwwroot.")
+        .Executes(ConnectorBundlePlan);
+
+    Target ConnectorBundleCheck => _ => _
+        .DependsOn(nameof(FrontendRestore))
+        .Description("Rebuild the Blazor connector's browser module and fail when the committed copy differs from the sources.")
+        .Executes(() =>
+        {
+            var committed = ReadBundle();
+            ProcessRunner.Run(ConnectorBundlePlan(), sourceTargetName: nameof(ConnectorBundleCheck));
+            if (ReadBundle() != committed)
+                throw new InvalidOperationException(
+                    $"ConnectorBundleCheck: the committed {System.IO.Path.GetRelativePath(RootDirectory.Value, ConnectorBundleFile.Value)} "
+                    + "does not match its sources. Run `dotnet run --project build -- ConnectorBundle` and commit the result.");
+            Console.WriteLine("  connector bundle matches its sources");
+        });
+
+    // Line endings normalized: a Windows checkout may hold CRLF (core.autocrlf) while vite writes LF.
+    string ReadBundle() => System.IO.File.Exists(ConnectorBundleFile.Value)
+        ? System.IO.File.ReadAllText(ConnectorBundleFile.Value).Replace("\r\n", "\n", StringComparison.Ordinal)
+        : "";
 
     // ----- Helm chart (dogfood Tamp.Helm, rule #3; k8s deploy) -----
 
