@@ -98,7 +98,7 @@ public sealed class StartupConfigTests
         var view = await client.GetFromJsonAsync<HealthView>("/api/health/overview");
 
         Assert.NotNull(view);
-        Assert.False(view.ClickHouseConfigured);
+        Assert.False(view.Tiers.ClickHouse);
     }
 
     [Fact]

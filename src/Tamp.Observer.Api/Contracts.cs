@@ -44,10 +44,11 @@ public sealed record IssueSessionCount(long? Sessions);
 // from any anchor (issue, trace or session), so the same view drives the walk on every surface. Fields are
 // nullable because any leg of the thread may be absent (a client error has no server trace; a worker job has no
 // session). IssueShortId is the resolved Issue's per-project number (TOBS-65, shown as ISS-1042), null when there is
-// no Issue or it has no number yet (TOBS-98).
+// no Issue or it has no number yet (TOBS-98). HasError says whether there is an error to show at all (TOBS-147): a
+// session or trace with no error occurrence still anchors the walk, and then has no error step.
 public sealed record CorrelationView(
     Guid? IssueId, string? ErrorType, long? AtUnixNano, string? TraceId, string? SpanId, string? SessionId,
-    TraceSummary? Trace, LogsOnTrace? Logs, ReplayLink? Replay, long? IssueShortId = null);
+    TraceSummary? Trace, LogsOnTrace? Logs, ReplayLink? Replay, long? IssueShortId = null, bool HasError = true);
 
 public sealed record TraceSummary(
     string RootOperation, long DurationNano, int SpanCount, int ServiceCount, int ErrorSpanCount);

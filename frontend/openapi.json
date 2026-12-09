@@ -1522,7 +1522,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "$ref": "#/components/schemas/Issue"
+                    "$ref": "#/components/schemas/IssueListItem"
                   }
                 }
               }
@@ -3759,6 +3759,10 @@
               "string"
             ],
             "format": "int64"
+          },
+          "hasError": {
+            "type": "boolean",
+            "default": true
           }
         }
       },
@@ -3769,21 +3773,6 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
-          }
-        }
-      },
-      "DuckTier": {
-        "required": [
-          "enabled",
-          "store"
-        ],
-        "type": "object",
-        "properties": {
-          "enabled": {
-            "type": "boolean"
-          },
-          "store": {
             "type": "string"
           }
         }
@@ -4103,7 +4092,6 @@
           "freshnessP95Sec",
           "bufferedPending",
           "dominantStream",
-          "dropped24h",
           "rejected24h",
           "deadLetters"
         ],
@@ -4141,14 +4129,6 @@
               "string"
             ]
           },
-          "dropped24h": {
-            "pattern": "^-?(?:0|[1-9]\\d*)$",
-            "type": [
-              "integer",
-              "string"
-            ],
-            "format": "int64"
-          },
           "rejected24h": {
             "pattern": "^-?(?:0|[1-9]\\d*)$",
             "type": [
@@ -4175,8 +4155,7 @@
           "pipeline",
           "valkey",
           "postgres",
-          "duck",
-          "clickHouseConfigured",
+          "tiers",
           "components",
           "history",
           "retention"
@@ -4221,11 +4200,8 @@
               }
             ]
           },
-          "duck": {
-            "$ref": "#/components/schemas/DuckTier"
-          },
-          "clickHouseConfigured": {
-            "type": "boolean"
+          "tiers": {
+            "$ref": "#/components/schemas/StorageTiers"
           },
           "components": {
             "type": "array",
@@ -4677,6 +4653,121 @@
           }
         }
       },
+      "IssueListItem": {
+        "required": [
+          "fingerprint",
+          "title"
+        ],
+        "type": "object",
+        "properties": {
+          "firstSeenVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "lastSeenVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "resolvedInVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "serviceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "shortId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "errorType": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/IssueStatus"
+          },
+          "count": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "firstSeenAtUtc": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastSeenAtUtc": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "firstSeenVersionSequence": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "lastSeenVersionSequence": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "resolvedInVersionSequence": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "affectedVersionSequences": {
+            "type": "array",
+            "items": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int64"
+            }
+          }
+        }
+      },
       "IssueSeries": {
         "required": [
           "fingerprint",
@@ -5006,6 +5097,15 @@
             "items": {
               "$ref": "#/components/schemas/MissingScriptView"
             }
+          },
+          "browserScripts": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32",
+            "default": 0
           }
         }
       },
@@ -6204,6 +6304,29 @@
             "type": "string"
           },
           "clickHouseConfigured": {
+            "type": "boolean"
+          }
+        }
+      },
+      "StorageTiers": {
+        "required": [
+          "valkey",
+          "readStore",
+          "duckDb",
+          "clickHouse"
+        ],
+        "type": "object",
+        "properties": {
+          "valkey": {
+            "type": "boolean"
+          },
+          "readStore": {
+            "type": "string"
+          },
+          "duckDb": {
+            "type": "boolean"
+          },
+          "clickHouse": {
             "type": "boolean"
           }
         }

@@ -97,11 +97,12 @@ describe("sourceMapProblem", () => {
 });
 
 describe("missingSummary", () => {
-  const m = (known: boolean, scanned: number, files: string[]): MissingScripts => ({
+  const m = (known: boolean, scanned: number, files: string[], browserScripts = Math.max(1, files.length)): MissingScripts => ({
     versionId: "a",
     known,
     stacksScanned: scanned,
     scripts: files.map((file) => ({ file, stacks: 1 })),
+    browserScripts,
   });
 
   it("is honest when the tier cannot answer", () => {
@@ -111,11 +112,20 @@ describe("missingSummary", () => {
   it("covers no stacks, all mapped, and missing scripts", () => {
     expect(missingSummary(null)).toBe("");
     expect(missingSummary(m(true, 0, []))).toMatch(/No stack traces/);
-    expect(missingSummary(m(true, 1, []))).toBe("Every browser script in 1 recent stack trace has a source map.");
+    expect(missingSummary(m(true, 1, [], 2))).toBe("Every browser script in 1 recent stack trace has a source map.");
     expect(missingSummary(m(true, 3, ["vendor.js"]))).toBe("1 script in 3 recent stack traces has no source map.");
     expect(missingSummary({ ...m(true, 2, ["a.js", "b.js"]), stacksScanned: "2" })).toBe(
       "2 scripts in 2 recent stack traces have no source map.",
     );
+  });
+});
+
+// TOBS-147: a server-only release read "Every browser script in 1 recent stack trace has a source map".
+describe("missingSummary for a release with no browser scripts", () => {
+  it("says there are none rather than that all are mapped", () => {
+    const serverOnly: MissingScripts = { versionId: "a", known: true, stacksScanned: 1, scripts: [], browserScripts: 0 };
+    expect(missingSummary(serverOnly)).toBe("No browser scripts in 1 recent stack trace: there is nothing here for a source map to apply to.");
+    expect(missingSummary({ ...serverOnly, stacksScanned: "3", browserScripts: "0" })).toMatch(/^No browser scripts in 3 recent stack traces/);
   });
 });
 

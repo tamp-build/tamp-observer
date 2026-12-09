@@ -461,6 +461,9 @@ public sealed class FakeHealthEventReader : IHealthEventReader
 
     public Task<HealthEventRow?> GetAsync(long id, CancellationToken ct) =>
         Task.FromResult(Events.FirstOrDefault(e => e.Id == id));
+
+    public Task<IReadOnlyList<HealthEventRow>> OpenAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<HealthEventRow>>([.. Events.Where(e => e.EndedAt is null)]);
 }
 
 /// <summary>An alert history writer that keeps what it was given (TOBS-102), so a fast-lane test can check that an
