@@ -19,6 +19,7 @@ public sealed class SdkMetricParityTests(DuckDbPostgresFixture db) : IClassFixtu
             db.Store, new MartenEventSink(db.Store), "tobs149-duck-" + Guid.NewGuid().ToString("N")[..8]);
         var postgres = new MartenObservabilityStore(db.Store, db.ConnectionString);
 
+        await SdkMetricIngest.AssertCredentialGatedAsync(db.Store, admitted);
         await SdkMetricIngest.AssertReadsAsync(postgres, admitted);
         await SdkMetricIngest.AssertReadsAsync(db.Reads, admitted);
 
