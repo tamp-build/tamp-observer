@@ -140,6 +140,17 @@ public sealed class AdminAndIngestEndpointTests
     }
 
     [Fact]
+    public async Task Replay_policy_without_a_project_key_is_unauthorized()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+
+        var response = await client.GetAsync("/ingest/replay/policy");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Replay_ingest_refuses_a_session_id_that_is_not_a_uuid()
     {
         using var app = new ApiFactory();

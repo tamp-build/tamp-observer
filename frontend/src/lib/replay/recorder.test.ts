@@ -23,11 +23,18 @@ const ORIGIN = "https://observer.example";
 describe("startRecording", () => {
   let posted: { url: string; body: Record<string, unknown> }[];
   let sent: Request[];
+  let policyAsks: { url: string; key: string | null }[];
+  let policy: { status: number; body: unknown };
   let consoleWarn: typeof console.warn;
 
   beforeEach(() => {
     posted = [];
     sent = [];
+    policyAsks = [];
+    policy = { status: 200, body: { minimumMaskingLevel: "inputs", enforced: false } };
+    rr.record.mockClear();
+    rr.state.stopped = false;
+    rr.state.options = null;
     consoleWarn = console.warn;
     console.warn = () => {};
     vi.stubGlobal("window", {
@@ -42,6 +49,10 @@ describe("startRecording", () => {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       // The final flush runs after stop() has unhooked, so it arrives as a plain url + init.
       const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/ingest/replay/policy")) {
+        policyAsks.push({ url, key: new Headers(init?.headers).get("X-Tamp-Project-Key") });
+        return new Response(JSON.stringify(policy.body), { status: policy.status, headers: { "Content-Type": "application/json" } });
+      }
       const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
       if (url.endsWith("/ingest/replay")) posted.push({ url, body: JSON.parse(text) });
       else if (input instanceof Request) sent.push(input);
@@ -55,12 +66,14 @@ describe("startRecording", () => {
     vi.unstubAllEnvs();
   });
 
-  it("masks inputs, states its attributes and records console and network until stopped", async () => {
+  it("masks at the default level, states its attributes and records console and network until stopped", async () => {
     const { startRecording, currentSessionId } = await import("./recorder");
     const rec = startRecording("key", { environment: "prod", version: "0.1.0" });
 
     expect(currentSessionId()).toBe(rec.sessionId);
-    expect(rr.state.options).toMatchObject({ maskAllInputs: true });
+    expect(await rec.ready).toBe("default");
+    expect(policyAsks).toEqual([{ url: "/ingest/replay/policy", key: "key" }]);
+    expect(rr.state.options).toMatchObject({ maskAllInputs: true, maskTextSelector: "*", recordCanvas: false });
 
     console.warn("cache stale for", "someone@example.com");
     await fetch(`${ORIGIN}/api/me?x=1`);
@@ -73,7 +86,7 @@ describe("startRecording", () => {
 
     const body = posted[0].body;
     expect(body.attributes).toEqual({
-      "tamp.masking.level": "inputs",
+      "tamp.masking.level": "default",
       "tamp.identity.mode": "off",
       "deployment.environment": "prod",
       "service.version": "0.1.0",
@@ -106,6 +119,8 @@ describe("startRecording", () => {
 
     expect(rec.sessionId).toBe("tab-session-1");
     expect(currentSessionId()).toBe("tab-session-1");
+    // This stub cannot answer the policy fetch (it parses every body as JSON): the recorder fails closed to strict.
+    expect(await rec.ready).toBe("strict");
     await fetch(`${other}/ingest/client`, { method: "POST", body: "{}" });
     await fetch(`${other}/ingest/replay`, { method: "POST", body: "{}" });
     await fetch(`${ORIGIN}/api/me`);
@@ -121,6 +136,7 @@ describe("startRecording", () => {
     vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues?token=abc#frag`, origin: ORIGIN });
     const { startRecording } = await import("./recorder");
     const rec = startRecording("key");
+    await rec.ready;
     rr.state.emit?.({ type: 4, timestamp: 1, data: { href: `${ORIGIN}/p/x/issues?token=abc`, width: 1, height: 1 } });
     rr.state.emit?.({ type: 3, timestamp: 2, data: { source: 2 } });
     rec.stop();
@@ -140,6 +156,7 @@ describe("startRecording", () => {
     const { api } = await import("../api/client");
     const { startRecording } = await import("./recorder");
     const rec = startRecording("key");
+    await rec.ready;
 
     const { response } = await api.GET("/api/me");
     rec.stop();
@@ -156,5 +173,74 @@ describe("startRecording", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].headers.get("traceparent")).toMatch(new RegExp(`^00-${traceId}-[\\da-f]{16}-01$`));
     expect(sent[0].headers.get("X-Tamp-Session-Id")).toBe(rec.sessionId);
+  });
+
+  it("never records below the project's floor and states the level it applied", async () => {
+    policy = { status: 200, body: { minimumMaskingLevel: "strict", enforced: true } };
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key", {}, { maskingLevel: "inputs" });
+
+    expect(await rec.ready).toBe("strict");
+    expect(rr.state.options).toMatchObject({ maskTextSelector: "*", blockSelector: expect.stringContaining("img") });
+    // Strict also masks text-bearing attributes and console text before they are buffered.
+    rr.state.emit?.({ type: 2, timestamp: 1, data: { node: { type: 2, tagName: "img", attributes: { alt: "Jane" }, childNodes: [] } } });
+    console.warn("hello jane");
+    rec.stop();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    const body = posted[0].body;
+    expect((body.attributes as Record<string, string>)["tamp.masking.level"]).toBe("strict");
+    const events = body.events as { type: number; data: { node?: { attributes: Record<string, string> }; payload?: { message: string } } }[];
+    expect(events[0].data.node!.attributes.alt).toBe("****");
+    expect(events[1].data.payload!.message).toBe("***** ****");
+  });
+
+  it("keeps the level asked for when the floor is lower, and asks nothing when strict was asked for", async () => {
+    const { startRecording } = await import("./recorder");
+    const inputs = startRecording("key", {}, { maskingLevel: "inputs" });
+    expect(await inputs.ready).toBe("inputs");
+    expect(rr.state.options).not.toHaveProperty("maskTextSelector");
+    inputs.stop();
+
+    const strict = startRecording("key", {}, { maskingLevel: "strict" });
+    expect(await strict.ready).toBe("strict");
+    expect(policyAsks).toHaveLength(1);
+    strict.stop();
+  });
+
+  it("fails closed to strict when the policy cannot be read", async () => {
+    policy = { status: 404, body: {} };
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key", {}, { policyUrl: "/elsewhere/ingest/replay/policy" });
+
+    expect(await rec.ready).toBe("strict");
+    expect(policyAsks[0].url).toBe("/elsewhere/ingest/replay/policy");
+    rec.stop();
+  });
+
+  it("records nothing when stopped before the policy answered", async () => {
+    const { startRecording, currentSessionId } = await import("./recorder");
+    const rec = startRecording("key");
+    rec.stop();
+
+    expect(await rec.ready).toBeNull();
+    expect(rr.record).not.toHaveBeenCalled();
+    expect(currentSessionId()).toBeNull();
+    await fetch(`${ORIGIN}/api/me`);
+    expect(posted).toEqual([]);
+  });
+
+  it("stops recording when the front door refuses its masking level", async () => {
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key");
+    await rec.ready;
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 403 }));
+    const interval = (window.setInterval as unknown as { mock: { calls: [() => void][] } }).mock.calls[0][0];
+
+    rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
+    interval();
+    await vi.waitFor(() => expect(rr.state.stopped).toBe(true));
+    expect(window.clearInterval).toHaveBeenCalled();
+    rec.stop();
   });
 });

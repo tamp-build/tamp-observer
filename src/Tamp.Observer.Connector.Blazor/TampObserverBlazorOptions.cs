@@ -46,12 +46,38 @@ public sealed class TampObserverBlazorOptions
     /// </summary>
     public string? DeploymentEnvironment { get; set; }
 
-    /// <summary>Record a session replay (rrweb, input values masked in the browser). On by default.</summary>
+    /// <summary>Record a session replay (rrweb, masked in the browser at <see cref="MaskingLevel"/>). On by default.</summary>
     public bool CaptureReplay { get; set; } = true;
+
+    /// <summary>
+    /// How much of the page the replay masks in the browser, before anything is sent (ADR 0010 section 5). Default
+    /// <see cref="ReplayMaskingLevel.Default"/>. This is a minimum the app asks for, never a ceiling: before it records,
+    /// the browser asks the observer for the project's floor and records at whichever is stricter, so a project whose
+    /// enforcement mode refuses sub-strict masking is always recorded at <see cref="ReplayMaskingLevel.Strict"/>.
+    /// </summary>
+    public ReplayMaskingLevel MaskingLevel { get; set; } = ReplayMaskingLevel.Default;
 
     /// <summary>
     /// Capture browser errors (uncaught script errors, failed resource loads, unhandled promise rejections) and, in
     /// WebAssembly, .NET exceptions logged at Error or above. On by default.
     /// </summary>
     public bool CaptureErrors { get; set; } = true;
+}
+
+/// <summary>
+/// The replay masking levels (ADR 0010 section 5), weakest first. Every level masks input values. The class hooks
+/// (<c>tamp-mask</c>, <c>tamp-block</c>, <c>tamp-ignore</c>) work at every level.
+/// </summary>
+public enum ReplayMaskingLevel
+{
+    /// <summary>Input values are masked; page text and images are recorded as they are.</summary>
+    Inputs = 0,
+
+    /// <summary>Input values are masked, and page text is scrubbed of pattern-matched PII (emails, long numbers,
+    /// tokens, secret-shaped values). Best effort: patterns miss names and anything that is not text.</summary>
+    Default = 1,
+
+    /// <summary>All page text is masked, character by character, and images, video, canvas and SVG are replaced by
+    /// placeholders. The only hard guarantee; enforced by the observer for any project under enforcement.</summary>
+    Strict = 2,
 }

@@ -153,6 +153,12 @@ public sealed record ReplayChunkRequest(
     string SessionId, string? StartUrl, string? UserAgent, JsonElement Events,
     [property: JsonConverter(typeof(LenientStringMapConverter))] Dictionary<string, string>? Attributes = null);
 
+/// <summary>The replay masking floor a project's recorder must honour (TOBS-107), from <c>GET /ingest/replay/policy</c>.
+/// <see cref="MinimumMaskingLevel"/> is <c>strict</c> when the project's effective enforcement mode refuses sub-strict
+/// masking (<see cref="Enforced"/> is then true, and the front door refuses any chunk not stated strict); otherwise
+/// <c>inputs</c>, the lowest level the recorder implements, and the recorder's own configured level decides.</summary>
+public sealed record ReplayPolicyResponse(string MinimumMaskingLevel, bool Enforced);
+
 /// <summary>
 /// Reads a JSON object of string values, dropping any entry whose value is not a string (a number, a boolean,
 /// null, a nested object or array) instead of failing the whole request. Anything other than an object reads as

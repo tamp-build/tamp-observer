@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // rrweb needs a real layout engine; the connector's wiring (session id, cookie, endpoints, idempotence) does not, so
 // rrweb is replaced by a recorder double, as in recorder.test.ts.
 const rr = vi.hoisted(() => {
-  const state = { emit: null as null | ((e: unknown) => void), starts: 0, stopped: 0 };
+  const state = { emit: null as null | ((e: unknown) => void), starts: 0, stopped: 0, options: null as unknown };
   const record = Object.assign(
     vi.fn((opts: { emit: (e: unknown) => void }) => {
       state.emit = opts.emit;
+      state.options = opts;
       state.starts++;
       return () => {
         state.stopped++;
@@ -32,14 +33,20 @@ interface Posted {
 
 describe("the browser connector", () => {
   let posted: Posted[];
+  let floor: string;
 
   beforeEach(() => {
     posted = [];
+    floor = "inputs";
     sessionStorage.clear();
     document.cookie = `${SESSION_COOKIE}=; Path=/; Max-Age=0`;
     rr.state.starts = 0;
     rr.state.stopped = 0;
+    rr.state.options = null;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === `${ENDPOINT}/ingest/replay/policy`) {
+        return new Response(JSON.stringify({ minimumMaskingLevel: floor, enforced: floor === "strict" }), { status: 200 });
+      }
       const req = input instanceof Request ? input : new Request(String(input), init);
       const text = await req.text();
       posted.push({ url: req.url, headers: req.headers, body: text ? JSON.parse(text) : {} });
@@ -53,6 +60,8 @@ describe("the browser connector", () => {
   });
 
   const toReplay = () => posted.filter((p) => p.url === `${ENDPOINT}/ingest/replay`);
+  // rrweb starts once the project's masking floor is known, a few microtasks after start().
+  const recording = (n = 1) => vi.waitFor(() => expect(rr.state.starts).toBe(n));
   const toClient = () => posted.filter((p) => p.url === `${ENDPOINT}/ingest/client`);
 
   it.each([[null], [undefined], ["text"], [{}], [{ projectKey: " " , endpoint: "/" }], [{ projectKey: "k" }], [{ projectKey: "k", endpoint: 3 }]])(
@@ -73,10 +82,16 @@ describe("the browser connector", () => {
       version: null,
       replay: false,
       errors: true,
+      maskingLevel: "default",
     });
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", maskingLevel: " Inputs " })?.maskingLevel).toBe("inputs");
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", maskingLevel: null })?.maskingLevel).toBe("default");
+    // Present but unknown fails closed.
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", maskingLevel: "none" })?.maskingLevel).toBe("strict");
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", maskingLevel: 0 })?.maskingLevel).toBe("strict");
   });
 
-  it("starts once per page, keeps the tab's session and sets the cookie", () => {
+  it("starts once per page, keeps the tab's session and sets the cookie", async () => {
     const id = start(CONFIG)!;
 
     expect(id).toMatch(/^[\da-f-]{36}$/);
@@ -85,17 +100,18 @@ describe("the browser connector", () => {
     expect(document.cookie).toContain(`${SESSION_COOKIE}=${id}`);
     // A second start (the component after the JS initializer) changes nothing.
     expect(start({ ...CONFIG, projectKey: "other" })).toBe(id);
-    expect(rr.state.starts).toBe(1);
+    await recording(1);
 
     // Stopped and started again in the same tab: the same session continues.
     stop();
     expect(sessionId()).toBeNull();
     expect(start(CONFIG)).toBe(id);
-    expect(rr.state.starts).toBe(2);
+    await recording(2);
   });
 
   it("ships replay chunks to the configured front door under the session", async () => {
     const id = start(CONFIG);
+    await recording();
     rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
     stop();
 
@@ -103,7 +119,11 @@ describe("the browser connector", () => {
     const chunk = toReplay()[0];
     expect(chunk.headers.get("X-Tamp-Project-Key")).toBe("blazor");
     expect(chunk.body.sessionId).toBe(id);
-    expect(chunk.body.attributes).toMatchObject({ "deployment.environment": "test", "service.version": "1.2.3" });
+    expect(chunk.body.attributes).toMatchObject({
+      "tamp.masking.level": "default",
+      "deployment.environment": "test",
+      "service.version": "1.2.3",
+    });
     expect(rr.state.stopped).toBe(1);
   });
 
@@ -157,5 +177,22 @@ describe("the browser connector", () => {
     expect(rr.state.starts).toBe(0);
     await Promise.resolve();
     expect(posted).toEqual([]);
+  });
+
+  it("records at the masking level the host asked for, raised to the project's floor", async () => {
+    start({ ...CONFIG, maskingLevel: "inputs" });
+    await recording();
+    expect(rr.state.options).not.toHaveProperty("maskTextSelector");
+    stop();
+
+    floor = "strict";
+    start({ ...CONFIG, maskingLevel: "inputs" });
+    await recording(2);
+    expect(rr.state.options).toMatchObject({ maskTextSelector: "*", blockSelector: expect.any(String) });
+    rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
+    stop();
+
+    await vi.waitFor(() => expect(toReplay()).toHaveLength(1));
+    expect(toReplay()[0].body.attributes).toMatchObject({ "tamp.masking.level": "strict" });
   });
 });
