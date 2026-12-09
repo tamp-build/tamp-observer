@@ -388,6 +388,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{projectId}/issues/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["IssueSessionCount"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{projectId}/operations": {
         parameters: {
             query?: never;
@@ -1063,13 +1079,11 @@ export interface components {
             replay: null | components["schemas"]["ReplayLink"];
             /** Format: int64 */
             issueShortId?: null | number | string;
+            /** @default true */
+            hasError: boolean;
         };
         CreateAreaRequest: {
             name: string;
-        };
-        DuckTier: {
-            enabled: boolean;
-            store: string;
         };
         EnforcementView: {
             mode: string;
@@ -1149,8 +1163,6 @@ export interface components {
             bufferedPending: number | string;
             dominantStream: null | string;
             /** Format: int64 */
-            dropped24h: number | string;
-            /** Format: int64 */
             rejected24h: number | string;
             /** Format: int64 */
             deadLetters: number | string;
@@ -1162,8 +1174,7 @@ export interface components {
             pipeline: components["schemas"]["PipelineStage"][];
             valkey: null | components["schemas"]["ValkeyHealth"];
             postgres: null | components["schemas"]["PgTier"];
-            duck: components["schemas"]["DuckTier"];
-            clickHouseConfigured: boolean;
+            tiers: components["schemas"]["StorageTiers"];
             components: components["schemas"]["ComponentHealth"][];
             history: null | components["schemas"]["HealthHistory"];
             retention: components["schemas"]["RetentionView"];
@@ -1286,11 +1297,45 @@ export interface components {
             issueId: string;
             latest: null | components["schemas"]["AlertEventView"];
         };
+        IssueListItem: {
+            firstSeenVersion?: null | string;
+            lastSeenVersion?: null | string;
+            resolvedInVersion?: null | string;
+            /** Format: uuid */
+            id?: string;
+            /** Format: uuid */
+            projectId?: string;
+            /** Format: uuid */
+            serviceId?: string;
+            /** Format: int64 */
+            shortId?: null | number | string;
+            fingerprint: string;
+            title: string;
+            errorType?: null | string;
+            status?: components["schemas"]["IssueStatus"];
+            /** Format: int64 */
+            count?: number | string;
+            /** Format: date-time */
+            firstSeenAtUtc?: string;
+            /** Format: date-time */
+            lastSeenAtUtc?: string;
+            /** Format: int64 */
+            firstSeenVersionSequence?: number | string;
+            /** Format: int64 */
+            lastSeenVersionSequence?: number | string;
+            /** Format: int64 */
+            resolvedInVersionSequence?: null | number | string;
+            affectedVersionSequences?: (number | string)[];
+        };
         IssueSeries: {
             fingerprint: string;
             buckets: (number | string)[];
             /** Format: int32 */
             sessions: number | string;
+        };
+        IssueSessionCount: {
+            /** Format: int64 */
+            sessions: null | number | string;
         };
         IssueStatus: number;
         IssueStatusRequest: {
@@ -1317,6 +1362,11 @@ export interface components {
             p95: number | string;
             /** Format: double */
             p99: number | string;
+            /**
+             * Format: int64
+             * @default 0
+             */
+            errorCount: number | string;
         };
         LogsOnTrace: {
             /** Format: int32 */
@@ -1356,6 +1406,11 @@ export interface components {
             /** Format: int32 */
             stacksScanned: number | string;
             scripts: components["schemas"]["MissingScriptView"][];
+            /**
+             * Format: int32
+             * @default 0
+             */
+            browserScripts: number | string;
         };
         MissingScriptView: {
             file: string;
@@ -1630,6 +1685,12 @@ export interface components {
             writeStore: string;
             readStore: string;
             clickHouseConfigured: boolean;
+        };
+        StorageTiers: {
+            valkey: boolean;
+            readStore: string;
+            duckDb: boolean;
+            clickHouse: boolean;
         };
         StreamStat: {
             name: string;
@@ -2130,6 +2191,15 @@ export interface operations {
                     "application/json": components["schemas"]["ChannelsView"];
                 };
             };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                };
+            };
             /** @description Forbidden */
             403: {
                 headers: {
@@ -2529,6 +2599,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IssueSeries"][];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    IssueSessionCount: {
+        parameters: {
+            query: {
+                start: number | string;
+                end: number | string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueSessionCount"];
                 };
             };
             /** @description Bad Request */
@@ -2986,7 +3106,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Issue"][];
+                    "application/json": components["schemas"]["IssueListItem"][];
                 };
             };
             /** @description Bad Request */

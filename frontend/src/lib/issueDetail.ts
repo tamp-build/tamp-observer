@@ -1,5 +1,6 @@
 import { canonicalExceptionType } from "./exceptionType";
 import { int64 } from "./format";
+import { compareNanos, nanos, nanosBetween, nanosToMs, type Nanos } from "./nanos";
 
 // Pure shaping for the issue detail side reads (README 7.2, TOBS-26): the deploy marker on the occurrences chart,
 // the environment breakdown rows, version labels and the breadcrumbs timeline. Every input is something the API
@@ -33,12 +34,12 @@ export interface DeployMarker {
 export function deployMarker(
   versions: readonly VersionLike[],
   serviceId: string,
-  startNanos: number,
-  endNanos: number,
+  startNanos: Nanos,
+  endNanos: Nanos,
   buckets: number,
 ): DeployMarker | null {
-  const startMs = startNanos / 1_000_000;
-  const endMs = endNanos / 1_000_000;
+  const startMs = nanosToMs(startNanos);
+  const endMs = nanosToMs(endNanos);
   if (!(endMs > startMs) || buckets <= 0) return null;
 
   let best: { v: VersionLike; at: number } | null = null;
@@ -64,6 +65,26 @@ export function versionLabel(versions: readonly VersionLike[], serviceId: string
   const seq = int64(sequence);
   const hit = versions.find((v) => v.serviceId === serviceId && int64(v.sequence) === seq);
   return hit ? hit.versionString : `v${seq}`;
+}
+
+/** A version for display (TOBS-147): its version string when known, else `v<sequence>`, never a bare number. */
+export function versionText(text: string | null | undefined, sequence: Int64 | null | undefined): string {
+  return text?.trim() ? text : `v${int64(sequence)}`;
+}
+
+/** The version fields the issue list carries for each issue (TOBS-147). */
+export interface ListVersionsLike {
+  firstSeenVersion?: string | null;
+  lastSeenVersion?: string | null;
+  firstSeenVersionSequence?: Int64;
+  lastSeenVersionSequence?: Int64;
+}
+
+/** An issue's version span, first to last seen: "1.2.0 → 1.3.0", or one version when it was only seen in one. */
+export function versionRange(issue: ListVersionsLike): string {
+  const first = versionText(issue.firstSeenVersion, issue.firstSeenVersionSequence);
+  const last = versionText(issue.lastSeenVersion, issue.lastSeenVersionSequence);
+  return int64(issue.firstSeenVersionSequence) === int64(issue.lastSeenVersionSequence) ? last : `${first} → ${last}`;
 }
 
 export interface EnvCountLike {
@@ -136,7 +157,8 @@ export interface LogLike {
 export type CrumbTone = "exception" | "error" | "warn" | "info";
 
 export interface Breadcrumb {
-  atNanos: number;
+  /** Exact Unix nanoseconds (TOBS-139): crumbs a few hundred nanoseconds apart must still order correctly. */
+  atNanos: bigint;
   source: "browser" | "server";
   kind: string;
   message: string;
@@ -173,7 +195,7 @@ function logLevel(severity: number): string {
 function fromLog(l: LogLike, occurrenceSpanId: string | null): Breadcrumb {
   const attrs = l.attributes ?? {};
   const browserKind = attrs["client.kind"];
-  const at = int64(l.timeUnixNano);
+  const at = nanos(l.timeUnixNano);
   const body = l.body ?? "";
   if (browserKind !== undefined) {
     const mapped = BROWSER_KIND[browserKind] ?? { kind: browserKind, tone: logTone(int64(l.severityNumber)) };
@@ -210,7 +232,7 @@ function fromSpan(s: SpanLike, occurrenceSpanId: string | null): Breadcrumb {
   const ms = int64(s.durationNano) / 1_000_000;
   const dur = ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(1)} ms`;
   return {
-    atNanos: int64(s.startUnixNano),
+    atNanos: nanos(s.startUnixNano),
     source: "server",
     kind: exType ? "exception" : error ? "span.error" : "span",
     message: exType
@@ -229,7 +251,7 @@ export interface BreadcrumbInput {
   /** Logs carrying the occurrence's session id (browser events and server logs stamped with it). */
   sessionLogs?: readonly LogLike[];
   /** When the occurrence happened (Unix nanos). Events more than `afterMs` later are cut. */
-  occurrenceNanos: number;
+  occurrenceNanos: Nanos;
   /** The occurrence's span, when it is a span, so its row is marked as the error itself. */
   occurrenceSpanId?: string | null;
   /** Most rows to keep, nearest the occurrence. Default 40. */
@@ -245,7 +267,7 @@ export interface BreadcrumbInput {
  */
 export function buildBreadcrumbs(input: BreadcrumbInput): Breadcrumb[] {
   const occSpan = input.occurrenceSpanId ?? null;
-  const cutoff = input.occurrenceNanos + (input.afterMs ?? 5000) * 1_000_000;
+  const cutoff = nanos(input.occurrenceNanos) + BigInt(Math.trunc(input.afterMs ?? 5000)) * 1_000_000n;
   const limit = input.limit ?? 40;
 
   const crumbs: Breadcrumb[] = [];
@@ -259,13 +281,13 @@ export function buildBreadcrumbs(input: BreadcrumbInput): Breadcrumb[] {
     crumbs.push(fromLog(l, occSpan));
   }
 
-  const kept = crumbs.filter((c) => c.atNanos > 0 && c.atNanos <= cutoff).sort((a, b) => a.atNanos - b.atNanos);
+  const kept = crumbs.filter((c) => c.atNanos > 0n && c.atNanos <= cutoff).sort((a, b) => compareNanos(a.atNanos, b.atNanos));
   return kept.slice(Math.max(0, kept.length - limit));
 }
 
 /** An offset from the timeline origin as `mm:ss.s` (negative offsets get a leading minus). */
-export function crumbOffset(atNanos: number, originNanos: number): string {
-  const totalMs = (atNanos - originNanos) / 1_000_000;
+export function crumbOffset(atNanos: Nanos, originNanos: Nanos): string {
+  const totalMs = nanosBetween(originNanos, atNanos) / 1_000_000;
   const sign = totalMs < 0 ? "-" : "";
   const abs = Math.abs(totalMs);
   const mins = Math.floor(abs / 60_000);

@@ -214,6 +214,7 @@ public sealed class IssueTriageApiTests
         public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) => _inner.GetIngestHealthSeriesAsync(window, buckets, ct);
         public Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default) => _inner.GetExceptionStacktracesAsync(projectId, versionId, limit, ct);
         public Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default) => _inner.GetOccurrencesBySessionAsync(projectId, sessionId, limit, ct);
+        public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) => _inner.GetIssueSessionCountAsync(projectId, window, ct);
         public Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default) => _inner.GetSessionIssueCountsAsync(projectId, sessionIds, ct);
     }
 

@@ -150,7 +150,7 @@ public sealed class ApiCorrectnessTests
     public static TheoryData<string> ProjectReads() =>
     [
         "/services", "/environments", "/versions", "/latency?start=0&end=1", "/series?start=0&end=1",
-        "/issues/series?start=0&end=1", "/operations?start=0&end=1", "/operations/series?start=0&end=1",
+        "/issues/series?start=0&end=1", "/issues/sessions?start=0&end=1", "/operations?start=0&end=1", "/operations/series?start=0&end=1",
         "/operations/issues?start=0&end=1", "/releases", "/metrics?start=0&end=1", "/metrics/series?start=0&end=1&name=up",
         "/traces/t-1", "/traces/t-1/correlation", "/sessions", $"/sessions/{Session}", $"/sessions/{Session}/events",
         $"/sessions/{Session}/correlation", "/issues", $"/issues/{Guid.NewGuid()}", "/issues/by-fingerprint?fingerprint=f",
@@ -228,6 +228,7 @@ public sealed class ApiCorrectnessTests
     [InlineData("/issues/series?start=0&end=10&buckets=0", "buckets")]
     [InlineData("/issues/series?start=10&end=0", "start")]
     [InlineData("/latency?start=10&end=0", "start")]
+    [InlineData("/issues/sessions?start=10&end=0", "start")]
     [InlineData("/operations?start=0&end=10&limit=-1", "limit")]
     [InlineData("/operations?start=0&end=10&limit=0", "limit")]
     [InlineData("/operations?start=10&end=0", "start")]

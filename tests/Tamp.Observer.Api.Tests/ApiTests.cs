@@ -161,6 +161,8 @@ public sealed class ApiTests
         Assert.NotNull(latency);
         Assert.Equal(FakeObservabilityStore.Latency.Count, latency!.Count);
         Assert.Equal(FakeObservabilityStore.Latency.P99, latency.P99);
+        // The Overview's error rate reads the failures from the same answer as the request count (TOBS-140).
+        Assert.Equal(FakeObservabilityStore.Latency.ErrorCount, latency.ErrorCount);
     }
 
     [Theory]

@@ -23,8 +23,11 @@ public sealed record MissingScriptView(string File, int Stacks);
 /// <see cref="Known"/> is false when the store tier cannot answer (it does not keep exception attributes): then
 /// <see cref="Scripts"/> is empty because nothing could be checked, not because nothing is missing.
 /// <see cref="StacksScanned"/> is how many distinct recent stacks were read (the scan is bounded).
+/// <see cref="BrowserScripts"/> is how many distinct browser scripts of the app those stacks reference, mapped or not
+/// (TOBS-147): zero for a server-only release, whose stacks have nothing a source map applies to.
 /// </summary>
-public sealed record MissingScriptsView(Guid VersionId, bool Known, int StacksScanned, IReadOnlyList<MissingScriptView> Scripts);
+public sealed record MissingScriptsView(
+    Guid VersionId, bool Known, int StacksScanned, IReadOnlyList<MissingScriptView> Scripts, int BrowserScripts = 0);
 
 public static class SymbolsSettings
 {
@@ -74,7 +77,9 @@ public static class SymbolsSettings
         var mapped = (await artifacts.ListAsync(projectId, version.Id, ct))
             .Where(a => a.ServiceId == version.ServiceId)
             .Select(a => a.GeneratedFile);
-        return new MissingScriptsView(version.Id, true, stacks.Count, MissingScripts(stacks, mapped));
+        var mappedFiles = mapped.ToList();
+        return new MissingScriptsView(
+            version.Id, true, stacks.Count, MissingScripts(stacks, mappedFiles), ReferencedScripts(stacks, mappedFiles).Count);
     }
 
     /// <summary>
@@ -86,9 +91,26 @@ public static class SymbolsSettings
     /// </summary>
     public static IReadOnlyList<MissingScriptView> MissingScripts(IEnumerable<string> stacks, IEnumerable<string> mappedFiles)
     {
-        ArgumentNullException.ThrowIfNull(stacks);
         ArgumentNullException.ThrowIfNull(mappedFiles);
         var mapped = new HashSet<string>(mappedFiles, StringComparer.Ordinal);
+        return ReferencedScripts(stacks, mapped)
+            .Where(kv => !mapped.Contains(kv.Key))
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new MissingScriptView(kv.Key, kv.Value))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Every browser script of the app <paramref name="stacks"/> reference, mapped or not, with how many stacks
+    /// reference it (TOBS-147). Empty for stacks with no browser frames at all (a server-only release), which is how
+    /// the page tells "every script has a map" from "there are no scripts to map".
+    /// </summary>
+    public static IReadOnlyDictionary<string, int> ReferencedScripts(IEnumerable<string> stacks, IEnumerable<string> mappedFiles)
+    {
+        ArgumentNullException.ThrowIfNull(stacks);
+        ArgumentNullException.ThrowIfNull(mappedFiles);
+        var mapped = mappedFiles as IReadOnlySet<string> ?? new HashSet<string>(mappedFiles, StringComparer.Ordinal);
         var parsed = stacks
             .Select(stack => StackTraceParser.ParseFrames(stack).Where(f => f.Minifiable && f.View.File is { Length: > 0 }).ToList())
             .ToList();
@@ -99,15 +121,10 @@ public static class SymbolsSettings
             var files = frames
                 .Where(f => AppScripts.IsAppScript(f, mapped, appOrigins, mapped.Count > 0))
                 .Select(f => f.View.File!)
-                .Where(f => !mapped.Contains(f))
                 .Distinct(StringComparer.Ordinal);
             foreach (var file in files)
                 counts[file] = counts.GetValueOrDefault(file) + 1;
         }
-        return counts
-            .OrderByDescending(kv => kv.Value)
-            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-            .Select(kv => new MissingScriptView(kv.Key, kv.Value))
-            .ToList();
+        return counts;
     }
 }

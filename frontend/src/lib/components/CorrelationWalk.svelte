@@ -3,7 +3,8 @@
   // replay for the latest occurrence. Reusable and directional: the `current` card is the surface you are on
   // (highlighted, not a link); the others link across. Resolvable from any anchor (issue, trace or session), so
   // the same component drives the walk on the issue, trace and replay pages. Missing links render disabled with
-  // the reason, never hidden. The Error card names a numbered Issue by its short id and links by it (TOBS-98); an
+  // the reason, never hidden, except the Error step: a session or trace with no error has none to show, so the walk
+  // starts at its trace (TOBS-147). The Error card names a numbered Issue by its short id and links by it (TOBS-98); an
   // Issue with no number yet keeps linking by its id.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
@@ -12,6 +13,7 @@
   import Icon from "./ui/Icon.svelte";
   import IssueKey from "./issue/IssueKey.svelte";
   import { issueKey, issuePath } from "../issueKey";
+  import { walkSteps } from "../correlation";
 
   type Anchor = "issue" | "trace" | "replay";
 
@@ -67,14 +69,18 @@
   const errorLabel = $derived(data?.errorType ?? errorType ?? "Error");
   // The resolved Issue's short id (ISS-1042), or null when there is no Issue or it has no number yet.
   const key = $derived(data?.issueId ? issueKey(data.issueShortId) : null);
+  // The error step shows only when there is an error (TOBS-147); the other steps renumber around it.
+  const steps = $derived(data ? walkSteps(data, current) : null);
 </script>
 
 {#if loading}
   <LoadingState rows={2} />
-{:else if data}
+{:else if data && steps}
   <div class="walk">
-    <!-- 1 Error -->
-    {#if current !== "issue" && data.issueId}
+    <!-- 1 Error, only when there is one -->
+    {#if steps.error == null}
+      <!-- no error on this session or trace: the walk starts at its trace -->
+    {:else if current !== "issue" && data.issueId}
       <a class="card linked" class:current={false} href={p(projectId, issuePath({ id: data.issueId, shortId: data.issueShortId }))} use:link data-keep-filters="true">
         <div class="step"><span class="n err-n">1</span> Error</div>
         <div class="title">{errorLabel}</div>
@@ -88,12 +94,12 @@
       </div>
     {/if}
 
-    <div class="arrow"><Icon name="chevron-right" size={16} /></div>
+    {#if steps.error != null}<div class="arrow"><Icon name="chevron-right" size={16} /></div>{/if}
 
     <!-- 2 Trace -->
     {#if data.traceId && current !== "trace"}
       <a class="card linked" href={p(projectId, `/traces/${data.traceId}`)} use:link data-keep-filters="true">
-        <div class="step"><span class="n">2</span> Trace</div>
+        <div class="step"><span class="n">{steps.trace}</span> Trace</div>
         {#if data.trace}
           <div class="title mono">{data.trace.rootOperation}</div>
           <div class="muted sub">{ms(data.trace.durationNano)} · {num(data.trace.spanCount)} spans · {num(data.trace.serviceCount)} svc{#if num(data.trace.errorSpanCount) > 0} · <span class="err">{num(data.trace.errorSpanCount)} err</span>{/if}</div>
@@ -104,7 +110,7 @@
       </a>
     {:else if data.traceId}
       <div class="card current">
-        <div class="step"><span class="n">2</span> Trace</div>
+        <div class="step"><span class="n">{steps.trace}</span> Trace</div>
         {#if data.trace}
           <div class="title mono">{data.trace.rootOperation}</div>
           <div class="muted sub">{ms(data.trace.durationNano)} · {num(data.trace.spanCount)} spans · {num(data.trace.serviceCount)} svc</div>
@@ -114,7 +120,7 @@
       </div>
     {:else}
       <div class="card disabled">
-        <div class="step"><span class="n">2</span> Trace</div>
+        <div class="step"><span class="n">{steps.trace}</span> Trace</div>
         <div class="muted sub">No trace linked to this occurrence</div>
       </div>
     {/if}
@@ -124,13 +130,13 @@
     <!-- 3 Logs on trace -->
     {#if data.logs && data.traceId}
       <a class="card linked" href={p(projectId, `/traces/${data.traceId}#logs`)} use:link data-keep-filters="true">
-        <div class="step"><span class="n">3</span> Logs on trace</div>
+        <div class="step"><span class="n">{steps.logs}</span> Logs on trace</div>
         <div class="title">{num(data.logs.total)} logs{#if num(data.logs.errorCount) > 0} · <span class="err">{num(data.logs.errorCount)} err</span>{/if}{#if num(data.logs.warnCount) > 0} · <span class="warn">{num(data.logs.warnCount)} warn</span>{/if}</div>
         <div class="muted sub mono">{data.logs.topMessage ?? ""}</div>
       </a>
     {:else}
       <div class="card disabled">
-        <div class="step"><span class="n">3</span> Logs on trace</div>
+        <div class="step"><span class="n">{steps.logs}</span> Logs on trace</div>
         <div class="muted sub">No logs on this trace</div>
       </div>
     {/if}
@@ -140,19 +146,19 @@
     <!-- 4 Session replay -->
     {#if data.replay?.available && current !== "replay"}
       <a class="card linked replay" href={p(projectId, `/replay/${data.replay.sessionId}`)} use:link data-keep-filters="true">
-        <div class="step"><span class="n">4</span> Session replay</div>
+        <div class="step"><span class="n">{steps.replay}</span> Session replay</div>
         <div class="title mono">{data.replay.sessionId}</div>
         <div class="open"><Icon name="play" size={13} /> Open replay · {num(data.replay.eventCount)} events</div>
       </a>
     {:else if data.replay?.available}
       <div class="card current">
-        <div class="step"><span class="n">4</span> Session replay</div>
+        <div class="step"><span class="n">{steps.replay}</span> Session replay</div>
         <div class="title mono">{data.replay.sessionId}</div>
         <div class="muted sub">{num(data.replay.eventCount)} events</div>
       </div>
     {:else}
       <div class="card disabled">
-        <div class="step"><span class="n">4</span> Session replay</div>
+        <div class="step"><span class="n">{steps.replay}</span> Session replay</div>
         <div class="muted sub">
           {#if data.sessionId}Session {data.sessionId.slice(0, 8)}… not retained{:else}No session for this occurrence{/if}
         </div>

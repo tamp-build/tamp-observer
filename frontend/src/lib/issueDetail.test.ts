@@ -7,6 +7,8 @@ import {
   environmentRows,
   environmentTags,
   versionLabel,
+  versionRange,
+  versionText,
   type VersionLike,
 } from "./issueDetail";
 
@@ -61,6 +63,25 @@ describe("versionLabel", () => {
     expect(versionLabel(versions, SVC, 7)).toBe("1.8.2");
     expect(versionLabel(versions, "other", 7)).toBe("v7");
     expect(versionLabel(versions, SVC, null)).toBe("v0");
+  });
+});
+
+// TOBS-147: the issue list and the overview showed "since v1" and "1 → 2" for releases 1.2.0 and 1.3.0.
+describe("versionText and versionRange", () => {
+  it("shows the version string, and v<sequence> only when the string is unknown", () => {
+    expect(versionText("1.2.0", 1)).toBe("1.2.0");
+    expect(versionText(null, "4")).toBe("v4");
+    expect(versionText("  ", 4)).toBe("v4");
+  });
+
+  it("spans first to last seen by string, or names one version when they are the same", () => {
+    expect(versionRange({ firstSeenVersion: "1.2.0", lastSeenVersion: "1.3.0", firstSeenVersionSequence: 1, lastSeenVersionSequence: "2" })).toBe(
+      "1.2.0 → 1.3.0",
+    );
+    expect(versionRange({ firstSeenVersion: "1.2.0", lastSeenVersion: "1.2.0", firstSeenVersionSequence: 1, lastSeenVersionSequence: 1 })).toBe("1.2.0");
+    expect(versionRange({ firstSeenVersion: null, lastSeenVersion: "1.3.0", firstSeenVersionSequence: 1, lastSeenVersionSequence: 2 })).toBe("v1 → 1.3.0");
+    // Never the bare sequence numbers.
+    expect(versionRange({ firstSeenVersion: "1.2.0", lastSeenVersion: "1.3.0", firstSeenVersionSequence: 1, lastSeenVersionSequence: 2 })).not.toMatch(/^1 /);
   });
 });
 
@@ -213,6 +234,21 @@ describe("buildBreadcrumbs", () => {
   it("is empty with nothing captured", () => {
     expect(buildBreadcrumbs({ occurrenceNanos: occ })).toEqual([]);
   });
+
+  it("orders and cuts exactly above 2^53, where 100 ns apart is one Number (TOBS-139)", () => {
+    const at = "1796822528155327100";
+    const crumbs = buildBreadcrumbs({
+      occurrenceNanos: at,
+      afterMs: 0,
+      traceLogs: [
+        { timeUnixNano: "1796822528155327101", severityNumber: 9, body: "1 ns after: cut" },
+        { timeUnixNano: "1796822528155327100", severityNumber: 9, body: "at" },
+        { timeUnixNano: "1796822528155327000", severityNumber: 9, body: "100 ns before" },
+      ],
+    });
+    expect(crumbs.map((c) => c.message)).toEqual(["100 ns before", "at"]);
+    expect(crumbs[1].atNanos - crumbs[0].atNanos).toBe(100n);
+  });
 });
 
 describe("crumbOffset", () => {
@@ -220,5 +256,6 @@ describe("crumbOffset", () => {
     expect(crumbOffset(43_200 * MS, 0)).toBe("00:43.2");
     expect(crumbOffset(125_060 * MS, 0)).toBe("02:05.1");
     expect(crumbOffset(0, 1500 * MS)).toBe("-00:01.5");
+    expect(crumbOffset("1796822571355327100", "1796822528155327100")).toBe("00:43.2");
   });
 });

@@ -60,7 +60,9 @@ var authority = Environment.GetEnvironmentVariable("OBSERVER_OIDC_AUTHORITY");
 var audience = Environment.GetEnvironmentVariable("OBSERVER_OIDC_AUDIENCE");
 // The SPA's OIDC client id (the IdP's public PKCE client). Distinct from the audience; served to the browser.
 var oidcClientId = Environment.GetEnvironmentVariable("OBSERVER_OIDC_CLIENT_ID") ?? "tamp-observer";
-var requireHttps = Environment.GetEnvironmentVariable("OBSERVER_OIDC_ALLOW_HTTP") != "1";
+// Plain-HTTP IdP metadata is a development convenience, refused at startup on an enforcing or locked instance (TOBS-129).
+var allowHttpMetadata = OidcHttpMetadata.Allowed(Environment.GetEnvironmentVariable(OidcHttpMetadata.AllowHttpKey));
+var requireHttps = !allowHttpMetadata;
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
@@ -83,6 +85,10 @@ builder.Services.AddAuthorizationBuilder()
         policy.AddRequirements(new AllowlistedRequirement());
     });
 builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
+// Admission by email needs the IdP to vouch for the email (TOBS-129): email_verified false is always refused, and an
+// absent claim is refused unless OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false. Read through the configuration so a test
+// host can set it.
+builder.Services.AddSingleton(EmailVerification.From(key => builder.Configuration[key]));
 
 // Machine identities for CI source-map uploads (ADR 0019, TOBS-71): an operator-configured map from an IdP
 // client-credentials client id to the projects it may upload source maps to. Same authority and audience as
@@ -151,6 +157,13 @@ var valkeyConn = Environment.GetEnvironmentVariable("OBSERVER_VALKEY");
 var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
 // The build-time OpenAPI generator boots this host too; it must not start polling Postgres.
 var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
+
+// With OBSERVER_OIDC_ALLOW_HTTP=1, stop before serving anything if the stored posture is enforcing or locked
+// (TOBS-129). Registered ahead of the background workers so it runs first; absent unless the setting is on.
+builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();
+if (allowHttpMetadata && !generatingOpenApi)
+    builder.Services.AddHostedService<OidcHttpMetadataGuard>();
+
 if (healthWatch.Enabled && !generatingOpenApi)
 {
     builder.Services.AddHostedService(sp =>
@@ -189,6 +202,9 @@ builder.Services.AddSingleton<IAlertHistoryReader>(sp =>
 builder.Services.AddSingleton<IHealthEventReader>(new PostgresHealthEventReader(connectionString));
 // The API's alert history writer: the health watcher's alerts and the event log's manual sends (TOBS-102).
 builder.Services.AddSingleton<IAlertRecorder>(new PostgresAlertRecorder(connectionString));
+
+// Unix-nanosecond timestamps go out as strings so a browser reads them exactly (TOBS-139); see UnixNanoJson.
+builder.Services.ConfigureHttpJsonOptions(o => UnixNanoJson.Apply(o.SerializerOptions));
 
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
@@ -490,7 +506,9 @@ api.MapGet("/channels", async (HttpContext http, IAllowedIdentityStore allow, ID
     .Produces<ChannelsView>()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Save per-channel config. A blank secret keeps the stored one (ADR 0016).
+// Save per-channel config. A blank secret keeps the stored one (ADR 0016). Every supplied value is validated first
+// and a channel cannot be enabled unless it would be configured; any failure is a 400 ValidationProblem keyed by
+// field (smtp.host, slack.webhookUrl, ...) and nothing is saved (TOBS-148).
 api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
@@ -498,6 +516,9 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
             return denied;
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
+        var errors = ChannelMapper.Validate(settings, body);
+        if (errors.Count > 0)
+            return Results.ValidationProblem(errors, title: "The channel configuration was not saved.");
         ChannelMapper.Apply(settings, body);
         session.Store(settings);
         await session.SaveChangesAsync(ct);
@@ -505,6 +526,7 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
     })
     .WithName("SaveChannelConfig")
     .Produces<ChannelsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Save the routing matrix: the given rows replace the stored matrix (ADR 0016).
@@ -604,7 +626,8 @@ api.MapGet("/health/storage", async (HttpContext http, IAllowedIdentityStore all
 // AdministerInstance only. Poll from the UI while the tab is visible.
 // window = 1h (default) | 6h | 24h picks the history chart window (TOBS-33).
 api.MapGet("/health/overview", async (
-        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, string? window, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, IHealthEventReader log,
+        string? window, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
@@ -613,7 +636,10 @@ api.MapGet("/health/overview", async (
             return ReadQuery.Check().Error("window", "window must be one of: 1h, 6h, 24h").Problem!;
         // The startup selection, not the environment at request time (TOBS-75, as /health/storage does since TOBS-67).
         var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, window, ct);
-        return Results.Ok(view);
+        // The banner reflects every open warning in the health-event log (TOBS-147), so it never reads healthy above
+        // an ongoing incident.
+        var (status, message) = HealthLogic.WithOpenEvents((view.OverallStatus, view.OverallMessage), await HealthReport.OpenEventsAsync(log, ct));
+        return Results.Ok(view with { OverallStatus = status, OverallMessage = message });
     })
     .WithName("HealthOverview")
     .Produces<HealthView>()
@@ -748,6 +774,25 @@ api.MapGet("/projects/{projectId:guid}/issues/series", async (
     })
     .WithName("IssueSeries")
     .Produces<IReadOnlyList<IssueSeries>>()
+    .ProducesValidationProblem()
+    .Produces(StatusCodes.Status403Forbidden);
+
+// Distinct sessions that hit any Issue over the window (TOBS-140): the Overview's "sessions hit an error". Not the sum
+// of the per-Issue session counts above, which counts a session once per Issue it hit. Sessions is null when the
+// storage tier cannot answer. ViewErrors.
+api.MapGet("/projects/{projectId:guid}/issues/sessions", async (
+        Guid projectId, long start, long end,
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
+        if (denied is not null)
+            return denied;
+        if (ReadQuery.Check().Window(start, end).Problem is { } invalid)
+            return invalid;
+        return Results.Ok(new IssueSessionCount(await store.GetIssueSessionCountAsync(projectId, new TimeWindow(start, end), ct)));
+    })
+    .WithName("IssueSessionCount")
+    .Produces<IssueSessionCount>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -970,10 +1015,11 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
         var (catalogServices, catalogVersions, catalogAreas) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
         var filter = IssueQueryResolver.Resolve(
             projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100, catalogAreas);
-        return Results.Ok(await issues.QueryAsync(filter, ct));
+        // With the version strings (TOBS-147), so the list shows 1.3.0 rather than the version's sequence number.
+        return Results.Ok(await IssueListItems.WithVersionsAsync(projectId, await issues.QueryAsync(filter, ct), docs, ct));
     })
     .WithName("ListIssues")
-    .Produces<IReadOnlyList<Issue>>()
+    .Produces<IReadOnlyList<IssueListItem>>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -1190,7 +1236,10 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
             return denied;
         var occ = await store.GetLatestOccurrenceByTraceAsync(projectId, traceId, ct);
         var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
+        // With no error occurrence the walk still anchors on the trace, with no error step (TOBS-147).
+        var view = await CorrelationBuilder.BuildAsync(
+            projectId, occ ?? CorrelationBuilder.Anchor(traceId: traceId), issueId, errorType, issueShortId, store, replays, ct,
+            hasError: occ is not null);
         return Results.Ok(view);
     })
     .WithName("TraceCorrelation")
@@ -1208,9 +1257,11 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async 
             return denied;
         var occ = await store.GetLatestOccurrenceBySessionAsync(projectId, sessionId, ct);
         var (issueId, errorType, issueShortId) = await ResolveIssue(issues, projectId, occ, ct);
-        // Even with no error occurrence, the walk still anchors on the session so the replay card renders.
-        occ ??= new IssueOccurrence("session", 0, null, null, sessionId, Guid.Empty, null);
-        var view = await CorrelationBuilder.BuildAsync(projectId, occ, issueId, errorType, issueShortId, store, replays, ct);
+        // Even with no error occurrence, the walk still anchors on the session so the replay card renders, with no
+        // error step (TOBS-147).
+        var view = await CorrelationBuilder.BuildAsync(
+            projectId, occ ?? CorrelationBuilder.Anchor(sessionId: sessionId), issueId, errorType, issueShortId, store, replays, ct,
+            hasError: occ is not null);
         return Results.Ok(view);
     })
     .WithName("SessionCorrelation")

@@ -1,7 +1,9 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging.Abstractions;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -114,8 +116,7 @@ public sealed class SymbolUploadClientsTests
         var marked = new Endpoint(_ => Task.CompletedTask,
             new EndpointMetadataCollection(SymbolUploadClientEndpointMetadata.Instance), "upload");
         var unmarked = new Endpoint(_ => Task.CompletedTask, EndpointMetadataCollection.Empty, "other");
-        var handler = new AllowlistedHandler(new FakeAllowedIdentityStore(allow: false),
-            SymbolUploadClients.Parse("ci-a=web", null));
+        var handler = Handler(new FakeAllowedIdentityStore(allow: false), SymbolUploadClients.Parse("ci-a=web", null));
         var machine = Principal(("azp", "ci-a"));
 
         Assert.True(await Admits(handler, machine, marked));
@@ -130,10 +131,10 @@ public sealed class SymbolUploadClientsTests
         var marked = new Endpoint(_ => Task.CompletedTask,
             new EndpointMetadataCollection(SymbolUploadClientEndpointMetadata.Instance), "upload");
         var clients = SymbolUploadClients.Parse("ci-a=web", null);
-        var human = Principal(("email", "someone@example.test"), ("azp", "ci-a"));
+        var human = Principal(("email", "someone@example.test"), ("email_verified", "true"), ("azp", "ci-a"));
 
-        Assert.True(await Admits(new AllowlistedHandler(new FakeAllowedIdentityStore(allow: true), clients), human, marked));
-        Assert.False(await Admits(new AllowlistedHandler(new FakeAllowedIdentityStore(allow: false), clients), human, marked));
+        Assert.True(await Admits(Handler(new FakeAllowedIdentityStore(allow: true), clients), human, marked));
+        Assert.False(await Admits(Handler(new FakeAllowedIdentityStore(allow: false), clients), human, marked));
     }
 
     [Fact]
@@ -153,6 +154,9 @@ public sealed class SymbolUploadClientsTests
         Assert.Null(await HttpAuthorization.RequireSymbolUploadAsync(mapped, allowlist, clients, targets, project));
         Assert.NotNull(await HttpAuthorization.RequireSymbolUploadAsync(mapped, allowlist, clients, targets, Guid.NewGuid()));
     }
+
+    private static AllowlistedHandler Handler(IAllowedIdentityStore allowlist, SymbolUploadClients clients) =>
+        new(allowlist, clients, EmailVerification.Required, NullLogger<AllowlistedHandler>.Instance);
 
     private static async Task<bool> Admits(AllowlistedHandler handler, ClaimsPrincipal user, object? resource)
     {

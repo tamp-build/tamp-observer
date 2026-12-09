@@ -21,8 +21,9 @@
   import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
   import { issueKey, issuePath } from "../issueKey";
   import IssueKey from "../components/issue/IssueKey.svelte";
-  import { requestFailed, topIssueCell } from "../overview";
+  import { requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "../overview";
   import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
+  import { versionText } from "../issueDetail";
   import ErrorState from "../components/ui/ErrorState.svelte";
 
   interface Props {
@@ -32,7 +33,7 @@
 
   type Latency = components["schemas"]["LatencyPercentiles"];
   type Op = components["schemas"]["OperationStat"];
-  type Issue = components["schemas"]["Issue"];
+  type Issue = components["schemas"]["IssueListItem"];
   type Counts = components["schemas"]["IssueCounts"];
   type Alerts = components["schemas"]["AlertsView"];
   type Session = components["schemas"]["SessionListItem"];
@@ -56,6 +57,8 @@
   let issueSeriesMap = $state<Record<string, Series>>({});
   let opIssues = $state<Map<string, OpIssue>>(new Map());
   let releases = $state<Release[] | null>(null);
+  // Distinct sessions that hit any Issue in the window (TOBS-140); null when unknown.
+  let sessionsHit = $state<number | string | null>(null);
   let opIssuesFailed = $state(false);
   let loading = $state(true);
 
@@ -63,15 +66,15 @@
   const metricNames = $derived([...new Set(metrics.map((m) => m.name))]);
 
   const projectName = $derived(instance.project(projectId)?.name ?? "Project");
-  const totalCalls = $derived(ops.reduce((a, o) => a + int64(o.count), 0));
-  const totalErrors = $derived(ops.reduce((a, o) => a + int64(o.errorCount), 0));
-  const errorRate = $derived(totalCalls > 0 ? (totalErrors / totalCalls) * 100 : 0);
+  // Requests and failures from one read over all traffic, never the top-10 operations table (TOBS-140).
+  const totals = $derived(requestTotals(latency));
+  const errorRate = $derived(totals.ratePct);
   const openIssues = $derived(counts ? int64(counts.unresolved) + int64(counts.regressed) : 0);
   const reqSeries = $derived(spanSeries.map((b) => int64(b.count)));
   const rateSeries = $derived(spanSeries.map((b) => (int64(b.count) > 0 ? (int64(b.errorCount) / int64(b.count)) * 100 : 0)));
   const p95Series = $derived(spanSeries.map((b) => int64(b.p95Nano)));
   const opP95 = $derived(new Map(opSeries.map((o) => [o.operation, int64(o.p95Nano)])));
-  const sessionsHit = $derived(Object.values(issueSeriesMap).reduce((a, s) => a + int64(s.sessions), 0));
+  const sessionsHitText = $derived(sessionsHitLabel(sessionsHit));
 
   function ms(v: number | string | undefined): string {
     return (int64(v) / 1_000_000).toFixed(0) + " ms";
@@ -90,7 +93,7 @@
   async function load() {
     loading = true;
     const { start, end } = filters.rangeNanos;
-    const [lat, op, iss, c, al, se, sr, isr, opsr, mt, opi, rel] = await Promise.all([
+    const [lat, op, iss, c, al, se, sr, isr, opsr, mt, opi, rel, ses] = await Promise.all([
       api.GET("/api/projects/{projectId}/latency", { params: { path: { projectId }, query: { start, end } } }),
       api.GET("/api/projects/{projectId}/operations", { params: { path: { projectId }, query: { start, end, limit: 10 } } }),
       api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { limit: 5 } } }),
@@ -103,6 +106,7 @@
       api.GET("/api/projects/{projectId}/metrics", { params: { path: { projectId }, query: { start, end } } }),
       api.GET("/api/projects/{projectId}/operations/issues", { params: { path: { projectId }, query: { start, end } } }),
       api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 5, hours: 6 } } }),
+      api.GET("/api/projects/{projectId}/issues/sessions", { params: { path: { projectId }, query: { start, end } } }),
     ]);
     latency = lat.data ?? null;
     ops = op.data ?? [];
@@ -116,6 +120,7 @@
     opIssuesFailed = requestFailed(opi);
     opIssues = new Map((opi.data ?? []).map((o) => [o.operation, o]));
     releases = rel.data ?? null;
+    sessionsHit = ses.data?.sessions ?? null;
     const map: Record<string, Series> = {};
     for (const s of isr.data ?? []) map[s.fingerprint] = s;
     issueSeriesMap = map;
@@ -161,13 +166,13 @@
 
   <!-- KPI tiles -->
   <div class="tiles">
-    <div class="tile"><span class="h">Requests</span><span class="big">{int64(latency?.count).toLocaleString()}</span><Sparkline values={reqSeries} /><span class="muted small">spans in window</span></div>
-    <div class="tile"><span class="h">Error rate</span><span class="big" class:up={errorRate >= 5}>{errorRate.toFixed(1)}%</span><Sparkline values={rateSeries} color="var(--err)" /><span class="muted small">{totalErrors.toLocaleString()} failed of {totalCalls.toLocaleString()}</span></div>
+    <div class="tile"><span class="h">Requests</span><span class="big">{totals.requests.toLocaleString()}</span><Sparkline values={reqSeries} /><span class="muted small">spans in window</span></div>
+    <div class="tile"><span class="h">Error rate</span><span class="big" class:up={errorRate >= 5}>{errorRate.toFixed(1)}%</span><Sparkline values={rateSeries} color="var(--err)" /><span class="muted small">{totals.errors.toLocaleString()} failed of {totals.requests.toLocaleString()}</span></div>
     <div class="tile"><span class="h">Latency p95</span><span class="big">{ms(latency?.p95)}</span><Sparkline values={p95Series} color="var(--accent-2, var(--accent))" /><span class="muted small">p50 {ms(latency?.p50)} · p99 {ms(latency?.p99)}</span></div>
     <a class="tile linked" href={router.projectHref(projectId, "/issues")} use:link data-keep-filters="true">
       <span class="h">Open issues</span><span class="big">{openIssues}</span>
       <span class="pills">{#if counts && int64(counts.regressed) > 0}<span class="pill regr">{counts.regressed} regressed</span>{/if}<span class="pill unres">{counts?.unresolved ?? 0} unresolved</span></span>
-      <span class="muted small">{sessionsHit} session{sessionsHit === 1 ? "" : "s"} hit an error</span>
+      {#if sessionsHitText}<span class="muted small">{sessionsHitText}</span>{/if}
     </a>
   </div>
 
@@ -185,7 +190,7 @@
             <a class="att row" href={router.projectHref(projectId, issuePath(issue))} use:link data-keep-filters="true">
               <span class="att-issue">
                 <span class="att-line"><StatusPill status={lbl} /><strong>{issue.errorType ?? "Error"}</strong><span class="muted msg">{issue.title}</span></span>
-                <span class="mono muted att-meta">{services.name(projectId, issue.serviceId)} · since v{int64(issue.firstSeenVersionSequence)}</span>
+                <span class="mono muted att-meta">{services.name(projectId, issue.serviceId)} · since {versionText(issue.firstSeenVersion, issue.firstSeenVersionSequence)}</span>
               </span>
               <span class="spark"><Sparkline values={issueSeriesMap[issue.fingerprint]?.buckets?.map((n) => int64(n)) ?? []} color={lbl === "Regressed" ? "var(--regr-fg)" : lbl === "Resolved" ? "var(--res-fg)" : "var(--unres-fg)"} width={90} height={24} /></span>
               <span class="num mono">{int64(issue.count).toLocaleString()}</span>

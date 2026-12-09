@@ -32,13 +32,15 @@
   import { areasFrom, nextSort, setTerm, tabFor, termValues, type IssueSortKey, type QueryKey } from "../issueQuery";
   import { PHONE_QUERY, regressionRelease } from "../mobile";
   import { problemMessage } from "../net";
+  import { versionRange, versionText } from "../issueDetail";
 
   interface Props {
     projectId: string;
   }
   let { projectId }: Props = $props();
 
-  type Issue = components["schemas"]["Issue"];
+  // The list item carries the version strings beside the sequences (TOBS-147).
+  type Issue = components["schemas"]["IssueListItem"];
   type Counts = components["schemas"]["IssueCounts"];
 
   const TABS: { label: string; status: string }[] = [
@@ -350,15 +352,15 @@
             <div class="issue-meta">
               <IssueKey id={issue.id} shortId={issue.shortId} class="muted" />
               <span class="mono svc">{services.name(projectId, issue.serviceId)}</span>
-              {#if label === "Regressed"}<span class="n-regr">regressed in v{int64(issue.lastSeenVersionSequence)}</span>{/if}
-              {#if label === "Resolved" && issue.resolvedInVersionSequence != null}<span class="n-res">resolved in v{int64(issue.resolvedInVersionSequence)}</span>{/if}
+              {#if label === "Regressed"}<span class="n-regr">regressed in {versionText(issue.lastSeenVersion, issue.lastSeenVersionSequence)}</span>{/if}
+              {#if label === "Resolved" && issue.resolvedInVersionSequence != null}<span class="n-res">resolved in {versionText(issue.resolvedInVersion, issue.resolvedInVersionSequence)}</span>{/if}
             </div>
           </div>
           <span class="spark mob-hide"><Sparkline values={seriesMap[issue.fingerprint]?.buckets?.map((n) => int64(n)) ?? []} color={sparkColor[label]} /></span>
           <span class="num mono">{int64(issue.count).toLocaleString()}<span class="mob-only"> ev</span></span>
           <span class="num mono mob-hide" class:muted={!seriesMap[issue.fingerprint]?.sessions}>{seriesMap[issue.fingerprint]?.sessions ?? "-"}</span>
           <span class="seen mob-hide"><span>{timeAgo(issue.lastSeenAtUtc)}</span><span class="muted tiny">{timeAgo(issue.firstSeenAtUtc)}</span></span>
-          <span class="mono vers">{int64(issue.firstSeenVersionSequence)} → {int64(issue.lastSeenVersionSequence)}</span>
+          <span class="mono vers">{versionRange(issue)}</span>
         </a>
       {/each}
     </div></div>

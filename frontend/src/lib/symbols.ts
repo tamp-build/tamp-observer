@@ -91,6 +91,9 @@ export function missingSummary(missing: MissingScripts | null): string {
   if (scanned === 0) return "No stack traces captured for this release yet.";
   const n = missing.scripts.length;
   const stacks = `${scanned} recent stack trace${scanned === 1 ? "" : "s"}`;
+  // A server-only release has no browser scripts at all: say so, not that every one of them is mapped (TOBS-147).
+  if (n === 0 && int64(missing.browserScripts ?? 0) === 0)
+    return `No browser scripts in ${stacks}: there is nothing here for a source map to apply to.`;
   return n === 0
     ? `Every browser script in ${stacks} has a source map.`
     : `${n} script${n === 1 ? "" : "s"} in ${stacks} ${n === 1 ? "has" : "have"} no source map.`;

@@ -40,8 +40,10 @@ public sealed class TestAuthHandler(
         var email = Request.Headers.TryGetValue(EmailHeader, out var e) && !string.IsNullOrEmpty(e)
             ? e.ToString()
             : $"{sub}@test.local";
+        // The IdP vouches for the email, as a real login does (TOBS-129: admission requires it).
         var identity = new ClaimsIdentity(
-            [new Claim(ClaimTypes.NameIdentifier, sub!), new Claim("email", email)], SchemeName);
+            [new Claim(ClaimTypes.NameIdentifier, sub!), new Claim("email", email),
+             new Claim(EmailVerification.ClaimType, "true", ClaimValueTypes.Boolean)], SchemeName);
         var ticket = new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName);
         return Task.FromResult(AuthenticateResult.Success(ticket));
     }
@@ -54,7 +56,7 @@ public sealed class TestAuthHandler(
 /// </summary>
 public sealed class FakeObservabilityStore : IObservabilityStore
 {
-    public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99);
+    public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99, ErrorCount: 7);
 
     public SpanQuery? LastSpanQuery { get; private set; }
     public LogQuery? LastLogQuery { get; private set; }
@@ -119,6 +121,15 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         LastWindow = window;
         LastBuckets = buckets;
         return Task.FromResult<IReadOnlyList<IssueSeries>>(IssueSeriesRows);
+    }
+
+    /// <summary>What <see cref="GetIssueSessionCountAsync"/> answers; null is a tier that cannot.</summary>
+    public long? IssueSessions { get; set; }
+
+    public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        LastWindow = window;
+        return Task.FromResult(IssueSessions);
     }
 
     public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
@@ -462,6 +473,9 @@ public sealed class FakeHealthEventReader : IHealthEventReader
 
     public Task<HealthEventRow?> GetAsync(long id, CancellationToken ct) =>
         Task.FromResult(Events.FirstOrDefault(e => e.Id == id));
+
+    public Task<IReadOnlyList<HealthEventRow>> OpenAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<HealthEventRow>>([.. Events.Where(e => e.EndedAt is null)]);
 }
 
 /// <summary>An alert history writer that keeps what it was given (TOBS-102), so a fast-lane test can check that an
