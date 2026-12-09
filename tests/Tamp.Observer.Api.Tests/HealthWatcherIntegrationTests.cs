@@ -11,7 +11,8 @@ namespace Tamp.Observer.Api.Tests;
 /// <summary>
 /// The health watcher on the real Postgres log and advisory lock (TOBS-33): two replicas tick against one database
 /// and only the lock holder writes; a restarted watcher continues the open event and closes it without a
-/// duplicate; and the events endpoint's reads see what the watcher wrote.
+/// duplicate; each event's alert is written to the outbox with it (TOBS-128); and the events endpoint's reads see what
+/// the watcher wrote.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -27,13 +28,12 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
     private sealed class Replica : IAsyncDisposable
     {
         public HealthWatcherTests.FakeTimeProvider Time { get; } = new(T0);
-        public List<AlertEvent> Sent { get; } = [];
         public string ValkeyStatus { get; set; } = "crit";
         public int Observations { get; private set; }
         public PostgresSingleWriterLock Lock { get; }
         public HealthWatcher Watcher { get; }
 
-        public Replica(string conn, IAlertDispatcher? alerts = null)
+        public Replica(string conn)
         {
             Lock = new PostgresSingleWriterLock(conn);
             Watcher = new HealthWatcher(
@@ -44,8 +44,7 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
                     Observations++;
                     return Task.FromResult(new HealthObservation(View(ValkeyStatus), null));
                 },
-                _ => Task.FromResult<IEnforcementGate>(new EnforcementGate(EnforcementMode.Advisory)),
-                alerts ?? new Recording(Sent), NullLogger<HealthWatcher>.Instance, Time);
+                NullLogger<HealthWatcher>.Instance, Time);
         }
 
         public async Task<bool> Tick()
@@ -58,14 +57,8 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
         public ValueTask DisposeAsync() => Lock.DisposeAsync();
     }
 
-    private sealed class Recording(List<AlertEvent> sent) : IAlertDispatcher
-    {
-        public Task DispatchAsync(IReadOnlyList<AlertEvent> alerts, IEnforcementGate gate, CancellationToken ct = default)
-        {
-            sent.AddRange(alerts);
-            return Task.CompletedTask;
-        }
-    }
+    /// <summary>The Health alerts written to the outbox, oldest first.</summary>
+    private Task<IReadOnlyList<AlertOutboxRow>> Outbox() => AlertOutbox.ListAsync(_conn, AlertSources.Api);
 
     private static HealthView View(string valkeyStatus) => new(
         "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"), false,
@@ -85,8 +78,7 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
 
         Assert.Equal(0, b.Observations);
         Assert.Single(await HealthEventLog.OpenEventsAsync(_conn));
-        Assert.Single(a.Sent);
-        Assert.Empty(b.Sent);
+        Assert.False(Assert.Single(await Outbox()).Alert.Health!.Resolved);
     }
 
     [Fact]
@@ -102,14 +94,16 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
         Assert.True(await b.Tick());
         Assert.True(await b.Tick());
         Assert.Equal(open, Assert.Single(await HealthEventLog.OpenEventsAsync(_conn)));
-        Assert.Empty(b.Sent); // not opened again
+        Assert.Single(await Outbox()); // not opened again
 
         b.ValkeyStatus = "ok";
         for (var i = 0; i < 3; i++) await b.Tick();
         Assert.Empty(await HealthEventLog.OpenEventsAsync(_conn));
         var closed = await HealthEventLog.GetAsync(_conn, open.Id);
         Assert.NotNull(closed!.EndedAt);
-        Assert.True(Assert.Single(b.Sent).Health!.Resolved);
+        var alerts = await Outbox();
+        Assert.Equal([false, true], alerts.Select(r => r.Alert.Health!.Resolved));
+        Assert.All(alerts, r => Assert.Equal(open.Id, r.Alert.Health!.EventId));
         Assert.Single(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10));
     }
 
@@ -124,21 +118,27 @@ public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFi
         for (var i = 0; i < 3; i++) await restarted.Tick();
 
         Assert.Single(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10));
-        Assert.Empty(restarted.Sent);
+        Assert.Single(await Outbox());
     }
 
-    /// <summary>TOBS-99: the live health dispatcher records each health alert in the alert history the evaluator
-    /// records issue alerts in, with no deliveries when no channel is enabled (the alert is logged, not sent).</summary>
+    /// <summary>TOBS-99, TOBS-128: the API's delivery worker records each health alert in the alert history the
+    /// evaluator records issue alerts in, with no deliveries when no channel is enabled (the alert is logged, not
+    /// sent), and leaves nothing pending.</summary>
     [Fact]
     public async Task Health_alerts_are_recorded_in_the_alert_history()
     {
         using var docs = ObserverStore.For(_conn);
         using var http = new HttpClient();
-        var dispatcher = new ChannelSettingsAlertDispatcher(docs, http, NullLogger.Instance, new PostgresAlertRecorder(_conn));
-        await using var a = new Replica(_conn, dispatcher);
+        await using var a = new Replica(_conn);
         for (var i = 0; i < 3; i++) await a.Tick();
         a.ValkeyStatus = "ok";
         for (var i = 0; i < 3; i++) await a.Tick();
+
+        var delivery = new AlertDelivery(
+            new PostgresAlertOutbox(_conn, AlertSources.Api), AlertChannels.Resolver(docs, http, []),
+            new AlertDeliveryOptions(), NullLogger.Instance);
+        Assert.Equal(2, await delivery.DeliverDueAsync());
+        Assert.All(await Outbox(), r => Assert.NotNull(r.CompletedAt));
 
         var rows = await AlertHistory.HealthAsync(_conn, 10);
         Assert.Equal([true, false], rows.Select(r => r.HealthResolved!.Value)); // newest first: resolved, then opened

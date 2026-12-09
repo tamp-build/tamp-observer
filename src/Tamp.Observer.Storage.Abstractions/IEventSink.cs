@@ -29,13 +29,25 @@ public sealed record AdmittedBatch(
     // A stable identity of the unit of work this batch was admitted from (the spool receipt id). A retry of the same
     // item carries the same id, which lets a sink make a partially-landed write idempotent (TOBS-85). Optional; null
     // means the sink cannot deduplicate a retry.
-    string? BatchId = null)
+    string? BatchId = null,
+    // The alerts the projection raised on this batch's Issues (ADR 0016, TOBS-128). The system-of-record sink writes
+    // them to the alert outbox in the same transaction as the Issues, so an alert exists exactly when its Issue change
+    // committed; a delivery worker sends it later, off the ingest path. Optional; null means none.
+    IReadOnlyList<IssueAlertIntent>? Alerts = null)
 {
     public bool IsEmpty =>
         NewServices.Count == 0 && NewEnvironments.Count == 0 && NewVersions.Count == 0
         && Spans.Count == 0 && Logs.Count == 0 && Issues.Count == 0
         && (Rollups?.IsEmpty ?? true) && (Metrics is null || Metrics.Count == 0);
 }
+
+/// <summary>
+/// An alert raised on one Issue of an <see cref="AdmittedBatch"/> (ADR 0016, TOBS-128): <see cref="Kind"/> is the alert
+/// kind's name (NewIssue or RegressedIssue), <see cref="IssueId"/> one of the batch's Issues, and <see cref="Count"/>
+/// and <see cref="VersionSequence"/> the ones when it was raised. <see cref="Id"/> is the outbox id; writing the same
+/// id twice keeps one alert. The rest of the alert (title, short id) is taken from the Issue as it is written.
+/// </summary>
+public sealed record IssueAlertIntent(Guid Id, string Kind, Guid IssueId, long Count, long VersionSequence);
 
 /// <summary>
 /// The single durable WRITE contract into the store (ADR 0006). The contract is identical whether the

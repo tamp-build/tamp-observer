@@ -21,7 +21,10 @@ public sealed class CompositeTieredEventSink(IEventSink entitySink, IEventSink t
             return;
 
         // Entities and issues to the system of record; nothing telemetry-shaped. The TOBS-25 rollup rides here
-        // too so it always lands in Postgres (read by the Marten and DuckDB providers and the health report).
+        // too so it always lands in Postgres (read by the Marten and DuckDB providers and the health report), and so
+        // do the alerts raised on the Issues (TOBS-128), written to the outbox in the Issues' own transaction. That
+        // write commits before the telemetry one below; if the telemetry write then fails, the item is retried, the
+        // Issue already exists, and no second alert is raised.
         var entities = batch with { Spans = [], Logs = [] };
         if (!entities.IsEmpty)
             await _entitySink.WriteAsync(entities, ct);
@@ -29,7 +32,7 @@ public sealed class CompositeTieredEventSink(IEventSink entitySink, IEventSink t
         // Telemetry to the analytical tier, with no entity provisioning and no metrics (kept in Postgres above).
         // The rollup goes here as well: the analytical tier keeps its own materialized copy (TOBS-25 stage 5) so
         // its series reads are served locally. Postgres stays canonical; the columnar copy is derived.
-        var telemetry = batch with { NewServices = [], NewEnvironments = [], NewVersions = [], Issues = [], Metrics = null };
+        var telemetry = batch with { NewServices = [], NewEnvironments = [], NewVersions = [], Issues = [], Metrics = null, Alerts = null };
         if (!telemetry.IsEmpty)
             await _telemetrySink.WriteAsync(telemetry, ct);
     }
