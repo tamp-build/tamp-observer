@@ -71,8 +71,11 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
 
     /// <summary>Create the telemetry tables if they do not exist, and apply the retention TTL (TOBS-24). The
     /// ALTER MODIFY TTL ensures an existing table (created before TTL, or with a different window) adopts the
-    /// configured retention.</summary>
-    public static async Task EnsureAsync(string connectionString, int retentionDays = 30, CancellationToken ct = default)
+    /// configured retention. Also ensures the materialized rollup (TOBS-25, <see cref="ClickHouseRollupSchema"/>)
+    /// under its own, longer, <paramref name="rollupRetentionDays"/>.</summary>
+    public static async Task EnsureAsync(
+        string connectionString, int retentionDays = 30,
+        int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, CancellationToken ct = default)
     {
         var days = retentionDays > 0 ? retentionDays : 30;
         await using var conn = new ClickHouseConnection(connectionString);
@@ -96,5 +99,7 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             cmd.CommandText = ddl;
             await cmd.ExecuteNonQueryAsync(ct);
         }
+
+        await ClickHouseRollupSchema.EnsureAsync(connectionString, rollupRetentionDays, ct);
     }
 }

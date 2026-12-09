@@ -1,0 +1,147 @@
+using ClickHouse.Client.ADO;
+
+namespace Tamp.Observer.Storage.ClickHouse;
+
+/// <summary>
+/// DDL for the materialized time-bucketed rollup on the ClickHouse tier (TOBS-25 stage 5). The tables hold the
+/// same four rollups as the Postgres floor (<c>RollupSchema</c>), keyed the same way, and are fed the same
+/// <c>RollupDelta</c> rows the evaluator's <c>RollupAccumulator</c> builds on admit, so a rollup read agrees with
+/// the Postgres floor on the same input by construction. What differs is how the increment is applied: Postgres
+/// upserts with <c>ON CONFLICT DO UPDATE</c>; ClickHouse appends and lets the merge engine fold rows sharing a key.
+/// <list type="bullet">
+/// <item>Signal and operation rollups carry 32-slot latency (and freshness) histograms, which no Summing engine
+/// adds element-wise. They are <c>AggregatingMergeTree</c> tables holding <c>sumForEach</c> states, fed by a
+/// materialized view from a <c>Null</c>-engine input table: the sink bulk-inserts plain rows into the input,
+/// the view turns them into states, and nothing is stored twice.</item>
+/// <item>The issue rollup is a plain counter: <c>SummingMergeTree</c>, inserted directly.</item>
+/// <item>The issue-session set keeps the latest time a (fingerprint, session) was seen: a
+/// <c>ReplacingMergeTree</c> versioned by <c>last_seen_nano</c>, which is the Postgres <c>GREATEST</c> upsert.</item>
+/// </list>
+/// Merges are eventual, so every read re-aggregates (<c>sum</c>, <c>sumForEachMerge</c>, <c>max</c>); it never
+/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time.
+/// </summary>
+public static class ClickHouseRollupSchema
+{
+    public const string SignalTable = "observer_rollup_signal";
+    public const string SignalInput = "observer_rollup_signal_in";
+    public const string OperationTable = "observer_rollup_operation";
+    public const string OperationInput = "observer_rollup_operation_in";
+    public const string IssueTable = "observer_rollup_issue";
+    public const string SessionTable = "observer_rollup_issue_session";
+
+    /// <summary>The default rollup retention in days, matching the evaluator's <c>OBSERVER_ROLLUP_RETENTION_DAYS</c>
+    /// default: aggregates outlive the raw events (30 days) so long-range series stay drawable.</summary>
+    public const int DefaultRetentionDays = 90;
+
+    private static string Ttl(string nanoColumn, int days) =>
+        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY";
+
+    private static IEnumerable<string> Statements(int days)
+    {
+        // Signal rollup: (project, signal, service, bucket) -> counts, bytes, latency + freshness histograms.
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {SignalTable} (
+    project_id UUID,
+    service_id UUID,
+    signal LowCardinality(String),
+    bucket_start Int64,
+    event_count SimpleAggregateFunction(sum, Int64),
+    error_count SimpleAggregateFunction(sum, Int64),
+    bytes SimpleAggregateFunction(sum, Int64),
+    lat_hist AggregateFunction(sumForEach, Array(Int64)),
+    fresh_hist AggregateFunction(sumForEach, Array(Int64))
+) ENGINE = AggregatingMergeTree ORDER BY (project_id, signal, service_id, bucket_start)
+  TTL {Ttl("bucket_start", days)}";
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {SignalInput} (
+    project_id UUID,
+    service_id UUID,
+    signal String,
+    bucket_start Int64,
+    event_count Int64,
+    error_count Int64,
+    bytes Int64,
+    lat_hist Array(Int64),
+    fresh_hist Array(Int64)
+) ENGINE = Null";
+        yield return $@"
+CREATE MATERIALIZED VIEW IF NOT EXISTS {SignalTable}_mv TO {SignalTable} AS
+SELECT project_id, service_id, signal, bucket_start,
+       sum(event_count) AS event_count, sum(error_count) AS error_count, sum(bytes) AS bytes,
+       sumForEachState(lat_hist) AS lat_hist, sumForEachState(fresh_hist) AS fresh_hist
+FROM {SignalInput}
+GROUP BY project_id, service_id, signal, bucket_start";
+
+        // Operation rollup: (project, service, operation, bucket) -> calls, errors, latency histogram.
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {OperationTable} (
+    project_id UUID,
+    service_id UUID,
+    operation String,
+    bucket_start Int64,
+    count SimpleAggregateFunction(sum, Int64),
+    error_count SimpleAggregateFunction(sum, Int64),
+    lat_hist AggregateFunction(sumForEach, Array(Int64))
+) ENGINE = AggregatingMergeTree ORDER BY (project_id, service_id, operation, bucket_start)
+  TTL {Ttl("bucket_start", days)}";
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {OperationInput} (
+    project_id UUID,
+    service_id UUID,
+    operation String,
+    bucket_start Int64,
+    count Int64,
+    error_count Int64,
+    lat_hist Array(Int64)
+) ENGINE = Null";
+        yield return $@"
+CREATE MATERIALIZED VIEW IF NOT EXISTS {OperationTable}_mv TO {OperationTable} AS
+SELECT project_id, service_id, operation, bucket_start,
+       sum(count) AS count, sum(error_count) AS error_count, sumForEachState(lat_hist) AS lat_hist
+FROM {OperationInput}
+GROUP BY project_id, service_id, operation, bucket_start";
+
+        // Issue occurrence rollup: (project, fingerprint, service, bucket) -> count.
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {IssueTable} (
+    project_id UUID,
+    service_id UUID,
+    fingerprint String,
+    bucket_start Int64,
+    count Int64
+) ENGINE = SummingMergeTree(count) ORDER BY (project_id, fingerprint, service_id, bucket_start)
+  TTL {Ttl("bucket_start", days)}";
+
+        // Issue-session dedup set: (project, fingerprint, service, session) -> latest time seen.
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {SessionTable} (
+    project_id UUID,
+    service_id UUID,
+    fingerprint String,
+    session_id String,
+    last_seen_nano Int64
+) ENGINE = ReplacingMergeTree(last_seen_nano) ORDER BY (project_id, fingerprint, service_id, session_id)
+  TTL {Ttl("last_seen_nano", days)}";
+
+        // A changed retention window reaches tables created under the previous one.
+        yield return $"ALTER TABLE {SignalTable} MODIFY TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {OperationTable} MODIFY TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {IssueTable} MODIFY TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {SessionTable} MODIFY TTL {Ttl("last_seen_nano", days)}";
+    }
+
+    /// <summary>Create the rollup tables and views if they do not exist (idempotent) and apply the rollup
+    /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.</summary>
+    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays, CancellationToken ct = default)
+    {
+        var days = retentionDays > 0 ? retentionDays : DefaultRetentionDays;
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        foreach (var ddl in Statements(days))
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = ddl;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+}
