@@ -428,6 +428,58 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         }
     }
 
+    /// <summary>
+    /// TOBS-114: a framework that fails a span with error.type and no exception event (a Blazor Server circuit's
+    /// event span) lands in the same Issue as that exception's log record, as the OTel .NET log exporter writes it
+    /// (the short Type.Name, with the full name at the head of the stack trace). A generic exception, whose error.type
+    /// is the closed FullName with assembly-qualified arguments, groups by its open generic name on both. An
+    /// error.type that is not an exception type (an HTTP status code) keeps the span's own name-and-status Issue.
+    /// </summary>
+    [Fact]
+    public async Task A_span_failed_with_error_type_joins_the_issue_of_its_exceptions_log()
+    {
+        await SeedProjectAsync("acme");
+        var ex = Thrown(new GenericFailure<string>());
+        var open = typeof(GenericFailure<>).FullName!;
+
+        var span = ErrorSpan(start: 1000);
+        span.Name = "Event onclick";
+        span.Attributes.Add(Attr("error.type", ex.GetType().FullName!));
+        LandSpan("acme", "web", "v1", span);
+        LandExceptionLog("acme", "web", ex.GetType().Name, ex.Message, ex.ToString());
+
+        var status = ErrorSpan(start: 3000);
+        status.Name = "GET /cart";
+        status.Attributes.Add(Attr("error.type", "500"));
+        LandSpan("acme", "web", "v1", status);
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(3, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var service = await q.Query<Service>().SingleAsync();
+        var issues = await q.Query<Issue>().ToListAsync();
+        Assert.Equal(2, issues.Count);
+
+        var typed = issues.Single(i => i.ErrorType is not null);
+        Assert.Equal((open, open, 2L), (typed.ErrorType, typed.Title, typed.Count));
+        Assert.Equal(IssueFingerprint.Compute(service.Id, open), typed.Fingerprint);
+        Assert.Equal(typed.Fingerprint, (await q.Query<IngestedSpan>().SingleAsync(sp => sp.StartUnixNano == 1000)).Fingerprint);
+        Assert.Equal(typed.Fingerprint, (await q.Query<IngestedLog>().SingleAsync()).Fingerprint);
+
+        var byStatus = issues.Single(i => i.ErrorType is null);
+        Assert.Equal(("GET /cart", 1L), (byStatus.Title, byStatus.Count));
+        Assert.Equal(IssueFingerprint.Compute(service.Id, $"GET /cart|{ExMessage}"), byStatus.Fingerprint);
+    }
+
+    private static Exception Thrown(Exception ex)
+    {
+        try { throw ex; }
+        catch (Exception caught) { return caught; }
+    }
+
+    private sealed class GenericFailure<T> : Exception;
+
     /// <summary>TOBS-91: exception.* attributes already on the span win over an exception event, so existing senders
     /// see no change: the Issue and the stored span are exactly what the attributes alone would give.</summary>
     [Fact]
@@ -733,6 +785,32 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         record.Attributes.Add(Attr("client.kind", "script"));
         if (exceptionMessage is not null)
             record.Attributes.Add(Attr(ResourceKeys.ExceptionMessage, exceptionMessage));
+        var data = new LogsData
+        {
+            ResourceLogs =
+            {
+                new ResourceLogs
+                {
+                    Resource = BuildResource(projectKey, service, "v1", "prod"),
+                    ScopeLogs = { new ScopeLogs { LogRecords = { record } } },
+                },
+            },
+        };
+        Land("logs", data.ToByteArray());
+    }
+
+    private void LandExceptionLog(string projectKey, string service, string type, string message, string stack)
+    {
+        var record = new LogRecord
+        {
+            TimeUnixNano = 2000,
+            SeverityNumber = 17,
+            SeverityText = "Error",
+            Body = new AnyValue { StringValue = "Unhandled exception in circuit 'abc123'." },
+        };
+        record.Attributes.Add(Attr(ResourceKeys.ExceptionType, type));
+        record.Attributes.Add(Attr(ResourceKeys.ExceptionMessage, message));
+        record.Attributes.Add(Attr(ResourceKeys.ExceptionStacktrace, stack));
         var data = new LogsData
         {
             ResourceLogs =

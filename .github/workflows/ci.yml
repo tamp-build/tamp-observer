@@ -61,6 +61,11 @@ jobs:
       - name: Lint Helm chart
         run: dotnet run --project build -- HelmLint
 
+      # The compose stack, alone and with each overlay: every service sharing the file spool can use it without
+      # root (TOBS-112). Resolves config only; needs the docker CLI, which the runner has.
+      - name: Lint compose stack
+        run: dotnet run --project build -- ComposeLint
+
   frontend:
     name: frontend build
     runs-on: ubuntu-latest

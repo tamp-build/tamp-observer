@@ -23,6 +23,10 @@ public static class ResourceKeys
     /// <summary>OTLP exception attribute: the exception's stack trace (read by the stack-trace panel, TOBS-27).</summary>
     public const string ExceptionStacktrace = "exception.stacktrace";
 
+    /// <summary>OTel attribute naming the class of error that failed an operation: an exception's full type name, or
+    /// an HTTP status code or keyword. The Issue fingerprint source for a span with no exception.type (TOBS-114).</summary>
+    public const string ErrorType = "error.type";
+
     /// <summary>The name of the OTel span event that records an exception (TOBS-91).</summary>
     public const string ExceptionEventName = "exception";
 

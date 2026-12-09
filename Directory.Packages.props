@@ -38,6 +38,7 @@
     <PackageVersion Include="Tamp.Helm.V3" Version="0.2.0" />
     <PackageVersion Include="Tamp.Npm.V10" Version="0.3.0" />
     <PackageVersion Include="Tamp.SonarScanner.V10" Version="0.4.0" />
+    <PackageVersion Include="Tamp.Docker.V27" Version="0.4.0" />
   </ItemGroup>
 
   <ItemGroup Label="HTTP API (ADR 0014: Svelte over the .NET OpenAPI API; ADR 0013: OIDC + RBAC chokepoint)">

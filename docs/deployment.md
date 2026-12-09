@@ -35,6 +35,35 @@ The floor is Postgres-only: no Valkey, no ClickHouse. The collector lands OTLP t
 drains it to Postgres, and the API serves both the read interface and the built Svelte SPA (ADR 0014) from one
 container.
 
+### The spool volume and its permissions
+
+The file spool is the `observer-spool` named volume, shared by the collector (writes, renames) and the evaluator
+(reads, deletes). Neither runs as root: the collector is uid 65532 and the evaluator uid 1654. Docker creates a
+named volume root-owned `0755`, which neither could write, so a one-shot `spool-init` service (busybox, root, no
+network, only the `CHOWN` and `FSETID` capabilities) runs before both on every `up` and sets the volume to
+`root:10001` mode `2770`. The collector and evaluator join group 10001 through `group_add`, and the setgid bit keeps
+every file in the spool in that group. Nothing runs as root after `spool-init` exits.
+
+This needs no manual step, and it repairs a spool volume left root-owned by an older release on the next `up`;
+events already waiting in it are drained as normal. The group id is set once, as `x-spool-gid` at the top of
+`docker-compose.yml`. If you mount your own directory as the spool, `spool-init` applies the same owner and mode to
+it.
+
+Two build targets guard this: `ComposeLint` (every PR) resolves the stack alone and with each overlay and fails if
+any service mounting the spool does not wait for `spool-init` or does not join its group, and `ComposeSmoke`
+(nightly) builds the images, runs the floor under its own project name from a root-owned spool volume, sends an OTLP
+log and checks it reaches Postgres and leaves the spool empty:
+
+```
+dotnet run --project build -- ComposeLint
+dotnet run --project build -- ComposeSmoke
+```
+
+`ComposeSmoke` uses the project `tobs-smoke` and the loopback port 34318 (`--compose-smoke-project`,
+`--compose-smoke-otlp-port`), and removes its containers, volumes and built images when it finishes. If the collector
+log shows `rawfile: land payload: ... permission denied`, the spool is not writable: check that `spool-init` exited 0
+(`docker compose ps -a`).
+
 #### Replay masking and enforcement
 
 Masking is client-side, at record time, before any chunk ships (ADR 0010 section 5). The recorder has three

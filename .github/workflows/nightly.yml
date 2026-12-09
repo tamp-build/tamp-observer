@@ -75,3 +75,9 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: dotnet run --project build -- Sonar
+
+      # The floor compose stack end to end with the real images (TOBS-112): starts from a root-owned spool volume,
+      # sends one OTLP log, and checks it reaches Postgres and the spool drains. Isolated project; cleans up after.
+      - name: Compose smoke
+        if: ${{ !cancelled() }}
+        run: dotnet run --project build -- ComposeSmoke
