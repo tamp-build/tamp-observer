@@ -32,7 +32,7 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
     {
         var db = await fx.CreateEnsuredDatabaseAsync("backfill_mixed");
         var sink = new ClickHouseEventSink(db);
-        var reads = new ClickHouseObservabilityStore(db);
+        var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
         var t0 = Origin();
         var reference = await WriteAllLive(sink, t0);
 
@@ -70,7 +70,7 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
     {
         var db = await fx.CreateEnsuredDatabaseAsync("backfill_retention");
         var sink = new ClickHouseEventSink(db);
-        var reads = new ClickHouseObservabilityStore(db);
+        var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
         var project = Guid.NewGuid();
         var now = ClickHouseRollupTests.RecentBucket();
         var old = now - 40L * 86_400_000_000_000L; // 40 days ago
@@ -105,7 +105,7 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
     {
         var db = await fx.CreateEnsuredDatabaseAsync("backfill_rebuild");
         var sink = new ClickHouseEventSink(db);
-        var reads = new ClickHouseObservabilityStore(db);
+        var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
         var project = Guid.NewGuid();
         var now = ClickHouseRollupTests.RecentBucket();
         var at = now - 3 * Bucket;
@@ -128,7 +128,7 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
         // TOBS-79: the API upgraded before the evaluator created the _backfill twins.
         var db = await fx.CreateEnsuredDatabaseAsync("backfill_absent");
         var sink = new ClickHouseEventSink(db);
-        var reads = new ClickHouseObservabilityStore(db);
+        var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
         var t0 = Origin();
         var project = await WriteAllLive(sink, t0);
         var window = new TimeWindow(t0, t0 + 30 * Bucket);
