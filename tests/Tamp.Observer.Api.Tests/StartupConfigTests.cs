@@ -239,10 +239,11 @@ public sealed class StartupConfigTests
 
     /// <summary>The real host with only the IdP and the admission list swapped, so the storage wiring under
     /// test is exactly what Program.cs built. No endpoint used here touches the database.</summary>
-    private sealed class BareFactory : WebApplicationFactory<Program>
+    internal sealed class BareFactory : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder) =>
-            builder.ConfigureTestServices(services =>
+            builder.UseSetting(HealthWatchSettings.EnabledKey, "0") // TOBS-131: no background database work
+                .ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)
                     .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });

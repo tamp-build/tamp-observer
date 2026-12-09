@@ -51,4 +51,32 @@ public sealed class FileReplayBlobStoreTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() =>
             store.AppendChunkAsync(Guid.NewGuid(), "../escape", Encoding.UTF8.GetBytes("[]")));
     }
+
+    [Fact]
+    public async Task A_chunk_is_taken_back_by_the_key_it_was_stored_under()
+    {
+        // TOBS-125: the front door takes back a chunk whose metadata could not be recorded.
+        var store = new FileReplayBlobStore(_root);
+        var project = Guid.NewGuid();
+        var session = Guid.NewGuid().ToString();
+        await store.AppendChunkAsync(project, session, Encoding.UTF8.GetBytes("[1]"));
+        var key = await store.AppendChunkAsync(project, session, Encoding.UTF8.GetBytes("[2]"));
+
+        await store.DeleteChunkAsync(project, session, key);
+        await store.DeleteChunkAsync(project, session, key); // already gone: not an error
+
+        Assert.Equal("[1]", Encoding.UTF8.GetString(Assert.Single(await store.ReadChunksAsync(project, session))));
+        // A session that never stored anything: not an error either.
+        await store.DeleteChunkAsync(project, Guid.NewGuid().ToString(), key);
+    }
+
+    [Theory]
+    [InlineData("../../escape.json")]
+    [InlineData("other.json")]
+    [InlineData("")]
+    public async Task Only_a_key_the_store_issued_can_be_deleted(string key)
+    {
+        var store = new FileReplayBlobStore(_root);
+        await Assert.ThrowsAsync<ArgumentException>(() => store.DeleteChunkAsync(Guid.NewGuid(), Guid.NewGuid().ToString(), key));
+    }
 }

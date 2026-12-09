@@ -91,8 +91,11 @@ public static class ObserverStoreConfiguration
         // Issue triage (TOBS-26): assignee + Area tags, one document per Issue, apart from the Issue so the
         // evaluator's whole-document projection can never overwrite it. Optimistic concurrency so concurrent edits
         // to one Issue retry rather than lose each other.
+        // The issue filter's area: term (TOBS-124) tests the Area tags with containment inside the Issue query, which
+        // the GIN index over (data -> 'AreaIds') serves.
         options.Schema.For<IssueTriage>()
             .Index(x => x.ProjectId)
+            .GinIndexJsonDataMember(x => x.AreaIds)
             .UseOptimisticConcurrency(true);
 
         // Installation-wide settings singleton, incl. enforcement posture (ADR 0002).
@@ -119,10 +122,12 @@ public static class ObserverStoreConfiguration
             .UniqueIndex(x => x.Email);
 
         // Replay session metadata (ADR 0010): one per (Project, client SessionId); listed by recency. The
-        // payload firehose is NOT here; it lives in the blob store.
+        // payload firehose is NOT here; it lives in the blob store. Optimistic concurrency so concurrent chunks of one
+        // session retry rather than lose each other's counts (TOBS-125).
         options.Schema.For<ReplaySession>()
             .UniqueIndex(x => x.ProjectId, x => x.SessionId)
-            .Index(x => x.LastEventAtUtc);
+            .Index(x => x.LastEventAtUtc)
+            .UseOptimisticConcurrency(true);
 
         // Symbol artifacts (ADR 0017): one per (Project, Service, Version, generated file). Explicit index
         // name because the auto-generated one exceeds Postgres's 63-char identifier limit.

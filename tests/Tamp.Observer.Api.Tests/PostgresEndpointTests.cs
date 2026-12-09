@@ -469,6 +469,23 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     }
 
     [Fact]
+    public async Task Client_telemetry_cuts_over_long_strings_before_relaying_them()
+    {
+        // TOBS-125: a field over OBSERVER_CLIENT_MAX_FIELD_CHARS (default 16384) is cut, and the batch still lands.
+        var project = await fx.NewProjectAsync();
+        var stack = new string('s', IngestLimits.DefaultClientMaxFieldChars + 500);
+
+        var logs = await RelayAsync(project.Key, new ClientTelemetryRequest("sess-1", "agent",
+            [new ClientEvent("error", "error", "boom", "/x", null, stack, 1)]));
+
+        var attrs = logs.GetProperty("scopeLogs")[0].GetProperty("logRecords")[0].GetProperty("attributes").EnumerateArray()
+            .ToDictionary(a => a.GetProperty("key").GetString()!, a => a.GetProperty("value").GetProperty("stringValue").GetString()!);
+        Assert.Equal(IngestLimits.DefaultClientMaxFieldChars, attrs["exception.stacktrace"].Length);
+        Assert.EndsWith("\u2026", attrs["exception.stacktrace"], StringComparison.Ordinal);
+        Assert.Equal("boom", attrs["exception.message"]);
+    }
+
+    [Fact]
     public async Task Client_telemetry_is_relayed_under_a_service_environment_and_version_the_project_has()
     {
         var (project, _) = await ProjectWithKnownIdentityAsync();

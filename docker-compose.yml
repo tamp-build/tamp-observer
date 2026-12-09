@@ -154,6 +154,12 @@ services:
       # for parsed maps cached between stack-trace views, in MB (0 turns the cache off).
       OBSERVER_SYMBOLS_MAX_UPLOAD_MB: "${OBSERVER_SYMBOLS_MAX_UPLOAD_MB:-20}"
       OBSERVER_SYMBOLS_CACHE_MB: "${OBSERVER_SYMBOLS_CACHE_MB:-128}"
+      # Browser front-door caps (TOBS-125): the largest replay chunk in MB and browser-telemetry batch in KB (larger
+      # gets 413), the most events per batch (more gets 413), and the longest string kept in a batch (longer is cut).
+      OBSERVER_REPLAY_MAX_CHUNK_MB: "${OBSERVER_REPLAY_MAX_CHUNK_MB:-16}"
+      OBSERVER_CLIENT_MAX_BATCH_KB: "${OBSERVER_CLIENT_MAX_BATCH_KB:-1024}"
+      OBSERVER_CLIENT_MAX_EVENTS: "${OBSERVER_CLIENT_MAX_EVENTS:-100}"
+      OBSERVER_CLIENT_MAX_FIELD_CHARS: "${OBSERVER_CLIENT_MAX_FIELD_CHARS:-16384}"
       # OTLP ingest auth (ADR 0020): the same token the collector requires. The API sends it as a bearer header on
       # its own self-telemetry and its browser-telemetry relay; empty sends nothing, matching an auth-off collector.
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
