@@ -475,7 +475,9 @@ api.MapGet("/channels", async (HttpContext http, IAllowedIdentityStore allow, ID
     .Produces<ChannelsView>()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Save per-channel config. A blank secret keeps the stored one (ADR 0016).
+// Save per-channel config. A blank secret keeps the stored one (ADR 0016). Every supplied value is validated first
+// and a channel cannot be enabled unless it would be configured; any failure is a 400 ValidationProblem keyed by
+// field (smtp.host, slack.webhookUrl, ...) and nothing is saved (TOBS-148).
 api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
@@ -483,6 +485,9 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
             return denied;
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
+        var errors = ChannelMapper.Validate(settings, body);
+        if (errors.Count > 0)
+            return Results.ValidationProblem(errors, title: "The channel configuration was not saved.");
         ChannelMapper.Apply(settings, body);
         session.Store(settings);
         await session.SaveChangesAsync(ct);
@@ -490,6 +495,7 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
     })
     .WithName("SaveChannelConfig")
     .Produces<ChannelsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Save the routing matrix: the given rows replace the stored matrix (ADR 0016).

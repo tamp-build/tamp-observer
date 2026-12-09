@@ -45,6 +45,9 @@ public sealed class SmtpChannel(SmtpChannelOptions options) : INotificationChann
     public string Name => "smtp";
     public bool IsReachback => false;
 
+    /// <summary>The settings this channel sends with (relay host, port, TLS), for inspection.</summary>
+    public SmtpChannelOptions Options => options;
+
     public async Task SendAsync(AlertEvent alert, CancellationToken ct = default)
     {
         // Refuse before touching the network. Putting AUTH credentials on an unencrypted
