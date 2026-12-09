@@ -1,0 +1,29 @@
+<Project>
+
+  <!--
+    OTLP payloads built the way real senders build them, shared by every test project that drives the evaluator
+    (TOBS-138, TOBS-149): the official opentelemetry-proto types, and the real OpenTelemetry .NET SDK with its OTLP
+    exporter (SdkOtlpExport). Test payloads never use the evaluator's own trimmed schema, so a field it reads wrong
+    cannot be hidden by a test that writes it the same wrong way.
+  -->
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
+    <PackageReference Include="OpenTelemetry" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The official opentelemetry-proto definitions, vendored verbatim at v1.11.1: the version the collector's
+         pdata (go.opentelemetry.io/proto/slim/otlp v1.11.1, collector v0.166.0) is generated from. The Evaluator
+         tests' OtlpSchemaConformanceTests checks the evaluator's trimmed schema against them field by field. -->
+    <Protobuf Include="$(MSBuildThisFileDirectory)Protos\opentelemetry\proto\**\*.proto"
+              ProtoRoot="$(MSBuildThisFileDirectory)Protos" GrpcServices="None" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)SdkOtlpExport.cs" Link="Shared\SdkOtlpExport.cs" />
+  </ItemGroup>
+
+</Project>
