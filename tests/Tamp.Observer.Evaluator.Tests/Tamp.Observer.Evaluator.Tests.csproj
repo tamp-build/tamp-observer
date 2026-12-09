@@ -34,4 +34,12 @@
     <Compile Include="..\Shared\SdkMetricIngest.cs" Link="Shared\SdkMetricIngest.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Every integration class starts its own Postgres container and opens its own pools: run at most two classes at
+         once (TOBS-164), so the suite stays well inside the Docker host's published-port connection allowance described
+         in TestPostgres. Measured: peak host connections 18 to 12, test time 14 s to 17 s; one at a time halved the
+         peak again but took 36 s. -->
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
