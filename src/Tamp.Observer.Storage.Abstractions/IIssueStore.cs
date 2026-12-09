@@ -20,6 +20,11 @@ public interface IIssueStore
     /// <summary>One issue by id within a project, or null.</summary>
     Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default);
 
+    /// <summary>One issue by its per-project short number (TOBS-65, the 1042 of <c>ISS-1042</c>), or null. Issue
+    /// URLs accept the short form, which resolves through this.</summary>
+    async Task<Issue?> GetByShortIdAsync(Guid projectId, long shortId, CancellationToken ct = default) =>
+        (await QueryAsync(new IssueFilter(projectId, Limit: 1, ShortIds: [shortId]), ct)).FirstOrDefault();
+
     /// <summary>One issue by its fingerprint within a project, or null. Resolves the correlation walk back to its
     /// Issue when anchored on a trace or session occurrence.</summary>
     Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default);

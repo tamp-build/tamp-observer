@@ -17,6 +17,8 @@ import {
   traceIdFrom,
   upcomingLabel,
   upcomingServerError,
+  upcomingText,
+  serverErrorIssuePath,
   type RrEvent,
   type ServerError,
 } from "./events";
@@ -316,5 +318,46 @@ describe("traceLink", () => {
   });
   it("drops an invalid server-error trace id from the replay rows' link", () => {
     expect(validTraceId("javascript:alert(1)")).toBeUndefined();
+  });
+});
+
+describe("issue short ids on server errors (TOBS-65)", () => {
+  const start = T0;
+  const numbered: ServerError = {
+    atUnixNano: (T0 + 2900) * 1_000_000,
+    issueId: "3f2c1a9e-8d4b-4c11-9a77-0e1f2a3b4c5d",
+    issueShortId: "1042",
+    errorType: "NullReferenceException",
+  };
+
+  it("the overlay pill names the Issue by its short id", () => {
+    const u = upcomingServerError([numbered], start, 1700)!;
+    expect(upcomingText(u)).toBe("Server error in 1.2 s · ISS-1042");
+  });
+
+  it("falls back to the error type, then to the bare countdown", () => {
+    const unnumbered = upcomingServerError([{ ...numbered, issueShortId: null }], start, 1700)!;
+    expect(upcomingText(unnumbered)).toBe("Server error in 1.2 s · NullReferenceException");
+    const unknown = upcomingServerError([{ atUnixNano: (T0 + 2900) * 1_000_000 }], start, 1700)!;
+    expect(upcomingText(unknown)).toBe("Server error in 1.2 s");
+  });
+
+  it("does not show a number for an error that did not resolve to an Issue", () => {
+    const orphan = upcomingServerError([{ ...numbered, issueId: null }], start, 1700)!;
+    expect(upcomingText(orphan)).toBe("Server error in 1.2 s · NullReferenceException");
+    expect(serverErrorIssuePath({ ...numbered, issueId: null })).toBeNull();
+  });
+
+  it("links to the Issue by its short id, else by its id", () => {
+    expect(serverErrorIssuePath(numbered)).toBe("/issues/ISS-1042");
+    expect(serverErrorIssuePath({ ...numbered, issueShortId: undefined })).toBe(`/issues/${numbered.issueId}`);
+  });
+
+  it("the event list row carries the key in its text and link", () => {
+    const row = buildRows([], [numbered], start).find((r) => r.kind === "server")!;
+    expect(row).toMatchObject({ text: "NullReferenceException · ISS-1042", issueKey: "ISS-1042", issuePath: "/issues/ISS-1042" });
+    const plain = buildRows([], [{ ...numbered, issueShortId: null }], start).find((r) => r.kind === "server")!;
+    expect(plain.text).toBe("NullReferenceException");
+    expect(plain.issueKey).toBeUndefined();
   });
 });

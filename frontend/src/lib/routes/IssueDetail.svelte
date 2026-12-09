@@ -2,7 +2,8 @@
   // Issue detail (README 7.2 / TOBS-26): header with status + service/area/env tags + lifecycle + actions (resolve,
   // assign, tag area, mute, copy link), an occurrences chart (from the TOBS-25 issue series) with the deploy marker,
   // the correlation walk, the stack trace (TOBS-27, the StackTrace component), breadcrumbs, and a side column
-  // (version history, environment breakdown, details).
+  // (version history, environment breakdown, details). The route's issueId is the Issue's id or its short id
+  // (ISS-1042, TOBS-65): the Issue read resolves either, and every other read uses the id it returns.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -23,9 +24,12 @@
   import StackTrace from "../components/StackTrace.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
   import { deployMarker, environmentRows, environmentTags, versionLabel } from "../issueDetail";
+  import { issueKey, issuePath } from "../issueKey";
+  import IssueKey from "../components/issue/IssueKey.svelte";
 
   interface Props {
     projectId: string;
+    /** The Issue's id, or its short id (ISS-1042). */
     issueId: string;
   }
   let { projectId, issueId }: Props = $props();
@@ -47,6 +51,9 @@
   let copied = $state(false);
 
   const canEdit = $derived(session.can("EditCapturePolicy", { project: projectId }));
+  // The Issue's real id once read: what the side reads, the actions and the child panels address it by.
+  const id = $derived(issue?.id ?? "");
+  const key = $derived(issueKey(issue?.shortId));
   const isResolved = $derived(issue?.status === 1);
   const label = $derived(issue ? issueStatusLabel(issue.status) : "Unresolved");
   const buckets = $derived(series?.buckets?.map((n) => int64(n)) ?? []);
@@ -67,26 +74,36 @@
   const envTagNames = $derived(environmentTags(envRows));
   const ver = (seq: number | string | null | undefined) => versionLabel(versions, issue?.serviceId ?? "", seq);
 
-  async function load() {
+  /** Read the Issue (by whatever the route names it), then what hangs off its id. Returns the id, or null when the
+   *  Issue could not be read. */
+  async function load(): Promise<string | null> {
     loading = true;
     error = null;
     const { start, end } = filters.rangeNanos;
-    const [det, ser, stk] = await Promise.all([
+    const [det, ser] = await Promise.all([
       api.GET("/api/projects/{projectId}/issues/{issueId}", { params: { path: { projectId, issueId } } }),
       api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: BUCKETS } } }),
-      api.GET("/api/projects/{projectId}/issues/{issueId}/stacktrace", { params: { path: { projectId, issueId } } }),
     ]);
-    if (det.data) issue = det.data;
-    else error = `${det.response.status} ${det.response.statusText}`;
+    const resolved = det.data?.id ?? null;
+    if (!det.data || !resolved) {
+      error = `${det.response.status} ${det.response.statusText}`;
+      loading = false;
+      return null;
+    }
+    const stk = await api.GET("/api/projects/{projectId}/issues/{issueId}/stacktrace", {
+      params: { path: { projectId, issueId: resolved } },
+    });
+    issue = det.data;
     series = (ser.data ?? []).find((s) => s.fingerprint === det.data?.fingerprint) ?? null;
     stack = stk.data ?? null;
     loading = false;
+    return resolved;
   }
 
-  async function loadSide() {
+  async function loadSide(resolvedId: string) {
     const range = filters.rangeNanos;
     windowNanos = range;
-    const path = { projectId, issueId };
+    const path = { projectId, issueId: resolvedId };
     const [tri, envs, names, vers] = await Promise.all([
       api.GET("/api/projects/{projectId}/issues/{issueId}/triage", { params: { path } }),
       api.GET("/api/projects/{projectId}/issues/{issueId}/environments", { params: { path, query: range } }),
@@ -100,19 +117,21 @@
   }
 
   async function setStatus(status: string) {
-    if (!canEdit) return;
+    if (!canEdit || !id) return;
     busy = true;
     const { response } = await api.POST("/api/projects/{projectId}/issues/{issueId}/status", {
-      params: { path: { projectId, issueId } },
+      params: { path: { projectId, issueId: id } },
       body: { status, resolvedInVersionSequence: null },
     });
     busy = false;
     if (response.ok) await load();
   }
 
+  // The link names the Issue by its short id when it has one, whichever form the page was opened with.
   async function copyLink() {
     try {
-      await navigator.clipboard.writeText(location.href);
+      const href = issue ? `${location.origin}${router.projectHref(projectId, issuePath(issue))}${location.search}` : location.href;
+      await navigator.clipboard.writeText(href);
       copied = true;
       setTimeout(() => (copied = false), 1500);
     } catch {
@@ -122,15 +141,17 @@
 
   $effect(() => {
     void issueId;
+    issue = null;
     services.loadFor(projectId);
-    load();
-    loadSide();
+    load().then((resolved) => {
+      if (resolved) loadSide(resolved);
+    });
   });
 </script>
 
 <nav class="crumbs mono muted">
   <a href={router.projectHref(projectId, "/issues")} use:link data-keep-filters="true">Issues</a>
-  <Icon name="chevron-right" size={12} /><span>{issueId.slice(0, 8)}</span>
+  <Icon name="chevron-right" size={12} />{#if issue}<IssueKey id={issue.id} shortId={issue.shortId} />{:else}<span>{issueId.slice(0, 8)}</span>{/if}
 </nav>
 
 {#if loading}
@@ -142,6 +163,7 @@
     <div class="titles">
       <div class="pills">
         <StatusPill status={label} version={label === "Regressed" ? ver(issue.lastSeenVersionSequence) : null} />
+        {#if key}<strong class="key mono" data-issue-key={key}>{key}</strong>{/if}
         <span class="tag mono">{services.name(projectId, issue.serviceId)}</span>
         {#each triage?.areas ?? [] as a (a.id)}<span class="tag mono" title="Area">{a.name}</span>{/each}
         {#each envTagNames as e (e)}<span class="tag mono" title="Environment">{e}</span>{/each}
@@ -156,8 +178,8 @@
       {:else}
         <button class="btn pri" disabled={!canEdit || busy} onclick={() => setStatus("Resolved")}><Icon name="check" size={14} />Resolve</button>
       {/if}
-      <AssignMenu {projectId} {issueId} {triage} {canEdit} onchange={(t) => (triage = t)} />
-      <AreaMenu {projectId} {issueId} {triage} {canEdit} onchange={(t) => (triage = t)} />
+      <AssignMenu {projectId} issueId={id} {triage} {canEdit} onchange={(t) => (triage = t)} />
+      <AreaMenu {projectId} issueId={id} {triage} {canEdit} onchange={(t) => (triage = t)} />
       <button class="btn" disabled={!canEdit || busy} onclick={() => setStatus("Ignored")}>Mute</button>
       <button class="btn" onclick={copyLink}><Icon name="copy" size={14} />{copied ? "Copied" : "Copy link"}</button>
     </div>
@@ -169,11 +191,11 @@
         <OccurrencesChart {buckets} {marker} total={int64(issue.count)} />
       </Panel>
 
-      <Panel label="Correlation walk"><CorrelationWalk {projectId} current="issue" {issueId} errorType={issue.errorType ?? issue.title} /></Panel>
+      <Panel label="Correlation walk"><CorrelationWalk {projectId} current="issue" issueId={id} errorType={issue.errorType ?? issue.title} /></Panel>
 
       <Panel label="Stack trace"><StackTrace {projectId} {stack} /></Panel>
 
-      <Breadcrumbs {projectId} {issueId} />
+      <Breadcrumbs {projectId} issueId={id} />
     </div>
 
     <div class="side-col">
@@ -196,7 +218,7 @@
         <dl class="details">
           <dt class="muted">Assignee</dt>
           <dd>
-            <AssignMenu {projectId} {issueId} {triage} {canEdit} compact label={triage?.assigneeEmail ?? "Unassigned"} onchange={(t) => (triage = t)} />
+            <AssignMenu {projectId} issueId={id} {triage} {canEdit} compact label={triage?.assigneeEmail ?? "Unassigned"} onchange={(t) => (triage = t)} />
           </dd>
           <dt class="muted">Area</dt>
           <dd>
@@ -208,6 +230,7 @@
           <dt class="muted">Events</dt><dd class="mono">{int64(issue.count).toLocaleString()}</dd>
           <dt class="muted">Sessions</dt><dd class="mono">{series?.sessions ?? "-"}</dd>
           <dt class="muted">Fingerprint</dt><dd class="mono fp">{issue.fingerprint}</dd>
+          {#if key}<dt class="muted">Short id</dt><dd class="mono">{key}</dd>{/if}
           <dt class="muted">Issue id</dt><dd class="mono fp">{issue.id}</dd>
           <dt class="muted">Last alert</dt><dd class="muted" title="Alert history is not persisted yet (alerts are dispatched, not recorded).">Not recorded</dd>
         </dl>
@@ -222,6 +245,7 @@
   .titles { display: flex; flex-direction: column; gap: var(--gap-2); min-width: 0; }
   .titles h1 { margin: 0; }
   .pills { display: flex; gap: var(--gap-2); align-items: center; }
+  .key { font-size: 13px; }
   .msg { color: var(--text-2); word-break: break-word; }
   .actions { display: flex; gap: var(--gap-2); align-items: flex-start; flex-wrap: wrap; }
   .small { font-size: 12px; }

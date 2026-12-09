@@ -1168,6 +1168,8 @@ export interface components {
             projectId?: string;
             /** Format: uuid */
             serviceId?: string;
+            /** Format: int64 */
+            shortId?: null | number | string;
             fingerprint: string;
             title: string;
             errorType?: null | string;
@@ -1483,6 +1485,8 @@ export interface components {
             errorType: null | string;
             traceId: null | string;
             spanId: null | string;
+            /** Format: int64 */
+            issueShortId?: null | number | string;
         };
         SignalThroughput: {
             signal: string;

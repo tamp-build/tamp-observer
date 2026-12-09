@@ -12,6 +12,9 @@ const webVersion = (JSON.parse(readFileSync(new URL("./package.json", import.met
 
 export default defineConfig({
   plugins: [svelte()],
+  // Under vitest, resolve Svelte's browser build: the default (server) build has no mount(), so a component test
+  // could not render anything (TOBS-65). The app build is untouched.
+  resolve: process.env.VITEST ? { conditions: ["browser"] } : undefined,
   define: {
     __TAMP_WEB_VERSION__: JSON.stringify(webVersion),
   },
@@ -21,8 +24,8 @@ export default defineConfig({
     sourcemap: true,
   },
   // Unit tests for the SPA's logic (tamp-observer#19, TOBS-51): formatting, routing, the stores, the
-  // observability adapter, the error sink and the auth/transport helpers. Component rendering is out of
-  // scope; it needs a different conversation about what a component test should assert.
+  // observability adapter, the error sink and the auth/transport helpers. Components are rendered only where a
+  // test pins what they show (mounted into happy-dom, e.g. the issue short id, TOBS-65); layout is not asserted.
   test: {
     include: ["src/**/*.test.ts"],
     // happy-dom, not node: the router, the filter store, the observability adapter and the sink all

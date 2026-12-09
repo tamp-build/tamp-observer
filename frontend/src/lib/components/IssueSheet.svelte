@@ -12,6 +12,8 @@
   import Icon from "./ui/Icon.svelte";
   import LockedReason from "./access/LockedReason.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
+  import { issuePath } from "../issueKey";
+  import IssueKey from "./issue/IssueKey.svelte";
   import { EDITOR_REASON, assignIssue, assigneeLabel, loadAssignees, setIssueStatus, triageGate, type Triage } from "../triage";
 
   type Issue = components["schemas"]["Issue"];
@@ -93,6 +95,7 @@
   <div class="grip" aria-hidden="true"></div>
   <div class="row">
     <StatusPill status={label} />
+    <IssueKey id={issue.id} shortId={issue.shortId} class="muted small" />
     <span class="muted small">{timeAgo(issue.lastSeenAtUtc)}</span>
   </div>
   <h2 id="sheet-title" class="type">{issue.errorType ?? "Error"}</h2>
@@ -134,7 +137,7 @@
   {/if}
   {#if failed}<p class="err small" role="alert">{failed}</p>{/if}
 
-  <a class="btn full" href={router.projectHref(projectId, `/issues/${issue.id}`)} use:link data-keep-filters="true">Open full issue</a>
+  <a class="btn full" href={router.projectHref(projectId, issuePath(issue))} use:link data-keep-filters="true">Open full issue</a>
   <p class="muted small note">Session replay opens on a larger screen.</p>
 </div>
 

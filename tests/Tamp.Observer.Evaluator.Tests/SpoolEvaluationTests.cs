@@ -216,6 +216,40 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal([1L], issue.AffectedVersionSequences);
     }
 
+    /// <summary>TOBS-65: the evaluator numbers each new Issue per Project, and a later pass that re-projects the
+    /// Issue (rewriting the whole document) keeps its number.</summary>
+    [Fact]
+    public async Task New_issues_are_numbered_per_project_and_keep_their_number_across_passes()
+    {
+        await SeedProjectAsync("acme");
+        await SeedProjectAsync("other");
+        LandErrorTrace("acme", "api", "v1", "NullReferenceException");
+        LandErrorTrace("other", "api", "v1", "NullReferenceException");
+        LandErrorTrace("acme", "api", "v1", "TimeoutException");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(3, (await evaluator.DrainAsync()).Admitted);
+
+        LandErrorTrace("acme", "api", "v2", "NullReferenceException");
+        LandErrorTrace("acme", "api", "v2", "TimeoutException");
+        Assert.Equal(2, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var acme = await q.Query<Project>().SingleAsync(p => p.Key == "acme");
+        var other = await q.Query<Project>().SingleAsync(p => p.Key == "other");
+        var issues = await q.Query<Issue>().ToListAsync();
+        var acmeNre = issues.Single(i => i.ProjectId == acme.Id && i.ErrorType == "NullReferenceException");
+        var acmeTimeout = issues.Single(i => i.ProjectId == acme.Id && i.ErrorType == "TimeoutException");
+        var otherNre = issues.Single(i => i.ProjectId == other.Id);
+
+        // Both acme Issues were re-projected by the second drain (count 2) and kept the numbers the first drain gave.
+        Assert.Equal(2, acmeNre.Count);
+        Assert.Equal(1, acmeNre.ShortId);
+        Assert.Equal(2, acmeTimeout.Count);
+        Assert.Equal(2, acmeTimeout.ShortId);
+        Assert.Equal(1, otherNre.ShortId);
+    }
+
     private const string ExType = "System.InvalidOperationException";
     private const string ExMessage = "the cart is empty";
     private const string ExStack = "System.InvalidOperationException: the cart is empty\n   at Shop.Cart.Checkout() in Cart.cs:line 42";

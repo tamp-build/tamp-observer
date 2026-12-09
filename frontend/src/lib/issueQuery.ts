@@ -1,11 +1,12 @@
-// The Issues list query field (TOBS-32). The server owns the grammar (is:/service:/version:/area: + free text,
-// see IssueQueryParser in the API); this module only edits query strings for the menus and reads back what the
-// field currently says, using the same tokenizing rules: whitespace separates terms, double quotes group spaces.
+// The Issues list query field (TOBS-32). The server owns the grammar (is:/service:/version:/area:/id: + ISS-1042 +
+// free text, see IssueQueryParser in the API); this module only edits query strings for the menus and reads back
+// what the field currently says, using the same tokenizing rules: whitespace separates terms, double quotes group
+// spaces.
 
 export type IssueTab = "Unresolved" | "Regressed" | "Resolved" | "Muted";
 export type IssueSortKey = "last" | "events" | "first";
 
-const KEYS = ["is", "service", "version", "area"] as const;
+const KEYS = ["is", "service", "version", "area", "id"] as const;
 export type QueryKey = (typeof KEYS)[number];
 
 const STATUS_TAB: Record<string, IssueTab> = {

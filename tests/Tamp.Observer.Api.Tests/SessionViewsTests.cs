@@ -66,6 +66,7 @@ public sealed class SessionViewsTests
         var issues = new IssueStoreDouble(new Issue
         {
             Id = issueId, ProjectId = Project, Fingerprint = "fp-1", Title = "Boom", ErrorType = "NullReference",
+            ShortId = 1042,
         });
         var store = new SessionStoreDouble
         {
@@ -87,8 +88,10 @@ public sealed class SessionViewsTests
         Assert.Equal([1_000L, 2_000L, 3_000L, 4_000L], view.ServerErrors.Select(e => e.AtUnixNano));
         Assert.Equal(issueId, view.ServerErrors[0].IssueId);
         Assert.Equal("NullReference", view.ServerErrors[0].ErrorType);
+        Assert.Equal(1042, view.ServerErrors[0].IssueShortId); // the overlay pill's ISS-1042 (TOBS-65)
         Assert.Equal("trace-1", view.ServerErrors[0].TraceId);
         Assert.Null(view.ServerErrors[2].IssueId); // fingerprint with no Issue (yet)
+        Assert.Null(view.ServerErrors[2].IssueShortId);
         Assert.Null(view.ServerErrors[3].ErrorType);
         Assert.Equal(1, issues.LookupsFor("fp-1")); // resolved once, reused
         Assert.Equal(SessionViews.MaxServerErrors, store.AskedLimit);

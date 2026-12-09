@@ -317,4 +317,57 @@ public sealed class IssueQueryTests
         Assert.Equal(1000, f.Limit);
         Assert.Equal(100, IssueQueryResolver.Resolve(Project, IssueQueryParser.Parse(""), [], [], limit: 0).Limit);
     }
+
+    [Fact]
+    public void Short_ids_parse_from_bare_iss_terms_and_id_values()
+    {
+        var t = IssueQueryParser.Parse("ISS-1042 iss-7 id:12,ISS-0997 id:1042 timeout");
+
+        Assert.True(t.IsValid);
+        Assert.Equal([1042L, 7L, 12L, 997L], t.ShortIds);
+        Assert.Equal(["timeout"], t.Text);
+        Assert.False(IssueQueryResolver.NeedsCatalog(t));
+    }
+
+    [Theory]
+    [InlineData("\"ISS-1042\"")]  // quoted: literal text, like any quoted term
+    [InlineData("ISS-")]
+    [InlineData("ISS-12a")]
+    [InlineData("1042")]          // a bare number is ordinary text (it may be part of an error message)
+    public void Things_that_are_not_short_ids_stay_text(string q)
+    {
+        var t = IssueQueryParser.Parse(q);
+
+        Assert.True(t.IsValid);
+        Assert.Empty(t.ShortIds);
+        Assert.Single(t.Text);
+    }
+
+    [Theory]
+    [InlineData("id:abc")]
+    [InlineData("id:0")]
+    [InlineData("id:-4")]
+    [InlineData("id:ISS-")]
+    public void A_malformed_id_value_is_an_error(string q)
+    {
+        var t = IssueQueryParser.Parse(q);
+
+        Assert.False(t.IsValid);
+        Assert.Contains(t.Errors, e => e.Contains("not an issue number"));
+    }
+
+    [Fact]
+    public void Short_ids_resolve_onto_the_filter_and_override_the_tab_status()
+    {
+        var f = Resolve("ISS-1042", status: IssueStatus.Unresolved);
+
+        Assert.Equal([1042L], f.ShortIds);
+        Assert.Null(f.Statuses);
+        Assert.False(f.MatchesNothing);
+
+        // An explicit is: term still applies alongside the number.
+        Assert.Equal([IssueStatus.Resolved], Resolve("ISS-1042 is:resolved", status: IssueStatus.Unresolved).Statuses);
+        // Without a number, the tab stays in force and no id constraint is set.
+        Assert.Null(Resolve("timeout", status: IssueStatus.Unresolved).ShortIds);
+    }
 }

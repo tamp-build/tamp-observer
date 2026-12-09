@@ -80,6 +80,10 @@ public static class ObserverStoreConfiguration
         // projection that loaded the Issue just before a Resolve/Ignore stored the old status straight back.
         options.Schema.For<Issue>()
             .UniqueIndex(x => x.ProjectId, x => x.ServiceId, x => x.Fingerprint)
+            // The short number (TOBS-65) is unique per Project. The counter and ledger guarantee it (IssueShortIds);
+            // this index is the backstop that makes a duplicate fail loudly, and serves ISS-n lookups. Issues not yet
+            // numbered hold null, which a unique index never treats as a duplicate.
+            .UniqueIndex(Marten.Schema.UniqueIndexType.Computed, "uq_issue_short_id", x => x.ProjectId, x => x.ShortId!)
             .Index(x => x.Status)
             .Index(x => x.LastSeenAtUtc)
             .UseOptimisticConcurrency(true);

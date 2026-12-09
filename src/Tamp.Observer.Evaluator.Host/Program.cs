@@ -165,4 +165,13 @@ builder.Services.AddHostedService(sp => new RetentionService(
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
         TimeSpan.FromDays(healthEventRetentionDays))));
 
-await builder.Build().RunAsync();
+var host = builder.Build();
+
+// Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
+// The backfill ensures them, then numbers any Issue written before numbering existed, before the first drain:
+// existing Issues take the low numbers in first-seen order, and new ones continue after them.
+var backfilled = await IssueShortIds.BackfillAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
+if (backfilled > 0)
+    Console.WriteLine($"issue short ids: numbered {backfilled} existing issue(s)");
+
+await host.RunAsync();

@@ -8,7 +8,8 @@ namespace Tamp.Observer.Api;
 /// <summary>
 /// The parsed terms of an issue-list query (TOBS-32). Values within one key OR together; keys AND together.
 /// <see cref="Errors"/> holds human-readable problems (an unknown status, a key with no value); a query with
-/// errors is refused rather than half-applied.
+/// errors is refused rather than half-applied. <see cref="ShortIds"/> are Issue short numbers (TOBS-65) from
+/// <c>ISS-1042</c> and <c>id:1042</c> terms.
 /// </summary>
 public sealed record IssueQueryTerms(
     IReadOnlyList<IssueStatus> Statuses,
@@ -16,7 +17,8 @@ public sealed record IssueQueryTerms(
     IReadOnlyList<string> Versions,
     IReadOnlyList<string> Areas,
     IReadOnlyList<string> Text,
-    IReadOnlyList<string> Errors)
+    IReadOnlyList<string> Errors,
+    IReadOnlyList<long> ShortIds)
 {
     public bool IsValid => Errors.Count == 0;
 }
@@ -26,11 +28,13 @@ public sealed record IssueQueryTerms(
 /// language (TOBS-37); it covers exactly the terms the list's search field advertises:
 /// <code>
 /// query := term*                     (whitespace separated)
-/// term  := key ':' values | text
-/// key   := is | service | version | area      (case-insensitive)
+/// term  := key ':' values | short-id | text
+/// key   := is | service | version | area | id (case-insensitive)
 /// values:= value (',' value)*                  (OR within a key)
 /// value := bare-word | '"' quoted text '"'
 /// is    := unresolved | regressed | resolved | muted | ignored | open   (open = unresolved + regressed)
+/// id    := number | 'ISS-' number              (the Issue short number, TOBS-65)
+/// short-id := 'ISS-' number                     (case-insensitive; the same as id:number)
 /// </code>
 /// A token whose prefix is not one of the keys (a URL, "57014: canceling") is free text, so ordinary error
 /// messages never need escaping. Free text matches the title / error type as a case-insensitive substring.
@@ -47,7 +51,7 @@ public static class IssueQueryParser
         ["open"] = [IssueStatus.Unresolved, IssueStatus.Regressed],
     };
 
-    private static readonly string[] Keys = ["is", "service", "version", "area"];
+    private static readonly string[] Keys = ["is", "service", "version", "area", "id"];
 
     public static IssueQueryTerms Parse(string? query)
     {
@@ -57,9 +61,17 @@ public static class IssueQueryParser
         var areas = new List<string>();
         var text = new List<string>();
         var errors = new List<string>();
+        var shortIds = new List<long>();
 
         foreach (var token in Tokenize(query ?? ""))
         {
+            // A bare ISS-1042 names one Issue (TOBS-65). Quoted, it stays text like any other quoted term.
+            if (!token.KeyQuoted && IssueShortId.TryParse(token.Raw, out var bare))
+            {
+                if (!shortIds.Contains(bare)) shortIds.Add(bare);
+                continue;
+            }
+
             var colon = token.Raw.IndexOf(':');
             var key = colon > 0 && !token.KeyQuoted ? token.Raw[..colon].ToLowerInvariant() : null;
             if (key is null || !Keys.Contains(key))
@@ -91,6 +103,12 @@ public static class IssueQueryParser
                     case "version":
                         AddDistinct(versions, v);
                         break;
+                    case "id" when IssueShortId.TryParse(v, out var n, allowBare: true):
+                        if (!shortIds.Contains(n)) shortIds.Add(n);
+                        break;
+                    case "id":
+                        errors.Add($"id:{v} is not an issue number (use id:1042 or ISS-1042)");
+                        break;
                     default:
                         AddDistinct(areas, v);
                         break;
@@ -98,7 +116,7 @@ public static class IssueQueryParser
             }
         }
 
-        return new IssueQueryTerms(statuses, services, versions, areas, text, errors);
+        return new IssueQueryTerms(statuses, services, versions, areas, text, errors, shortIds);
     }
 
     /// <summary>The sort query parameter: <c>last</c> (default), <c>first</c> or <c>events</c>.</summary>
@@ -213,8 +231,10 @@ public static class IssueQueryResolver
     {
         ArgumentNullException.ThrowIfNull(terms);
 
-        // is: terms win over the tab's status parameter: the query is the more specific statement.
+        // is: terms win over the tab's status parameter: the query is the more specific statement. So does an Issue
+        // short number (TOBS-65): someone who typed ISS-1042 wants that Issue whichever tab they were on.
         IReadOnlyList<IssueStatus>? statuses = terms.Statuses.Count > 0 ? terms.Statuses
+            : terms.ShortIds.Count > 0 ? null
             : status is { } st ? [st] : null;
 
         HashSet<Guid>? serviceSet = serviceId is { } only ? [only] : null;
@@ -258,7 +278,8 @@ public static class IssueQueryResolver
             text.Count > 0 ? text : null,
             Areas: areaFilter,
             Sort: sort,
-            Limit: Math.Clamp(limit <= 0 ? 100 : limit, 1, 1000));
+            Limit: Math.Clamp(limit <= 0 ? 100 : limit, 1, 1000),
+            ShortIds: terms.ShortIds.Count > 0 ? terms.ShortIds : null);
     }
 
     // A service name matches exactly (case-insensitive) when some service has that exact name; only otherwise is
