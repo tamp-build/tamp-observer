@@ -142,6 +142,48 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
     }
 
     [Fact]
+    public async Task Latest_exception_names_a_log_exporter_exception_by_its_full_type()
+    {
+        // The OTel .NET log exporter stores exception.type as the short Type.Name; the read gives the full name the
+        // stack trace states, the one the Issue was grouped by (TOBS-120). The stored attribute is left as it was.
+        var project = Guid.NewGuid();
+        const string stack = "App.Errors.BoomException: it broke\n   at App.Orders.Place()";
+        await using (var s = _store.LightweightSession())
+        {
+            s.Store(new IngestedLog
+            {
+                ProjectId = project,
+                ServiceId = Guid.NewGuid(),
+                VersionId = Guid.NewGuid(),
+                TimeUnixNano = 1000,
+                SeverityNumber = 17,
+                SeverityText = "ERROR",
+                Body = "boom",
+                Fingerprint = "fp-exporter",
+                Attributes = new()
+                {
+                    ["exception.type"] = "BoomException",
+                    ["exception.message"] = "it broke",
+                    ["exception.stacktrace"] = stack,
+                },
+                InstanceId = "host-1",
+                ReceiptId = Guid.NewGuid().ToString("N"),
+                ReceivedAt = DateTimeOffset.UtcNow,
+            });
+            await s.SaveChangesAsync();
+        }
+
+        var ex = await _reads.GetLatestExceptionAsync(project, "fp-exporter");
+
+        Assert.NotNull(ex);
+        Assert.Equal("App.Errors.BoomException", ex!.Type);
+        Assert.Equal(stack, ex.Stacktrace);
+        await using var q = _store.QuerySession();
+        var stored = await q.Query<IngestedLog>().SingleAsync(l => l.ProjectId == project);
+        Assert.Equal("BoomException", stored.Attributes["exception.type"]);
+    }
+
+    [Fact]
     public async Task Latency_percentiles_over_the_window()
     {
         var project = Guid.NewGuid();

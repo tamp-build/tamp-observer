@@ -107,6 +107,32 @@ public sealed class ClickHouseIssueReadTests(ClickHouseFixture fx)
     }
 
     [Fact]
+    public async Task Latest_exception_names_a_log_exporter_exception_by_its_full_type()
+    {
+        // The OTel .NET log exporter stores exception.type as the short Type.Name; the read gives the full name the
+        // stack trace states, the one the Issue was grouped by (TOBS-120).
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        var version = Guid.NewGuid();
+        const string stack = "App.Errors.BoomException: it broke\n   at App.Orders.Place()";
+        var attrs = new Dictionary<string, string>
+        {
+            ["exception.type"] = "BoomException",
+            ["exception.message"] = "it broke",
+            ["exception.stacktrace"] = stack,
+        };
+        await _sink.WriteAsync(new AdmittedBatch([], [], [], [],
+            [Log(project, service, version, "t", "boom", 2000, 17, "fp-exporter", attrs)], []));
+
+        var detail = await _reads.GetLatestExceptionAsync(project, "fp-exporter");
+
+        Assert.NotNull(detail);
+        Assert.Equal("App.Errors.BoomException", detail.Type);
+        Assert.Equal("it broke", detail.Message);
+        Assert.Equal(stack, detail.Stacktrace);
+    }
+
+    [Fact]
     public async Task Latest_exception_reads_the_newest_occurrences_exception_attributes()
     {
         var project = Guid.NewGuid();

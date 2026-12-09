@@ -173,6 +173,32 @@ describe("buildBreadcrumbs", () => {
     expect(crumbs[4]).toMatchObject({ source: "browser", tone: "warn", message: "w" });
   });
 
+  it("names an exception by the full type its Issue groups by, not the exporter's short name (TOBS-120)", () => {
+    const stack = "App.Errors.BoomException: it broke\n   at App.Orders.Place()";
+    const crumbs = buildBreadcrumbs({
+      occurrenceNanos: occ,
+      spans: [
+        {
+          spanId: "s1",
+          name: "Place",
+          startUnixNano: occ - 2 * MS,
+          durationNano: MS,
+          statusCode: 2,
+          attributes: { "exception.type": "App.Failure`1[System.String]", "exception.message": "generic" },
+        },
+      ],
+      traceLogs: [
+        {
+          timeUnixNano: occ,
+          severityNumber: 17,
+          body: "b",
+          attributes: { "exception.type": "BoomException", "exception.message": "it broke", "exception.stacktrace": stack },
+        },
+      ],
+    });
+    expect(crumbs.map((c) => c.message)).toEqual(["App.Failure`1: generic in Place", "App.Errors.BoomException: it broke"]);
+  });
+
   it("cuts events well after the occurrence, drops untimed ones, and keeps the nearest `limit`", () => {
     const logs = Array.from({ length: 10 }, (_, i) => ({ timeUnixNano: occ - (10 - i) * MS, severityNumber: 9, body: `e${i}` }));
     const crumbs = buildBreadcrumbs({

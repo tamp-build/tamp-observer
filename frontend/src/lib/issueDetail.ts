@@ -1,3 +1,4 @@
+import { canonicalExceptionType } from "./exceptionType";
 import { int64 } from "./format";
 
 // Pure shaping for the issue detail side reads (README 7.2, TOBS-26): the deploy marker on the occurrences chart,
@@ -188,13 +189,15 @@ function fromLog(l: LogLike, occurrenceSpanId: string | null): Breadcrumb {
       current: false,
     };
   }
-  const isException = attrs["exception.type"] !== undefined;
+  // The type as the Issue names it (TOBS-120): the log exporter stores only the short name.
+  const exType = canonicalExceptionType(attrs["exception.type"], attrs["exception.stacktrace"]);
+  const isException = exType !== undefined;
   const sev = int64(l.severityNumber);
   return {
     atNanos: at,
     source: "server",
     kind: isException ? "exception" : `log.${logLevel(sev)}`,
-    message: isException ? `${attrs["exception.type"]}: ${attrs["exception.message"] ?? body}` : body,
+    message: isException ? `${exType}: ${attrs["exception.message"] ?? body}` : body,
     tone: isException ? "exception" : logTone(sev),
     current: occurrenceSpanId !== null && isException && l.spanId === occurrenceSpanId,
   };
@@ -203,7 +206,7 @@ function fromLog(l: LogLike, occurrenceSpanId: string | null): Breadcrumb {
 function fromSpan(s: SpanLike, occurrenceSpanId: string | null): Breadcrumb {
   const attrs = s.attributes ?? {};
   const error = int64(s.statusCode) === 2;
-  const exType = attrs["exception.type"];
+  const exType = canonicalExceptionType(attrs["exception.type"], attrs["exception.stacktrace"]);
   const ms = int64(s.durationNano) / 1_000_000;
   const dur = ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(1)} ms`;
   return {
