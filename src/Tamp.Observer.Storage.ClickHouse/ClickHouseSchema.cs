@@ -19,6 +19,15 @@ public static class ClickHouseSchema
     public const string SpansTable = "observer_spans";
     public const string LogsTable = "observer_logs";
 
+    /// <summary>Number of recent insert blocks each MergeTree table remembers for deduplication (TOBS-85). A
+    /// non-replicated MergeTree table defaults to 0 (no deduplication), so the sink's
+    /// <c>insert_deduplication_token</c> would be ignored without it.</summary>
+    public const int DedupWindow = 1000;
+
+    /// <summary>Enable block deduplication on an existing or new table (idempotent).</summary>
+    public static string EnableDedup(string table) =>
+        $"ALTER TABLE {table} MODIFY SETTING non_replicated_deduplication_window = {DedupWindow}";
+
     private static string CreateSpans(int retentionDays) => $@"
 CREATE TABLE IF NOT EXISTS {SpansTable} (
     project_id UUID,
@@ -102,6 +111,9 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             // TOBS-66: rows from before the live rollup read as 0 (not rolled up), which is what the backfill folds.
             AddRolledUp(SpansTable),
             AddRolledUp(LogsTable),
+            // TOBS-85: let a retried insert (same deduplication token) be dropped instead of duplicated.
+            EnableDedup(SpansTable),
+            EnableDedup(LogsTable),
         };
         foreach (var ddl in statements)
         {

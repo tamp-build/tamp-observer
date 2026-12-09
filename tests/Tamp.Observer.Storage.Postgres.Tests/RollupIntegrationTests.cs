@@ -35,6 +35,54 @@ public sealed class RollupIntegrationTests(PostgresFixture pg) : IClassFixture<P
         await pg.DropDatabaseAsync(_conn);
     }
 
+    [Fact]
+    public async Task The_bucket_index_is_built_concurrently_and_an_invalid_one_is_rebuilt()
+    {
+        // TOBS-85: concurrent build is its own statement; a build interrupted midway leaves an invalid index that
+        // IF NOT EXISTS would skip forever, so EnsureAsync detects it and recreates it.
+        Assert.Contains("CONCURRENTLY", RollupSchema.BucketIndexSql(RollupSchema.SignalTable));
+        Assert.True(await IndexValid(), "index should exist and be valid after the first ensure");
+        var before = await IndexOid();
+
+        // Simulate an interrupted CREATE INDEX CONCURRENTLY.
+        await using (var conn = new Npgsql.NpgsqlConnection(_conn))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new Npgsql.NpgsqlCommand(
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'observer.observer_rollup_signal_bucket'::regclass", conn);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        Assert.False(await IndexValid());
+
+        await RollupSchema.EnsureAsync(_conn);
+
+        Assert.True(await IndexValid());
+        Assert.NotEqual(before, await IndexOid());
+
+        // A valid index is left alone.
+        var after = await IndexOid();
+        await RollupSchema.EnsureAsync(_conn);
+        Assert.Equal(after, await IndexOid());
+    }
+
+    private async Task<bool> IndexValid()
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(
+            "SELECT COALESCE((SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass('observer.observer_rollup_signal_bucket')), false)", conn);
+        return (bool)(await cmd.ExecuteScalarAsync())!;
+    }
+
+    private async Task<uint> IndexOid()
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(
+            "SELECT to_regclass('observer.observer_rollup_signal_bucket')::oid", conn);
+        return Convert.ToUInt32(await cmd.ExecuteScalarAsync());
+    }
+
     private static long[] Hist(long durationNano, long count)
     {
         var h = LatencyHistogram.Empty();

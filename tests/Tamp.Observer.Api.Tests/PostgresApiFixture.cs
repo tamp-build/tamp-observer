@@ -29,6 +29,9 @@ public sealed class PostgresApiFixture : IAsyncLifetime
 
     public IDocumentStore Docs => _factory.Services.GetRequiredService<IDocumentStore>();
 
+    /// <summary>The shared host's services, for reading process-wide state such as the parsed source-map cache.</summary>
+    public IServiceProvider Services => _factory.Services;
+
     public async Task InitializeAsync()
     {
         await _postgres.StartAsync();

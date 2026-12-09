@@ -80,18 +80,24 @@ public static class SymbolsSettings
     /// <summary>
     /// The browser scripts (http(s) frames with a line and column, the ones a source map applies to) referenced by
     /// <paramref name="stacks"/> that are not in <paramref name="mappedFiles"/>, keyed the way frames and maps are
-    /// matched (<see cref="StackTraceParser.FileKey"/>). Most-referenced first, then by name.
+    /// matched (<see cref="StackTraceParser.FileKey"/>). Most-referenced first, then by name. Only the app's own
+    /// scripts are listed (<see cref="AppScripts"/>, TOBS-80); here the app's origins are learned across every
+    /// scanned stack of the release, not just one.
     /// </summary>
     public static IReadOnlyList<MissingScriptView> MissingScripts(IEnumerable<string> stacks, IEnumerable<string> mappedFiles)
     {
         ArgumentNullException.ThrowIfNull(stacks);
         ArgumentNullException.ThrowIfNull(mappedFiles);
         var mapped = new HashSet<string>(mappedFiles, StringComparer.Ordinal);
+        var parsed = stacks
+            .Select(stack => StackTraceParser.ParseFrames(stack).Where(f => f.Minifiable && f.View.File is { Length: > 0 }).ToList())
+            .ToList();
+        var appOrigins = AppScripts.Origins(parsed.SelectMany(frames => frames), mapped);
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var stack in stacks)
+        foreach (var frames in parsed)
         {
-            var files = StackTraceParser.ParseFrames(stack)
-                .Where(f => f.Minifiable && f.View.File is { Length: > 0 })
+            var files = frames
+                .Where(f => AppScripts.IsAppScript(f, mapped, appOrigins, mapped.Count > 0))
                 .Select(f => f.View.File!)
                 .Where(f => !mapped.Contains(f))
                 .Distinct(StringComparer.Ordinal);

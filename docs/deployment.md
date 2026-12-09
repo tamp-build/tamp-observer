@@ -141,6 +141,8 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
+| `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". |
+| `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. |
 | `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
@@ -368,6 +370,34 @@ api:
 With `--set`, escape the separators (`--set 'api.symbolUploadClients=ci-client=web-frontend\,admin'`) or use a
 values file. Changing the value rolls the API pods; a malformed value fails API startup rather than being
 half-applied. The chart does not create the IdP client; register it as described above.
+
+### Source-map limits
+
+Every upload path (the Symbols page and CI machine identities alike) is capped by `OBSERVER_SYMBOLS_MAX_UPLOAD_MB`
+(default 20, at most 256). A map over the cap is refused with **413** and a problem body that states the limit; a
+request that declares its length is refused before the body is read, and one sent without a length is refused as
+soon as it passes the cap, so an oversized upload is never held in memory whole. The cap replaces the web server's
+own default for this route in both directions, so raising it above 30 MB works without other changes. A proxy or
+ingress in front of the API has its own body limit, which must be at least as large: ingress-nginx defaults to
+1 MB, raised with the `nginx.ingress.kubernetes.io/proxy-body-size` annotation (`ingress.annotations` in the chart).
+
+Parsed maps are cached in the API process, so opening an Issue does not reload and re-decode its maps each time.
+The cache is bounded by an approximate size, `OBSERVER_SYMBOLS_CACHE_MB` (default 128; 0 turns it off): each map is
+charged an estimate of its decoded size (embedded source text and decoded mappings), the least recently used maps
+are evicted first, and a map larger than the whole budget is simply not cached. Entries are keyed by the stored
+artifact and its upload time, so a re-upload or delete takes effect on the next view, on every API replica.
+
+In the chart both are `api.symbols.maxUploadMb` and `api.symbols.cacheMb`; in compose, set the variables in `.env`.
+
+### Which scripts count as missing a map
+
+The stack-trace panel and the Symbols page only report a script as missing a source map when it is the app's own.
+No configuration is needed: the app's origins are learned from the maps already uploaded for the release. Whatever
+origin (scheme, host and port) a mapped script is served from is the app's, so another script from that origin
+without a map is reported (for example a lazily loaded chunk), while a script from any other origin (an analytics
+tag, a library on a public CDN) is treated as third-party and never makes an Issue "partly symbolicated". A script
+whose file name has a map uploaded is always symbolicated, wherever it is served from. Until a release has at least
+one map, every browser script in its stacks is listed, since that list is what tells you which maps to upload first.
 
 ## Ingest authentication
 
