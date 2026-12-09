@@ -66,6 +66,21 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         Occurrence(projectId, serviceId, fingerprint, start, sessionId, timeUnixNano);
     }
 
+    /// <summary>Fold an already-stored span (a backfill over persisted telemetry, not the admit path). Uses the
+    /// same mapping as admit: status 2 is an error, the session is the <see cref="ResourceKeys.SessionId"/>
+    /// attribute, and freshness is measured from the stored receive time (millisecond precision). Shared by the
+    /// Postgres and ClickHouse backfills so the two cannot drift.</summary>
+    public void AddStoredSpan(IngestedSpan s) =>
+        AddSpan(s.ProjectId, s.ServiceId, s.Name, s.StartUnixNano, s.DurationNano, s.StatusCode == 2,
+            s.Fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(s.ReceivedAt));
+
+    /// <summary>Fold an already-stored log (backfill). Severity 17 (OTLP ERROR) and above is an error.</summary>
+    public void AddStoredLog(IngestedLog l) =>
+        AddLog(l.ProjectId, l.ServiceId, l.TimeUnixNano, l.SeverityNumber >= 17,
+            l.Fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(l.ReceivedAt));
+
+    private static long ReceivedNano(DateTimeOffset receivedAt) => receivedAt.ToUnixTimeMilliseconds() * 1_000_000L;
+
     private SignalAgg Signal(Guid p, Guid s, string signal, long bucket)
     {
         var key = (p, s, signal, bucket);

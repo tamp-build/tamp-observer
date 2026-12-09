@@ -186,6 +186,7 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
     // re-aggregates by (key, rollup bucket) because merges are eventual, then the dense 60s rollup buckets are
     // folded into the requested output buckets in process, with p95 derived from the summed latency histogram.
     // That fold is the Postgres floor's, line for line, so the two tiers answer the same input identically.
+    // Each read also adds the rollup's backfill twin (TOBS-66): history folded from pre-rollup telemetry.
 
     public async Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default)
     {
@@ -196,11 +197,13 @@ ORDER BY time_unix_nano {order} LIMIT {{limit:UInt32}}";
         var bytes = new long[buckets];
         var lat = NewHistograms(buckets);
 
+        var where = $"{RollupWhere(query.ServiceId is not null)} AND signal = 'span'";
         var sql = $@"
 SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEachMerge(lat_hist) AS lat
-FROM {ClickHouseRollupSchema.SignalTable}
-WHERE {RollupWhere(query.ServiceId is not null)} AND signal = 'span'
-GROUP BY bucket_start";
+FROM {ClickHouseRollupSchema.SignalTable} WHERE {where} GROUP BY bucket_start
+UNION ALL
+SELECT bucket_start, sum(event_count) AS c, sum(error_count) AS e, sum(bytes) AS b, sumForEach(lat_hist) AS lat
+FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SignalTable)} WHERE {where} GROUP BY bucket_start";
         await ReadRollupAsync(sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
         {
             var b = BucketIndex(Convert.ToInt64(reader["bucket_start"]), query.Window.StartUnixNano, width, buckets);
@@ -225,11 +228,13 @@ GROUP BY bucket_start";
         limit = limit <= 0 ? 10 : limit;
         var byOp = new Dictionary<string, OperationAgg>(StringComparer.Ordinal);
 
+        var where = RollupWhere(query.ServiceId is not null);
         var sql = $@"
 SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEachMerge(lat_hist) AS lat
-FROM {ClickHouseRollupSchema.OperationTable}
-WHERE {RollupWhere(query.ServiceId is not null)}
-GROUP BY operation, bucket_start";
+FROM {ClickHouseRollupSchema.OperationTable} WHERE {where} GROUP BY operation, bucket_start
+UNION ALL
+SELECT operation, bucket_start, sum(count) AS c, sum(error_count) AS e, sumForEach(lat_hist) AS lat
+FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.OperationTable)} WHERE {where} GROUP BY operation, bucket_start";
         await ReadRollupAsync(sql, cmd => BindRollupScope(cmd, query.ProjectId, query.Window, query.ServiceId), reader =>
         {
             var op = (string)reader["operation"];
@@ -279,8 +284,11 @@ GROUP BY operation, bucket_start";
 
         var occurrences = $@"
 SELECT fingerprint, bucket_start, sum(count) AS c
-FROM {ClickHouseRollupSchema.IssueTable}
-WHERE {RollupWhere(hasService: false)}
+FROM (
+    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.IssueTable} WHERE {RollupWhere(hasService: false)}
+    UNION ALL
+    SELECT fingerprint, bucket_start, count FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.IssueTable)} WHERE {RollupWhere(hasService: false)}
+)
 GROUP BY fingerprint, bucket_start";
         await ReadRollupAsync(occurrences, cmd => BindRollupScope(cmd, projectId, window, null), reader =>
         {
@@ -293,8 +301,13 @@ GROUP BY fingerprint, bucket_start";
 SELECT fingerprint, uniqExact(session_id) AS n
 FROM (
     SELECT fingerprint, service_id, session_id, max(last_seen_nano) AS last_seen
-    FROM {ClickHouseRollupSchema.SessionTable}
-    WHERE project_id = {{projectId:UUID}}
+    FROM (
+        SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.SessionTable}
+        WHERE project_id = {{projectId:UUID}}
+        UNION ALL
+        SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SessionTable)}
+        WHERE project_id = {{projectId:UUID}}
+    )
     GROUP BY fingerprint, service_id, session_id
     HAVING last_seen >= {{start:Int64}} AND last_seen < {{end:Int64}}
 )

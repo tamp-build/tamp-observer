@@ -23,13 +23,13 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
     [
         "project_id", "service_id", "environment_id", "version_id", "trace_id", "span_id",
         "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "duration_nano",
-        "status_code", "status_message", "instance_id", "attributes", "fingerprint", "receipt_id", "received_at",
+        "status_code", "status_message", "instance_id", "attributes", "fingerprint", "rolled_up", "receipt_id", "received_at",
     ];
 
     private static readonly string[] LogColumns =
     [
         "project_id", "service_id", "environment_id", "version_id", "time_unix_nano", "severity_number",
-        "severity_text", "body", "trace_id", "span_id", "instance_id", "attributes", "fingerprint", "receipt_id", "received_at",
+        "severity_text", "body", "trace_id", "span_id", "instance_id", "attributes", "fingerprint", "rolled_up", "receipt_id", "received_at",
     ];
 
     private static readonly string[] SignalRollupColumns =
@@ -56,11 +56,14 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
 
+        // A batch that carries rollup deltas has its telemetry counted by the live rollup: flag the rows so the
+        // backfill (TOBS-66) never folds them a second time.
+        var rolledUp = (byte)(rollups.IsEmpty ? 0 : 1);
         if (batch.Spans.Count > 0)
-            await BulkInsert(conn, ClickHouseSchema.SpansTable, SpanColumns, batch.Spans.Select(SpanRow), ct);
+            await BulkInsert(conn, ClickHouseSchema.SpansTable, SpanColumns, batch.Spans.Select(s => SpanRow(s, rolledUp)), ct);
 
         if (batch.Logs.Count > 0)
-            await BulkInsert(conn, ClickHouseSchema.LogsTable, LogColumns, batch.Logs.Select(LogRow), ct);
+            await BulkInsert(conn, ClickHouseSchema.LogsTable, LogColumns, batch.Logs.Select(l => LogRow(l, rolledUp)), ct);
 
         // The rollup lands after the telemetry it summarizes. Signal and operation rows go into Null-engine
         // input tables; their materialized views turn them into sumForEach states.
@@ -99,19 +102,19 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
         await bulk.WriteToServerAsync(rows, ct);
     }
 
-    private static object?[] SpanRow(IngestedSpan s) =>
+    private static object?[] SpanRow(IngestedSpan s, byte rolledUp) =>
     [
         s.ProjectId, s.ServiceId, (object?)s.EnvironmentId, s.VersionId, s.TraceId, s.SpanId,
         (object?)s.ParentSpanId, s.Name, s.Kind, s.StartUnixNano, s.EndUnixNano, s.DurationNano,
-        s.StatusCode, (object?)s.StatusMessage, s.InstanceId, Json(s.Attributes), (object?)s.Fingerprint,
+        s.StatusCode, (object?)s.StatusMessage, s.InstanceId, Json(s.Attributes), (object?)s.Fingerprint, rolledUp,
         s.ReceiptId, s.ReceivedAt.UtcDateTime,
     ];
 
-    private static object?[] LogRow(IngestedLog l) =>
+    private static object?[] LogRow(IngestedLog l, byte rolledUp) =>
     [
         l.ProjectId, l.ServiceId, (object?)l.EnvironmentId, l.VersionId, l.TimeUnixNano, l.SeverityNumber,
         (object?)l.SeverityText, (object?)l.Body, (object?)l.TraceId, (object?)l.SpanId, l.InstanceId,
-        Json(l.Attributes), (object?)l.Fingerprint, l.ReceiptId, l.ReceivedAt.UtcDateTime,
+        Json(l.Attributes), (object?)l.Fingerprint, rolledUp, l.ReceiptId, l.ReceivedAt.UtcDateTime,
     ];
 
     private static string Json(Dictionary<string, string> attrs) => JsonSerializer.Serialize(attrs);
