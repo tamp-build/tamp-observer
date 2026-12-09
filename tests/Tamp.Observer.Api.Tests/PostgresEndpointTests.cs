@@ -308,6 +308,27 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         }
     }
 
+    [Fact]
+    public async Task Channel_test_reports_a_channel_timeout_as_a_failed_test()
+    {
+        // TOBS-103: the send-test client times out after 10 s; a slower receiver is a failed test with a reason,
+        // recorded as the channel's last test, not a cancelled request.
+        await using var hook = await StubHttpEndpoint.StartAsync(200, TimeSpan.FromSeconds(30));
+        await ResetChannelsAsync(new ChannelSettings { Slack = { Enabled = true, WebhookUrl = hook.Url } });
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var response = await admin.PostAsync("/api/channels/slack/test", null);
+        var result = await response.Content.ReadFromJsonAsync<ChannelTestView>();
+        var view = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.False(result!.Ok);
+        Assert.False(string.IsNullOrWhiteSpace(result.Error));
+        var last = view!.Channels.Single(c => c.Type == "slack").LastTest;
+        Assert.NotNull(last);
+        Assert.False(last!.Ok);
+    }
+
     [Theory]
     [InlineData(200, true)]
     [InlineData(500, false)]

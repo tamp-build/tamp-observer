@@ -453,27 +453,19 @@ api.MapPost("/channels/{type}/test", async (string type, HttpContext http, IAllo
         var (mode, settings) = await LoadChannelsAsync(session, ct);
 
         if (ChannelFactory.IsReachback(type) && mode != EnforcementMode.Advisory)
-            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, $"Refused under {mode} mode: reachback channel."));
+            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, ManualHealthSend.RefusedReason(mode)));
         if (!ChannelFactory.Configured(type, settings))
-            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, "Channel is not configured."));
+            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, ManualHealthSend.NotConfiguredReason));
 
+        // The same delivery as a manual health send (TOBS-103): a channel that throws or hits the client's own
+        // timeout is a failed test with its reason, recorded below; only the caller's cancellation is raised.
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var channel = ChannelFactory.Build(type, settings, client)!;
         var alert = new AlertEvent(AlertKind.NewIssue, Guid.Empty, Guid.Empty, Guid.Empty, "test",
             "Test alert from tamp/observer", "Observer.TestAlert", 1, 0);
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        ChannelTestResult result;
-        try
-        {
-            await channel.SendAsync(alert, ct);
-            sw.Stop();
-            result = new ChannelTestResult { AtUtc = DateTime.UtcNow, Ok = true, Ms = sw.ElapsedMilliseconds };
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            sw.Stop();
-            result = new ChannelTestResult { AtUtc = DateTime.UtcNow, Ok = false, Ms = sw.ElapsedMilliseconds, Error = ex.Message };
-        }
+        var (delivery, ms) = await ManualHealthSend.DeliverAsync(
+            type, mode, settings, alert, () => ChannelFactory.Build(type, settings, client)!, ct);
+        var sent = delivery.Outcome == DeliveryOutcome.Sent;
+        var result = new ChannelTestResult { AtUtc = DateTime.UtcNow, Ok = sent, Ms = ms, Error = sent ? null : delivery.Reason };
         settings.LastTest[type] = result;
         session.Store(settings);
         await session.SaveChangesAsync(ct);
