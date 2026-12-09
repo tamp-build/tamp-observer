@@ -115,6 +115,40 @@ public static class UnmatchedPaths
         await next(http);
     }
 
+    /// <summary>
+    /// The router's own refusals under an API prefix answer a problem body (TOBS-160): a method the matched route does
+    /// not accept is a 405 and a content type it does not accept is a 415, and the router's rejection endpoints for
+    /// both write the status with no body. Only those two refusals are given a body here; anything else passes
+    /// through untouched, and paths outside the API prefixes (the SPA and its fallback) are never seen.
+    /// </summary>
+    public static async Task RejectionMiddleware(HttpContext http, RequestDelegate next)
+    {
+        if (!IsApiPath(http.Request.Path) || http.GetEndpoint() is null or RouteEndpoint)
+        {
+            await next(http);
+            return;
+        }
+        await next(http);
+        if (http.Response.HasStarted)
+            return;
+        var problem = http.Response.StatusCode switch
+        {
+            StatusCodes.Status405MethodNotAllowed => Results.Problem(
+                statusCode: StatusCodes.Status405MethodNotAllowed,
+                detail: http.Response.Headers.Allow.ToString() is { Length: > 0 } allow
+                    ? $"{http.Request.Method} is not allowed here; this path accepts {allow}."
+                    : $"{http.Request.Method} is not allowed here."),
+            StatusCodes.Status415UnsupportedMediaType => Results.Problem(
+                statusCode: StatusCodes.Status415UnsupportedMediaType,
+                detail: string.IsNullOrEmpty(http.Request.ContentType)
+                    ? "The request has no Content-Type; this endpoint accepts application/json."
+                    : $"Content-Type '{http.Request.ContentType}' is not accepted here; this endpoint accepts application/json."),
+            _ => null,
+        };
+        if (problem is not null)
+            await problem.ExecuteAsync(http);
+    }
+
     /// <summary>Whether a real endpoint (not a fallback) has a template matching the path, constraints aside.</summary>
     private static bool OwnedByARoute(HttpContext http)
     {

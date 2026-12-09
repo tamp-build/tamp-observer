@@ -28,12 +28,15 @@ public readonly record struct DrainStats(int Admitted, int Quarantined)
 /// write. A whole item is quarantined only when it cannot be split: it does not parse, holds no resource, or the
 /// raw bucket gave up on it after repeated failures. Strings no store can hold are sanitized while parsing.
 /// </para>
+/// <para><paramref name="clockSkew"/> decides when an agent's clock is too far off to chart its events at their own
+/// time (TOBS-156); null takes <see cref="ClockSkewTolerance.Default"/>.</para>
 /// </summary>
 public sealed partial class IngestEvaluator(
     IDocumentStore store,
     IRawBucketReader bucket,
     IEventSink sink,
-    ILogger<IngestEvaluator> logger)
+    ILogger<IngestEvaluator> logger,
+    ClockSkewTolerance? clockSkew = null)
 {
     private const int BatchSize = 500;
 
@@ -45,6 +48,7 @@ public sealed partial class IngestEvaluator(
     private readonly IRawBucketReader _bucket = bucket;
     private readonly IEventSink _sink = sink;
     private readonly ILogger<IngestEvaluator> _log = logger;
+    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
 
     // New versions take their sequence from the per-Service counter (TOBS-136).
     private readonly VersionSequenceAllocator _sequences = new(store);
@@ -272,8 +276,8 @@ public sealed partial class IngestEvaluator(
         var logs = new List<IngestedLog>();
         var metrics = new List<IngestedMetric>();
         // Time-bucketed rollup maintained on admit (TOBS-25): one row per (service, signal, bucket) for this event.
-        var rollup = new RollupAccumulator();
-        var receivedAtNano = item.Envelope.ReceivedAt.ToUnixTimeMilliseconds() * 1_000_000L;
+        var rollup = new RollupAccumulator(clockSkew: _clockSkew);
+        var receivedAtNano = ClockSkewTolerance.ReceivedNano(item.Envelope.ReceivedAt);
         // Admission time for the raw-bucket wait (received to queryable, TOBS-33). Taken once per raw item: the
         // whole item is committed in one transaction, so every event in it becomes queryable together.
         var admittedAtNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;

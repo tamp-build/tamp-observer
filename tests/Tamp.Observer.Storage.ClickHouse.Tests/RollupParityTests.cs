@@ -116,6 +116,57 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         await AssertParity(chReads, project, services[1], t0);
     }
 
+    /// <summary>
+    /// TOBS-156: agents a year slow and two days fast chart when their data arrived on both tiers, through the live
+    /// rollup and through each tier's backfill, and every rollup-shaped read agrees, including ClickHouse's top
+    /// operations, which it answers from raw rows keyed on the same chart time.
+    /// </summary>
+    [Fact]
+    public async Task Skewed_agent_clocks_chart_the_same_on_both_tiers_live_and_backfilled()
+    {
+        var project = Guid.NewGuid();
+        var services = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        var t0 = Origin();
+        var batches = SkewedBatches(project, services, t0, minutes: 12);
+        foreach (var batch in batches)
+        {
+            await _pgSink.WriteAsync(batch);
+            await fx.Sink.WriteAsync(batch);
+        }
+        await AssertParity(fx.Reads, project, services[1], t0);
+        await AssertParity(fx.Reads, project, services[2], t0);
+
+        // Not vacuous: everything charts inside the window, and the skewed agents' own times hold nothing.
+        var window = new TimeWindow(t0, t0 + 12 * Bucket);
+        var spans = batches.Sum(b => b.Spans.Count);
+        Assert.Equal(spans, (await fx.Reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.Equal(spans, (await fx.Reads.GetTopOperationsAsync(new SpanQuery(project, window))).Sum(o => o.Count));
+        foreach (var offset in AgentClockOffsets.Where(o => o != 0))
+        {
+            var own = new TimeWindow(t0 + offset - Bucket, t0 + offset + 13 * Bucket);
+            Assert.Equal(0, (await fx.Reads.GetSpanSeriesAsync(new SpanQuery(project, own), 1))[0].Count);
+            Assert.Empty(await fx.Reads.GetTopOperationsAsync(new SpanQuery(project, own)));
+        }
+
+        // The same telemetry stored before either tier had a rollup, backfilled by each tier's own one-shot.
+        var legacy = Guid.NewGuid();
+        var ch = await fx.CreateEnsuredDatabaseAsync("skew_backfill");
+        var chSink = new ClickHouseEventSink(ch);
+        var chReads = new ClickHouseObservabilityStore(ch, _pg);
+        foreach (var batch in SkewedBatches(legacy, services, t0, minutes: 12))
+        {
+            await _pgSink.WriteAsync(Legacy(batch));
+            await chSink.WriteAsync(Legacy(batch));
+        }
+        await PostgresRollupBackfill.RunAsync(_store, _conn, NewFold);
+        var folded = await ClickHouseRollupBackfill.RunAsync(ch, NewFold);
+        Assert.Equal(spans, folded.Spans);
+        await AssertParity(chReads, legacy, services[1], t0);
+        Assert.Equal(spans, (await chReads.GetSpanSeriesAsync(new SpanQuery(legacy, window), 1))[0].Count);
+        await Optimize(ch);
+        await AssertParity(chReads, legacy, services[2], t0);
+    }
+
     internal static RollupFold NewFold()
     {
         var accum = new RollupAccumulator();
