@@ -49,6 +49,11 @@ spec:
               value: {{ .Values.evaluator.retention.healthEventDays | toString | quote }}
             - name: OBSERVER_ALERT_HISTORY_RETENTION_DAYS
               value: {{ .Values.evaluator.retention.alertDays | toString | quote }}
+            {{- /* Agent clocks (TOBS-156): the same values go to the api. */}}
+            - name: OBSERVER_CLOCK_SKEW_PAST_MINUTES
+              value: {{ .Values.clockSkew.pastMinutes | toString | quote }}
+            - name: OBSERVER_CLOCK_SKEW_FUTURE_MINUTES
+              value: {{ .Values.clockSkew.futureMinutes | toString | quote }}
             {{- /* Alert delivery (TOBS-128): the outbox worker's per-channel timeout and retry policy. */}}
             - name: OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC
               value: {{ .Values.alerting.channelTimeoutSec | toString | quote }}

@@ -19,7 +19,8 @@ admin this way; further users can then be managed under **Users & roles**.
 
 Then point your app's OTLP exporter at `localhost:4317` (gRPC) or `:4318` (HTTP) and open `http://localhost:8080`.
 Telemetry must carry a `tamp.project.key` resource attribute matching the Project key, or it is quarantined,
-not admitted (ADR 0004/0007).
+not admitted (ADR 0004/0007). Each resource is judged on its own, so one sender's bad resource never takes
+another's data with it; see [Quarantine and poison items](#quarantine-and-poison-items).
 
 The collector ports are published on `127.0.0.1` only and ingest is unauthenticated until you set a token. To
 accept OTLP from another host, read [Ingest authentication](#ingest-authentication) first.
@@ -203,6 +204,24 @@ Releases before this one added the backfill straight into the live rollup. Histo
 is (including any doubling from running the old one-shot more than once), and the current one-shot adds nothing on
 top of it, since the live rollup already covers those events.
 
+### Agent clocks and the charts
+
+Every chart (span, operation and issue series, top operations, the Overview totals served from the rollup) is drawn
+by when each event happened, as long as the agent's clock can be believed. The evaluator compares each event's own
+timestamp with the time the collector received it: within `OBSERVER_CLOCK_SKEW_PAST_MINUTES` (default 1440, a day)
+before receipt and `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` (default 15) after it, the event is charted at its own time,
+so telemetry an exporter queued through an outage or a browser sent after being offline still lands where it
+happened. Outside those bounds the agent's clock is taken to be wrong and the event is charted when it was received:
+an agent a year slow shows up now, not in a bucket that retention deletes on its next pass, and one a day fast shows
+up now, not in the future. Traces, logs and the percentile read still show each event's own timestamp.
+
+Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
+alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
+uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
+two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
+5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
+events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier
@@ -237,9 +256,11 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   [Backfilling the rollup](#backfilling-the-rollup)) it is idempotent (each run rebuilds the backfilled history
   and never refolds what the live rollup already counted) and bounded by the rollup retention, so it is safe to
   re-run after an upgrade.
-  The `_backfill` tables are created by the evaluator's schema ensure step. An API upgraded before the evaluator
-  has created them reads the live rollup alone on both tiers (charts keep drawing, minus any not-yet-backfilled
-  history), and a tier with no rollup tables at all reads as empty, so the roll order of the two does not matter.
+  The Postgres `_backfill` tables are created by the startup schema step that the API and the evaluator both run
+  (see [Configuration dials](#configuration-dials-env)); the ClickHouse ones only by the evaluator's ClickHouse
+  schema ensure step. An API upgraded before the evaluator has created the ClickHouse twins reads the live
+  ClickHouse rollup alone (charts keep drawing, minus any not-yet-backfilled history), and a tier with no rollup
+  tables at all reads as empty, so the roll order of the two does not matter.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install
@@ -291,13 +312,115 @@ entry, Valkey holds the only copy. Two things keep it (TOBS-132):
   consumer that holds nothing and has been idle as long is removed from the group. The Helm chart runs the evaluator
   with the `Recreate` strategy, so two pods never read under the same name.
 
-  An entry that keeps failing is retried with a backoff (1 s, doubling to 1 min), so a short outage of the store
-  does not exhaust it. Once it has been delivered more than `OBSERVER_VALKEY_MAX_DELIVERIES` times it is quarantined
-  with the last error the evaluator hit on it (or a note that the evaluator stopped while handling it, when it was
-  killed), so it stops holding back the entries behind it. That limit is a trade-off too: an outage of the telemetry
-  store longer than the retries (about 4 minutes at the default 10) quarantines the entry at the head of the stream,
-  and a quarantined event keeps its metadata, not its payload. Raise it if your store's outages run longer. An entry
-  that is malformed (no envelope, or one that is not JSON) is quarantined on its first delivery.
+  An entry that keeps failing is retried with a backoff (1 s, doubling to 1 min). Once it has been delivered more
+  than `OBSERVER_VALKEY_MAX_DELIVERIES` times it is quarantined, with its bytes, and the last error the evaluator hit
+  on it (or a note that the evaluator stopped while handling it, when it was killed), so it stops holding back the
+  entries behind it. A transient failure (the store unreachable, a timeout) does not count (TOBS-133): the entry is
+  redelivered without raising its delivery count, so an outage of any length quarantines nothing. An entry that is
+  malformed (no envelope, or one that is not JSON) is quarantined on its first delivery. See
+  [Quarantine and poison items](#quarantine-and-poison-items) for the file spool's equivalent.
+
+### Quarantine and poison items
+
+What the evaluator cannot admit goes to quarantine, a durable record with a reason (ADR 0004). Since TOBS-133:
+
+* **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
+  from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
+  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`), so a valid project's
+  data is never quarantined because another sender's resource shared its item. A whole item is quarantined only
+  when it does not parse, holds no resource, or keeps failing (below). The Storage & health page counts each
+  quarantined resource or item once under **rejected**, with the spans, logs and metric points in them beside it.
+* **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
+  (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
+  as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
+  `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
+  after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
+  than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay. To take one out for
+  inspection or replay:
+
+  ```
+  psql "$DB" -c "\copy (SELECT encode(payload, 'base64') FROM observer.observer_quarantine_payload WHERE id = '<id>') TO 'item.b64'"
+  ```
+
+  There is no replay command yet; a payload can be resent to the collector's OTLP/HTTP endpoint
+  (`/v1/traces`, `/v1/logs` or `/v1/metrics`, `Content-Type: application/x-protobuf`) once its cause is fixed.
+* **Strings the stores cannot hold are sanitized.** OTLP allows U+0000 in a string, which Postgres refuses in
+  `text` and `jsonb`; an unpaired UTF-16 surrogate cannot be stored anywhere. Both become U+FFFD as the payload
+  is parsed, the same for every tier, and each span, log record or metric point that had something replaced
+  (in its own strings or its resource's) carries the attribute `tamp.sanitized.chars` with how many. Search
+  for that attribute to find them.
+* **A poison item stops nothing for long.** A write the store refuses every time (a data error, not an outage)
+  is retried with a backoff (1 s, doubling to 1 min) while the items behind it wait, so arrival order holds, and
+  after the limit it is quarantined whole with its last error and ingest carries on. On the file spool the limit
+  is `OBSERVER_SPOOL_MAX_ATTEMPTS` (default 10, about 4 minutes of retries); on Valkey it is
+  `OBSERVER_VALKEY_MAX_DELIVERIES`. A transient failure (Postgres or ClickHouse unreachable or timing out, a
+  ClickHouse server overloaded) is never counted on either tier and is retried for as long as it lasts. The file
+  spool keeps its counts in memory: a restart starts them again, and an item that kills the evaluator outright
+  is not counted there (Valkey counts that too).
+
+## One evaluator at a time
+
+One evaluator writes to an installation's database at a time (TOBS-136, ADR 0004 section 6). At boot each evaluator
+takes a Postgres advisory lock on the observer database and holds it on a dedicated connection for as long as it runs;
+nothing that writes (draining the raw bucket, retention, alert delivery, the Issue short-id backfill) starts before it
+has the lock. The holder logs
+
+```
+evaluator writer lock acquired; this evaluator is the one writing to the database
+```
+
+and a second evaluator on the same database logs, and then waits:
+
+```
+another evaluator holds the writer lock on this database; standing by until it stops (one evaluator writes at a time, TOBS-136)
+```
+
+repeating `still standing by for the evaluator writer lock` every five minutes. When the holder stops, it releases the
+lock last, after its workers have finished, and the standby takes over within about five seconds (`evaluator writer
+lock acquired after standing by for ...; taking over`). A holder that is killed releases it when Postgres notices its
+connection is gone: at once for a killed process or deleted pod, but for a host that vanished without closing its
+connections only after Postgres's TCP keepalive gives up (`tcp_keepalives_idle` and friends; the operating system
+default is two hours). Lower those on the Postgres server if a standby must take over from a lost node quickly.
+
+The holder confirms its session every five seconds. If the session is gone (Postgres restarted, the connection was cut)
+the lock went with it, so the evaluator logs `lost the evaluator writer lock` at critical level and exits with code 1
+rather than write without it; compose (`restart: unless-stopped`) and Kubernetes restart it, and it comes back as a
+standby or the holder.
+
+So a second evaluator is a hot standby, not extra throughput. Running several at once is not supported: the file spool
+has no claim (two evaluators would admit the same event twice), and version ordering, entity creation and the
+retention pass all assume one writer. The Helm chart keeps `replicas: 1` with the `Recreate` strategy; the lock is what
+makes a mistake there, or a stray `docker compose run evaluator`, safe. Admin one-shots (`create-project`,
+`allow-user`, `rollup-backfill`) do not take the lock and run beside a running evaluator as before. Advisory locks
+belong to a database, so two installations sharing one Postgres server do not wait on each other.
+
+**Version sequences.** A new version's sequence (ADR 0008) comes from a per-Service counter,
+`observer.observer_version_counter`, taken in one atomic statement, and a unique index on (ServiceId, Sequence)
+(`uq_service_version_sequence`) refuses a duplicate. Sequences can have gaps (a batch that failed after taking its
+number); they order versions and are not counts.
+
+Before TOBS-136, two evaluators running at once could store two versions of one Service under the same sequence. A
+database that only ever had one evaluator has none of these, and the first start on this release checks and changes
+nothing. Where there are duplicates, the startup schema apply (TOBS-152) repairs them in one transaction, under the
+schema-apply lock and before Marten builds the unique index, in whichever process starts first: the API, the
+evaluator, or one of the evaluator's admin one-shots (`create-project`, `allow-user`, `rollup-backfill`), which apply
+the schema too. The check reads the versions without locking them, so a start with nothing to repair never holds up
+a version write:
+
+* versions that share a sequence take consecutive numbers starting at the shared one, ordered by first seen, then id;
+  every later sequence of that Service moves up by the number of extra versions below it, so existing order and gaps
+  are kept, and Services without a duplicate are not touched;
+* Issues naming a shared sequence take the reading that changes no verdict: first seen becomes the earliest of the
+  versions that shared it, last seen and resolved-in the latest (a recurrence in any of them still does not regress an
+  Issue resolved in one of them, exactly as before), and the affected list names all of them; a rewritten Issue gets
+  a new concurrency version, so a status change that read it before the repair is retried rather than lost;
+* recorded alerts (`observer.observer_alert`) take the earliest; alerts still waiting in the outbox keep the old number
+  in their text;
+* the Service's counter row is reset, so its next version continues above the new highest.
+
+Whichever process did it logs what it changed, the one-shots included: `version sequences: renumbered N version(s) of M service(s) that shared a sequence, and
+rewrote I issue(s) and A recorded alert(s) to match`. Stop any evaluator older than this release before upgrading:
+one still running can store a fresh duplicate after the repair, and the next start then repairs it again.
 
 ## Configuration dials (env)
 
@@ -306,13 +429,18 @@ The overlays set these; you can also set them directly.
 | Variable            | Host      | Values                          | Default    | Meaning                                              |
 |---------------------|-----------|---------------------------------|------------|------------------------------------------------------|
 | `OBSERVER_RAWBUCKET`| evaluator | `file` \| `valkey`              | `file`     | Raw-bucket tier the evaluator drains (ADR 0004).     |
-| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts, distinct per concurrently running evaluator. |
+| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts. A standby evaluator can share it: it reads only once it holds the writer lock (see "One evaluator at a time"). |
 | `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
 | `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
+| `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". |
+| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay. |
+| `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
+| `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". |
+| `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. |
 | `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
@@ -484,6 +612,13 @@ anyway. Both are sent it again on the next attempt.
 Authentication is **always external** (ADR 0013): tamp-observer never stores passwords. It validates OIDC
 tokens issued by an identity provider. The SPA, `/health`, and `/openapi` are anonymous; every `/api` route
 requires a valid token, checked through the single RBAC chokepoint.
+
+`/openapi` (the document at `/openapi/v1.json`) is public on purpose, in every deployment: it is the API contract
+the SPA's typed client is generated from (ADR 0014), and it describes routes and shapes, never data or
+configuration. Anyone who can reach the API can read the list of its routes. For the same reason a request to an
+API path with a method that path does not take answers `405 Method Not Allowed` with an `Allow` header before any
+token is checked, and a path no route owns answers `404`: neither says anything the OpenAPI document does not.
+Restrict who can reach the API at the network layer if the route list itself must not be visible.
 
 ### The bundled development / demo identity provider (what the floor ships)
 

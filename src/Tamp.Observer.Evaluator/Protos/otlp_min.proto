@@ -139,8 +139,13 @@ message Sum {
 message NumberDataPoint {
   repeated KeyValue attributes = 7;
   fixed64 time_unix_nano = 3;
+  // A oneof tracks presence: a point that sets neither field (no value at all) parses with no case set, and the parser
+  // drops it (TOBS-158), while an explicit 0 still parses as as_double or as_int.
   oneof value {
     double as_double = 4;
     sfixed64 as_int = 6;
   }
+  // DataPointFlags bits (TOBS-155). Bit 0, FLAG_NO_RECORDED_VALUE, marks a point that carries no value (a series that
+  // went stale); the parser drops such points instead of storing their zero value as a reading.
+  uint32 flags = 8;
 }

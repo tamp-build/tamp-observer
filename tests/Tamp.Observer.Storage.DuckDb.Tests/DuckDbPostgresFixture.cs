@@ -19,7 +19,9 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
 
     public IDocumentStore Store { get; private set; } = null!;
 
-    /// <summary>The long-lived DuckDB reader shared across the class, as in production (TOBS-34).</summary>
+    /// <summary>The long-lived DuckDB reader shared across the class, as in production (TOBS-34). The read-path suites
+    /// seed nanosecond timestamps, so its rollup-shaped reads key events by an exact (1ns) grid rather than the 60s one
+    /// production uses (TOBS-143); the parity suites build their own reader on the production grid.</summary>
     public DuckDbObservabilityStore Reads { get; private set; } = null!;
 
     public string ConnectionString => TestPostgres.ConnectionString(_postgres);
@@ -30,7 +32,7 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         Store = ObserverStore.For(ConnectionString);
         await Store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
         await RollupSchema.EnsureAsync(ConnectionString);
-        Reads = new DuckDbObservabilityStore(ConnectionString);
+        Reads = new DuckDbObservabilityStore(ConnectionString) { RollupBucketNanos = 1 };
     }
 
     public async Task DisposeAsync()
@@ -76,8 +78,14 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         Attributes = attrs ?? [],
         InstanceId = "host-1",
         ReceiptId = Guid.NewGuid().ToString("N"),
-        ReceivedAt = DateTimeOffset.UtcNow,
+        ReceivedAt = ReceivedWith(start),
     };
+
+    /// <summary>A receive time consistent with an honest agent clock: the event's own time, at millisecond precision.
+    /// These suites seed nanosecond timestamps near the epoch; received "now", every one of them would be a clock
+    /// skewed by decades and chart at its receipt (TOBS-156) rather than where the test put it.</summary>
+    public static DateTimeOffset ReceivedWith(long eventUnixNano) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(Math.Max(0, eventUnixNano / 1_000_000));
 
     public static IngestedLog Log(Guid project, Guid service, long time, string body,
         int severity = 9, string? trace = null, string? fingerprint = null, Dictionary<string, string>? attrs = null) => new()
@@ -94,14 +102,20 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         Attributes = attrs ?? [],
         InstanceId = "host-1",
         ReceiptId = Guid.NewGuid().ToString("N"),
-        ReceivedAt = DateTimeOffset.UtcNow,
+        ReceivedAt = ReceivedWith(time),
     };
 
-    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time) => new()
+    /// <summary>A stored metric point. <paramref name="attribute"/>, when given, is the point's one data point attribute
+    /// (<c>set</c>), which makes it a series of its own beside the metric's other attribute sets (TOBS-158).</summary>
+    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time,
+        string kind = MetricKinds.Gauge, string? attribute = null, string instance = "instance-1") => new()
     {
         ProjectId = project,
         ServiceId = service,
         Name = name,
+        Kind = kind,
+        InstanceId = instance,
+        Attributes = attribute is null ? [] : new Dictionary<string, string> { ["set"] = attribute },
         Value = value,
         TimeUnixNano = time,
         ReceiptId = Guid.NewGuid().ToString("N"),

@@ -1,3 +1,4 @@
+using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
 using static Tamp.Observer.Storage.DuckDb.Tests.DuckDbPostgresFixture;
@@ -35,15 +36,15 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
 
         var p = await Reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(0, 1000)));
 
-        // Exact quantile_cont (linear interpolation) over [100, 200, 300, 400].
+        // Nearest-rank (TOBS-143) over [100, 200, 300, 400]: ranks ceil(2), ceil(3.8) and ceil(3.96).
         Assert.Equal(4, p.Count);
-        Assert.Equal(250, p.P50, 6);
-        Assert.Equal(385, p.P95, 6);
-        Assert.Equal(397, p.P99, 6);
+        Assert.Equal(200, p.P50);
+        Assert.Equal(400, p.P95);
+        Assert.Equal(400, p.P99);
 
         var onlyB = await Reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(0, 1000), b));
         Assert.Equal(2, onlyB.Count);
-        Assert.Equal(350, onlyB.P50, 6);
+        Assert.Equal(300, onlyB.P50);
     }
 
     [Fact]
@@ -142,7 +143,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
     }
 
     [Fact]
-    public async Task Span_series_buckets_volume_errors_and_exact_p95()
+    public async Task Span_series_buckets_volume_errors_and_histogram_p95()
     {
         var project = Guid.NewGuid();
         var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
@@ -157,7 +158,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal([0L, 250, 500, 750], all.Select(x => x.StartUnixNano));
         Assert.Equal([2L, 1, 1, 0], all.Select(x => x.Count));
         Assert.Equal([1L, 0, 0, 0], all.Select(x => x.ErrorCount));
-        Assert.Equal([290L, 1000, 50, 0], all.Select(x => x.P95Nano)); // 100 + 0.95 * (300 - 100) = 290
+        Assert.Equal([300L, 1000, 50, 0], all.Select(x => x.P95Nano)); // the histogram estimate, clamped to each slowest span
 
         var onlyA = await Reads.GetSpanSeriesAsync(new SpanQuery(project, window, a), buckets: 4);
         Assert.Equal([2L, 0, 1, 0], onlyA.Select(x => x.Count));
@@ -195,7 +196,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal(["GET /a", "GET /b"], top.Select(o => o.Operation)); // ties broken by name
         var opA = top[0];
         Assert.Equal((3L, 1L), (opA.Count, opA.ErrorCount));
-        Assert.Equal(290, opA.P95Nano); // 200 + 0.9 * (300 - 200), quantile_cont over [100, 200, 300]
+        Assert.Equal(300, opA.P95Nano); // the histogram estimate over [100, 200, 300], clamped to the slowest
         Assert.Equal([2L, 0, 0, 1], opA.Buckets.Select(x => x.Count));
         Assert.Equal([1L, 0, 0, 0], opA.Buckets.Select(x => x.ErrorCount));
         Assert.Equal([0L, 250, 500, 750], opA.Buckets.Select(x => x.StartUnixNano));
@@ -230,19 +231,73 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
 
         var latest = await Reads.GetLatestMetricsAsync(project, window);
         Assert.Equal(["alive", "queue.depth", "queue.depth"], latest.Select(m => m.Name)); // ordinal by name
-        Assert.Equal(new MetricLatest("alive", a, 1, 50), latest[0]);
-        Assert.Contains(new MetricLatest("queue.depth", a, 3.25, 600), latest);
-        Assert.Contains(new MetricLatest("queue.depth", b, 9, 150), latest);
+        Assert.Equal(new MetricLatest("alive", a, 1, 50, MetricKinds.Gauge, 1), latest[0]);
+        Assert.Contains(new MetricLatest("queue.depth", a, 3.25, 600, MetricKinds.Gauge, 1), latest);
+        Assert.Contains(new MetricLatest("queue.depth", b, 9, 150, MetricKinds.Gauge, 1), latest);
 
+        // Across services, each bucket combines every service live at its newest instant (TOBS-158): b's 9 is the
+        // gauge's other series in both, so they average with a's 2.5 and 3.25.
         var all = await Reads.GetMetricSeriesAsync(project, "queue.depth", window, buckets: 2);
-        Assert.Equal([new MetricBucket(0, 2.5), new MetricBucket(500, 3.25)], all);
+        Assert.Equal([new MetricBucket(0, 5.75), new MetricBucket(500, 6.125)], all);
 
         var onlyB = await Reads.GetMetricSeriesAsync(project, "queue.depth", window, buckets: 2, serviceId: b);
-        Assert.Equal([new MetricBucket(0, 9), new MetricBucket(500, 0)], onlyB);
+        Assert.Equal([new MetricBucket(0, 9), new MetricBucket(500, null)], onlyB);
 
         var none = await Reads.GetMetricSeriesAsync(project, "no.such.metric", window, buckets: 0);
-        Assert.Equal([new MetricBucket(0, 0)], none);
+        Assert.Equal([new MetricBucket(0, null)], none);
 
         Assert.Empty(await Reads.GetLatestMetricsAsync(Guid.NewGuid(), window));
+    }
+
+    /// <summary>
+    /// TOBS-155: the attribute sets of one metric that share a timestamp are combined the same way on both tiers,
+    /// whatever order each scan returns them in: a sum adds them (in ascending order, so 0.1 + 0.2 + 0.3 is one fixed
+    /// double), a gauge averages them, a non-finite point beside a finite one is left out, and an all-non-finite tie
+    /// stays non-finite in the latest read but is a null bucket in the series. Points stored before the kind was
+    /// recorded read as gauges. TOBS-158: the instances differ too, so DuckDB's series key, built from the document's
+    /// instance and attributes, has to match the floor's.
+    /// </summary>
+    [Fact]
+    public async Task Tied_metric_points_combine_identically_on_Postgres_and_DuckDB()
+    {
+        var project = Guid.NewGuid();
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        await db.Save(
+            Metric(project, a, "bytes.sent", 0.3, 600, MetricKinds.Sum, "x"),
+            Metric(project, a, "bytes.sent", 0.1, 600, MetricKinds.Sum, "y", instance: "instance-2"),
+            Metric(project, a, "bytes.sent", 0.2, 600, MetricKinds.Sum, "z"),
+            Metric(project, a, "bytes.sent", 50, 100, MetricKinds.Sum, "x"), // older point of x: not in the latest reading
+            Metric(project, a, "temp", 30, 400, attribute: "p"),
+            Metric(project, a, "temp", 20, 400, attribute: "q"),
+            Metric(project, a, "temp", double.NaN, 400, attribute: "r"),
+            Metric(project, b, "temp", 100, 300), // another service: its own reading
+            Metric(project, a, "stale", double.NaN, 700, attribute: "s"),
+            Metric(project, a, "stale", double.PositiveInfinity, 700, attribute: "t"),
+            Metric(project, a, "stale", 1, 200, attribute: "s"));
+        var window = new TimeWindow(0, 1000);
+        var postgres = new Tamp.Observer.Storage.Postgres.MartenObservabilityStore(db.Store, db.ConnectionString);
+
+        var latest = await Reads.GetLatestMetricsAsync(project, window);
+        Assert.Equal(
+            [
+                new MetricLatest("bytes.sent", a, 0.1 + 0.2 + 0.3, 600, MetricKinds.Sum, 3),
+                new MetricLatest("stale", a, double.NaN, 700, MetricKinds.Gauge, 2),
+                new MetricLatest("temp", a, 25, 400, MetricKinds.Gauge, 2),
+                new MetricLatest("temp", b, 100, 300, MetricKinds.Gauge, 1),
+            ],
+            latest.OrderBy(m => m.Name, StringComparer.Ordinal).ThenByDescending(m => m.TimeUnixNano));
+        Assert.Equal(await postgres.GetLatestMetricsAsync(project, window), latest);
+
+        foreach (var (name, expected) in new (string, double?[])[]
+        {
+            ("bytes.sent", [50, 0.1 + 0.2 + 0.3]),
+            ("temp", [50, null]), // across services: a's 30 and 20 and b's 100, live at a's instant (TOBS-158)
+            ("stale", [1, null]), // the newer bucket held only non-finite points
+        })
+        {
+            var series = await Reads.GetMetricSeriesAsync(project, name, window, buckets: 2);
+            Assert.Equal(expected, series.Select(x => x.Value));
+            Assert.Equal(await postgres.GetMetricSeriesAsync(project, name, window, buckets: 2), series);
+        }
     }
 }

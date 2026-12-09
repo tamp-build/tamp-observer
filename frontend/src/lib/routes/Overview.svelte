@@ -25,7 +25,7 @@
   import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
   import { issueKey, issuePath } from "../issueKey";
   import IssueKey from "../components/issue/IssueKey.svelte";
-  import { finiteSeries, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "../overview";
+  import { finiteSeries, metricCombination, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "../overview";
   import { alertKindLabel, deliverySummary, deliveryTitle } from "../alerts";
   import { versionText } from "../issueDetail";
   import ErrorState from "../components/ui/ErrorState.svelte";
@@ -59,7 +59,7 @@
   let spanSeries = $state<Bucket[]>([]);
   let opSeries = $state<OpSeries[]>([]);
   let metrics = $state<Metric[]>([]);
-  let metricSeries = $state<Record<string, number[]>>({});
+  let metricSeries = $state<Record<string, (number | null)[]>>({});
   let issueSeriesMap = $state<Record<string, Series>>({});
   let opIssues = $state<Map<string, OpIssue>>(new Map());
   let releases = $state<Release[] | null>(null);
@@ -135,7 +135,7 @@
 
     // Per-metric-name sparklines (gauge series). Fetched after the main load so the page paints first.
     const names = [...new Set(metrics.map((m) => m.name))];
-    const seriesMap: Record<string, number[]> = {};
+    const seriesMap: Record<string, (number | null)[]> = {};
     await Promise.all(
       names.map(async (name) => {
         const r = await api.GET("/api/projects/{projectId}/metrics/series", {
@@ -268,7 +268,8 @@
               <span class="mvals">
                 {#each metrics.filter((m) => m.name === name) as m (m.serviceId)}
                   {@const reading = metricReading(m.value)}
-                  <span class="mono muted">{services.name(projectId, m.serviceId)} <b class="mono" class:nonfinite={!reading.finite} title={reading.title}>{reading.text}</b></span>
+                  {@const combined = metricCombination(m.kind, m.points)}
+                  <span class="mono muted">{services.name(projectId, m.serviceId)} <b class="mono" class:nonfinite={!reading.finite} title={reading.title}>{reading.text}</b>{#if combined}<span class="small"> ({combined})</span>{/if}</span>
                 {/each}
               </span>
             </div>

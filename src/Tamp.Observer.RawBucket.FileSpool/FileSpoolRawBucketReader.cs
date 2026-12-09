@@ -43,9 +43,25 @@ namespace Tamp.Observer.RawBucket.FileSpool;
 /// read hands out nothing and the reader reports the spool as unreadable until a listing succeeds (TOBS-123).</para>
 /// <para>A full hold pauses admission only: held deletes are retried, orphans removed and read errors tracked on every
 /// read while paused, and only the handing out of new events waits (TOBS-123).</para>
+/// <para>An event the evaluator cannot consume is not retried forever (TOBS-133), matching the Valkey tier
+/// (TOBS-132). The evaluator records each failure (<see cref="RecordFailureAsync"/>). A failure that is not transient
+/// counts against the event, and its next attempt waits out an exponential backoff (<see cref="RetryBackoff"/>
+/// doubling to <see cref="MaxRetryBackoff"/>) during which nothing behind it is handed out, so arrival order holds
+/// (ADR 0008). Once it has failed <see cref="MaxAttempts"/> times it is handed out with a
+/// <see cref="RawBucketItem.QuarantineReason"/> naming the last error, and the evaluator quarantines it instead of
+/// letting it stop the spool. A transient failure (the store was unreachable or timed out) is never counted, so an
+/// outage of any length quarantines nothing. The counts are kept in memory: a restart starts them again, and an event
+/// that kills the evaluator outright is not counted (the Valkey tier counts that case through its delivery
+/// count).</para>
 /// </remarks>
-public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBucketFaultSource
+public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBucketFaultSource, IRawBucketFailureRecorder
 {
+    /// <summary>The default for <see cref="MaxAttempts"/>: the same as the Valkey tier's delivery limit.</summary>
+    public const int DefaultMaxAttempts = 10;
+
+    // The longest error kept for a quarantine reason.
+    private const int MaxErrorLength = 2000;
+
     /// <summary>The default cap on events held after a failed delete.</summary>
     public const int DefaultMaxHeldItems = 50_000;
 
@@ -76,6 +92,9 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
     private readonly Dictionary<string, HeldItem> _held = new(StringComparer.Ordinal);
     private DateTimeOffset _nextRetryAt = DateTimeOffset.MinValue;
     private string _lastError = "";
+    // Events the evaluator failed to consume, by envelope path (TOBS-133). Only the event a drain stopped on gets an
+    // entry, so this stays small; an entry goes when its event is acknowledged or leaves the spool.
+    private readonly Dictionary<string, FailedItem> _failed = new(StringComparer.Ordinal);
 
     // From the latest read pass (TOBS-118).
     private int _unreadable;
@@ -106,6 +125,13 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         public int Unreadable;
         public int Malformed;
         public int UnsafePayloadPaths;
+    }
+
+    private sealed class FailedItem
+    {
+        public int Counted { get; set; }        // failures that were not transient
+        public string LastError { get; set; } = "";
+        public DateTimeOffset LastFailedAt { get; set; }
     }
 
     private sealed class HeldItem(string receiptId, string? payloadPath, string? envelopePath, DateTimeOffset since)
@@ -180,6 +206,17 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
     /// above the exporter's write window.</summary>
     public TimeSpan OrphanGrace { get; init; } = DefaultOrphanGrace;
 
+    /// <summary>Failures, not counting transient ones, after which an event is handed out for quarantine instead of
+    /// being retried (TOBS-133). At least 1.</summary>
+    public int MaxAttempts { get; init; } = DefaultMaxAttempts;
+
+    /// <summary>The wait before retrying an event after its first counted failure; it doubles with each further one up
+    /// to <see cref="MaxRetryBackoff"/>. Nothing behind the event is handed out while it waits.</summary>
+    public TimeSpan RetryBackoff { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest wait between retries of one event.</summary>
+    public TimeSpan MaxRetryBackoff { get; init; } = TimeSpan.FromMinutes(1);
+
     public RawBucketFault? CurrentFault
     {
         get
@@ -218,12 +255,11 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
             var items = Pass(files, ct);
             if (room > 0)
             {
-                ordered = items
+                ordered = ApplyFailures(items
                     .OrderBy(i => i.At)
                     .ThenBy(i => i.Receipt, StringComparer.Ordinal)
                     .Take(Math.Min(maxItems, room))
-                    .Select(i => i.Item)
-                    .ToList();
+                    .Select(i => i.Item));
             }
         }
 
@@ -233,6 +269,72 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
                 LogPausedIfDue();
         }
         return Task.FromResult(ordered);
+    }
+
+    // TOBS-133: an event that has failed too often goes out flagged for quarantine; one still waiting out its backoff
+    // holds back itself and everything after it, so arrival order holds.
+    private List<RawBucketItem> ApplyFailures(IEnumerable<RawBucketItem> ordered)
+    {
+        var result = new List<RawBucketItem>();
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var limit = Math.Max(1, MaxAttempts);
+            foreach (var item in ordered)
+            {
+                if (item.Handle is FileHandle h && _failed.TryGetValue(h.EnvelopePath, out var failed))
+                {
+                    if (failed.Counted >= limit)
+                    {
+                        LogGivingUp(item.Envelope.ReceiptId, failed.Counted);
+                        result.Add(item with
+                        {
+                            QuarantineReason = $"failed {failed.Counted} times without being consumed (limit {limit}); "
+                                + $"last error: {failed.LastError}",
+                        });
+                        continue;
+                    }
+                    if (now - failed.LastFailedAt < BackoffAfter(failed.Counted))
+                        break;
+                }
+                result.Add(item);
+            }
+        }
+        return result;
+    }
+
+    // Exponential: RetryBackoff after the first counted failure, doubling up to MaxRetryBackoff. None before any.
+    private TimeSpan BackoffAfter(int counted)
+    {
+        if (counted <= 0 || RetryBackoff <= TimeSpan.Zero)
+            return TimeSpan.Zero;
+        var ms = RetryBackoff.TotalMilliseconds * Math.Pow(2, Math.Min(counted - 1, 30));
+        return TimeSpan.FromMilliseconds(Math.Min(ms, MaxRetryBackoff.TotalMilliseconds));
+    }
+
+    /// <summary>Remember why an event could not be consumed (TOBS-133). A failure that is not transient counts towards
+    /// <see cref="MaxAttempts"/>. Never throws.</summary>
+    public Task RecordFailureAsync(RawBucketItem item, Exception error, bool transient, CancellationToken ct = default)
+    {
+        if (item.Handle is not FileHandle h)
+            return Task.CompletedTask;
+        var text = $"{error.GetType().Name}: {error.Message}";
+        if (text.Length > MaxErrorLength)
+            text = text[..MaxErrorLength];
+        lock (_gate)
+        {
+            if (!_failed.TryGetValue(h.EnvelopePath, out var failed))
+                _failed[h.EnvelopePath] = failed = new FailedItem();
+            if (!transient)
+                failed.Counted++;
+            failed.LastError = text;
+            failed.LastFailedAt = _time.GetUtcNow();
+            if (transient)
+                LogTransientFailure(item.Envelope.ReceiptId, text);
+            else
+                LogCountedFailure(item.Envelope.ReceiptId, failed.Counted, Math.Max(1, MaxAttempts), BackoffAfter(failed.Counted), text);
+        }
+        return Task.CompletedTask;
     }
 
     // Lists the spool directory. False when it cannot be listed; the fault is recorded and nothing is read this pass.
@@ -264,7 +366,10 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         if (files.Count == 0)
         {
             lock (_gate)
+            {
+                _failed.Clear();
                 EndPass([], default);
+            }
             return items;
         }
 
@@ -372,7 +477,12 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         }
 
         lock (_gate)
+        {
+            // A failed event whose envelope has left the spool (removed by hand) is forgotten.
+            foreach (var path in _failed.Keys.Where(p => !listed.Contains(p)).ToList())
+                _failed.Remove(path);
             EndPass(orphans.Distinct(StringComparer.Ordinal).ToList(), counts);
+        }
         return items;
     }
 
@@ -434,6 +544,9 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
     {
         if (item.Handle is not FileHandle h)
             return Task.CompletedTask;
+
+        lock (_gate)
+            _failed.Remove(h.EnvelopePath);
 
         // Both deletes are always attempted: if either file goes, the event can never be handed out again, not even
         // by a restarted reader that has lost the hold.
@@ -703,4 +816,17 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
 
     [LoggerMessage(Level = LogLevel.Information, Message = "the spool directory {Dir} can be listed again")]
     private partial void LogSpoolListable(string dir);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "spool event {ReceiptId} could not be consumed (failure {Count} of "
+        + "{Limit}); it is retried after {Backoff}, and nothing behind it is admitted until then: {Error}")]
+    private partial void LogCountedFailure(string receiptId, int count, int limit, TimeSpan backoff, string error);
+
+    // Debug: the drain loop already logs every failed drain as an error.
+    [LoggerMessage(Level = LogLevel.Debug, Message = "spool event {ReceiptId} hit a transient failure; it is retried on the "
+        + "next drain and not counted towards quarantine: {Error}")]
+    private partial void LogTransientFailure(string receiptId, string error);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "spool event {ReceiptId} failed {Count} times without being consumed; "
+        + "handing it out for quarantine")]
+    private partial void LogGivingUp(string receiptId, int count);
 }

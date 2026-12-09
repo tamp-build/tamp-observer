@@ -1,4 +1,5 @@
 using ClickHouse.Client.ADO;
+using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.ClickHouse;
 
@@ -18,7 +19,12 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// <c>ReplacingMergeTree</c> versioned by <c>last_seen_nano</c>, which is the Postgres <c>GREATEST</c> upsert.</item>
 /// </list>
 /// Merges are eventual, so every read re-aggregates (<c>sum</c>, <c>sumForEachMerge</c>, <c>max</c>); it never
-/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time.
+/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time, which is the chart
+/// time (TOBS-156), plus the past clock-skew tolerance so it is measured from when the events were received.
+/// <para>The signal and operation rollups also keep <c>lat_max</c>, the longest duration in <c>lat_hist</c>
+/// (TOBS-143), a <c>max</c> that merges as the histogram does and bounds the percentile read from it. Installs that
+/// predate it gain the column in place and have their materialized views rewritten to fill it
+/// (<see cref="EnsureAsync"/>); their earlier rows read 0, "not recorded".</para>
 /// <para>Each rollup has a <c>_backfill</c> twin (TOBS-66) holding what <see cref="ClickHouseRollupBackfill"/>
 /// folded from telemetry stored before the live rollup existed. The twins are plain MergeTree tables with plain
 /// arrays, rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), and every
@@ -43,13 +49,45 @@ public static class ClickHouseRollupSchema
     /// default: aggregates outlive the raw events (30 days) so long-range series stay drawable.</summary>
     public const int DefaultRetentionDays = 90;
 
-    private static string Ttl(string nanoColumn, int days) =>
-        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY";
+    // Rows are bucketed by chart time (TOBS-156), never more than the past clock-skew tolerance before the events in
+    // them were received, so the TTL allows that on top of the window: every row lives at least the rollup retention
+    // after its events were received, as the raw tables' received_at TTL measures it, and as the Postgres floor's
+    // prune does (RetentionPolicy.RollupCutoffNano).
+    private static string Ttl(string nanoColumn, int days, long skewSeconds) =>
+        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY + INTERVAL {skewSeconds} SECOND";
 
-    private static IEnumerable<string> Statements(int days)
+    private const string SignalView = SignalTable + "_mv";
+    private const string OperationView = OperationTable + "_mv";
+
+    // What the views select from their input tables into the aggregating tables. lat_max (TOBS-143) merges by max.
+    private const string SignalViewQuery = $@"
+SELECT project_id, service_id, signal, bucket_start,
+       sum(event_count) AS event_count, sum(error_count) AS error_count, sum(bytes) AS bytes,
+       sumForEachState(lat_hist) AS lat_hist, sumForEachState(fresh_hist) AS fresh_hist, max(lat_max) AS lat_max
+FROM {SignalInput}
+GROUP BY project_id, service_id, signal, bucket_start";
+
+    private const string OperationViewQuery = $@"
+SELECT project_id, service_id, operation, bucket_start,
+       sum(count) AS count, sum(error_count) AS error_count, sumForEachState(lat_hist) AS lat_hist, max(lat_max) AS lat_max
+FROM {OperationInput}
+GROUP BY project_id, service_id, operation, bucket_start";
+
+    // TOBS-143: the latency maximum, added in place to an aggregating table and its input on an install that predates
+    // it. The view is rewritten after the steps run (ApplyAsync), once both columns exist.
+    private static IEnumerable<SchemaStep> AddLatMax(string table, string input) =>
+    [
+        SchemaStep.AddColumn(table, "lat_max", $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0"),
+        SchemaStep.AddColumn(input, "lat_max", $"ALTER TABLE {input} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0"),
+    ];
+
+    // Catalog-first (TOBS-159): each step is sent only when its table, column, setting or TTL is missing or different.
+    private static IEnumerable<SchemaStep> Steps(int days, ClockSkewTolerance skew)
     {
+        string Ttl(string nanoColumn, int d) => ClickHouseRollupSchema.Ttl(nanoColumn, d, (long)skew.Past.TotalSeconds);
+
         // Signal rollup: (project, signal, service, bucket) -> counts, bytes, latency + freshness histograms.
-        yield return $@"
+        yield return SchemaStep.Create(SignalTable, $@"
 CREATE TABLE IF NOT EXISTS {SignalTable} (
     project_id UUID,
     service_id UUID,
@@ -59,10 +97,12 @@ CREATE TABLE IF NOT EXISTS {SignalTable} (
     error_count SimpleAggregateFunction(sum, Int64),
     bytes SimpleAggregateFunction(sum, Int64),
     lat_hist AggregateFunction(sumForEach, Array(Int64)),
-    fresh_hist AggregateFunction(sumForEach, Array(Int64))
+    fresh_hist AggregateFunction(sumForEach, Array(Int64)),
+    lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0
 ) ENGINE = AggregatingMergeTree ORDER BY (project_id, signal, service_id, bucket_start)
-  TTL {Ttl("bucket_start", days)}";
-        yield return $@"
+  TTL {Ttl("bucket_start", days)}
+  SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
+        yield return SchemaStep.Create(SignalInput, $@"
 CREATE TABLE IF NOT EXISTS {SignalInput} (
     project_id UUID,
     service_id UUID,
@@ -72,18 +112,15 @@ CREATE TABLE IF NOT EXISTS {SignalInput} (
     error_count Int64,
     bytes Int64,
     lat_hist Array(Int64),
-    fresh_hist Array(Int64)
-) ENGINE = Null";
-        yield return $@"
-CREATE MATERIALIZED VIEW IF NOT EXISTS {SignalTable}_mv TO {SignalTable} AS
-SELECT project_id, service_id, signal, bucket_start,
-       sum(event_count) AS event_count, sum(error_count) AS error_count, sum(bytes) AS bytes,
-       sumForEachState(lat_hist) AS lat_hist, sumForEachState(fresh_hist) AS fresh_hist
-FROM {SignalInput}
-GROUP BY project_id, service_id, signal, bucket_start";
+    fresh_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
+) ENGINE = Null");
+        foreach (var ddl in AddLatMax(SignalTable, SignalInput))
+            yield return ddl;
+        yield return SchemaStep.Create(SignalView, $"CREATE MATERIALIZED VIEW IF NOT EXISTS {SignalView} TO {SignalTable} AS {SignalViewQuery}");
 
         // Operation rollup: (project, service, operation, bucket) -> calls, errors, latency histogram.
-        yield return $@"
+        yield return SchemaStep.Create(OperationTable, $@"
 CREATE TABLE IF NOT EXISTS {OperationTable} (
     project_id UUID,
     service_id UUID,
@@ -91,10 +128,12 @@ CREATE TABLE IF NOT EXISTS {OperationTable} (
     bucket_start Int64,
     count SimpleAggregateFunction(sum, Int64),
     error_count SimpleAggregateFunction(sum, Int64),
-    lat_hist AggregateFunction(sumForEach, Array(Int64))
+    lat_hist AggregateFunction(sumForEach, Array(Int64)),
+    lat_max SimpleAggregateFunction(max, Int64) DEFAULT 0
 ) ENGINE = AggregatingMergeTree ORDER BY (project_id, service_id, operation, bucket_start)
-  TTL {Ttl("bucket_start", days)}";
-        yield return $@"
+  TTL {Ttl("bucket_start", days)}
+  SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
+        yield return SchemaStep.Create(OperationInput, $@"
 CREATE TABLE IF NOT EXISTS {OperationInput} (
     project_id UUID,
     service_id UUID,
@@ -102,17 +141,15 @@ CREATE TABLE IF NOT EXISTS {OperationInput} (
     bucket_start Int64,
     count Int64,
     error_count Int64,
-    lat_hist Array(Int64)
-) ENGINE = Null";
-        yield return $@"
-CREATE MATERIALIZED VIEW IF NOT EXISTS {OperationTable}_mv TO {OperationTable} AS
-SELECT project_id, service_id, operation, bucket_start,
-       sum(count) AS count, sum(error_count) AS error_count, sumForEachState(lat_hist) AS lat_hist
-FROM {OperationInput}
-GROUP BY project_id, service_id, operation, bucket_start";
+    lat_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
+) ENGINE = Null");
+        foreach (var ddl in AddLatMax(OperationTable, OperationInput))
+            yield return ddl;
+        yield return SchemaStep.Create(OperationView, $"CREATE MATERIALIZED VIEW IF NOT EXISTS {OperationView} TO {OperationTable} AS {OperationViewQuery}");
 
         // Issue occurrence rollup: (project, fingerprint, service, bucket) -> count.
-        yield return $@"
+        yield return SchemaStep.Create(IssueTable, $@"
 CREATE TABLE IF NOT EXISTS {IssueTable} (
     project_id UUID,
     service_id UUID,
@@ -120,10 +157,11 @@ CREATE TABLE IF NOT EXISTS {IssueTable} (
     bucket_start Int64,
     count Int64
 ) ENGINE = SummingMergeTree(count) ORDER BY (project_id, fingerprint, service_id, bucket_start)
-  TTL {Ttl("bucket_start", days)}";
+  TTL {Ttl("bucket_start", days)}
+  SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
 
         // Issue-session dedup set: (project, fingerprint, service, session) -> latest time seen.
-        yield return $@"
+        yield return SchemaStep.Create(SessionTable, $@"
 CREATE TABLE IF NOT EXISTS {SessionTable} (
     project_id UUID,
     service_id UUID,
@@ -131,10 +169,11 @@ CREATE TABLE IF NOT EXISTS {SessionTable} (
     session_id String,
     last_seen_nano Int64
 ) ENGINE = ReplacingMergeTree(last_seen_nano) ORDER BY (project_id, fingerprint, service_id, session_id)
-  TTL {Ttl("last_seen_nano", days)}";
+  TTL {Ttl("last_seen_nano", days)}
+  SETTINGS {ClickHouseSchema.DedupSetting} = {ClickHouseSchema.DedupWindow}");
 
         // Backfill twins (TOBS-66): same keys, plain values, written once per backfill run.
-        yield return $@"
+        yield return SchemaStep.Create(Backfill(SignalTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(SignalTable)} (
     project_id UUID,
     service_id UUID,
@@ -144,10 +183,12 @@ CREATE TABLE IF NOT EXISTS {Backfill(SignalTable)} (
     error_count Int64,
     bytes Int64,
     lat_hist Array(Int64),
-    fresh_hist Array(Int64)
+    fresh_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
 ) ENGINE = MergeTree ORDER BY (project_id, signal, service_id, bucket_start)
-  TTL {Ttl("bucket_start", days)}";
-        yield return $@"
+  TTL {Ttl("bucket_start", days)}");
+        yield return SchemaStep.AddColumn(Backfill(SignalTable), "lat_max", $"ALTER TABLE {Backfill(SignalTable)} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0");
+        yield return SchemaStep.Create(Backfill(OperationTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(OperationTable)} (
     project_id UUID,
     service_id UUID,
@@ -155,10 +196,12 @@ CREATE TABLE IF NOT EXISTS {Backfill(OperationTable)} (
     bucket_start Int64,
     count Int64,
     error_count Int64,
-    lat_hist Array(Int64)
+    lat_hist Array(Int64),
+    lat_max Int64 DEFAULT 0
 ) ENGINE = MergeTree ORDER BY (project_id, service_id, operation, bucket_start)
-  TTL {Ttl("bucket_start", days)}";
-        yield return $@"
+  TTL {Ttl("bucket_start", days)}");
+        yield return SchemaStep.AddColumn(Backfill(OperationTable), "lat_max", $"ALTER TABLE {Backfill(OperationTable)} ADD COLUMN IF NOT EXISTS lat_max Int64 DEFAULT 0");
+        yield return SchemaStep.Create(Backfill(IssueTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(IssueTable)} (
     project_id UUID,
     service_id UUID,
@@ -166,8 +209,8 @@ CREATE TABLE IF NOT EXISTS {Backfill(IssueTable)} (
     bucket_start Int64,
     count Int64
 ) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, bucket_start)
-  TTL {Ttl("bucket_start", days)}";
-        yield return $@"
+  TTL {Ttl("bucket_start", days)}");
+        yield return SchemaStep.Create(Backfill(SessionTable), $@"
 CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
     project_id UUID,
     service_id UUID,
@@ -175,7 +218,7 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
     session_id String,
     last_seen_nano Int64
 ) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, session_id)
-  TTL {Ttl("last_seen_nano", days)}";
+  TTL {Ttl("last_seen_nano", days)}");
 
         // TOBS-85: deduplication window on every table the sink inserts into (directly or through a view), so a
         // retried batch's insert tokens are honored.
@@ -183,28 +226,67 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
             yield return ClickHouseSchema.EnableDedup(t);
 
         // A changed retention window reaches tables created under the previous one.
-        yield return $"ALTER TABLE {SignalTable} MODIFY TTL {Ttl("bucket_start", days)}";
-        yield return $"ALTER TABLE {OperationTable} MODIFY TTL {Ttl("bucket_start", days)}";
-        yield return $"ALTER TABLE {IssueTable} MODIFY TTL {Ttl("bucket_start", days)}";
-        yield return $"ALTER TABLE {SessionTable} MODIFY TTL {Ttl("last_seen_nano", days)}";
-        yield return $"ALTER TABLE {Backfill(SignalTable)} MODIFY TTL {Ttl("bucket_start", days)}";
-        yield return $"ALTER TABLE {Backfill(OperationTable)} MODIFY TTL {Ttl("bucket_start", days)}";
-        yield return $"ALTER TABLE {Backfill(IssueTable)} MODIFY TTL {Ttl("bucket_start", days)}";
-        yield return $"ALTER TABLE {Backfill(SessionTable)} MODIFY TTL {Ttl("last_seen_nano", days)}";
+        foreach (var t in new[] { SignalTable, OperationTable, IssueTable, Backfill(SignalTable), Backfill(OperationTable), Backfill(IssueTable) })
+            yield return SchemaStep.Ttl(t, Ttl("bucket_start", days));
+        foreach (var t in new[] { SessionTable, Backfill(SessionTable) })
+            yield return SchemaStep.Ttl(t, Ttl("last_seen_nano", days));
     }
 
     /// <summary>Create the rollup tables and views if they do not exist (idempotent) and apply the rollup
-    /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.</summary>
-    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays, CancellationToken ct = default)
+    /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.
+    /// <paramref name="clockSkew"/> is the tolerance the rollup is bucketed with (null: the default); its past bound
+    /// is added to the TTL. Catalog-first (TOBS-159): DDL is sent only for what is missing or different.</summary>
+    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays,
+        ClockSkewTolerance? clockSkew = null, CancellationToken ct = default) =>
+        await ApplyAsync(connectionString, retentionDays, clockSkew, ct);
+
+    /// <summary><see cref="EnsureAsync"/>, returning the DDL it sent.</summary>
+    internal static async Task<IReadOnlyList<string>> ApplyAsync(
+        string connectionString, int retentionDays, ClockSkewTolerance? clockSkew, CancellationToken ct)
     {
         var days = retentionDays > 0 ? retentionDays : DefaultRetentionDays;
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
-        foreach (var ddl in Statements(days))
+        var sent = new List<string>(await SchemaStep.ApplyAsync(conn, Steps(days, clockSkew ?? ClockSkewTolerance.Default), ct));
+
+        foreach (var (view, table, query) in new[] { (SignalView, SignalTable, SignalViewQuery), (OperationView, OperationTable, OperationViewQuery) })
+            sent.AddRange(await UpgradeViewAsync(conn, view, table, query, ct));
+        return sent;
+    }
+
+    // A view whose stored query is not the one above (one created before lat_max existed, TOBS-143, never fills it) is
+    // rewritten in place, which swaps it atomically. The two are compared as the server formats them, with the
+    // database the server qualifies table names by taken out, so an up-to-date view is left alone (TOBS-159). Should
+    // the server refuse to alter a view's query, drop and recreate it instead; the evaluator ensures the schema at
+    // startup, before it writes, so no insert falls between the two.
+    private static async Task<IReadOnlyList<string>> UpgradeViewAsync(
+        ClickHouseConnection conn, string view, string table, string query, CancellationToken ct)
+    {
+        var catalog = await ClickHouseSchemaCatalog.ReadAsync(conn, ct);
+        var stored = catalog.AsSelect(view).Replace(catalog.Database + ".", "", StringComparison.Ordinal);
+        if (stored.Length > 0
+            && await ClickHouseSchemaCatalog.FormatAsync(conn, stored, ct) == await ClickHouseSchemaCatalog.FormatAsync(conn, query, ct))
+            return [];
+        var modify = $"ALTER TABLE {view} MODIFY QUERY {query}";
+        try
         {
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = ddl;
-            await cmd.ExecuteNonQueryAsync(ct);
+            await ExecAsync(conn, modify, ct);
+            return [modify];
         }
+        catch (global::ClickHouse.Client.ClickHouseServerException)
+        {
+            var drop = $"DROP VIEW IF EXISTS {view}";
+            var create = $"CREATE MATERIALIZED VIEW IF NOT EXISTS {view} TO {table} AS {query}";
+            await ExecAsync(conn, drop, ct);
+            await ExecAsync(conn, create, ct);
+            return [drop, create];
+        }
+    }
+
+    private static async Task ExecAsync(ClickHouseConnection conn, string sql, CancellationToken ct)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 }

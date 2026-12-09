@@ -15,7 +15,7 @@ function overview(tiers: Tiers, overallStatus = "healthy", overallMessage: strin
   return {
     overallStatus,
     overallMessage,
-    kpis: { ingestRatePerSec: 1.5, freshnessP95Sec: 0.4, bufferedPending: 0, dominantStream: null, rejected24h: 2, deadLetters: 7 },
+    kpis: { ingestRatePerSec: 1.5, freshnessP95Sec: 0.4, bufferedPending: 0, dominantStream: null, rejected24h: 2, deadLetters: 7, rejectedRecords24h: 5 },
     pipeline: [
       { name: "DuckDB", status: tiers.duckDb ? "ok" : "off", facts: [tiers.duckDb ? "read store · in-process" : "not configured"], tag: "read", reason: tiers.duckDb ? null : "not-configured" },
     ],
@@ -91,6 +91,7 @@ describe("Storage & health page tiers", () => {
     const tile = (key: string) => [...(page.querySelector(`[data-kpi="${key}"]`)?.children ?? [])].map((c) => text(c));
     expect(tile("rejected").slice(0, 2)).toEqual(["Rejected · 24h", "2"]);
     expect(tile("rejected")[2]).toMatch(/^quarantined by the evaluator/);
+    expect(tile("rejected")[2]).toMatch(/ · 5 records$/);
     expect(tile("quarantined").slice(0, 2)).toEqual(["Quarantined · held", "7"]);
     expect(text(page.querySelector(".tiles"))).not.toMatch(/dropped/i);
   });

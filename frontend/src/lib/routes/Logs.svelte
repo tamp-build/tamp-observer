@@ -12,7 +12,7 @@
   import ErrorState from "../components/ui/ErrorState.svelte";
   import { nanosToTime, severityLabel, severityClass } from "../format";
   import { guard, timeout } from "../net";
-  import { olderCursor, prependTail, tailCursor } from "../logs";
+  import { mergeTail } from "../logs";
   import { services } from "../stores/services.svelte";
 
   interface Props {
@@ -37,10 +37,14 @@
   let searchInput = $state("");
   let search = $state("");
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
-  // Live tail: when on, poll for rows newer than the cursor and prepend, instead of reloading the window.
+  // Live tail: when on, poll for rows received since the cursor and prepend, instead of reloading the window.
   let live = $state(false);
-  // True while the last page came back full, so there may be older rows to fetch.
-  let hasMore = $state(false);
+  // The opaque cursor the last tail poll handed out (TOBS-150); null until the first poll of a live session.
+  let tailCursor: string | null = null;
+  let polling = false;
+  // The opaque cursor of the next (older) page, set while the last page came back full (TOBS-150).
+  let nextCursor = $state<string | null>(null);
+  let hasMore = $derived(nextCursor !== null);
 
   const categoryOf = (log: Log): string | null => log.attributes?.["log.category"] ?? null;
   const sessionOf = (log: Log): string | null => log.attributes?.["tamp.session.id"] ?? null;
@@ -66,47 +70,59 @@
     loading = true;
     error = null;
     logs = [];
+    nextCursor = null;
     const { start, end } = filters.rangeNanos;
     error = await guard("load logs", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/logs", {
         params: { path: { projectId }, query: { start, end, limit: PAGE, ...commonQuery() } },
         ...timeout(),
       });
-      if (data) logs = data;
-      hasMore = (data?.length ?? 0) >= PAGE;
+      if (data) {
+        logs = data.logs ?? [];
+        nextCursor = data.nextCursor ?? null;
+      }
       return response;
     });
     loading = false;
   }
 
   async function loadOlder() {
-    const before = olderCursor(logs);
-    if (loadingOlder || before === null) return;
+    // The (time, id) of the last row served, so rows sharing its nanosecond are neither skipped nor repeated.
+    const cursor = nextCursor;
+    if (loadingOlder || cursor === null) return;
     loadingOlder = true;
     const { start, end } = filters.rangeNanos;
     await guard("load older logs", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/logs", {
-        params: { path: { projectId }, query: { start, end, limit: PAGE, before, ...commonQuery() } },
+        params: { path: { projectId }, query: { start, end, limit: PAGE, cursor, ...commonQuery() } },
         ...timeout(),
       });
-      if (data && data.length > 0) logs = [...logs, ...data];
-      hasMore = (data?.length ?? 0) >= PAGE;
+      if (data) {
+        logs = [...logs, ...(data.logs ?? [])];
+        nextCursor = data.nextCursor ?? null;
+      }
       return response;
     });
     loadingOlder = false;
   }
 
   async function pollTail() {
-    // Cursor = newest row we hold (rows are newest-first), else the window start. Exact, never a Number (TOBS-139).
-    const after = tailCursor(logs, filters.rangeNanos.start);
+    // One poll at a time: each resumes at the cursor the previous one handed out. The first of a live session sends
+    // none and starts a few seconds back; rows the list already holds are dropped by id.
+    if (polling) return;
+    polling = true;
     await guard("tail logs", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/logs/tail", {
-        params: { path: { projectId }, query: { after, limit: PAGE, ...commonQuery() } },
+        params: { path: { projectId }, query: { cursor: tailCursor ?? undefined, limit: PAGE, ...commonQuery() } },
         ...timeout(),
       });
-      if (data && data.length > 0) logs = prependTail(logs, data);
+      if (data) {
+        logs = mergeTail(logs, data.logs ?? []);
+        tailCursor = data.cursor;
+      }
       return response;
     });
+    polling = false;
   }
 
   function onSearchInput() {
@@ -138,6 +154,7 @@
 
   function toggleLive() {
     live = !live;
+    tailCursor = null;
     if (!live) load();
   }
 </script>

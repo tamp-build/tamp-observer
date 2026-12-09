@@ -31,10 +31,14 @@ builder.Services.AddTampObserverStore(connectionString);
 // floor; only the Postgres read path is on by default, the analytical tiers are opt-in. The value matches
 // case-insensitively and an unknown one refuses to boot, read the same way as the evaluator's dials (TOBS-137).
 var storeTier = TierDials.Store(Environment.GetEnvironmentVariable(TierDials.StoreVariable));
+// The clock-skew tolerance the evaluator buckets the rollup with (TOBS-156). The tiers that answer rollup-shaped
+// reads from raw rows (DuckDB, and ClickHouse's top operations) chart those rows with it, so it must match the
+// evaluator's OBSERVER_CLOCK_SKEW_* settings.
+var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
 switch (storeTier)
 {
     case "duckdb":
-        builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString));
+        builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString, clockSkew: clockSkew));
         break;
     case "clickhouse":
         var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
@@ -42,7 +46,7 @@ switch (storeTier)
         // Metrics and the ingest-health rollup stay in Postgres on this tier (ADR 0005): the ClickHouse store reads
         // those from the Postgres floor rather than answering empty (TOBS-135).
         builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
-            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
+            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString), clockSkew));
         break;
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
@@ -111,6 +115,8 @@ builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceM
 // Browser front-door caps (TOBS-125): the replay chunk body (OBSERVER_REPLAY_MAX_CHUNK_MB) and the browser-telemetry
 // batch (OBSERVER_CLIENT_MAX_BATCH_KB, OBSERVER_CLIENT_MAX_EVENTS, OBSERVER_CLIENT_MAX_FIELD_CHARS).
 builder.Services.AddSingleton(IngestLimits.From(key => builder.Configuration[key]));
+// The clock the live tail's settle window reads (TOBS-150); a test host swaps in a fixed one.
+builder.Services.AddSingleton(TimeProvider.System);
 
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
 // connector. Off unless a collector endpoint is configured, so the floor is unaffected.
@@ -223,6 +229,10 @@ builder.Services.AddSingleton<IAlertRecorder>(new PostgresAlertRecorder(connecti
 
 // Unix-nanosecond timestamps go out as strings so a browser reads them exactly (TOBS-139); see UnixNanoJson.
 builder.Services.ConfigureHttpJsonOptions(o => UnixNanoJson.Apply(o.SerializerOptions));
+// A request that cannot be bound to an endpoint's parameters (a required query parameter left out, a value that does
+// not parse, a missing or malformed JSON body) throws, so BindingFailures can answer with a validation problem naming
+// the parameter instead of a bare 400 (TOBS-153). In every environment, not only Development.
+builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
 
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
@@ -261,6 +271,10 @@ app.Use(async (ctx, next) =>
 
 // A request under an API prefix that no endpoint matched is a JSON 404 problem (TOBS-146), whatever its method.
 app.Use(UnmatchedPaths.Middleware);
+// The router's own 405 (method) and 415 (content type) under an API prefix carry a problem body (TOBS-160).
+app.Use(UnmatchedPaths.RejectionMiddleware);
+// A request the framework could not bind is a 400 validation problem naming the parameter (TOBS-153).
+app.Use(BindingFailures.Middleware);
 
 app.UseAuthentication();
 app.UseAuthorization();
@@ -547,12 +561,17 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Save the routing matrix: the given rows replace the stored matrix (ADR 0016).
+// Save the routing matrix: the given rows replace the stored matrix (ADR 0016). An alert kind or channel type this
+// build does not know is a 400 ValidationProblem naming it (keyed rows[i].kind, rows[i].channels) and nothing is
+// saved (TOBS-153), rather than being dropped from the saved matrix without a word.
 api.MapPut("/channels/routing", async (RoutingUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
+        var errors = ChannelMapper.ValidateRouting(body);
+        if (errors.Count > 0)
+            return Results.ValidationProblem(errors, title: "The routing was not saved.");
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
         ChannelMapper.ApplyRouting(settings, body);
@@ -562,6 +581,7 @@ api.MapPut("/channels/routing", async (RoutingUpdate body, HttpContext http, IAl
     })
     .WithName("SaveChannelRouting")
     .Produces<ChannelsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Send a test alert through one channel and record the outcome (ADR 0016). A refused reachback channel or an
@@ -617,8 +637,9 @@ api.MapPost("/users/allow", async (AllowUserRequest body, HttpContext http, IAll
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ManageUsers, ct);
         if (denied is not null)
             return denied;
+        // A validation problem keyed by the field (TOBS-153), as every other refused input is, so the form can show it.
         if (string.IsNullOrWhiteSpace(body.Email))
-            return Results.BadRequest("email required");
+            return ReadQuery.Check().Error("email", "email is required").Problem!;
         // No role admits a viewer. A given role must name one (TOBS-130): a number such as "7" would store a role
         // that grants nothing and lists as a bare number, and a mistyped name would silently admit a viewer.
         var role = Role.Viewer;
@@ -1289,7 +1310,8 @@ api.MapGet("/projects/{projectId:guid}/versions/{versionId:guid}/symbols/missing
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Correlation anchored on a trace (the trace page's reverse link back to the issue + session). ViewTraces.
+// Correlation anchored on a trace (the trace page's reverse link back to the issue + session). ViewTraces. A trace
+// with no error occurrence and nothing stored under it is a 404 (TOBS-153), as the trace read is, not an empty walk.
 api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
         Guid projectId, string traceId,
         HttpContext http, IAllowedIdentityStore allow,
@@ -1304,13 +1326,17 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
         var view = await CorrelationBuilder.BuildAsync(
             projectId, occ ?? CorrelationBuilder.Anchor(traceId: traceId), issueId, errorType, issueShortId, store, replays, ct,
             hasError: occ is not null);
+        if (occ is null && view.Trace is null && view.Logs is null)
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "trace not found");
         return Results.Ok(view);
     })
     .WithName("TraceCorrelation")
     .Produces<CorrelationView>()
+    .ProducesProblem(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Correlation anchored on a session (the replay page's reverse link back to the issue + trace). ViewReplay.
+// Correlation anchored on a session (the replay page's reverse link back to the issue + trace). ViewReplay. A session
+// with no error occurrence and no recording is a 404 (TOBS-153), as the session detail is, not an empty walk.
 api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async (
         Guid projectId, string sessionId,
         HttpContext http, IAllowedIdentityStore allow,
@@ -1326,10 +1352,13 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async 
         var view = await CorrelationBuilder.BuildAsync(
             projectId, occ ?? CorrelationBuilder.Anchor(sessionId: sessionId), issueId, errorType, issueShortId, store, replays, ct,
             hasError: occ is not null);
+        if (occ is null && view.Replay is not { Available: true })
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "session not found");
         return Results.Ok(view);
     })
     .WithName("SessionCorrelation")
     .Produces<CorrelationView>()
+    .ProducesProblem(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
 // The occurrence's Issue, with its short number (TOBS-98) so the walk's Error card can show and link ISS-n.
@@ -1369,58 +1398,66 @@ api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
 
 // Logs explorer (read interface, ADR 0006; TOBS-38). ViewLogs. Optional filters narrow the window scan:
 // service/environment/version entity refs (environment and version must be the project's, TOBS-141), minimum
-// severity, logger category, free-text body search, the trace/session correlation keys, and `before` for keyset
-// "load older" paging (rows strictly older than it).
+// severity, logger category, free-text body search, and the trace/session correlation keys. Newest first, `limit` per
+// page (default 200, at most 1000). A full page carries `nextCursor`, the opaque (time, id) of its last row (TOBS-150):
+// sent back as `cursor` it loads the rows strictly older than that row, so rows sharing the boundary's nanosecond are
+// neither skipped nor repeated.
 api.MapGet("/projects/{projectId:guid}/logs", async (
         Guid projectId, long start, long end, Guid? service, int? minSeverity, int? limit,
-        string? category, string? q, Guid? environment, Guid? version, string? traceId, string? sessionId, long? before,
+        string? category, string? q, Guid? environment, Guid? version, string? traceId, string? sessionId, string? cursor,
         HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewLogs, ct);
         if (denied is not null)
             return denied;
-        var check = ReadQuery.Check().Window(start, end).Positive("limit", limit).Severity(minSeverity);
+        var check = ReadQuery.Check().Window(start, end).Positive("limit", limit).Severity(minSeverity)
+            .LogPageCursor(cursor, out var before);
         var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
         if (check.Problem is { } invalid)
             return invalid;
+        var size = Math.Min(limit ?? 200, LogCursors.MaxPage);
         var logs = await store.GetLogsAsync(
-            new LogQuery(projectId, new TimeWindow(start, end), service, minSeverity, limit ?? 200,
+            new LogQuery(projectId, new TimeWindow(start, end), service, minSeverity, size,
                 Category: category, Search: q, EnvironmentId: scope.EnvironmentId, VersionId: scope.VersionId,
-                TraceId: traceId, SessionId: sessionId, BeforeUnixNano: before), ct);
-        return Results.Ok(logs);
+                TraceId: traceId, SessionId: sessionId, Before: before), ct);
+        var next = logs.Count >= size ? LogCursors.Page(LogKey.Of(logs[^1])) : null;
+        return Results.Ok(new LogPageView(logs, next));
     })
     .WithName("ProjectLogs")
-    .Produces<IReadOnlyList<IngestedLog>>()
+    .Produces<LogPageView>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Live tail (TOBS-38). ViewLogs. Pull-based: the client polls with `after` = the newest TimeUnixNano it has
-// seen and gets records strictly newer than it, oldest-first, so it appends and advances the cursor. No
-// persistent connection (SSE/WebSocket) -- a plain polled GET survives the air-gap / CF-Access front door and
+// Live tail (TOBS-38, TOBS-150). ViewLogs. Pull-based: the client polls with `cursor` = the previous poll's cursor
+// (none on the first) and gets the logs RECEIVED since, oldest received first, plus the next cursor. Received order,
+// not event time, so a row that arrives late with an old timestamp still shows. The cursor trails "now" by a short
+// settle window (LogTail), so a row that becomes readable a moment late is served too; the client drops repeats by
+// id. No persistent connection (SSE/WebSocket) -- a plain polled GET survives the air-gap / CF-Access front door and
 // reconnects for free. The same narrowing filters as /logs apply so a tail can follow one service/category/search, and
 // the filter bar's environment and version (TOBS-141).
 api.MapGet("/projects/{projectId:guid}/logs/tail", async (
-        Guid projectId, long after, Guid? service, int? minSeverity, int? limit,
+        Guid projectId, string? cursor, Guid? service, int? minSeverity, int? limit,
         string? category, string? q, Guid? environment, Guid? version,
-        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, IScopeCatalog catalog, TimeProvider clock,
+        CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewLogs, ct);
         if (denied is not null)
             return denied;
-        var check = ReadQuery.Check().Positive("limit", limit).Severity(minSeverity);
+        var check = ReadQuery.Check().Positive("limit", limit).Severity(minSeverity).LogTailCursor(cursor, out var after);
         var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
         if (check.Problem is { } invalid)
             return invalid;
-        // Window lower bound = cursor, upper bound open; AfterUnixNano makes the bound strict so the cursor row
-        // is never re-sent. Ascending so the client can append in order.
-        var logs = await store.GetLogsAsync(
-            new LogQuery(projectId, new TimeWindow(after, long.MaxValue), service, minSeverity, limit ?? 200,
-                Category: category, Search: q, EnvironmentId: scope.EnvironmentId, VersionId: scope.VersionId,
-                AfterUnixNano: after, Ascending: true), ct);
-        return Results.Ok(logs);
+        var now = clock.GetUtcNow();
+        var from = after ?? LogTail.Start(now);
+        var size = Math.Min(limit ?? 200, LogCursors.MaxPage);
+        var page = await store.TailLogsAsync(
+            new LogTailQuery(projectId, from, service, minSeverity, size, Category: category, Search: q,
+                EnvironmentId: scope.EnvironmentId, VersionId: scope.VersionId), ct);
+        return Results.Ok(new LogTailView(page.Logs, LogCursors.Tail(LogTail.Next(from, page, size, now))));
     })
     .WithName("ProjectLogsTail")
-    .Produces<IReadOnlyList<IngestedLog>>()
+    .Produces<LogTailView>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
@@ -1474,11 +1511,13 @@ api.MapIssueTriage();
 // client calling a route that does not exist (or an id that fails a route constraint) must see that it does not. These
 // outrank the SPA fallback below by their literal prefix. GET and HEAD only, like the SPA fallback, so a real endpoint
 // refusing the method or content type still answers 405 or 415; other unmatched methods are answered by
-// UnmatchedPaths' middleware above. Anonymous on purpose and identical for every path: an unauthenticated caller
-// learns nothing but 404.
+// UnmatchedPaths' middleware above. Because they accept GET and HEAD, the router picks them over its own 405 for a
+// path real endpoints own only for other methods, so they answer that 405 with Allow themselves (TOBS-162).
+// Anonymous on purpose, like the router's 405: an unauthenticated caller learns a 404, or which methods a path takes,
+// which the anonymous OpenAPI document already lists.
 foreach (var prefix in UnmatchedPaths.Prefixes)
 {
-    app.MapFallback(prefix + "/{**path}", UnmatchedPaths.NotFound)
+    app.MapFallback(prefix + "/{**path}", UnmatchedPaths.Fallback)
         .WithMetadata(new HttpMethodMetadata([HttpMethods.Get, HttpMethods.Head]))
         .AllowAnonymous()
         .ExcludeFromDescription();

@@ -1166,6 +1166,11 @@ export interface components {
             rejected24h: number | string;
             /** Format: int64 */
             deadLetters: number | string;
+            /**
+             * Format: int64
+             * @default 0
+             */
+            rejectedRecords24h: number | string;
         };
         HealthView: {
             overallStatus: string;
@@ -1368,6 +1373,10 @@ export interface components {
              */
             errorCount: number | string;
         };
+        LogPageView: {
+            logs: components["schemas"]["IngestedLog"][];
+            nextCursor: null | string;
+        };
         LogsOnTrace: {
             /** Format: int32 */
             total: number | string;
@@ -1376,6 +1385,10 @@ export interface components {
             /** Format: int32 */
             warnCount: number | string;
             topMessage: null | string;
+        };
+        LogTailView: {
+            logs: components["schemas"]["IngestedLog"][];
+            cursor: string;
         };
         MeResponse: {
             subjectId: string;
@@ -1388,7 +1401,7 @@ export interface components {
             /** Format: int64 */
             startUnixNano: number | string;
             /** Format: double */
-            value: number | string;
+            value: null | number | string;
         };
         MetricLatest: {
             name: string;
@@ -1398,6 +1411,9 @@ export interface components {
             value: (number | string) | ("NaN" | "Infinity" | "-Infinity");
             /** Format: int64 */
             timeUnixNano: number | string;
+            kind: string;
+            /** Format: int32 */
+            points: number | string;
         };
         MissingScriptsView: {
             /** Format: uuid */
@@ -2229,6 +2245,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChannelsView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
                 };
             };
             /** @description Forbidden */
@@ -3797,7 +3822,7 @@ export interface operations {
                 version?: string;
                 traceId?: string;
                 sessionId?: string;
-                before?: number | string;
+                cursor?: string;
             };
             header?: never;
             path: {
@@ -3813,7 +3838,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["IngestedLog"][];
+                    "application/json": components["schemas"]["LogPageView"];
                 };
             };
             /** @description Bad Request */
@@ -3845,8 +3870,8 @@ export interface operations {
     };
     ProjectLogsTail: {
         parameters: {
-            query: {
-                after: number | string;
+            query?: {
+                cursor?: string;
                 service?: string;
                 minSeverity?: number | string;
                 limit?: number | string;
@@ -3869,7 +3894,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["IngestedLog"][];
+                    "application/json": components["schemas"]["LogTailView"];
                 };
             };
             /** @description Bad Request */
@@ -4094,7 +4119,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                };
             };
             /** @description Forbidden */
             403: {
@@ -4255,7 +4282,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                };
             };
             /** @description Forbidden */
             403: {

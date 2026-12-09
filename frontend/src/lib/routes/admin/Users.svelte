@@ -8,7 +8,8 @@
   import ErrorState from "../../components/ui/ErrorState.svelte";
   import Panel from "../../components/ui/Panel.svelte";
   import { timeAgo } from "../../format";
-  import { guard, timeout } from "../../net";
+  import { guard, timeout, type FieldErrors } from "../../net";
+  import { addOutcome } from "../../users";
 
   type User = components["schemas"]["UserView"];
 
@@ -20,6 +21,8 @@
   let role = $state("Viewer");
   let adding = $state(false);
   let addError = $state<string | null>(null);
+  // A refused email or role is shown beside its input (TOBS-153).
+  let fieldErrors = $state<FieldErrors>({});
 
   async function load() {
     loading = true;
@@ -37,12 +40,18 @@
     if (!email.trim()) return;
     adding = true;
     addError = null;
-    addError = await guard("add user", async () => {
-      const { response } = await api.POST("/api/users/allow", { body: { email: email.trim(), role }, ...timeout() });
+    fieldErrors = {};
+    let problem: unknown = undefined;
+    const failure = await guard("add user", async () => {
+      const { error: body, response } = await api.POST("/api/users/allow", { body: { email: email.trim(), role }, ...timeout() });
+      problem = body;
       return response;
     });
     adding = false;
-    if (!addError) {
+    const outcome = addOutcome(failure, problem);
+    fieldErrors = outcome.errors;
+    addError = outcome.message;
+    if (!failure) {
       email = "";
       await load();
     }
@@ -57,17 +66,35 @@
 
 <Panel label="Admit an account">
   <form class="add" onsubmit={add}>
-    <div class="field grow"><input bind:value={email} type="email" placeholder="email@org" aria-label="Email" /></div>
+    <div class="field grow">
+      <input
+        bind:value={email}
+        type="email"
+        name="email"
+        placeholder="email@org"
+        aria-label="Email"
+        aria-invalid={fieldErrors.email ? "true" : undefined}
+        aria-describedby={fieldErrors.email ? "err-user-email" : undefined}
+      />
+      {#if fieldErrors.email}<small class="ferr" id="err-user-email" data-field-error="email">{fieldErrors.email}</small>{/if}
+    </div>
     <div class="field role">
-      <select bind:value={role} aria-label="Role">
+      <select
+        bind:value={role}
+        name="role"
+        aria-label="Role"
+        aria-invalid={fieldErrors.role ? "true" : undefined}
+        aria-describedby={fieldErrors.role ? "err-user-role" : undefined}
+      >
         <option>Viewer</option>
         <option>Editor</option>
         <option>Admin</option>
       </select>
+      {#if fieldErrors.role}<small class="ferr" id="err-user-role" data-field-error="role">{fieldErrors.role}</small>{/if}
     </div>
     <button class="btn pri" disabled={adding || !email.trim()}>Add</button>
   </form>
-  {#if addError}<p class="err">Could not add ({addError}).</p>{/if}
+  {#if addError}<p class="err">{addError}</p>{/if}
 </Panel>
 
 <section class="panel">
@@ -124,5 +151,15 @@
   .err {
     color: var(--err);
     margin: var(--gap-2) 0 0;
+  }
+  .ferr {
+    display: block;
+    color: var(--err);
+    font-size: 12px;
+    margin-top: 4px;
+  }
+  .field input[aria-invalid="true"],
+  .field select[aria-invalid="true"] {
+    border-color: var(--err);
   }
 </style>

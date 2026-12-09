@@ -2,6 +2,7 @@ using Google.Protobuf;
 using OpenTelemetry.Proto.Common.V1;
 using OpenTelemetry.Proto.Metrics.V1;
 using OpenTelemetry.Proto.Resource.V1;
+using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Xunit;
 
@@ -99,6 +100,64 @@ public sealed class OtlpMetricsParseTests
 
         Assert.Equal([("requests", 5L, 7.0), ("requests", 6L, 7.5)], parsed[0].Metrics.Select(p => (p.Name, p.TimeUnixNano, p.Value)));
         Assert.Equal("/x", parsed[0].Metrics[1].Attributes["route"]);
+    }
+
+    [Fact]
+    public void Each_point_records_whether_it_came_from_a_gauge_or_a_sum()
+    {
+        // TOBS-155: the reads add a sum's tied attribute sets and average a gauge's, so the kind must survive parsing.
+        var sum = new Metric { Name = "requests", Sum = new Sum { IsMonotonic = true } };
+        sum.Sum.DataPoints.Add(Point(5, asInt: 7));
+
+        var parsed = OtlpParser.Parse("metrics", Payload(sum, GaugeMetric("up", Point(5, asInt: 1))));
+
+        Assert.Equal(
+            [("requests", MetricKinds.Sum), ("up", MetricKinds.Gauge)],
+            parsed[0].Metrics.Select(p => (p.Name, p.Kind)));
+    }
+
+    [Fact]
+    public void Points_flagged_as_holding_no_recorded_value_are_dropped()
+    {
+        // TOBS-155: FLAG_NO_RECORDED_VALUE (DataPointFlags bit 0) marks a point with no value, e.g. a series that went
+        // stale. Its value field is unset, which parses as 0: stored, that 0 would read as a real, newest reading. The
+        // payload is built with the official types, so the flag sits at the official field number.
+        var stale = Point(20, asDouble: 0);
+        stale.Flags = (uint)DataPointFlags.NoRecordedValueMask;
+        var otherBit = Point(30, asDouble: 4); // a bit the spec reserves: not "no value", so the point is kept
+        otherBit.Flags = 2;
+        var sum = new Metric { Name = "requests", Sum = new Sum() };
+        var staleSum = Point(20, asInt: 0);
+        staleSum.Flags = (uint)DataPointFlags.NoRecordedValueMask;
+        sum.Sum.DataPoints.Add(staleSum);
+        sum.Sum.DataPoints.Add(Point(10, asInt: 3));
+
+        var parsed = OtlpParser.Parse("metrics",
+            Payload(GaugeMetric("conn.open", Point(10, asDouble: 5), stale, otherBit), sum));
+
+        Assert.Equal(
+            [("conn.open", 10L, 5.0), ("conn.open", 30L, 4.0), ("requests", 10L, 3.0)],
+            parsed[0].Metrics.Select(p => (p.Name, p.TimeUnixNano, p.Value)));
+    }
+
+    [Fact]
+    public void Points_that_set_no_value_are_dropped_but_an_explicit_zero_is_kept()
+    {
+        // TOBS-158: a point with neither as_double nor as_int set carries no value even without the flag, and used to
+        // parse as 0. The oneof keeps presence on the wire, so a 0 that was really sent still arrives.
+        var none = new NumberDataPoint { StartTimeUnixNano = 19, TimeUnixNano = 20 };
+        var noneSum = new NumberDataPoint { StartTimeUnixNano = 19, TimeUnixNano = 20 };
+        var sum = new Metric { Name = "requests", Sum = new Sum() };
+        sum.Sum.DataPoints.Add(Point(10, asInt: 3));
+        sum.Sum.DataPoints.Add(noneSum);
+        sum.Sum.DataPoints.Add(Point(30, asInt: 0));
+
+        var parsed = OtlpParser.Parse("metrics",
+            Payload(GaugeMetric("conn.open", Point(10, asDouble: 5), none, Point(30, asDouble: 0)), sum));
+
+        Assert.Equal(
+            [("conn.open", 10L, 5.0), ("conn.open", 30L, 0.0), ("requests", 10L, 3.0), ("requests", 30L, 0.0)],
+            parsed[0].Metrics.Select(p => (p.Name, p.TimeUnixNano, p.Value)));
     }
 
     [Fact]

@@ -3,7 +3,26 @@ using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.Abstractions;
 
-/// <summary>A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano).</summary>
+/// <summary>
+/// A half-open time window in Unix nanoseconds: [StartUnixNano, EndUnixNano). An event belongs to it when its time
+/// (a span's start, a log's or a metric point's time) is at or after the start and strictly before the end, on every
+/// tier.
+/// <para>Reads served from the rollup (the span, operation and issue series and the top operations) can only see whole
+/// rollup buckets, so for them an event belongs to the window when its <see cref="RollupGrid">rollup bucket</see>
+/// start does (TOBS-143). Every tier answers those reads that way, the ones that scan raw events included, so they agree
+/// on any window; on a window whose ends lie on the rollup grid the two rules are the same. The time those reads bucket
+/// is the event's chart time (TOBS-156, <see cref="ClockSkewTolerance.ChartTime(long, long)"/>): its own time, or its
+/// receipt when its agent's clock is off by more than the tolerance.</para>
+/// <para>Every other read (log search and the live tail's window, trace views, raw percentiles and the Overview tiles
+/// they feed, operation issues, environment counts, occurrence anchors, metrics) windows on the event's own time, on
+/// every tier, deliberately (TOBS-159). Those reads hand back the events themselves: they display, sort and page on the
+/// time each event states ((time, id) log cursors, TOBS-150), and a window on another time would return rows that sort
+/// outside it and break the cursor's boundary. Their range predicates are also what each tier's time index serves (the
+/// ClickHouse sort key, the Postgres time indexes), where a chart-time predicate would read every row whose receipt
+/// could put it in the window. The cost is that an agent whose clock is off by more than the tolerance has its events
+/// charted at receipt in the series but found by a log search or a percentile only at the time the agent stated; the
+/// chart's count for such a window can therefore exceed what a raw read over the same window returns.</para>
+/// </summary>
 public readonly record struct TimeWindow(long StartUnixNano, long EndUnixNano);
 
 /// <summary>
@@ -29,8 +48,39 @@ public sealed record SpanQuery(
 
 /// <summary>Latency percentiles over a set of spans (nanoseconds), with the span count and, from the same read, how
 /// many of those spans failed (OTLP status code 2). The Overview's requests and error-rate tiles both read Count and
-/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140).</summary>
+/// ErrorCount, so the two can never disagree about the traffic they describe (TOBS-140). The percentiles are
+/// nearest-rank (<see cref="NearestRank"/>) on every tier (TOBS-143).</summary>
 public sealed record LatencyPercentiles(long Count, double P50, double P95, double P99, long ErrorCount = 0);
+
+/// <summary>
+/// The one percentile definition every tier uses for a percentile over raw spans (TOBS-143): nearest-rank. The p-th
+/// percentile of n values sorted ascending is the value at 1-based rank <c>ceil(p * n / 100)</c>, clamped to
+/// <c>[1, n]</c>, so it is always a duration that was actually observed.
+/// <para>Chosen over interpolating definitions (Postgres <c>percentile_cont</c>, DuckDB <c>quantile_cont</c>) and
+/// over engine-specific exact ones (ClickHouse <c>quantileExact</c>, which differs for even counts) because it is
+/// the only one every engine can compute identically: the rank is integer arithmetic,
+/// <c>(p * n + 99) / 100</c> with integer division, which each dialect writes the same way, and the answer is an
+/// element lookup in the sorted values, with no floating-point step that could round differently per engine. The
+/// tiers then agree to the nanosecond on the same data, which is what lets a parity test compare them exactly.</para>
+/// <para>Series p95 values (span and operation series, and an operation's overall p95) are a different, approximate
+/// statistic, the same on every tier: the estimate <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>
+/// reads from the summed per-minute latency histograms and their maximum. The Postgres and ClickHouse tiers read those
+/// from the rollup; DuckDB builds them from the raw spans on the same minute grid (TOBS-159), so a series p95 agrees
+/// to the nanosecond across tiers, while it can differ from this nearest-rank value over the same spans.</para>
+/// </summary>
+public static class NearestRank
+{
+    /// <summary>The 1-based rank of the <paramref name="percent"/>-th percentile among <paramref name="count"/>
+    /// values: <c>ceil(percent * count / 100)</c> clamped to <c>[1, count]</c>, in exact integer arithmetic. Zero
+    /// when there are no values.</summary>
+    public static long Rank(long count, int percent) =>
+        count <= 0 ? 0 : Math.Clamp((percent * count + 99) / 100, 1, count);
+
+    /// <summary>The nearest-rank <paramref name="percent"/>-th percentile of values already sorted ascending, or 0 for
+    /// none.</summary>
+    public static long Of(IReadOnlyList<long> sortedAscending, int percent) =>
+        sortedAscending.Count == 0 ? 0 : sortedAscending[(int)Rank(sortedAscending.Count, percent) - 1];
+}
 
 /// <summary>Per-operation frequency and error count.</summary>
 public sealed record OperationStat(string Operation, long Count, long ErrorCount);
@@ -72,24 +122,34 @@ public sealed record OperationIssue(string Operation, string Fingerprint, long C
 }
 
 /// <summary>
-/// The latest value of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
-/// value and per-service up/down tiles. <paramref name="Value"/> is the newest point exactly as reported, so it can be
-/// NaN or +/-Infinity (TOBS-149): on the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and
-/// <c>"-Infinity"</c>, the same representation the stored point uses, and a finite value stays a JSON number.
+/// The latest reading of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
+/// value and per-service up/down tiles. It is taken at the newest timestamp the service reported the metric at in the
+/// window (<paramref name="TimeUnixNano"/>), and combines the latest point of every series of it live then (each
+/// instance and attribute set that reported within <see cref="MetricReadings.Staleness"/> of it) by
+/// <see cref="MetricReadings"/> (TOBS-155, TOBS-158): a sum adds them, a gauge averages them. <paramref name="Kind"/>
+/// says which rule applied (<c>"sum"</c> or <c>"gauge"</c>) and <paramref name="Points"/> how many series it
+/// combined, so the panel can say "sum of 3" rather than present one attribute set's value as the metric's.
+/// <paramref name="Value"/> can be NaN or +/-Infinity (TOBS-149) when every one of those points was non-finite: on
+/// the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and <c>"-Infinity"</c>, the same
+/// representation the stored point uses, and a finite value stays a JSON number.
 /// </summary>
 public sealed record MetricLatest(
     string Name,
     Guid ServiceId,
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.AllowNamedFloatingPointLiterals)]
     double Value,
-    long TimeUnixNano);
+    long TimeUnixNano,
+    string Kind,
+    int Points);
 
 /// <summary>
-/// One bucket of a metric series: the bucket start (Unix nanos) and the gauge's last finite value in it (TOBS-43).
-/// Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value (TOBS-149), so a
-/// series value is always finite; a bucket with no finite point reads 0, like an empty one.
+/// One bucket of a metric series: the bucket start (Unix nanos) and the metric's reading at the newest instant in the
+/// bucket (TOBS-43), combining the latest point of every series live at that instant, across services when the read
+/// names none, exactly as <see cref="MetricLatest"/> is (TOBS-155, TOBS-158). Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value
+/// (TOBS-149), so a value is always finite. <paramref name="Value"/> is null when the bucket holds no finite point
+/// (TOBS-155): no data is a gap, never a 0 that reads like a real one.
 /// </summary>
-public sealed record MetricBucket(long StartUnixNano, double Value);
+public sealed record MetricBucket(long StartUnixNano, double? Value);
 
 /// <summary>The exception detail of an Issue's latest occurrence: the OTLP exception.* attributes, when present
 /// (TOBS-27). Stacktrace is the raw string; the API parses it into frames. ServiceId/VersionId identify the
@@ -118,14 +178,50 @@ public sealed record EnvironmentCount(Guid? EnvironmentId, long Count);
 public sealed record TraceView(IReadOnlyList<IngestedSpan> Spans, IReadOnlyList<IngestedLog> Logs);
 
 /// <summary>
+/// A log's place in the explorer's order (TOBS-150): its time, then its document id. Every tier sorts logs by time and
+/// breaks a tie on the id compared as its lowercase text form (TOBS-143), so a page boundary that falls between two
+/// rows of the same nanosecond is still a single point, and "load older" resumes exactly after the last row it served.
+/// </summary>
+public readonly record struct LogKey(long TimeUnixNano, Guid Id)
+{
+    /// <summary>The key of a log as served.</summary>
+    public static LogKey Of(IngestedLog log) => new(log.TimeUnixNano, log.Id);
+}
+
+/// <summary>
+/// A log's place in received order (TOBS-150), which live tail follows: the time the ingest front door accepted the
+/// record, in whole Unix microseconds as the tier stores it, then the document id as its lowercase text form. Received
+/// order rather than event time, so a row that arrives late, carrying an event time older than the rows already
+/// tailed, still appears. The microseconds are the tier's own value (Postgres keeps received time to the microsecond),
+/// so a key handed back by a tier always names exactly one point in that tier's order.
+/// </summary>
+public readonly record struct LogReceipt(long ReceivedUnixMicros, Guid Id) : IComparable<LogReceipt>
+{
+    /// <summary>Received order: the microseconds, then the id as lowercase text, as every tier sorts.</summary>
+    public int CompareTo(LogReceipt other) =>
+        ReceivedUnixMicros != other.ReceivedUnixMicros
+            ? ReceivedUnixMicros.CompareTo(other.ReceivedUnixMicros)
+            : string.CompareOrdinal(Id.ToString(), other.Id.ToString());
+
+    /// <summary>The position a tail reads everything received from <paramref name="at"/> (to the microsecond) on
+    /// after: the last place in the microsecond before it.</summary>
+    public static LogReceipt StartingAt(DateTimeOffset at) =>
+        new((at.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10 - 1, MaxId);
+
+    /// <summary>The received time as a <see cref="DateTimeOffset"/>.</summary>
+    public DateTimeOffset ReceivedAt => DateTimeOffset.UnixEpoch.AddTicks(ReceivedUnixMicros * 10);
+
+    // ffffffff-ffff-ffff-ffff-ffffffffffff: the last id in text order, so "after (t, MaxId)" is "received after t".
+    private static readonly Guid MaxId = new(Enumerable.Repeat((byte)0xff, 16).ToArray());
+}
+
+/// <summary>
 /// Scope for a log query (TOBS-38 logs explorer). A Project + window, plus optional narrowing filters:
 /// Service / Environment / Version entity refs, minimum OTLP severity, exact logger Category
 /// (<c>attributes["log.category"]</c>), case-insensitive free-text <see cref="Search"/> over the body, and the
-/// correlation keys TraceId / SessionId. <see cref="BeforeUnixNano"/> pages OLDER records (keyset pagination:
-/// return rows strictly before this time, newest first) so the explorer can "load older" without OFFSET scans.
-/// <see cref="AfterUnixNano"/> + <see cref="Ascending"/> drive live tail: return rows strictly NEWER than the
-/// cursor, oldest-first, so the client appends and advances the cursor each poll (pull-based tail, no persistent
-/// connection -- consistent with the air-gap posture).
+/// correlation keys TraceId / SessionId. <see cref="Before"/> pages OLDER records (keyset pagination over
+/// <see cref="LogKey"/>, TOBS-150: return rows strictly before that (time, id), newest first) so the explorer can "load
+/// older" without OFFSET scans and without skipping or repeating rows that share the boundary's nanosecond.
 /// All filters are optional; the baseline query (project + window, newest-first, bounded by Limit) is unchanged.
 /// </summary>
 public sealed record LogQuery(
@@ -140,9 +236,35 @@ public sealed record LogQuery(
     Guid? VersionId = null,
     string? TraceId = null,
     string? SessionId = null,
-    long? BeforeUnixNano = null,
-    long? AfterUnixNano = null,
+    LogKey? Before = null,
     bool Ascending = false);
+
+/// <summary>
+/// Scope for a live-tail poll (TOBS-150): the logs of a Project received strictly after <see cref="After"/>, oldest
+/// received first, narrowed by the same filters the explorer offers a tail, the filter bar's Environment and Version
+/// included (TOBS-141). There is no event-time window: a row is in the tail because it arrived, whatever time it
+/// carries.
+/// </summary>
+public sealed record LogTailQuery(
+    Guid ProjectId,
+    LogReceipt After,
+    Guid? ServiceId = null,
+    int? MinSeverityNumber = null,
+    int Limit = 200,
+    string? Category = null,
+    string? Search = null,
+    Guid? EnvironmentId = null,
+    Guid? VersionId = null)
+{
+    /// <summary>The narrowing filters as a <see cref="LogQuery"/> (window and cursor unset), so a tier applies them
+    /// exactly as it does for the explorer, the Environment and Version included (TOBS-141).</summary>
+    public LogQuery Filters => new(ProjectId, new TimeWindow(long.MinValue, long.MaxValue), ServiceId, MinSeverityNumber,
+        Limit, Category, Search, EnvironmentId, VersionId);
+}
+
+/// <summary>A live-tail page: the logs in received order and the position of the last of them, as the tier holds it,
+/// which is where the next poll resumes. <see cref="Last"/> is null when the page is empty.</summary>
+public sealed record LogTailPage(IReadOnlyList<IngestedLog> Logs, LogReceipt? Last);
 
 /// <summary>The latest occurrence of an Issue: the span or log that most recently matched it, with the
 /// correlation keys needed for the walk (ADR 0014). Fingerprint links it back to its Issue (needed when the
@@ -175,6 +297,10 @@ public interface IObservabilityStore
 
     /// <summary>Recent logs for a Project over the window, newest first (the log explorer, ADR 0006).</summary>
     Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default);
+
+    /// <summary>The logs received after the query's position, oldest received first (live tail, TOBS-150), with the
+    /// position of the last one served.</summary>
+    Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default);
 
     /// <summary>The latest error occurrence (span or log) stamped with the given Issue fingerprint, or null if
     /// none is stored. Drives the correlation walk: from an Issue to its most recent trace and session.</summary>
@@ -211,13 +337,17 @@ public interface IObservabilityStore
     Task<IReadOnlyList<string>> GetEnvironmentFingerprintsAsync(
         Guid projectId, IReadOnlyCollection<Guid> environmentIds, CancellationToken ct = default);
 
-    /// <summary>Latest value per (metric name, service) over the window (TOBS-43), optionally only the points stamped
-    /// with one Environment and/or Version (TOBS-141).</summary>
+    /// <summary>Latest reading per (metric name, service) over the window (TOBS-43), combined as
+    /// <see cref="MetricReadings.Latest"/> combines it (TOBS-155), optionally only over the points stamped with one
+    /// Environment and/or Version (TOBS-141).</summary>
     Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
         Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);
 
-    /// <summary>Dense per-bucket last value of a named gauge over the window (TOBS-43), optionally for one service,
-    /// and optionally only the points stamped with one Environment and/or Version (TOBS-141).</summary>
+    /// <summary>Dense per-bucket reading of a named metric over the window (TOBS-43), optionally for one service, combined
+    /// as <see cref="MetricReadings.Series"/> combines it (TOBS-155); a bucket with no finite point is null. Providers
+    /// pass the reducer the <see cref="MetricReadings.Staleness"/> before the window too, so the first buckets count
+    /// every instance still live there (TOBS-158). Optionally only over the points stamped with one Environment and/or
+    /// Version (TOBS-141).</summary>
     Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(
         Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null,
         Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default);

@@ -29,9 +29,10 @@ var rawBucketTier = TierDials.RawBucket(Environment.GetEnvironmentVariable(TierD
 var sinkTier = TierDials.Sink(Environment.GetEnvironmentVariable(TierDials.SinkVariable));
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
 // Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
-// pending are redelivered to its successor at once; set a distinct one per evaluator only when running several. Entries
-// another consumer has left pending longer than the claim idle time are claimed. An entry delivered more than the max
-// deliveries without being consumed is quarantined with its last error instead of blocking the stream.
+// pending are redelivered to its successor at once. A standby evaluator can share it, since it reads only once it holds
+// the writer lock (TOBS-136). Entries another consumer has left pending longer than the claim idle time are claimed. An
+// entry delivered more than the max deliveries without being consumed is quarantined with its last error instead of
+// blocking the stream.
 var valkeyConsumer = Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CONSUMER");
 var valkeyClaimIdle = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CLAIM_IDLE_SEC"), out var ci) && ci > 0
@@ -48,6 +49,19 @@ var spoolOrphanGrace = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_ORPHAN_GRACE_SEC"), out var og) && og > 0
         ? Math.Max(og, 60)
         : (int)FileSpoolRawBucketReader.DefaultOrphanGrace.TotalSeconds);
+// File spool only (TOBS-133), the counterpart of OBSERVER_VALKEY_MAX_DELIVERIES: an event the evaluator fails to consume
+// this many times, not counting transient failures (the store unreachable or timed out), is quarantined with its last
+// error instead of stopping the spool. Default 10, the same as the Valkey tier.
+var spoolMaxAttempts =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_SPOOL_MAX_ATTEMPTS"), out var sma) && sma > 0
+        ? sma
+        : FileSpoolRawBucketReader.DefaultMaxAttempts;
+// Quarantined bytes kept for replay (TOBS-133): pruned past this many days, and past this many MB in total (oldest
+// first). The quarantine records themselves are kept.
+var quarantinePayloadRetentionDays =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS"), out var qd) && qd > 0 ? qd : 30;
+var quarantinePayloadMaxMb =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_QUARANTINE_PAYLOAD_MAX_MB"), out var qm) && qm > 0 ? qm : 1024;
 // Retention windows (TOBS-24 raw telemetry + TOBS-25 rollup). Raw spans/logs/metrics default to 30 days; the
 // rollup is kept longer (default 90) so aggregates outlive the raw events. Used by both the ClickHouse TTL and
 // the Postgres prune service below.
@@ -57,6 +71,19 @@ var rollupRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSER
 var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_RETENTION_DAYS"), out var hd) && hd > 0 ? hd : 30;
 // Keep window of the alert history (TOBS-99): alerts fired longer ago than this are pruned.
 var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ALERT_HISTORY_RETENTION_DAYS"), out var ad) && ad > 0 ? ad : 30;
+// How far an event's own time may sit from when the collector received it before the agent's clock is taken to be
+// wrong and the event is charted at its received time instead (TOBS-156): OBSERVER_CLOCK_SKEW_PAST_MINUTES (default a
+// day) and OBSERVER_CLOCK_SKEW_FUTURE_MINUTES (default 15). The rollup is bucketed with it, its retention allows the
+// past bound on top of the window, and the API must be given the same values for the reads it answers from raw rows.
+var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
+
+// The admin one-shots below apply the schema too, so after an upgrade one of them may be the first process to start
+// and so the one that performs the version sequence repair (TOBS-136): log it as the hosts do (TOBS-157).
+static async Task ApplySchemaAsync(IDocumentStore store, string connectionString)
+{
+    using var loggers = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
+    await ObserverSchemaStartup.ApplyAndLogAsync(store, connectionString, loggers.CreateLogger<ObserverSchemaStartup>());
+}
 
 // Admin one-shot: create the trust-root Project (ADR 0007: a human creates projects; they are never
 // auto-created from telemetry). Usage: create-project <key> [name]
@@ -65,7 +92,7 @@ if (args.Length >= 2 && args[0] == "create-project")
     var key = args[1];
     var name = args.Length >= 3 ? args[2] : key;
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     await using var admin = store.LightweightSession();
     admin.Store(new Project { Key = key, Name = name, CreatedAtUtc = DateTimeOffset.UtcNow });
     await admin.SaveChangesAsync();
@@ -87,7 +114,7 @@ if (args.Length >= 2 && args[0] == "allow-user")
         return;
     }
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
+    await ApplySchemaAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
     Console.WriteLine($"allowed '{AllowedIdentity.Normalize(email)}' as {role}");
     return;
@@ -100,9 +127,9 @@ if (args.Length >= 2 && args[0] == "allow-user")
 // re-run at any time, including while the evaluator is admitting. Events older than the rollup retention
 // (OBSERVER_ROLLUP_RETENTION_DAYS) are skipped. Usage: rollup-backfill (Postgres floor), or
 // OBSERVER_SINK=clickhouse rollup-backfill (ClickHouse tier, where the raw spans/logs live in ClickHouse).
-static RollupFold NewRollupFold()
+RollupFold NewRollupFold()
 {
-    var fold = new RollupAccumulator();
+    var fold = new RollupAccumulator(clockSkew: clockSkew);
     return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
 }
 
@@ -110,8 +137,8 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse"
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
-    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays);
-    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays);
+    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew);
+    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill (clickhouse): folded {result.Spans} spans + {result.Logs} logs into "
         + $"{result.RollupRows} rollup rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
@@ -120,8 +147,8 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse"
 if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
-    await ObserverSchema.ApplyAsync(store, connectionString);
-    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
+    await ApplySchemaAsync(store, connectionString);
+    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
@@ -147,10 +174,27 @@ if (sinkTier == "clickhouse")
     // Retry briefly so a just-started ClickHouse that is healthy but not yet query-ready does not crash boot.
     for (var attempt = 1; ; attempt++)
     {
-        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays); break; }
+        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew); break; }
         catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
     }
 }
+
+// One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
+// lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
+// database logs that it is standing by and takes over when the first stops. Boot work that writes data runs once the
+// lock is held, before the first drain: the Issue short numbers (TOBS-65), which the evaluator assigns as it creates
+// Issues, so it owns the counter and ledger. The backfill numbers any Issue written before numbering existed: existing
+// Issues take the low numbers in first-seen order, and new ones continue after them.
+builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
+    connectionString,
+    async ct =>
+    {
+        var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);
+        if (backfilled > 0)
+            sp.GetRequiredService<ILogger<EvaluatorWriterLock>>().LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
+    },
+    sp.GetRequiredService<IHostApplicationLifetime>(),
+    sp.GetRequiredService<ILogger<EvaluatorWriterLock>>()));
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
@@ -163,9 +207,11 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
     // "file", the only other value TierDials admits. A consumed spool file that cannot be deleted is held, never
     // admitted twice, and logged here (TOBS-116); orphans past the grace period are removed and unreadable files
     // skipped (TOBS-118).
+    // An event that keeps failing is quarantined after OBSERVER_SPOOL_MAX_ATTEMPTS (TOBS-133).
     _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
     {
         OrphanGrace = spoolOrphanGrace,
+        MaxAttempts = spoolMaxAttempts,
     },
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
@@ -216,16 +262,20 @@ builder.Services.AddSingleton(sp => new AlertDelivery(
     sp.GetRequiredService<ILogger<AlertDelivery>>(),
     publicUrl));
 builder.Services.AddHostedService<AlertDeliveryWorker>();
+builder.Services.AddSingleton(clockSkew);
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
-// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history), pruned hourly.
-// Windows are configured at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health
-// events and the alert history to 30. Issues/entities/auth are never pruned.
+// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history + TOBS-133
+// quarantined bytes), pruned hourly. Windows are configured at the top; raw spans/logs/metrics default to 30 days, the
+// rollup to 90, closed health events, the alert history and quarantined bytes to 30 (the bytes also to 1024 MB in
+// total). Issues/entities/auth and quarantine records are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
-        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
+        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays), clockSkew,
+        QuarantinePayloads: TimeSpan.FromDays(quarantinePayloadRetentionDays),
+        QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L)));
 
 var host = builder.Build();
 
@@ -234,13 +284,9 @@ var host = builder.Build();
 // purges by the retention pass), the alert history (TOBS-99) and outbox (TOBS-128), and the Issue short numbers
 // (TOBS-65). Postgres is always the system of record, so this runs whatever the telemetry-tier dial. Serialized with
 // the API's own apply and any other evaluator's by an advisory lock; on an existing schema it creates nothing.
-await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-
-// Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
-// The backfill ensures them, then numbers any Issue written before numbering existed, before the first drain:
-// existing Issues take the low numbers in first-seen order, and new ones continue after them.
-var backfilled = await IssueShortIds.BackfillAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-if (backfilled > 0)
-    Console.WriteLine($"issue short ids: numbered {backfilled} existing issue(s)");
+// It also repairs version sequences that concurrent evaluators duplicated before TOBS-136, before Marten builds the
+// unique (ServiceId, Sequence) index the duplicates would refuse (whichever process applies the schema first does it).
+await ObserverSchemaStartup.ApplyAndLogAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString,
+    host.Services.GetRequiredService<ILogger<ObserverSchemaStartup>>());
 
 await host.RunAsync();

@@ -22,11 +22,17 @@ namespace Tamp.Observer.Storage.Postgres;
 /// the same transaction, so a re-run produces the same tables rather than adding to them, a failed or cancelled
 /// run leaves the previous result in place, and readers see the old twins until the new ones commit. Two runs at
 /// once are refused rather than interleaved.</item>
-/// <item><b>Bounded by rollup retention.</b> Events older than the retention window (in whole rollup buckets) are
-/// skipped; the twins are pruned with the live rollup.</item>
-/// <item><b>Bounded memory.</b> Rows stream one event-time day at a time and each day's fold is reconciled and
+/// <item><b>Bounded by rollup retention.</b> Events charted before the retention window (in whole rollup buckets,
+/// with the past clock-skew tolerance on top, as the rollup prune allows) are skipped; the twins are pruned with the
+/// live rollup.</item>
+/// <item><b>Bounded memory.</b> Rows stream one chart-time day at a time and each day's fold is reconciled and
 /// written before the next. Buckets never straddle a day.</item>
 /// </list>
+/// <para>Days are chart-time days (TOBS-156, <see cref="ClockSkewTolerance"/>), the time the fold buckets each event
+/// at, so a skewed agent's event is folded with the day its bucket is in and never reconciled or written twice. A
+/// chart time is the event's own time or its received time, so each day reads the rows whose event time or received
+/// time falls in it, both through their indexes, and keeps exactly those whose chart time does. The tolerance must be
+/// the one the fold was built with.</para>
 /// </summary>
 public static class PostgresRollupBackfill
 {
@@ -47,13 +53,16 @@ public static class PostgresRollupBackfill
     internal const long LockKey = 0x746F_6273_5F72_6266; // "tobs_rbf"
 
     /// <summary>Run the backfill. <paramref name="newFold"/> makes a fresh fold per day; <paramref name="nowUnixNano"/>
-    /// pins "now" for the retention bound (defaults to the wall clock). Throws <see cref="InvalidOperationException"/>
-    /// if another backfill is running against the same database.</summary>
+    /// pins "now" for the retention bound (defaults to the wall clock); <paramref name="clockSkew"/> is the tolerance
+    /// the fold charts with (null: the default). Throws <see cref="InvalidOperationException"/> if another backfill is
+    /// running against the same database.</summary>
     public static async Task<RollupBackfillResult> RunAsync(
         IDocumentStore store, string connectionString, Func<RollupFold> newFold,
-        int retentionDays = DefaultRetentionDays, long? nowUnixNano = null, CancellationToken ct = default)
+        int retentionDays = DefaultRetentionDays, long? nowUnixNano = null, ClockSkewTolerance? clockSkew = null,
+        CancellationToken ct = default)
     {
-        var cutoff = Cutoff(retentionDays, nowUnixNano ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L);
+        var skew = clockSkew ?? ClockSkewTolerance.Default;
+        var cutoff = Cutoff(retentionDays, nowUnixNano ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L, skew.PastNano);
 
         // Schema first, outside the snapshot: the rollup tables and twins, and Marten's telemetry tables (absent on
         // an install that has never admitted a span or a log).
@@ -81,10 +90,20 @@ public static class PostgresRollupBackfill
         {
             var (from, to) = DayRange(day, cutoff);
             var fold = newFold();
-            spans += await StreamAsync(conn, tx, SpanDocTable, SpanTime, from, to,
-                r => fold.AddSpan(serializer.FromJson<IngestedSpan>(r, 0)), ct);
-            logs += await StreamAsync(conn, tx, LogDocTable, LogTime, from, to,
-                r => fold.AddLog(serializer.FromJson<IngestedLog>(r, 0)), ct);
+            spans += await StreamAsync(conn, tx, SpanDocTable, SpanTime, from, to, r =>
+            {
+                var span = serializer.FromJson<IngestedSpan>(r, 0);
+                if (!InDay(skew.ChartTime(span.StartUnixNano, span.ReceivedAt), from, to)) return false;
+                fold.AddSpan(span);
+                return true;
+            }, ct);
+            logs += await StreamAsync(conn, tx, LogDocTable, LogTime, from, to, r =>
+            {
+                var log = serializer.FromJson<IngestedLog>(r, 0);
+                if (!InDay(skew.ChartTime(log.TimeUnixNano, log.ReceivedAt), from, to)) return false;
+                fold.AddLog(log);
+                return true;
+            }, ct);
             var folded = fold.Build();
             var residual = RollupResidual.Subtract(folded, await LiveAsync(conn, tx, folded, ct));
             rows += await WriteAsync(conn, tx, residual, ct);
@@ -94,23 +113,41 @@ public static class PostgresRollupBackfill
         return new RollupBackfillResult(spans, logs, rows, cutoff);
     }
 
-    /// <summary>The event-time lower bound: <paramref name="retentionDays"/> before now, floored to a whole rollup
-    /// bucket. A non-positive retention falls back to the default.</summary>
-    internal static long Cutoff(int retentionDays, long nowUnixNano)
+    /// <summary>The chart-time lower bound: <paramref name="retentionDays"/> and <paramref name="skewPastNano"/> (the
+    /// past clock-skew tolerance, which the rollup prune also allows) before now, floored to a whole rollup bucket. A
+    /// non-positive retention falls back to the default.</summary>
+    internal static long Cutoff(int retentionDays, long nowUnixNano, long skewPastNano = 0)
     {
         var days = retentionDays > 0 ? retentionDays : DefaultRetentionDays;
-        return Floor(nowUnixNano - days * DayNanos, BucketNanos);
+        return Floor(nowUnixNano - days * DayNanos - Math.Max(0, skewPastNano), BucketNanos);
     }
+
+    private static bool InDay(long chartNano, long from, long to) => chartNano >= from && chartNano < to;
 
     internal static long Floor(long value, long step) => value - (((value % step) + step) % step);
 
-    /// <summary>The event-time range of Unix day <paramref name="day"/>, clipped below at the cutoff.</summary>
+    /// <summary>The chart-time range of Unix day <paramref name="day"/>, clipped below at the cutoff.</summary>
     internal static (long From, long To) DayRange(long day, long cutoff) => (Math.Max(day * DayNanos, cutoff), (day + 1) * DayNanos);
 
     // The JSON event-time field as bigint, written exactly as Marten's computed index on it so the index serves it.
     private static string Time(string field) => $"CAST(data ->> '{field}' as bigint)";
 
-    // The event-time days (Unix day numbers) holding at least one span or log inside retention.
+    // The received time as timestamptz, the expression of the ReceivedAt index the raw prune also uses, so the index
+    // serves it. Postgres keeps microseconds, so it can sit up to a millisecond away from the millisecond-truncated
+    // received time the fold charts with; the reads widen by that and filter exactly in C#.
+    private static string Received => TelemetryRetention.ReceivedAtExpr;
+    private static readonly TimeSpan Slack = TimeSpan.FromMilliseconds(1);
+
+    // The received time's Unix day, from the received timestamp less the slack and as is, so both days it could
+    // chart in are covered.
+    private static string ReceivedDays(string table) => $@"
+    SELECT DISTINCT floor(extract(epoch from {Received} - interval '1 millisecond') / 86400)::bigint AS d FROM {table} WHERE {Received} >= @rcutoff
+    UNION
+    SELECT DISTINCT floor(extract(epoch from {Received}) / 86400)::bigint AS d FROM {table} WHERE {Received} >= @rcutoff";
+
+    // Candidate chart-time days (Unix day numbers) inside retention: every day holding an event time or a received
+    // time of a span or log, a superset of the days holding a chart time. A day with nothing charted in it folds to
+    // nothing and writes nothing.
     private static async Task<List<long>> PendingDaysAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cutoff, CancellationToken ct)
     {
         var sql = $@"
@@ -118,9 +155,15 @@ SELECT d FROM (
     SELECT DISTINCT {Time(SpanTime)} / {DayNanos} AS d FROM {SpanDocTable} WHERE {Time(SpanTime)} >= @cutoff
     UNION
     SELECT DISTINCT {Time(LogTime)} / {DayNanos} AS d FROM {LogDocTable} WHERE {Time(LogTime)} >= @cutoff
-) days ORDER BY d";
+    UNION
+    {ReceivedDays(SpanDocTable)}
+    UNION
+    {ReceivedDays(LogDocTable)}
+) days WHERE d >= @cutoffDay ORDER BY d";
         await using var cmd = new NpgsqlCommand(sql, conn, tx);
         cmd.Parameters.AddWithValue("cutoff", cutoff);
+        cmd.Parameters.AddWithValue("rcutoff", Timestamp(cutoff) - Slack);
+        cmd.Parameters.AddWithValue("cutoffDay", Floor(cutoff, DayNanos) / DayNanos);
         var days = new List<long>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
@@ -128,23 +171,32 @@ SELECT d FROM (
         return days;
     }
 
+    // The rows that may chart in [from, to): event time in it, or received time in it (widened by the slack). add
+    // folds a row that does and reports whether it did; the count is of rows folded.
     private static async Task<long> StreamAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, string table, string field, long from, long to,
-        Action<NpgsqlDataReader> add, CancellationToken ct)
+        Func<NpgsqlDataReader, bool> add, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(
-            $"SELECT data FROM {table} WHERE {Time(field)} >= @from AND {Time(field)} < @to", conn, tx);
+            $"SELECT data FROM {table} WHERE ({Time(field)} >= @from AND {Time(field)} < @to) "
+            + $"OR ({Received} >= @rfrom AND {Received} < @rto)", conn, tx);
         cmd.Parameters.AddWithValue("from", from);
         cmd.Parameters.AddWithValue("to", to);
+        cmd.Parameters.AddWithValue("rfrom", Timestamp(from) - Slack);
+        cmd.Parameters.AddWithValue("rto", Timestamp(to) + Slack);
         long n = 0;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            add(reader);
-            n++;
+            if (add(reader))
+                n++;
         }
         return n;
     }
+
+    // A Unix-nanosecond time as a UTC timestamp (microsecond precision is all Postgres keeps).
+    private static DateTimeOffset Timestamp(long unixNano) =>
+        DateTimeOffset.UnixEpoch.AddTicks(unixNano / 100);
 
     // The live rollup rows for exactly the keys the fold produced (by primary key, so each is an index lookup).
     private static async Task<RollupDelta> LiveAsync(NpgsqlConnection conn, NpgsqlTransaction tx, RollupDelta fold, CancellationToken ct)
@@ -209,7 +261,7 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
         const NpgsqlDbType Hist = NpgsqlDbType.Array | NpgsqlDbType.Bigint;
 
         await CopyAsync(conn, RollupSchema.SignalTable,
-            "project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist",
+            "project_id, service_id, signal, bucket_start, event_count, error_count, bytes, lat_hist, fresh_hist, lat_max",
             delta.Signals, async (w, r) =>
             {
                 await w.WriteAsync(r.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -221,9 +273,10 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(r.Bytes, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(r.LatHist, Hist, ct);
                 await w.WriteAsync(r.FreshHist, Hist, ct);
+                await w.WriteAsync(r.LatMaxNano, NpgsqlDbType.Bigint, ct);
             }, ct);
         await CopyAsync(conn, RollupSchema.OperationTable,
-            "project_id, service_id, operation, bucket_start, count, error_count, lat_hist",
+            "project_id, service_id, operation, bucket_start, count, error_count, lat_hist, lat_max",
             delta.Operations, async (w, o) =>
             {
                 await w.WriteAsync(o.ProjectId, NpgsqlDbType.Uuid, ct);
@@ -233,6 +286,7 @@ JOIN unnest(@p, @s, @k, @b) AS k(p, s, x, b)
                 await w.WriteAsync(o.Count, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(o.ErrorCount, NpgsqlDbType.Bigint, ct);
                 await w.WriteAsync(o.LatHist, Hist, ct);
+                await w.WriteAsync(o.LatMaxNano, NpgsqlDbType.Bigint, ct);
             }, ct);
         await CopyAsync(conn, RollupSchema.IssueTable,
             "project_id, service_id, fingerprint, bucket_start, count",

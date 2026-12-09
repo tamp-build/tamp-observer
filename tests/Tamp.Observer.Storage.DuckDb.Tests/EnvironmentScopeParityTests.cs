@@ -129,31 +129,33 @@ public sealed class EnvironmentScopeParityTests(DuckDbPostgresFixture db) : ICla
     [Fact]
     public async Task Metric_reads_are_narrowed_by_environment_and_version_on_every_tier()
     {
+        // One instance per point, so each is its own series and the reducer (MetricReadings, a gauge averages its live
+        // series) shows exactly which points the scope let through.
         var (project, svc) = (Guid.NewGuid(), Guid.NewGuid());
         var (staging, prod) = (Guid.NewGuid(), Guid.NewGuid());
         var (v1, v2) = (Guid.NewGuid(), Guid.NewGuid());
         await db.Save(
-            At(Metric(project, svc, "queue.depth", 1, 100), staging, v1),
-            At(Metric(project, svc, "queue.depth", 2, 200), staging, v2),
-            At(Metric(project, svc, "queue.depth", 3, 300), prod, v1),
-            At(Metric(project, svc, "queue.depth", 4, 400), prod, v2),
-            At(Metric(project, svc, "queue.depth", 5, 500), null, v1));
+            At(Metric(project, svc, "queue.depth", 1, 100, instance: "i1"), staging, v1),
+            At(Metric(project, svc, "queue.depth", 2, 200, instance: "i2"), staging, v2),
+            At(Metric(project, svc, "queue.depth", 4, 300, instance: "i3"), prod, v1),
+            At(Metric(project, svc, "queue.depth", 8, 400, instance: "i4"), prod, v2),
+            At(Metric(project, svc, "queue.depth", 16, 500, instance: "i5"), null, v1));
 
         var window = new TimeWindow(0, 1000);
         foreach (var (tier, store) in Tiers())
         {
             async Task<double> Latest(Guid? env, Guid? ver) =>
                 Assert.Single(await store.GetLatestMetricsAsync(project, window, env, ver)).Value;
-            Assert.True(await Latest(null, null) == 5, $"{tier}: unscoped");
-            Assert.True(await Latest(staging, null) == 2, $"{tier}: staging");
-            Assert.True(await Latest(prod, v1) == 3, $"{tier}: prod v1");
-            Assert.True(await Latest(null, v2) == 4, $"{tier}: v2");
+            Assert.True(await Latest(null, null) == 31.0 / 5, $"{tier}: unscoped");
+            Assert.True(await Latest(staging, null) == 1.5, $"{tier}: staging");
+            Assert.True(await Latest(prod, v1) == 4, $"{tier}: prod v1");
+            Assert.True(await Latest(null, v2) == 5, $"{tier}: v2");
             Assert.True((await store.GetLatestMetricsAsync(project, window, Guid.NewGuid())).Count == 0, $"{tier}: no points");
 
             var series = await store.GetMetricSeriesAsync(project, "queue.depth", window, 2, null, staging, null);
-            Assert.True(series.SequenceEqual([new MetricBucket(0, 2), new MetricBucket(500, 0)]), $"{tier}: staging series [{string.Join(", ", series)}]");
+            Assert.True(series.SequenceEqual([new MetricBucket(0, 1.5), new MetricBucket(500, null)]), $"{tier}: staging series [{string.Join(", ", series)}]");
             var v1Series = await store.GetMetricSeriesAsync(project, "queue.depth", window, 2, svc, null, v1);
-            Assert.True(v1Series.SequenceEqual([new MetricBucket(0, 3), new MetricBucket(500, 5)]), $"{tier}: v1 series [{string.Join(", ", v1Series)}]");
+            Assert.True(v1Series.SequenceEqual([new MetricBucket(0, 2.5), new MetricBucket(500, 7)]), $"{tier}: v1 series [{string.Join(", ", v1Series)}]");
         }
     }
 

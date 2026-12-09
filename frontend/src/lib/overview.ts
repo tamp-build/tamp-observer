@@ -48,11 +48,22 @@ export function metricReading(value: number | string | null | undefined): { text
   return { text: n > 0 ? "+Inf" : "-Inf", finite: false, title: "the latest point reported an infinite value" };
 }
 
-/** A metric series as the sparkline draws it. The API keeps non-finite points out of a series (TOBS-149); anything that
- *  still is not a finite number reads as an empty bucket (0) rather than breaking the line. */
-export function finiteSeries(buckets: readonly { value: number | string }[] | null | undefined): number[] {
+/** A metric series as the sparkline draws it. A bucket with no data is null on the wire (TOBS-155) and stays null, so
+ *  the sparkline leaves a gap instead of drawing a 0 that reads like a real one. The API keeps non-finite points out of
+ *  a series (TOBS-149); anything that still is not a finite number is a gap too, never NaN on the line. */
+export function finiteSeries(buckets: readonly { value?: number | string | null }[] | null | undefined): (number | null)[] {
   return (buckets ?? []).map((b) => {
+    if (b.value == null) return null;
     const n = Number(b.value);
-    return Number.isFinite(n) ? n : 0;
+    return Number.isFinite(n) ? n : null;
   });
+}
+
+/** How a latest reading was combined (TOBS-155), when it combined more than one point: the latest points of several
+ *  series of the metric (instances and attribute sets) live at the reading's instant (TOBS-158), which the API adds for
+ *  a sum and averages for a gauge. Null for one point, where the reading is simply that point's value. */
+export function metricCombination(kind: string | null | undefined, points: number | string | null | undefined): string | null {
+  const n = Number(points ?? 1);
+  if (!Number.isFinite(n) || n <= 1) return null;
+  return `${kind === "sum" ? "sum" : "mean"} of ${n} series`;
 }

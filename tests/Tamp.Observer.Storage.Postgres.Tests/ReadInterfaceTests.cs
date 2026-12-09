@@ -276,34 +276,32 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
         Assert.Single(bySession);
         Assert.Equal(svcB, bySession[0].ServiceId);
 
-        // Keyset "load older" paging: only rows strictly older than the cursor, newest first.
-        var older = await _reads.GetLogsAsync(new LogQuery(project, window, BeforeUnixNano: 4000));
+        // Keyset "load older" paging: only rows strictly older than the cursor, newest first. An old time-only cursor
+        // (the empty id) excludes its whole nanosecond.
+        var older = await _reads.GetLogsAsync(new LogQuery(project, window, Before: new LogKey(4000, Guid.Empty)));
         Assert.Equal(3, older.Count);
         Assert.True(older[0].TimeUnixNano < 4000);
         Assert.Equal(3000, older[0].TimeUnixNano); // newest-first among those older than 4000
     }
 
     [Fact]
-    public async Task Log_tail_returns_strictly_newer_rows_oldest_first()
+    public async Task Log_tail_returns_rows_received_after_the_cursor_oldest_received_first()
     {
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
-        await StoreRichLog(project, service, 1000, 17, "db.query", "first", "s");
-        await StoreRichLog(project, service, 2000, 17, "db.query", "second", "s");
-        await StoreRichLog(project, service, 3000, 17, "db.query", "third", "s");
+        var at = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+        await StoreRichLog(project, service, 3000, 17, "db.query", "first", "s", at);
+        await StoreRichLog(project, service, 1000, 17, "db.query", "second", "s", at.AddSeconds(1));
+        await StoreRichLog(project, service, 2000, 17, "db.query", "third", "s", at.AddSeconds(2));
 
-        // Tail from a cursor at 1000: only strictly-newer rows, oldest-first for appending.
-        var tail = await _reads.GetLogsAsync(new LogQuery(
-            project, new TimeWindow(1000, long.MaxValue), AfterUnixNano: 1000, Ascending: true));
+        // Received order, not event time: the second row arrived after the first though its time is older.
+        var tail = await _reads.TailLogsAsync(new LogTailQuery(project, LogReceipt.StartingAt(at.AddSeconds(1))));
+        Assert.Equal(["second", "third"], tail.Logs.Select(l => l.Body));
 
-        Assert.Equal(2, tail.Count);
-        Assert.Equal(2000, tail[0].TimeUnixNano); // oldest-first
-        Assert.Equal(3000, tail[1].TimeUnixNano);
-
-        // Advancing the cursor to the newest seen returns nothing until more arrives.
-        var caughtUp = await _reads.GetLogsAsync(new LogQuery(
-            project, new TimeWindow(3000, long.MaxValue), AfterUnixNano: 3000, Ascending: true));
-        Assert.Empty(caughtUp);
+        // Resuming at the last row served returns nothing until more arrives.
+        var caughtUp = await _reads.TailLogsAsync(new LogTailQuery(project, tail.Last!.Value));
+        Assert.Empty(caughtUp.Logs);
+        Assert.Null(caughtUp.Last);
     }
 
     [Fact]
@@ -376,7 +374,8 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
     }
 
     private async Task StoreRichLog(
-        Guid project, Guid service, long time, int severity, string category, string body, string session)
+        Guid project, Guid service, long time, int severity, string category, string body, string session,
+        DateTimeOffset? receivedAt = null)
     {
         await using var s = _store.LightweightSession();
         s.Store(new IngestedLog
@@ -394,7 +393,7 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
                 ["tamp.session.id"] = session,
             },
             ReceiptId = Guid.NewGuid().ToString("N"),
-            ReceivedAt = DateTimeOffset.UtcNow,
+            ReceivedAt = receivedAt ?? DateTimeOffset.UtcNow,
         });
         await s.SaveChangesAsync();
     }

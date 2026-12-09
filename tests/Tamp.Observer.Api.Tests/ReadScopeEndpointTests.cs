@@ -40,7 +40,7 @@ public sealed class ReadScopeEndpointTests
         "metrics?start=0&end=10",
         "metrics/series?start=0&end=10&name=up",
         "logs?start=0&end=10",
-        "logs/tail?after=0",
+        "logs/tail",
         "issues",
         "issues/counts",
         "sessions",
@@ -152,13 +152,14 @@ public sealed class ReadScopeEndpointTests
         var ver = app.Catalog.AddVersion(Project, Service, "3.1.0", 2);
         using var client = app.CreateAuthedClient();
 
-        var response = await client.GetAsync($"/api/projects/{Project}/logs/tail?after=5&environment={env.Id}&version={ver.Id}");
+        var response = await client.GetAsync($"/api/projects/{Project}/logs/tail?environment={env.Id}&version={ver.Id}");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var q = app.Store.LastLogQuery!;
+        var q = app.Store.LastTailQuery!;
         Assert.Equal(env.Id, q.EnvironmentId);
         Assert.Equal(ver.Id, q.VersionId);
-        Assert.Equal(5, q.AfterUnixNano);
+        // The tier applies them through the same filters as the explorer.
+        Assert.Equal((env.Id, ver.Id), (q.Filters.EnvironmentId, q.Filters.VersionId));
     }
 
     [Fact]

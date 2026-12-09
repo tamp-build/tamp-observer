@@ -1,3 +1,4 @@
+using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Xunit;
 
@@ -44,6 +45,48 @@ public sealed class RollupAccumulatorTests
     }
 
     [Fact]
+    public void The_slowest_span_is_kept_per_signal_and_operation_bucket()
+    {
+        // TOBS-143: the maximum that bounds a percentile read from the histogram.
+        var a = new RollupAccumulator();
+        a.AddSpan(P, S, "op", 1 * Sec, 9_000_000, false, null, null, 0);
+        a.AddSpan(P, S, "op", 2 * Sec, 5_000_000, false, null, null, 0);
+        a.AddSpan(P, S, "other", 3 * Sec, 12_000_000, false, null, null, 0);
+        a.AddSpan(P, S, "op", 70 * Sec, 1_000, false, null, null, 0); // the next bucket
+        a.AddLog(P, S, 4 * Sec, false, null, null, 0);                 // logs carry no latency
+
+        var delta = a.Build();
+        Assert.Equal([12_000_000L, 1_000], delta.Signals.Where(r => r.Signal == "span").OrderBy(r => r.BucketStart).Select(r => r.LatMaxNano));
+        Assert.Equal(0, delta.Signals.Single(r => r.Signal == "log").LatMaxNano);
+        Assert.Equal(9_000_000, delta.Operations.Single(o => o.Operation == "op" && o.BucketStart == 0).LatMaxNano);
+        Assert.Equal(12_000_000, delta.Operations.Single(o => o.Operation == "other").LatMaxNano);
+    }
+
+    [Theory]
+    [InlineData(1, 50, 1)]
+    [InlineData(1, 99, 1)]
+    [InlineData(2, 50, 1)]   // ceil(1.0)
+    [InlineData(4, 50, 2)]
+    [InlineData(5, 50, 3)]   // ceil(2.5)
+    [InlineData(20, 95, 19)] // exactly 19: no floating-point step to land on 19.000000000000004 and round to 20
+    [InlineData(21, 95, 20)] // ceil(19.95)
+    [InlineData(100, 99, 99)]
+    [InlineData(101, 99, 100)]
+    [InlineData(0, 50, 0)]
+    public void Nearest_rank_is_exact_integer_arithmetic(long count, int percent, long rank) =>
+        Assert.Equal(rank, Tamp.Observer.Storage.Abstractions.NearestRank.Rank(count, percent));
+
+    [Fact]
+    public void Nearest_rank_picks_an_observed_value()
+    {
+        long[] sorted = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        Assert.Equal(50, Tamp.Observer.Storage.Abstractions.NearestRank.Of(sorted, 50));
+        Assert.Equal(100, Tamp.Observer.Storage.Abstractions.NearestRank.Of(sorted, 95));
+        Assert.Equal(100, Tamp.Observer.Storage.Abstractions.NearestRank.Of(sorted, 99));
+        Assert.Equal(0, Tamp.Observer.Storage.Abstractions.NearestRank.Of([], 50));
+    }
+
+    [Fact]
     public void Metric_points_count_into_their_own_signal_bucket()
     {
         var a = new RollupAccumulator();
@@ -58,5 +101,55 @@ public sealed class RollupAccumulatorTests
         Assert.Equal(Sec, metric[0].AdmitMaxNano);
         Assert.Equal((60 * Sec, 1L), (metric[1].BucketStart, metric[1].EventCount));
         Assert.Equal(0, metric[1].LatHist.Sum()); // metric points carry no latency
+    }
+
+    private const long Day = 86_400 * Sec;
+    private static readonly long Now = DateTimeOffset.Parse("2026-12-09T10:00:00Z").ToUnixTimeMilliseconds() * 1_000_000L;
+    private static long BucketOf(long t) => t - t % RollupAccumulator.DefaultBucketNanos;
+
+    /// <summary>TOBS-156: a clock far off charts at its received time, in every rollup and the session set; the source
+    /// delay is still measured from the event's own time.</summary>
+    [Theory]
+    [InlineData(-365 * Day)] // a year slow
+    [InlineData(2 * Day)]    // two days fast
+    public void A_skewed_clock_is_bucketed_at_its_received_time(long offset)
+    {
+        var a = new RollupAccumulator();
+        var received = Now + 17 * Sec;
+        a.AddSpan(P, S, "op", received + offset, 1000, isError: true, "fp", "sess", receivedAtNano: received);
+        a.AddLog(P, S, received + offset, isError: true, "fp", "sess", receivedAtNano: received);
+        a.AddMetric(P, S, received + offset, receivedAtNano: received);
+
+        var delta = a.Build();
+        Assert.All(delta.Signals, r => Assert.Equal(BucketOf(received), r.BucketStart));
+        Assert.Equal(BucketOf(received), Assert.Single(delta.Operations).BucketStart);
+        Assert.Equal((BucketOf(received), 2L), (Assert.Single(delta.Issues).BucketStart, delta.Issues[0].Count));
+        Assert.Equal(received, Assert.Single(delta.Sessions).LastSeenNano);
+        var fresh = delta.Signals.Single(r => r.Signal == "span").FreshHist;
+        Assert.Equal(1, fresh[LatencyHistogram.Bucketize(Math.Max(0, -offset))]);
+    }
+
+    [Fact]
+    public void An_honest_clock_is_bucketed_at_its_own_time_even_when_delivered_late()
+    {
+        var a = new RollupAccumulator();
+        var happened = Now - 20 * 3600 * Sec; // twenty hours before it arrived: inside the default day
+        a.AddSpan(P, S, "op", happened, 1000, isError: true, "fp", "sess", receivedAtNano: Now);
+        var delta = a.Build();
+        Assert.Equal(BucketOf(happened), Assert.Single(delta.Signals).BucketStart);
+        Assert.Equal(happened, Assert.Single(delta.Sessions).LastSeenNano);
+    }
+
+    [Fact]
+    public void The_tolerance_is_configurable()
+    {
+        var a = new RollupAccumulator(clockSkew: new ClockSkewTolerance(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(1)));
+        a.AddSpan(P, S, "late", Now - 10 * 60 * Sec, 1000, false, null, null, receivedAtNano: Now);  // past 5 min
+        a.AddSpan(P, S, "fast", Now + 2 * 60 * Sec, 1000, false, null, null, receivedAtNano: Now);   // past 1 min
+        a.AddSpan(P, S, "ok", Now - 4 * 60 * Sec, 1000, false, null, null, receivedAtNano: Now);
+        var ops = a.Build().Operations.ToDictionary(o => o.Operation, o => o.BucketStart);
+        Assert.Equal(BucketOf(Now), ops["late"]);
+        Assert.Equal(BucketOf(Now), ops["fast"]);
+        Assert.Equal(BucketOf(Now - 4 * 60 * Sec), ops["ok"]);
     }
 }

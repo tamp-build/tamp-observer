@@ -191,6 +191,7 @@ public sealed class SessionViewsTests
         public Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) => throw new NotSupportedException();

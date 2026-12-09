@@ -9,10 +9,14 @@ namespace Tamp.Observer.Evaluator;
 /// buckets across four rollups: signal (count/error/bytes + latency+freshness histograms), operation (span
 /// name: calls/errors + latency), issue (per-fingerprint occurrence count), and an issue-session dedup set.
 /// <see cref="Build"/> emits one row per (key, bucket) so the sink does one upsert per bucket, not per event.
+/// <para>Every event is bucketed, and its session last-seen kept, at its chart time (TOBS-156,
+/// <see cref="ClockSkewTolerance"/>): its own time when that is within the tolerance of when the collector received
+/// it, otherwise the received time, so an agent whose clock is far off charts when its data arrived. The source delay
+/// (freshness) is still measured from the event's own time, which is how the skew shows up.</para>
 /// </summary>
-public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.DefaultBucketNanos)
+public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.DefaultBucketNanos, ClockSkewTolerance? clockSkew = null)
 {
-    public const long DefaultBucketNanos = 60_000_000_000L; // 60s
+    public const long DefaultBucketNanos = RollupGrid.BucketNanos; // 60s
 
     private sealed class SignalAgg
     {
@@ -21,12 +25,14 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         public readonly long[] Fresh = LatencyHistogram.Empty();
         public readonly long[] Admit = LatencyHistogram.Empty();
         public long AdmitMax;
+        public long LatMax;
     }
 
     private sealed class OpAgg
     {
         public long Count, Error;
         public readonly long[] Lat = LatencyHistogram.Empty();
+        public long LatMax;
     }
 
     private readonly Dictionary<(Guid P, Guid S, string Signal, long Bucket), SignalAgg> _signals = [];
@@ -34,17 +40,22 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
     private readonly Dictionary<(Guid P, Guid S, string Fp, long Bucket), long> _issues = [];
     private readonly Dictionary<(Guid P, Guid S, string Fp, string Sid), long> _sessions = [];
     private readonly long _bucket = bucketNanos > 0 ? bucketNanos : DefaultBucketNanos;
+    private readonly ClockSkewTolerance _skew = clockSkew ?? ClockSkewTolerance.Default;
 
     private long BucketOf(long eventNano) => eventNano - (eventNano % _bucket);
 
     public void AddSpan(Guid projectId, Guid serviceId, string name, long startUnixNano, long durationNano,
         bool isError, string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
     {
-        var start = BucketOf(startUnixNano);
+        var at = _skew.ChartTime(startUnixNano, receivedAtNano);
+        var start = BucketOf(at);
         var sig = Signal(projectId, serviceId, "span", start);
         sig.Event++;
         if (isError) sig.Error++;
-        LatencyHistogram.Observe(sig.Lat, Math.Max(0, durationNano));
+        var duration = Math.Max(0, durationNano);
+        LatencyHistogram.Observe(sig.Lat, duration);
+        // The slowest span in the histogram (TOBS-143): bounds the percentile read back from it.
+        sig.LatMax = Math.Max(sig.LatMax, duration);
         LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - startUnixNano));
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
@@ -52,22 +63,24 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         if (!_ops.TryGetValue(opKey, out var op)) _ops[opKey] = op = new OpAgg();
         op.Count++;
         if (isError) op.Error++;
-        LatencyHistogram.Observe(op.Lat, Math.Max(0, durationNano));
+        LatencyHistogram.Observe(op.Lat, duration);
+        op.LatMax = Math.Max(op.LatMax, duration);
 
-        Occurrence(projectId, serviceId, fingerprint, start, sessionId, startUnixNano);
+        Occurrence(projectId, serviceId, fingerprint, start, sessionId, at);
     }
 
     public void AddLog(Guid projectId, Guid serviceId, long timeUnixNano, bool isError,
         string? fingerprint, string? sessionId, long receivedAtNano, long admittedAtNano = 0)
     {
-        var start = BucketOf(timeUnixNano);
+        var at = _skew.ChartTime(timeUnixNano, receivedAtNano);
+        var start = BucketOf(at);
         var sig = Signal(projectId, serviceId, "log", start);
         sig.Event++;
         if (isError) sig.Error++;
         LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - timeUnixNano));
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
 
-        Occurrence(projectId, serviceId, fingerprint, start, sessionId, timeUnixNano);
+        Occurrence(projectId, serviceId, fingerprint, start, sessionId, at);
     }
 
     /// <summary>Fold an already-stored span (a backfill over persisted telemetry, not the admit path). Uses the
@@ -83,12 +96,13 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
         AddLog(l.ProjectId, l.ServiceId, l.TimeUnixNano, l.SeverityNumber >= 17,
             l.Fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), ReceivedNano(l.ReceivedAt));
 
-    private static long ReceivedNano(DateTimeOffset receivedAt) => receivedAt.ToUnixTimeMilliseconds() * 1_000_000L;
+    private static long ReceivedNano(DateTimeOffset receivedAt) => ClockSkewTolerance.ReceivedNano(receivedAt);
+
     /// <summary>Count one gauge/sum metric point into the "metric" signal (TOBS-33 throughput by signal). Metric
     /// points carry no latency and never open Issues, so only the count, source delay and raw-bucket wait move.</summary>
     public void AddMetric(Guid projectId, Guid serviceId, long timeUnixNano, long receivedAtNano, long admittedAtNano = 0)
     {
-        var sig = Signal(projectId, serviceId, "metric", BucketOf(timeUnixNano));
+        var sig = Signal(projectId, serviceId, "metric", BucketOf(_skew.ChartTime(timeUnixNano, receivedAtNano)));
         sig.Event++;
         LatencyHistogram.Observe(sig.Fresh, Math.Max(0, receivedAtNano - timeUnixNano));
         ObserveAdmit(sig, receivedAtNano, admittedAtNano);
@@ -143,11 +157,11 @@ public sealed class RollupAccumulator(long bucketNanos = RollupAccumulator.Defau
 
         var signals = new List<SignalRollupRow>(_signals.Count);
         foreach (var (k, a) in _signals)
-            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax));
+            signals.Add(new SignalRollupRow(k.P, k.S, k.Signal, k.Bucket, a.Event, a.Error, a.Bytes, a.Lat, a.Fresh, a.Admit, a.AdmitMax, a.LatMax));
 
         var ops = new List<OperationRollupRow>(_ops.Count);
         foreach (var (k, a) in _ops)
-            ops.Add(new OperationRollupRow(k.P, k.S, k.Op, k.Bucket, a.Count, a.Error, a.Lat));
+            ops.Add(new OperationRollupRow(k.P, k.S, k.Op, k.Bucket, a.Count, a.Error, a.Lat, a.LatMax));
 
         var issues = new List<IssueRollupRow>(_issues.Count);
         foreach (var (k, c) in _issues)

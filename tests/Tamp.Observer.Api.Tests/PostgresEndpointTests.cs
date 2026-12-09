@@ -397,19 +397,25 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     }
 
     [Fact]
-    public async Task Channel_routing_keeps_only_known_kinds_and_channels()
+    public async Task Channel_routing_saves_known_kinds_and_channels_and_refuses_unknown_ones()
     {
         await ResetChannelsAsync();
         using var admin = fx.As(PostgresApiFixture.AdminEmail);
 
         var view = await (await admin.PutAsJsonAsync("/api/channels/routing", new RoutingUpdate(
-            [
-                new RoutingRow("NewIssue", ["smtp", "slack", "smtp", "fax"]),
-                new RoutingRow("NotAKind", ["smtp"]),
-            ])))
+            [new RoutingRow("newissue", ["smtp", "Slack", "smtp"])])))
             .Content.ReadFromJsonAsync<ChannelsView>();
+        // TOBS-153: an unknown kind or channel is named in a 400 and nothing is saved, rather than dropped.
+        var refused = await admin.PutAsJsonAsync("/api/channels/routing", new RoutingUpdate(
+            [
+                new RoutingRow("NewIssue", ["smtp", "fax"]),
+                new RoutingRow("NotAKind", ["smtp"]),
+            ]));
         var reread = await admin.GetFromJsonAsync<ChannelsView>("/api/channels");
 
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        var problem = await refused.Content.ReadFromJsonAsync<Microsoft.AspNetCore.Mvc.ValidationProblemDetails>();
+        Assert.Equal(["rows[0].channels", "rows[1].kind"], problem!.Errors.Keys.Order());
         foreach (var v in new[] { view!, reread! })
         {
             Assert.Equal(["smtp", "slack"], v.Routing.Single(r => r.Kind == "NewIssue").Channels);

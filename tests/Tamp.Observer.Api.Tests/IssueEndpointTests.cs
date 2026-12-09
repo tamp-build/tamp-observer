@@ -283,13 +283,15 @@ public sealed class IssueEndpointTests
     [Fact]
     public async Task Trace_correlation_without_an_occurrence_anchors_on_the_trace_with_no_error()
     {
-        // TOBS-147: a trace with no error still walks to itself, and says there is no error to show.
+        // TOBS-147: a trace with no error still walks to itself, and says there is no error to show. It has to be
+        // stored: one with nothing under it is a 404 (TOBS-153).
         using var app = new ApiFactory();
+        app.Store.Traces["quiet"] = new TraceView([], [ReadEndpointTests.Log("quiet", 9, "a log")]);
         using var client = app.CreateAuthedClient();
 
-        var view = await client.GetFromJsonAsync<CorrelationView>($"/api/projects/{Project}/traces/nothing/correlation");
+        var view = await client.GetFromJsonAsync<CorrelationView>($"/api/projects/{Project}/traces/quiet/correlation");
 
-        Assert.Equal(new CorrelationView(null, null, null, "nothing", null, null, null, null, null, null, HasError: false), view);
+        Assert.Equal(new CorrelationView(null, null, null, "quiet", null, null, null, new LogsOnTrace(1, 0, 0, "a log"), null, null, HasError: false), view);
     }
 
     [Fact]

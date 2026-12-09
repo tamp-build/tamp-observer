@@ -12,6 +12,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// <item>Counts and histogram cells subtract and floor at zero. A live cell can only exceed the fold where the
 /// events behind it are gone (raw telemetry is pruned before the rollup) or the payload bytes, which only
 /// admission can measure; neither is something the backfill can add back.</item>
+/// <item>The latency maximum (TOBS-143) is kept from the fold, not subtracted: a maximum merges by taking the larger,
+/// and the fold's is the maximum over every stored event of the bucket, so the twin's row read together with the live
+/// one still yields the bucket's true maximum.</item>
 /// <item>Rows with nothing left are dropped, so a fully live bucket writes nothing.</item>
 /// <item>Sessions pass through unchanged: the session set is a dedup keyed on (fingerprint, session) that keeps the
 /// latest time seen, so re-stating a pair the live set already holds never changes a read.</item>
