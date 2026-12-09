@@ -78,7 +78,14 @@ if (args.Length >= 2 && args[0] == "create-project")
 if (args.Length >= 2 && args[0] == "allow-user")
 {
     var email = args[1];
-    var role = args.Length >= 3 && Enum.TryParse<Role>(args[2], ignoreCase: true, out var r) ? r : Role.Viewer;
+    // A role by name only (TOBS-130): a number such as "7" would store a role that grants nothing.
+    var role = Role.Viewer;
+    if (args.Length >= 3 && !EnumNames.TryParse(args[2], out role))
+    {
+        Console.Error.WriteLine($"unknown role '{args[2]}': must be one of {string.Join(", ", EnumNames.Lower<Role>())}");
+        Environment.ExitCode = 2;
+        return;
+    }
     using var store = ObserverStore.For(connectionString);
     await ObserverSchema.ApplyAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
