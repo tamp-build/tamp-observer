@@ -375,13 +375,16 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
 * **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
   from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
   own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`; an empty or blank
-  `service.name` counts as missing), so a valid project's data is never quarantined because another sender's
+  `service.name` or `tamp.project.key` counts as missing), so a valid project's data is never quarantined because another sender's
   resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
   failing (below). The Storage & health page counts each quarantined resource or item once under **rejected**,
   with the spans, logs and metric points in them beside it.
 * **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
   (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
-  as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
+  as the sender sent it; a quarantined whole item keeps the item. Credential-bearing attributes are gated in the
+  kept bytes as in admitted telemetry (TOBS-181): the key stays and the value becomes `[tamp:not-captured]`, in
+  resource, span, span event, log record and number data point attributes. Scope and link attributes, histogram and
+  summary points, and an item that does not parse are kept as sent. They live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
   than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one

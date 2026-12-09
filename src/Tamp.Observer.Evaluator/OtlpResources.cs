@@ -58,7 +58,12 @@ public sealed record ParsedSpan(
     long StartUnixNano, long EndUnixNano, int StatusCode, string? StatusMessage,
     IReadOnlyDictionary<string, string> Attributes,
     IReadOnlyList<IReadOnlyDictionary<string, string>>? ExceptionEvents = null,
-    int SanitizedChars = 0);
+    int SanitizedChars = 0)
+{
+    /// <summary>How long the span lasted, never negative (TOBS-189): a span with no end time (0) or one that ends
+    /// before it starts lasted 0, which is how the rollup already counted it, rather than a negative duration.</summary>
+    public long DurationNano => Math.Max(0, EndUnixNano - StartUnixNano);
+}
 
 /// <summary>A log record extracted from a logs payload. <paramref name="SanitizedChars"/> as on
 /// <see cref="ParsedSpan"/>.</summary>
