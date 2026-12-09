@@ -106,7 +106,10 @@ public sealed class HealthReportIntegrationTests : IAsyncLifetime
         var view = await HealthReport.BuildAsync(
             _conn, valkeyConn: null, "duckdb", clickHouse: true, _docs, new FakeObservabilityStore(), "24h", CancellationToken.None);
 
-        Assert.Equal("critical", view.OverallStatus); // Valkey is not configured, so buffering cannot be read
+        // Valkey is optional: not configured reads as off (never critical), so a default install is healthy.
+        Assert.Equal("healthy", view.OverallStatus);
+        Assert.Equal("off", view.Components.Single(c => c.Name == "Valkey").Status);
+        Assert.Equal("off", view.Pipeline.Single(p => p.Name == "Valkey streams").Status);
         Assert.Null(view.Valkey);
         Assert.Null(view.Kpis.IngestRatePerSec);
         Assert.Null(view.Kpis.FreshnessP95Sec);

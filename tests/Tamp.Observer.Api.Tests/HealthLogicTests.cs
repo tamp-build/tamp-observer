@@ -25,21 +25,80 @@ public sealed class HealthLogicTests
     [Fact]
     public void Valkey_status_is_critical_when_unreachable_warn_when_lagging_else_ok()
     {
-        Assert.Equal("crit", HealthLogic.ValkeyStatus(null));
-        Assert.Equal("warn", HealthLogic.ValkeyStatus(Valkey(("raw", 9000, "warn"))));
-        Assert.Equal("ok", HealthLogic.ValkeyStatus(Valkey(("raw", 1, "ok"))));
+        Assert.Equal("crit", HealthLogic.ValkeyStatus(null, configured: true));
+        Assert.Equal("warn", HealthLogic.ValkeyStatus(Valkey(("raw", 9000, "warn")), configured: true));
+        Assert.Equal("ok", HealthLogic.ValkeyStatus(Valkey(("raw", 1, "ok")), configured: true));
     }
+
+    [Fact]
+    public void Valkey_status_is_off_when_not_configured() =>
+        Assert.Equal("off", HealthLogic.ValkeyStatus(null, configured: false));
 
     [Fact]
     public void Overall_names_the_failing_component()
     {
-        Assert.Equal(("critical", "Valkey is unreachable; ingest buffering cannot be read."), HealthLogic.Overall(null, postgresOk: true));
-        Assert.Equal(("critical", "Postgres is unreachable."), HealthLogic.Overall(Valkey(("raw", 0, "ok")), postgresOk: false));
-        Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(Valkey(("raw", 0, "ok")), postgresOk: true));
+        Assert.Equal(("critical", "Valkey is unreachable; ingest buffering cannot be read."), HealthLogic.Overall(null, valkeyConfigured: true, postgresOk: true));
+        Assert.Equal(("critical", "Postgres is unreachable."), HealthLogic.Overall(Valkey(("raw", 0, "ok")), valkeyConfigured: true, postgresOk: false));
+        Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(Valkey(("raw", 0, "ok")), valkeyConfigured: true, postgresOk: true));
 
-        var (status, msg) = HealthLogic.Overall(Valkey(("quiet", 3, "ok"), ("raw", 9000, "warn")), postgresOk: true);
+        var (status, msg) = HealthLogic.Overall(Valkey(("quiet", 3, "ok"), ("raw", 9000, "warn")), valkeyConfigured: true, postgresOk: true);
         Assert.Equal("degraded", status);
         Assert.StartsWith("raw is backing up (9,003 pending)", msg);
+    }
+
+    [Fact]
+    public void Overall_is_healthy_without_valkey_when_it_is_not_configured()
+    {
+        Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(null, valkeyConfigured: false, postgresOk: true));
+        Assert.Equal(("critical", "Postgres is unreachable."), HealthLogic.Overall(null, valkeyConfigured: false, postgresOk: false));
+    }
+
+    // ----- optional components (a default install must not read as failing) -----
+
+    [Fact]
+    public void Unconfigured_valkey_reads_not_configured_in_the_pipeline_and_the_components()
+    {
+        var stage = HealthLogic.Pipeline(null, valkeyConfigured: false, postgresOk: true, "postgres", clickHouse: false, 0)
+            .Single(p => p.Name == "Valkey streams");
+        Assert.Equal("off", stage.Status);
+        Assert.Contains("not configured", stage.Facts);
+
+        var row = HealthLogic.Components(null, valkeyConfigured: false, postgresOk: true, [], Now).Single(c => c.Name == "Valkey");
+        Assert.Equal(("off", "not configured"), (row.Status, row.Subtitle));
+    }
+
+    [Fact]
+    public void Configured_but_unreachable_valkey_is_still_critical()
+    {
+        Assert.Equal("crit", HealthLogic.Pipeline(null, valkeyConfigured: true, postgresOk: true, "postgres", false, 0)
+            .Single(p => p.Name == "Valkey streams").Status);
+        Assert.Equal("crit", HealthLogic.Components(null, valkeyConfigured: true, postgresOk: true, [], Now)
+            .Single(c => c.Name == "Valkey").Status);
+    }
+
+    [Fact]
+    public void Unconfigured_read_and_analytics_tiers_read_off_not_ok()
+    {
+        var floor = HealthLogic.Pipeline(Valkey(("raw", 0, "ok")), true, true, "postgres", clickHouse: false, 0);
+        Assert.Equal("off", floor.Single(p => p.Name == "DuckDB").Status);
+        Assert.Equal("off", floor.Single(p => p.Name == "ClickHouse").Status);
+
+        var tiers = HealthLogic.Pipeline(Valkey(("raw", 0, "ok")), true, true, "duckdb", clickHouse: true, 0);
+        Assert.Equal("ok", tiers.Single(p => p.Name == "DuckDB").Status);
+        Assert.Equal("ok", tiers.Single(p => p.Name == "ClickHouse").Status);
+    }
+
+    [Fact]
+    public void Default_install_with_no_optional_tier_raises_no_condition()
+    {
+        // The default compose setup: no Valkey, the Postgres read store, no ClickHouse, not in a cluster (no pods).
+        var view = new HealthView(
+            "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0),
+            HealthLogic.Pipeline(null, false, true, "postgres", false, 0), null, null, new DuckTier(false, "postgres"), false,
+            HealthLogic.Components(null, valkeyConfigured: false, postgresOk: true, [], Now), null,
+            new RetentionView("ok", null, null, null, null, null, [], "note"));
+
+        Assert.Empty(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now));
     }
 
     // ----- components -----
@@ -276,5 +335,38 @@ public sealed class HealthLogicTests
         var neverRan = HealthLogic.Retention(null, Status(lastRun: null), Now);
         Assert.Equal("off", neverRan.Status);
         Assert.Empty(neverRan.Types);
+    }
+
+    [Fact]
+    public void Scheduler_state_is_off_failed_missed_or_ok()
+    {
+        Assert.Equal("off", HealthLogic.SchedulerState(null, Now));
+        Assert.Equal("off", HealthLogic.SchedulerState(Status(lastRun: null), Now));
+        Assert.Equal("failed", HealthLogic.SchedulerState(Status(Now.AddHours(-3), "boom"), Now)); // failed wins
+        Assert.Equal("missed", HealthLogic.SchedulerState(Status(Now.AddHours(-2).AddSeconds(-1)), Now));
+        Assert.Equal("ok", HealthLogic.SchedulerState(Status(Now.AddHours(-2)), Now));
+        var noInterval = Status(Now.AddDays(-9));
+        noInterval.IntervalMinutes = 0;
+        Assert.Equal("ok", HealthLogic.SchedulerState(noInterval, Now));
+    }
+
+    [Fact]
+    public void Retention_shows_the_health_event_log_with_its_own_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new("health-events", 64, DaysAgo(3))];
+        var status = Status(Now.AddMinutes(-10));
+        status.HealthEventRetentionDays = 14;
+        status.LastHealthEventsRemoved = 5;
+
+        var r = HealthLogic.Retention(inventory, status, Now);
+        var row = Assert.Single(r.Types);
+        Assert.Equal(("Health events", 14, "ok"), (row.Label, row.KeepDays!.Value, row.Status));
+        Assert.Equal(15, r.LastPurgeRemoved); // 7 telemetry + 3 rollup + 5 health events
+
+        // An evaluator that predates the log reports 0: shown as not reported, not "keep 0 days".
+        status.HealthEventRetentionDays = 0;
+        var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Null(old.KeepDays);
+        Assert.Equal("off", old.Status);
     }
 }

@@ -115,6 +115,40 @@ builder.Services.AddHttpClient();
 // Read-only Valkey address for the Storage & health page (raw-bucket introspection). Absent on the floor tier.
 var valkeyConn = Environment.GetEnvironmentVariable("OBSERVER_VALKEY");
 
+// Health watcher (TOBS-33, design 7.8): evaluates the Storage & health rules every 30 s (configurable) and keeps
+// the persisted health-event log, one writer across replicas via a Postgres advisory lock. Opening and resolving
+// an event sends a Health alert through the saved channel routing (ADR 0016). OBSERVER_HEALTH_WATCH_ENABLED=0
+// turns it off; the log stays readable. Read through the configuration (environment variables included) so a test
+// host can turn it off with a setting: the fast lane must never touch a real database.
+var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
+// The build-time OpenAPI generator boots this host too; it must not start polling Postgres.
+var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
+if (healthWatch.Enabled && !generatingOpenApi)
+{
+    builder.Services.AddHostedService(sp =>
+    {
+        var docs = sp.GetRequiredService<IDocumentStore>();
+        var store = sp.GetRequiredService<IObservabilityStore>();
+        var clickHouseOn = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
+        return new HealthWatcher(
+            healthWatch,
+            new PostgresHealthEventStore(connectionString),
+            new PostgresSingleWriterLock(connectionString),
+            async ct => new HealthObservation(
+                await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseOn, docs, store, "1h", ct),
+                await HealthReport.RetentionStatusAsync(docs, ct)),
+            async ct =>
+            {
+                await using var session = docs.QuerySession();
+                return EnforcementGate.Resolve(
+                    await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings(), null);
+            },
+            new ChannelSettingsAlertDispatcher(docs, new HttpClient { Timeout = TimeSpan.FromSeconds(15) },
+                sp.GetRequiredService<ILogger<ChannelSettingsAlertDispatcher>>()),
+            sp.GetRequiredService<ILogger<HealthWatcher>>());
+    });
+}
+
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
 
@@ -500,6 +534,61 @@ api.MapGet("/health/overview", async (
     .WithName("HealthOverview")
     .Produces<HealthView>()
     .Produces(StatusCodes.Status403Forbidden);
+
+// The persisted health-event log (TOBS-33, design 7.8): warnings with start and end, and retention purges, newest
+// first. AdministerInstance only. hours = the window (default 24, at most 720); open events always show.
+api.MapGet("/health/events", async (HttpContext http, IAllowedIdentityStore allow, int? hours, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
+        if (denied is not null)
+            return denied;
+        var h = HealthEventViews.Hours(hours);
+        var now = DateTimeOffset.UtcNow;
+        var rows = await HealthEventLog.RecentAsync(connectionString, now.AddHours(-h), HealthEventViews.MaxEvents, ct);
+        return Results.Ok(HealthEventViews.Build(rows, healthWatch, h, now));
+    })
+    .WithName("HealthEvents")
+    .Produces<HealthEventsView>()
+    .Produces(StatusCodes.Status403Forbidden);
+
+// Send one health event to one channel on demand (the panel's "send to a channel" action). Same rules as the
+// channel send-test: a reachback channel is refused under enforcing/locked, an unconfigured one says so. The
+// result comes back as a test result so the UI shows it inline; the routing matrix is not consulted, since the
+// admin picked the channel.
+api.MapPost("/health/events/{id:long}/send/{type}", async (
+        long id, string type, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
+        if (denied is not null)
+            return denied;
+        if (!ChannelFactory.Types.Contains(type))
+            return Results.NotFound();
+        if (await HealthEventLog.GetAsync(connectionString, id, ct) is not { } row)
+            return Results.NotFound();
+        await using var session = docs.QuerySession();
+        var (mode, settings) = await LoadChannelsAsync(session, ct);
+        if (ChannelFactory.IsReachback(type) && mode != EnforcementMode.Advisory)
+            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, $"Refused under {mode} mode: reachback channel."));
+        if (!ChannelFactory.Configured(type, settings))
+            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, "Channel is not configured."));
+
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var channel = ChannelFactory.Build(type, settings, client)!;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            await channel.SendAsync(AlertEvent.ForHealth(HealthWatcher.Alert(row)), ct);
+            return Results.Ok(new ChannelTestView(DateTime.UtcNow, true, sw.ElapsedMilliseconds, null));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, sw.ElapsedMilliseconds, ex.Message));
+        }
+    })
+    .WithName("SendHealthEvent")
+    .Produces<ChannelTestView>()
+    .Produces(StatusCodes.Status403Forbidden)
+    .Produces(StatusCodes.Status404NotFound);
 
 // Latency percentiles for a project window (read interface, ADR 0006). Guarded by ViewTraces at the project
 // scope through the chokepoint (ADR 0013).

@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -13,6 +15,15 @@ public sealed class ApiTests
 {
     private static readonly Guid Project = Guid.NewGuid();
     private static string LatencyUrl => $"/api/projects/{Project}/latency?start=0&end=1000";
+
+    [Fact]
+    public void Test_host_does_not_run_the_health_watcher()
+    {
+        // The watcher would create its table and take the advisory lock on whatever Postgres the default
+        // connection string reaches (a developer's local database); the fast lane must never touch one.
+        using var app = new ApiFactory();
+        Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is HealthWatcher);
+    }
 
     [Fact]
     public async Task Health_is_anonymous()
@@ -150,5 +161,31 @@ public sealed class ApiTests
         Assert.NotNull(latency);
         Assert.Equal(FakeObservabilityStore.Latency.Count, latency!.Count);
         Assert.Equal(FakeObservabilityStore.Latency.P99, latency.P99);
+    }
+
+    [Theory]
+    [InlineData("GET", "/api/health/events")]
+    [InlineData("POST", "/api/health/events/1/send/smtp")]
+    public async Task Health_event_log_is_admin_only(string method, string url)
+    {
+        using var app = new ApiFactory(role: Domain.Role.Viewer);
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "viewer-1");
+
+        var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod(method), url));
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Sending_a_health_event_to_an_unknown_channel_type_is_not_found()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin-1");
+
+        var response = await client.PostAsync("/api/health/events/1/send/pager", null);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 }

@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Tamp.Observer.Api;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
@@ -242,7 +243,9 @@ public sealed class FakeReplayBlobStore : IReplayBlobStore
 
 /// <summary>Boots the real API pipeline with the external IdP and the stores swapped for test doubles. The
 /// caller's <paramref name="role"/> sets their capabilities (when admitted). The fakes are exposed so a test can
-/// seed data and inspect what an endpoint asked the store for.</summary>
+/// seed data and inspect what an endpoint asked the store for. The health watcher is off: it would otherwise
+/// create its table and take the advisory lock on whatever Postgres the default connection string reaches (a
+/// developer's local database), and the fast lane must never touch a real database.</summary>
 public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) : WebApplicationFactory<Program>
 {
     // A document store aimed at a port nothing listens on. Every endpoint that reads Marten directly would
@@ -267,6 +270,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) 
 
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
+        builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
         builder.ConfigureTestServices(services =>
         {
             // Swap the external IdP for a header-driven test scheme, and make it the default so the

@@ -34,6 +34,15 @@ emits a `NewIssue` alert; when it flips an Issue to **Regressed** it emits a `Re
 alert is a small, channel-agnostic record (project/service/issue ids, title, error type, count, version).
 Richer rules (error-rate spikes, thresholds, silence/heartbeat) are additive on the same core later.
 
+**Health alerts (TOBS-33).** A third kind, `Health`, comes from the API's health watcher rather than the Issue
+projection: it is sent when a health warning opens in the persisted health-event log and again when it resolves
+(Storage & health, design 7.8). It is instance-wide (no project, service or issue ids), carries the component,
+rule, severity, message and start (and end, on resolve), and goes through the same channels, enforcement gate and
+routing matrix as the issue kinds, with its own "Health warning" row. The watcher reads the saved channel settings
+on each dispatch, like the evaluator. The API has no environment-configured fallback channels, so with no channel
+enabled in the saved settings a health alert is logged but not sent. An admin can also send any logged event to a
+chosen channel by hand from the Storage & health page.
+
 ### 2. Pluggable channels behind one interface
 
 Delivery is a dial, like storage (ADR 0006) and the raw bucket (ADR 0004): one `INotificationChannel`

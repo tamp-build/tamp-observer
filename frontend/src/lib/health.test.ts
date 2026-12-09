@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, bucketAt, bucketStartMs, chartMax, hasValues, keep, latest, num, rate, seconds, segments, thresholdY, until } from "./health";
+import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, thresholdY, until, valkeyConfigured } from "./health";
 
 // The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
 // sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
@@ -112,5 +112,66 @@ describe("retention labels", () => {
     expect(keep(30)).toBe("30 days");
     expect(keep("1")).toBe("1 day");
     expect(keep(null)).toBe("not reported");
+  });
+});
+
+describe("health-event log", () => {
+  const now = Date.UTC(2026, 11, 9, 15, 0, 0);
+
+  it("labels an event by state and severity", () => {
+    expect(eventStatus({ severity: "info", ongoing: false })).toEqual({ label: "Info", pill: "off" });
+    expect(eventStatus({ severity: "warn", ongoing: false, endedAt: "x" })).toEqual({ label: "Resolved", pill: "ok" });
+    expect(eventStatus({ severity: "crit", ongoing: false })).toEqual({ label: "Resolved", pill: "ok" });
+    expect(eventStatus({ severity: "warn", ongoing: true })).toEqual({ label: "Warning", pill: "warn" });
+    expect(eventStatus({ severity: "crit", ongoing: true })).toEqual({ label: "Critical", pill: "crit" });
+  });
+
+  it("names severities", () => {
+    expect(severityName("crit")).toBe("Critical");
+    expect(severityName("warn")).toBe("Warning");
+    expect(severityName("info")).toBe("Info");
+    expect(severityName("other")).toBe("other");
+  });
+
+  it("shows the time alone today and the date otherwise, in UTC", () => {
+    expect(eventTime("2026-12-09T14:02:00Z", now)).toBe("14:02");
+    expect(eventTime("2026-12-08T09:05:00Z", now)).toBe("Dec 8 09:05");
+    expect(eventTime("2025-01-31T00:00:00Z", now)).toBe("Jan 31 00:00");
+    expect(eventTime(null, now)).toBe("n/a");
+    expect(eventTime("garbage", now)).toBe("n/a");
+  });
+
+  it("formats durations and leaves instants empty", () => {
+    expect(eventDuration(null)).toBe("");
+    expect(eventDuration(-3)).toBe("0s");
+    expect(eventDuration(45)).toBe("45s");
+    expect(eventDuration("270")).toBe("4m 30s");
+    expect(eventDuration(7500)).toBe("2h 5m");
+    expect(eventDuration(273600)).toBe("3d 4h");
+  });
+
+  it("offers only enabled, configured and allowed channels", () => {
+    const c = (type: string, enabled: boolean, configured: boolean, allowedUnderMode: boolean) => ({ type, label: type.toUpperCase(), enabled, configured, allowedUnderMode });
+    expect(sendableChannels([c("smtp", true, true, true), c("slack", true, true, false), c("telegram", false, true, true), c("x", true, false, true)])).toEqual([{ type: "smtp", label: "SMTP" }]);
+    expect(sendableChannels(null)).toEqual([]);
+  });
+});
+
+describe("componentLabel", () => {
+  it("reads an unconfigured optional component as not configured, never as down", () => {
+    expect(componentLabel("ok")).toBe("Healthy");
+    expect(componentLabel("warn")).toBe("Degraded");
+    expect(componentLabel("off")).toBe("Not configured");
+    expect(componentLabel("crit")).toBe("Down");
+  });
+});
+
+describe("valkeyConfigured", () => {
+  it("is false only when the Valkey row reads off", () => {
+    expect(valkeyConfigured([{ name: "Valkey", status: "off" }])).toBe(false);
+    expect(valkeyConfigured([{ name: "Valkey", status: "crit" }])).toBe(true);
+    expect(valkeyConfigured([{ name: "Valkey", status: "ok" }])).toBe(true);
+    expect(valkeyConfigured([])).toBe(true);
+    expect(valkeyConfigured(null)).toBe(true);
   });
 });

@@ -2,14 +2,17 @@ using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Alerting;
 
-/// <summary>What happened to an Issue that is worth alerting on (ADR 0016).</summary>
+/// <summary>What is worth alerting on (ADR 0016): an Issue that is new or regressed, or an instance health
+/// warning that opened or resolved (TOBS-33).</summary>
 public enum AlertKind
 {
     NewIssue,
     RegressedIssue,
+    Health,
 }
 
-/// <summary>A channel-agnostic alert produced by the alerting core.</summary>
+/// <summary>A channel-agnostic alert produced by the alerting core. Issue alerts fill the issue fields; a
+/// <see cref="AlertKind.Health"/> alert carries <see cref="Health"/> and leaves the issue ids empty.</summary>
 public sealed record AlertEvent(
     AlertKind Kind,
     Guid ProjectId,
@@ -19,16 +22,57 @@ public sealed record AlertEvent(
     string Title,
     string? ErrorType,
     long Count,
-    long VersionSequence);
+    long VersionSequence,
+    HealthAlert? Health = null)
+{
+    /// <summary>A health alert (TOBS-33): instance-wide, so it has no project, service or issue.</summary>
+    public static AlertEvent ForHealth(HealthAlert health) =>
+        new(AlertKind.Health, Guid.Empty, Guid.Empty, Guid.Empty, $"health:{health.Component}:{health.Rule}",
+            health.Message, null, 0, 0, health);
+}
+
+/// <summary>
+/// A health warning on one (component, rule) of the Storage and health watcher (TOBS-33). Sent when the event
+/// opens (<see cref="EndedAt"/> null) and again when it resolves. <see cref="Severity"/> is warn or crit.
+/// </summary>
+public sealed record HealthAlert(
+    string Component, string Rule, string Severity, string Message, DateTimeOffset StartedAt, DateTimeOffset? EndedAt)
+{
+    public bool Resolved => EndedAt is not null;
+}
 
 /// <summary>Renders an alert to a short human line shared by all channels.</summary>
 public static class AlertText
 {
     public static string Format(AlertEvent a)
     {
+        if (a.Health is { } h)
+            return FormatHealth(h);
         var tag = a.Kind == AlertKind.NewIssue ? "NEW" : "REGRESSED";
         var what = a.ErrorType ?? a.Title;
         return $"[{tag}] {what} (count {a.Count}, version seq {a.VersionSequence})";
+    }
+
+    private static string FormatHealth(HealthAlert h)
+    {
+        var level = h.Severity == "crit" ? "CRITICAL" : "WARNING";
+        if (h.EndedAt is { } end)
+            return $"[HEALTH RESOLVED] {h.Component}: {h.Message} (cleared after {Duration(end - h.StartedAt)})";
+        return $"[HEALTH {level}] {h.Component}: {h.Message} (since {h.StartedAt.UtcDateTime:yyyy-MM-dd HH:mm} UTC)";
+    }
+
+    /// <summary>A compact duration: the two largest units.</summary>
+    public static string Duration(TimeSpan d)
+    {
+        if (d < TimeSpan.Zero)
+            d = TimeSpan.Zero;
+        return d switch
+        {
+            { TotalDays: >= 1 } => $"{(int)d.TotalDays}d {d.Hours}h",
+            { TotalHours: >= 1 } => $"{(int)d.TotalHours}h {d.Minutes}m",
+            { TotalMinutes: >= 1 } => $"{(int)d.TotalMinutes}m {d.Seconds}s",
+            _ => $"{(int)d.TotalSeconds}s",
+        };
     }
 }
 

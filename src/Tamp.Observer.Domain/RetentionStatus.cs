@@ -19,6 +19,10 @@ public class RetentionStatus
     /// <summary>Rollup rows older than this many days are purged.</summary>
     public int RollupRetentionDays { get; set; }
 
+    /// <summary>Closed health events (TOBS-33) older than this many days are purged. 0 when the evaluator that
+    /// wrote this report predates the health-event log, which the page shows as "not reported".</summary>
+    public int HealthEventRetentionDays { get; set; }
+
     /// <summary>How often the scheduler runs, in minutes.</summary>
     public int IntervalMinutes { get; set; }
 
@@ -31,6 +35,27 @@ public class RetentionStatus
     /// <summary>Rollup rows the last pass removed.</summary>
     public long LastRollupRemoved { get; set; }
 
+    /// <summary>Health-event log rows the last pass removed.</summary>
+    public long LastHealthEventsRemoved { get; set; }
+
     /// <summary>Why the last pass failed, or null when it succeeded.</summary>
     public string? LastError { get; set; }
+
+    // The day's running totals (TOBS-33): the health-event log keeps one retention row per UTC day, rewritten
+    // after each pass that removed something, instead of one row per pass.
+
+    /// <summary>The UTC day (midnight) the <c>PurgeDay*</c> totals cover; null before the first pass.</summary>
+    public DateTimeOffset? PurgeDay { get; set; }
+
+    /// <summary>Passes on <see cref="PurgeDay"/> that removed anything.</summary>
+    public int PurgeDayPasses { get; set; }
+
+    /// <summary>Raw telemetry rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayTelemetryRemoved { get; set; }
+
+    /// <summary>Rollup rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayRollupRemoved { get; set; }
+
+    /// <summary>Health-event log rows removed on <see cref="PurgeDay"/>.</summary>
+    public long PurgeDayHealthEventsRemoved { get; set; }
 }

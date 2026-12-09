@@ -13,8 +13,9 @@ namespace Tamp.Observer.Api;
 // freshness and raw-bucket lag history come from the materialized rollup (TOBS-25, TOBS-33); the retention
 // section from the scheduler's own status report plus Postgres table sizes (TOBS-24, TOBS-33); per-pod
 // CPU/memory/restarts from the k8s metrics API. Anything with no honest source (volume capacity, the replay
-// throughput, a persisted health-event log) comes back null or with a note, which the page renders as "not
-// collected" rather than fabricated numbers. The decisions live in HealthLogic; this file is the I/O.
+// throughput) comes back null or with a note, which the page renders as "not collected" rather than fabricated
+// numbers. The decisions live in HealthLogic; this file is the I/O. The persisted health-event log is kept by
+// HealthWatcher, which evaluates this same report on an interval (TOBS-33).
 
 public sealed record HealthView(
     string OverallStatus, string? OverallMessage,
@@ -82,7 +83,10 @@ public static class HealthReport
     {
         var now = DateTimeOffset.UtcNow;
         var pg = await TryPostgresAsync(pgConn, ct);
-        var valkey = string.IsNullOrWhiteSpace(valkeyConn) ? null : await TryValkeyAsync(valkeyConn, ct);
+        // Valkey is optional (the floor tier spools the raw bucket to files): unset reads as not configured, never
+        // as down, so neither the page nor the health watcher treats a default install as failing.
+        var valkeyConfigured = !string.IsNullOrWhiteSpace(valkeyConn);
+        var valkey = valkeyConfigured ? await TryValkeyAsync(valkeyConn!, ct) : null;
         var (rejected24h, quarantineTotal) = await QuarantineAsync(docs, ct);
         var pods = await K8sMetrics.TryReadAsync(ct);
         var thresholds = HealthLogic.Thresholds(
@@ -91,7 +95,6 @@ public static class HealthReport
 
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var dominant = valkey?.Streams.OrderByDescending(s => s.Pending).FirstOrDefault();
-        var lagging = valkey?.LaggingCount ?? 0;
 
         // Ingest rate, freshness and their history from the signal rollup (TOBS-25, TOBS-33), read through the
         // store; a store with no rollup read of its own falls back to the Postgres floor, where the evaluator
@@ -111,33 +114,9 @@ public static class HealthReport
             Dropped24h: 0, Rejected24h: rejected24h, DeadLetters: quarantineTotal);
 
         var pgOk = pg is not null;
-        var valkeyStatus = HealthLogic.ValkeyStatus(valkey);
-        var pipeline = new List<PipelineStage>
-        {
-            new("Receivers", "ok", ["OTLP gRPC :4317", "OTLP HTTP :4318", "POST /ingest/replay"], null),
-            new("Collector", "ok", ["Go OTel", "landing to Valkey"], null),
-            new("Valkey streams", valkeyStatus,
-                valkey is null
-                    ? ["unreachable"]
-                    : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
-                null),
-            new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
-            new("Postgres", pgOk ? "ok" : "crit", pgOk ? ["write store"] : ["unreachable"], "write"),
-            new("DuckDB", "ok", ["read store · in-process"], "read"),
-            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),
-        };
-
-        var (overall, overallMsg) = HealthLogic.Overall(valkey, pgOk);
-
-        var components = new List<ComponentHealth>
-        {
-            HealthLogic.Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
-            HealthLogic.Component("Collector", "collector", "Go OTel", "ok", pods, now),
-            HealthLogic.Component("Evaluator", "evaluator", ".NET workers", lagging > 0 ? "warn" : "ok", pods, now),
-            HealthLogic.Component("Valkey", "valkey", "streams", valkey is null ? "crit" : "ok", pods, now),
-            HealthLogic.Component("Postgres", "postgres", "write store", pgOk ? "ok" : "crit", pods, now),
-            HealthLogic.Component("Dex", "dex", "OIDC broker", "ok", pods, now),
-        };
+        var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal);
+        var (overall, overallMsg) = HealthLogic.Overall(valkey, valkeyConfigured, pgOk);
+        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now);
 
         return new HealthView(
             overall, overallMsg, kpis, pipeline, valkey, pg,
@@ -172,7 +151,8 @@ public static class HealthReport
         }
     }
 
-    private static async Task<RetentionStatus?> RetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
+    /// <summary>The retention scheduler's last report, or null when absent or unreadable.</summary>
+    public static async Task<RetentionStatus?> RetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
     {
         try
         {

@@ -2,8 +2,9 @@
   // Storage & health (README 7.8): the pipeline-health dashboard, matched to the design. Live data where the API
   // can source it (Valkey, Postgres, pipeline, KPIs, per-component CPU/memory/restarts/uptime from the k8s metrics
   // API, and from TOBS-33 the throughput, freshness and raw-bucket lag history from the rollup plus the retention
-  // schedule the evaluator reports). What has no honest source yet (volume capacity, replay throughput, the
-  // health-event log) shows "not collected" rather than fabricated numbers. Polls every 15s while visible.
+  // schedule the evaluator reports, and the persisted health-event log the API's health watcher keeps). What has
+  // no honest source yet (volume capacity, replay throughput) shows "not collected" rather than fabricated
+  // numbers. Polls every 15s while visible.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
   import LoadingState from "../../components/ui/LoadingState.svelte";
@@ -11,9 +12,11 @@
   import Icon from "../../components/ui/Icon.svelte";
   import HealthChart from "../../components/ui/HealthChart.svelte";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, keep, num, rate, seconds, until } from "../../health";
+  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, until, valkeyConfigured } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
+  type HealthEvents = components["schemas"]["HealthEventsView"];
+  type Channel = { type: string; label: string };
   type HistoryWindow = "1h" | "6h" | "24h";
   const windows: HistoryWindow[] = ["1h", "6h", "24h"];
 
@@ -24,6 +27,14 @@
   let checkedAt = $state<number>(Date.now());
   let tick = $state(0); // drives the "checked Ns ago" label
   let win = $state<HistoryWindow>("1h");
+  let events = $state<HealthEvents | null>(null);
+  let eventsError = $state<string | null>(null);
+  let channels = $state<Channel[] | null>(null);
+  let channelsError = $state<string | null>(null);
+  let sendingFor = $state<string | null>(null); // event id whose send menu is open
+  let sendChoice = $state<string>("");
+  let sendBusy = $state(false);
+  let sendResult = $state<Record<string, { ok: boolean; text: string }>>({});
 
   const statusClass: Record<string, string> = { ok: "ok", warn: "warn", crit: "crit", off: "off", healthy: "ok", degraded: "warn", critical: "crit" };
   function pill(s: string): string {
@@ -34,8 +45,46 @@
     return Math.max(0, Math.round((Date.now() - checkedAt) / 1000));
   });
 
+  async function loadEvents() {
+    const { data: d, response } = await api.GET("/api/health/events", { params: { query: { hours: 24 } } });
+    if (d) {
+      events = d;
+      eventsError = null;
+    } else {
+      eventsError = `${response.status} ${response.statusText}`;
+    }
+  }
+
+  async function openSend(id: string) {
+    sendingFor = sendingFor === id ? null : id;
+    if (channels === null) {
+      const { data: d, response } = await api.GET("/api/channels");
+      if (d) {
+        channels = sendableChannels(d.channels);
+        channelsError = null;
+      } else {
+        channelsError = `${response.status} ${response.statusText}`;
+      }
+    }
+    sendChoice = channels?.[0]?.type ?? "";
+  }
+
+  async function send(id: string) {
+    if (!sendChoice) return;
+    sendBusy = true;
+    const { data: d, response } = await api.POST("/api/health/events/{id}/send/{type}", { params: { path: { id: Number(id), type: sendChoice } } });
+    const label = channels?.find((c) => c.type === sendChoice)?.label ?? sendChoice;
+    sendResult = {
+      ...sendResult,
+      [id]: d ? { ok: d.ok, text: d.ok ? `Sent to ${label}.` : `Not sent: ${d.error ?? "unknown error"}` } : { ok: false, text: `Not sent (${response.status}).` },
+    };
+    sendBusy = false;
+    sendingFor = null;
+  }
+
   async function load() {
     error = null;
+    loadEvents();
     const { data: d, response } = await api.GET("/api/health/overview", { params: { query: { window: win } } });
     if (d) {
       data = d;
@@ -209,7 +258,11 @@
         </div>
       </div>
     {:else}
-      <div class="panel pad"><p class="muted">Valkey is unreachable from the API.</p></div>
+      {#if valkeyConfigured(data.components)}
+        <div class="panel pad"><p class="muted">Valkey is unreachable from the API.</p></div>
+      {:else}
+        <div class="panel pad"><p class="muted">Valkey is not configured: the raw bucket is the file spool (floor tier). Valkey is optional.</p></div>
+      {/if}
     {/if}
   </section>
 
@@ -294,7 +347,7 @@
           <div class="cmp">
             <span class="cname"><span>{c.name}</span><span class="mono muted tiny">{c.subtitle}</span></span>
             <span class="num mono">{c.runningDesired ?? "n/a"}</span>
-            <span><span class="pill {pill(c.status)}">{c.status === "ok" ? "Healthy" : c.status === "warn" ? "Degraded" : "Down"}</span></span>
+            <span><span class="pill {pill(c.status)}">{componentLabel(c.status)}</span></span>
             <span class="num mono">{c.cpuMillicores != null ? `${Math.round(Number(c.cpuMillicores))}m` : "n/a"}</span>
             <span class="num mono">{c.memoryBytes ? bytes(c.memoryBytes) : "n/a"}</span>
             <span class="num mono">{c.restarts != null ? c.restarts : "n/a"}</span>
@@ -305,10 +358,57 @@
     </section>
   </div>
 
-  <!-- Health events -->
-  <section class="panel pad">
-    <h2 class="h">Health events · last 24h</h2>
-    <p class="muted small">A persisted health-event log (warnings, resolutions, purges, AOF rewrites) is not collected yet.</p>
+  <!-- Health events (TOBS-33): the persisted log the API's health watcher keeps, newest first -->
+  <section class="panel events">
+    <div class="pad ev-head">
+      <h2 class="h">Health events · last 24h</h2>
+      <a class="small" href="/admin/channels">Route health alerts to a channel</a>
+    </div>
+    {#if eventsError}
+      <p class="pad muted small">Could not load the health-event log ({eventsError}).</p>
+    {:else if !events}
+      <p class="pad muted small">Loading…</p>
+    {:else}
+      {#if !events.watcherEnabled}
+        <p class="pad muted small" style="padding-top:0">The health watcher is turned off on this instance (OBSERVER_HEALTH_WATCH_ENABLED), so no new warnings are logged.</p>
+      {:else}
+        <p class="pad muted small" style="padding-top:0">Checked every {events.intervalSec}s. A warning opens after holding {events.openAfterSec}s and resolves after {events.closeAfterSec}s clear. Times are UTC.</p>
+      {/if}
+      <div class="scroll-x"><div class="ev-wrap">
+        <div class="ev th"><span>Start</span><span>Status</span><span>Component</span><span>Rule</span><span>Severity</span><span>End</span><span class="num">Duration</span><span></span></div>
+        {#each events.events as e (e.id)}
+          {@const st = eventStatus(e)}
+          {@const id = String(e.id)}
+          <div class="ev" class:warnrow={e.ongoing && e.severity === "warn"} class:critrow={e.ongoing && e.severity === "crit"}>
+            <span class="mono">{eventTime(e.startedAt, Date.now())}</span>
+            <span><span class="pill {st.pill}">{st.label}</span></span>
+            <span>{e.component}</span>
+            <span class="evrule"><span>{e.ruleLabel}</span><span class="muted tiny">{e.message}</span></span>
+            <span>{severityName(e.severity)}</span>
+            <span class="mono">{e.severity === "info" ? "" : e.ongoing ? "ongoing" : eventTime(e.endedAt, Date.now())}</span>
+            <span class="num mono">{eventDuration(e.durationSec)}{e.ongoing ? " so far" : ""}</span>
+            <span class="send">
+              <button class="btn small" onclick={() => openSend(id)} aria-expanded={sendingFor === id}>Send to a channel</button>
+              {#if sendingFor === id}
+                {#if channelsError}
+                  <span class="muted tiny">Channels unavailable ({channelsError}).</span>
+                {:else if channels && channels.length === 0}
+                  <span class="muted tiny">No channel is enabled. <a href="/admin/channels">Set one up</a>.</span>
+                {:else if channels}
+                  <select bind:value={sendChoice} aria-label="Channel">
+                    {#each channels as c (c.type)}<option value={c.type}>{c.label}</option>{/each}
+                  </select>
+                  <button class="btn small" disabled={sendBusy || !sendChoice} onclick={() => send(id)}>Send</button>
+                {/if}
+              {/if}
+              {#if sendResult[id]}<span class="tiny" class:muted={sendResult[id].ok} class:warntext={!sendResult[id].ok}>{sendResult[id].text}</span>{/if}
+            </span>
+          </div>
+        {:else}
+          <div class="ev"><span class="muted small">No health events in the last 24 hours.</span></div>
+        {/each}
+      </div></div>
+    {/if}
   </section>
 {/if}
 
@@ -403,4 +503,15 @@
   .cname { display: flex; flex-direction: column; }
 
   .tile .big, .big { line-height: 1.1; }
+
+  .events { overflow: hidden; }
+  .ev-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--gap-2); flex-wrap: wrap; }
+  .ev-head .h { margin: 0; }
+  .ev-wrap { min-width: 980px; }
+  .ev { display: grid; grid-template-columns: 96px 92px minmax(100px, 0.8fr) minmax(220px, 2fr) 80px 96px 96px minmax(150px, 1fr); gap: var(--gap-3); align-items: center; padding: 9px 14px; border-top: 1px solid var(--divider); }
+  .ev.th { padding: 8px 14px; font-size: var(--fs-label); color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+  .evrule { display: flex; flex-direction: column; min-width: 0; }
+  .critrow { background: var(--err-bg); }
+  .send { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .btn.small { padding: 2px 8px; font-size: var(--fs-label); }
 </style>

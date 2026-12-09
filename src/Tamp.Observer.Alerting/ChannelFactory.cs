@@ -59,6 +59,25 @@ public static class ChannelFactory
         return list;
     }
 
+    /// <summary>
+    /// The live dispatcher for saved settings (ADR 0016, TOBS-29): every enabled channel with the routing matrix,
+    /// or <paramref name="fallback"/> with no routing when the saved settings enable no channel. A saved matrix
+    /// with no row at all delivers every kind to every enabled channel; once rows exist, a kind with no row (or an
+    /// empty one) reaches nobody. Shared by the evaluator (issue alerts) and the API (health alerts) so both route
+    /// the same way.
+    /// </summary>
+    public static AlertDispatcher Dispatcher(
+        ChannelSettings? settings, HttpClient http, IReadOnlyList<INotificationChannel> fallback,
+        Action<string, Exception>? onError = null)
+    {
+        if (settings is not null && (settings.Smtp.Enabled || settings.Slack.Enabled || settings.Telegram.Enabled))
+        {
+            var map = Routing(settings);
+            return new AlertDispatcher(BuildEnabled(settings, http), onError, map.Count > 0 ? map : null);
+        }
+        return new AlertDispatcher(fallback, onError);
+    }
+
     /// <summary>Translate the stored routing matrix to a dispatcher map. Planned alert kinds that are not real
     /// <see cref="AlertKind"/> values are dropped (they cannot fire yet).</summary>
     public static Dictionary<AlertKind, IReadOnlySet<string>> Routing(ChannelSettings s)

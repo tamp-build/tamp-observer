@@ -40,23 +40,76 @@ public static class HealthLogic
 
     // ----- status derivation -----
 
-    /// <summary>Valkey stage status: unreachable is critical, any lagging stream is a warning.</summary>
-    public static string ValkeyStatus(ValkeyHealth? valkey) =>
-        valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
+    /// <summary>Valkey status: off when no Valkey is configured (the floor tier spools the raw bucket to files, so
+    /// Valkey is optional), critical when configured but unreachable, a warning when any stream lags.</summary>
+    public static string ValkeyStatus(ValkeyHealth? valkey, bool configured) =>
+        !configured ? "off" : valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
 
-    /// <summary>The overall banner status and its one-sentence message (null when healthy).</summary>
-    public static (string Status, string? Message) Overall(ValkeyHealth? valkey, bool postgresOk)
+    /// <summary>The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey
+    /// is not a fault: there is no buffering to read, so it neither degrades nor fails the banner.</summary>
+    public static (string Status, string? Message) Overall(ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk)
     {
         var lagging = valkey?.LaggingCount ?? 0;
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var dominant = valkey?.Streams.OrderByDescending(s => s.Pending).FirstOrDefault();
-        if (valkey is null)
+        if (valkeyConfigured && valkey is null)
             return ("critical", "Valkey is unreachable; ingest buffering cannot be read.");
         if (!postgresOk)
             return ("critical", "Postgres is unreachable.");
         if (lagging > 0)
             return ("degraded", $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.");
         return ("healthy", null);
+    }
+
+    /// <summary>
+    /// The ingest pipeline stages. Optional stages read "off" with a "not configured" fact when their tier is not
+    /// configured (Valkey on the floor tier, the DuckDB read accelerator, ClickHouse); only a configured stage that
+    /// cannot be reached reads as down.
+    /// </summary>
+    public static IReadOnlyList<PipelineStage> Pipeline(
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, string storeTier, bool clickHouse, long quarantineTotal)
+    {
+        var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
+        var lagging = valkey?.LaggingCount ?? 0;
+        var duck = storeTier == "duckdb";
+        return
+        [
+            new("Receivers", "ok", ["OTLP gRPC :4317", "OTLP HTTP :4318", "POST /ingest/replay"], null),
+            new("Collector", "ok", ["Go OTel", valkeyConfigured ? "landing to Valkey" : "landing to the file spool"], null),
+            new("Valkey streams", ValkeyStatus(valkey, valkeyConfigured),
+                !valkeyConfigured
+                    ? ["not configured", "raw bucket is the file spool"]
+                    : valkey is null
+                        ? ["unreachable"]
+                        : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
+                null),
+            new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
+            new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write"),
+            new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read"),
+            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),
+        ];
+    }
+
+    /// <summary>
+    /// The components table. Valkey is optional: with none configured its row reads "off" (not configured), never
+    /// critical, so the health watcher never opens an event for it (<see cref="HealthRules"/> only acts on warn and
+    /// crit). Postgres is required, so unreachable is critical.
+    /// </summary>
+    public static IReadOnlyList<ComponentHealth> Components(
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, IReadOnlyList<PodMetrics> pods, DateTimeOffset now)
+    {
+        var lagging = valkey?.LaggingCount ?? 0;
+        // A lagging stream shows on the Evaluator row (it is the one falling behind), not on Valkey.
+        var valkeyStatus = !valkeyConfigured ? "off" : valkey is null ? "crit" : "ok";
+        return
+        [
+            Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
+            Component("Collector", "collector", "Go OTel", "ok", pods, now),
+            Component("Evaluator", "evaluator", ".NET workers", lagging > 0 ? "warn" : "ok", pods, now),
+            Component("Valkey", "valkey", valkeyConfigured ? "streams" : "not configured", valkeyStatus, pods, now),
+            Component("Postgres", "postgres", "write store", postgresOk ? "ok" : "crit", pods, now),
+            Component("Dex", "dex", "OIDC broker", "ok", pods, now),
+        ];
     }
 
     // ----- components -----
@@ -181,7 +234,21 @@ public static class HealthLogic
         ["logs"] = "Logs",
         ["metrics"] = "Metric points",
         ["rollup"] = "Rollup (charts, sparklines)",
+        ["health-events"] = "Health events",
     };
+
+    /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
+    /// error), missed (no pass for two intervals past the scheduled one) or ok. Shared by the retention section
+    /// and the health watcher's retention rules, so both judge a pass the same way.</summary>
+    public static string SchedulerState(RetentionStatus? status, DateTimeOffset now)
+    {
+        if (status?.LastRunAt is not { } last)
+            return "off";
+        if (status.LastError is not null)
+            return "failed";
+        var interval = status.IntervalMinutes > 0 ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
+        return interval is { } iv && now > last + iv + iv ? "missed" : "ok";
+    }
 
     /// <summary>
     /// The retention section: per type keep window, size, oldest record and the scheduler's last and next purge.
@@ -194,33 +261,38 @@ public static class HealthLogic
     {
         var interval = status is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
         var next = status?.LastRunAt is { } last && interval is { } iv ? last + iv : (DateTimeOffset?)null;
-        var overdue = next is { } n && interval is { } i2 && now > n + i2;
 
         var rows = new List<RetentionRow>();
         foreach (var inv in inventory ?? [])
         {
-            int? keep = status is null ? null : inv.Type == "rollup" ? status.RollupRetentionDays : status.TelemetryRetentionDays;
+            int? keep = status is null ? null : inv.Type switch
+            {
+                "rollup" => status.RollupRetentionDays,
+                // 0 means the reporting evaluator predates the health-event log: not reported, not "keep 0 days".
+                "health-events" => status.HealthEventRetentionDays > 0 ? status.HealthEventRetentionDays : null,
+                _ => status.TelemetryRetentionDays,
+            };
             var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
             var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
             rows.Add(new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note));
         }
 
-        string schedulerStatus;
-        string? schedulerNote;
-        if (status?.LastRunAt is null)
-            (schedulerStatus, schedulerNote) = ("off", "The retention scheduler has not reported a pass yet.");
-        else if (status.LastError is not null)
-            (schedulerStatus, schedulerNote) = ("warn", $"The last pass failed: {status.LastError}");
-        else if (overdue)
-            (schedulerStatus, schedulerNote) = ("warn", "The retention scheduler has missed its last pass. Is the evaluator running?");
-        else
-            (schedulerStatus, schedulerNote) = ("ok", null);
+        var (schedulerStatus, schedulerNote) = SchedulerState(status, now) switch
+        {
+            "off" => ("off", "The retention scheduler has not reported a pass yet."),
+            "failed" => ("warn", $"The last pass failed: {status!.LastError}"),
+            "missed" => ("warn", MissedPassNote),
+            _ => ("ok", (string?)null),
+        };
 
         return new RetentionView(
             schedulerStatus, schedulerNote, status?.IntervalMinutes, status?.LastRunAt, next,
-            status is null ? null : status.LastTelemetryRemoved + status.LastRollupRemoved,
+            status is null ? null : status.LastTelemetryRemoved + status.LastRollupRemoved + status.LastHealthEventsRemoved,
             rows, VolumeNote);
     }
+
+    /// <summary>The note for a scheduler that has missed its passes.</summary>
+    public const string MissedPassNote = "The retention scheduler has missed its last pass. Is the evaluator running?";
 
     private static (string Status, string? Note) RowStatus(int? keepDays, DateTimeOffset? oldest, TimeSpan? interval, DateTimeOffset now)
     {
