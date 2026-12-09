@@ -132,10 +132,10 @@ public static class PostgresRollupBackfill
     // The JSON event-time field as bigint, written exactly as Marten's computed index on it so the index serves it.
     private static string Time(string field) => $"CAST(data ->> '{field}' as bigint)";
 
-    // The received time as timestamptz, written exactly as Marten's computed index over the DateTimeOffset member is,
-    // so the index serves it. Postgres keeps microseconds, so it can sit up to a millisecond away from the
-    // millisecond-truncated received time the fold charts with; the reads widen by that and filter exactly in C#.
-    private const string Received = $"{Schema}.mt_immutable_timestamptz(data ->> 'ReceivedAt')";
+    // The received time as timestamptz, the expression of the ReceivedAt index the raw prune also uses, so the index
+    // serves it. Postgres keeps microseconds, so it can sit up to a millisecond away from the millisecond-truncated
+    // received time the fold charts with; the reads widen by that and filter exactly in C#.
+    private static string Received => TelemetryRetention.ReceivedAtExpr;
     private static readonly TimeSpan Slack = TimeSpan.FromMilliseconds(1);
 
     // The received time's Unix day, from the received timestamp less the slack and as is, so both days it could

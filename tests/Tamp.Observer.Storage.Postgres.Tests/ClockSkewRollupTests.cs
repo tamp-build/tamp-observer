@@ -84,6 +84,10 @@ public sealed class ClockSkewRollupTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Null(status.LastError);
         Assert.Equal(0, status.LastRollupRemoved);
         Assert.Equal(spans.Count, await SpanCount(project, window));
+        // The raw rows are kept by the same clock (TOBS-137), so the chart and the stored spans behind it agree.
+        await using (var q = _store.QuerySession())
+            Assert.Equal(spans.Count(s => s.ServiceId == agents[1]),
+                await q.Query<IngestedSpan>().Where(s => s.ProjectId == project && s.ServiceId == agents[1]).CountAsync());
 
         // The rollup window is measured from receipt, with the past tolerance on top: still there just inside it ...
         var past = ClockSkewTolerance.Default.Past;
