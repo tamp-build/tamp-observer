@@ -75,8 +75,8 @@ public sealed class DocumentReadPushdownTests(DuckDbPostgresFixture db) : IClass
         var page = new LogKey(window.StartUnixNano + 20 * step, Guid.NewGuid());
         // Each read, and the floor index each of its selections must read through: its event time (StartUnixNano for
         // spans, TimeUnixNano for logs), the trace, the version. The series read a row's chart time, which is its event
-        // time or its received time (TOBS-156), so they range over both indexes. The reads by fingerprint or session have
-        // no index on either tier and are not listed.
+        // time or its received time (TOBS-156), so they range over both indexes. The reads by fingerprint or session go
+        // through the (project, fingerprint) and (project, session) indexes, checked in RawTableIndexPushdownTests.
         var cases = new (string Read, Func<Task> Run, string[] Indexes, bool Limited)[]
         {
             ("log window", () => reads.GetLogsAsync(new LogQuery(p7, window, Limit: 20)), [EventTime], true),
@@ -115,12 +115,11 @@ public sealed class DocumentReadPushdownTests(DuckDbPostgresFixture db) : IClass
                     if (!indexes.TryGetValue((table, name), out var index))
                         indexes[(table, name)] = index = await IndexOverAsync(conn, table, name);
                     var definition = await IndexDefinitionAsync(conn, index);
-                    // The log table's time ranges are also served by its (project, received) index (TOBS-188), which
-                    // leads with the project every read selects: a range over one project's rows, chosen when the
-                    // project is the more selective of the two. Either keeps the read to an index range.
-                    string[] accepted = table == LogTable && member is EventTime or "ReceivedAt"
-                        ? [index, TelemetryIndexes.LogProjectReceivedIndex]
-                        : [index];
+                    // The observer's (project, ...) indexes (TOBS-188, TOBS-201) lead with the project every read
+                    // selects, so any of them keeps the read to one project's rows; here every row of a project is in
+                    // the window, so the planner may take whichever is smallest with the project alone. Which one
+                    // serves each read over a longer history is checked in RawTableIndexPushdownTests.
+                    string[] accepted = [index, .. await ProjectIndexesAsync(conn, table)];
                     if (!accepted.Any(i => plan.Contains(i, StringComparison.Ordinal)))
                         failures.Add($"{read} must read {table} through {string.Join(" or ", accepted)} ({definition}):\n{plan}");
                 }
@@ -272,6 +271,20 @@ public sealed class DocumentReadPushdownTests(DuckDbPostgresFixture db) : IClass
             while (await reader.ReadAsync())
                 found.Add(reader.GetString(0));
         return Assert.Single(found);
+    }
+
+    // The observer's own (project, ...) indexes on the table (TelemetryIndexes).
+    private static async Task<List<string>> ProjectIndexesAsync(NpgsqlConnection conn, string table)
+    {
+        await using var cmd = new NpgsqlCommand(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'observer' AND tablename = @table"
+            + " AND strpos(indexdef, '''ProjectId''') > 0", conn);
+        cmd.Parameters.AddWithValue("table", table);
+        var found = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            found.Add(reader.GetString(0));
+        return found;
     }
 
     private static async Task<string> IndexDefinitionAsync(NpgsqlConnection conn, string index)

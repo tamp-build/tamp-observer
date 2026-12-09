@@ -62,25 +62,35 @@ public static class ObserverStoreConfiguration
         // Promoted telemetry (ADR 0004 admit path). Indexed for the common slice/correlation reads:
         // by entity (Service, Version), by trace, and by time. ReceivedAt is indexed for retention (TOBS-137): the
         // prune and the oldest-record read key on when a row was received, never on the agent's clock, and use
-        // TelemetryRetention.ReceivedAtExpr, the expression of this index.
+        // TelemetryRetention.ReceivedAtExpr, the expression of this index. The reads that select one project's spans (in
+        // a window, or by fingerprint or session) are served by the indexes TelemetryIndexes builds concurrently (TOBS-201),
+        // which Marten's migration is told to leave alone.
         options.Schema.For<IngestedSpan>()
             .Index(x => x.ServiceId)
             .Index(x => x.VersionId)
             .Index(x => x.TraceId)
             .Index(x => x.StartUnixNano)
-            .Index(x => x.ReceivedAt);
+            .Index(x => x.ReceivedAt)
+            .IgnoreIndex(TelemetryIndexes.SpanProjectStartIndex)
+            .IgnoreIndex(TelemetryIndexes.SpanProjectReceivedIndex)
+            .IgnoreIndex(TelemetryIndexes.SpanFingerprintIndex)
+            .IgnoreIndex(TelemetryIndexes.SpanSessionIndex);
 
         // Logs are also read in received order: live tail follows ReceivedAt (TOBS-150), so a row carrying an old
         // event time still shows when it arrives. A poll is one project's rows, so it walks the (project, received) index
         // (TOBS-188) rather than this one, which every project shares; that one is built concurrently by TelemetryIndexes,
-        // as the metric (project, time) index is, and Marten's migration is told to leave it alone.
+        // as the metric (project, time) index is, and Marten's migration is told to leave it alone. So are the log
+        // table's (project, time), fingerprint and session indexes (TOBS-201).
         options.Schema.For<IngestedLog>()
             .Index(x => x.ServiceId)
             .Index(x => x.VersionId)
             .Index(x => x.TraceId)
             .Index(x => x.TimeUnixNano)
             .Index(x => x.ReceivedAt)
-            .IgnoreIndex(TelemetryIndexes.LogProjectReceivedIndex);
+            .IgnoreIndex(TelemetryIndexes.LogProjectReceivedIndex)
+            .IgnoreIndex(TelemetryIndexes.LogProjectTimeIndex)
+            .IgnoreIndex(TelemetryIndexes.LogFingerprintIndex)
+            .IgnoreIndex(TelemetryIndexes.LogSessionIndex);
 
         // Gauge/sum metric points (ADR 0004 admit path, TOBS-43): queried by name over a time window. Both metric reads
         // select one project's points in a window, which the (project, time) index serves (TOBS-167). That one is built

@@ -304,6 +304,31 @@ SDKs' resource detectors usually can) on every process that reports the same met
 Every tier reads metrics the same way: the database selects only the latest point of each series (per bucket, for a
 chart), so the cost of a reading grows with the number of series and buckets, not with how many points were reported.
 
+### Indexes on the telemetry tables
+
+Besides the indexes Marten builds on the span, log and metric tables (service, release, trace, event time and received
+time), the startup schema step builds these itself, with `CREATE INDEX CONCURRENTLY`, so on an upgraded install the
+first start builds them while ingest and reads carry on. A build takes time and I/O in proportion to the table, and
+an interrupted one (a process stopped mid-build) is dropped and rebuilt on the next start. Each one leads with the
+project, so a read of one project visits that project's rows only, however many other projects share the table:
+
+| Index (table)                                    | Serves                                                                 | Write cost                         |
+|--------------------------------------------------|------------------------------------------------------------------------|------------------------------------|
+| `..._idx_project_time` (metrics)                 | the latest metric values and metric charts                             | every metric point                 |
+| `..._idx_project_received` (logs)                | the live tail                                                          | every log row                      |
+| `..._idx_project_time` (logs)                    | the log explorer's window and its paging                               | every log row                      |
+| `..._idx_project_start` (spans)                  | the latency percentiles and operation issues                           | every span                         |
+| `..._idx_project_received` (spans)               | the DuckDB tier's span and issue charts only                           | every span                         |
+| `..._idx_project_fingerprint` (spans, logs)      | an Issue's latest occurrence and exception, its environments (DuckDB)  | error spans and logs only          |
+| `..._idx_project_session` (spans, logs)          | a session's errors: replay timeline, latest error, session list counts | error spans and logs from browsers |
+
+"Write cost" is which rows pay one more index insert when they are stored; the fingerprint and session indexes are
+partial, so a span or log that is not an error (or, for the session index, not sent from a browser) is not in them and
+costs nothing extra. The four full indexes each add about as much disk and write work as one of Marten's own indexes on
+the same table; expect the span and log tables' indexes to grow by roughly that much on top of what they take today.
+The span table's `(project, received)` index is only read by the DuckDB tier; the floor reads its charts from the
+rollup, but builds it on every install so a tier switch never starts with a scan.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier

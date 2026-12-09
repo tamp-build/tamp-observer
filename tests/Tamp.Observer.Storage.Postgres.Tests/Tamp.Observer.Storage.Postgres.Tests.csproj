@@ -30,6 +30,7 @@
     <Compile Include="..\Shared\SeededTelemetry.cs" Link="Shared\SeededTelemetry.cs" />
     <Compile Include="..\Shared\LogCursorCases.cs" Link="Shared\LogCursorCases.cs" />
     <Compile Include="..\Shared\MetricReadVolume.cs" Link="Shared\MetricReadVolume.cs" />
+    <Compile Include="..\Shared\RawReadPlans.cs" Link="Shared\RawReadPlans.cs" />
   </ItemGroup>
 
   <ItemGroup>

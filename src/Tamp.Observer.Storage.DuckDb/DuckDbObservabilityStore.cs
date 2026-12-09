@@ -83,7 +83,8 @@ public sealed class DuckDbObservabilityStore(
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
         // Raw spans in the exact window, percentiles nearest-rank (TOBS-143) over the sorted durations. Postgres selects
-        // the window's spans through the StartUnixNano index and hands over the two fields ranked here (TOBS-199).
+        // the project's spans in the window through the floor's (project, start) index (TOBS-201) and hands over the two
+        // fields ranked here (TOBS-199).
         var sql = $@"
 SELECT c, e, {NearestRankSql("s", "c", 50)} AS p50, {NearestRankSql("s", "c", 95)} AS p95, {NearestRankSql("s", "c", 99)} AS p99
 FROM (
@@ -298,10 +299,11 @@ GROUP BY name, fp";
         await using var lease = await OpenAsync(ct);
         // The whole read runs inside Postgres (postgres_query, TOBS-199): the window, the narrowing filters, the keyset,
         // the order and the limit, as the floor runs them (MartenObservabilityStore.GetLogsAsync). Postgres reads the
-        // window through the floor's TimeUnixNano index and stops at the limit, so a search over a window copies at most a
-        // page into DuckDB; filtered here instead, every log of every project crossed the attach on every page. Only the
-        // page is re-sorted here, since the rows of a table function carry no order. Ties on time break on the document
-        // id, the same way on every tier (TOBS-143): Marten's lowercase text, which orders as the uuid does.
+        // project's window through the floor's (project, time) index (TOBS-201) and stops at the limit, so a search over a
+        // window copies at most a page into DuckDB; filtered here instead, every log of every project crossed the attach
+        // on every page. Only the page is re-sorted here, since the rows of a table function carry no order. Ties on time
+        // break on the document id, the same way on every tier (TOBS-143): Marten's lowercase text, which orders as the
+        // uuid does.
         var order = query.Ascending ? "ASC" : "DESC";
         var sql = $@"
 SELECT {LogColumns}
@@ -315,8 +317,8 @@ ORDER BY time_nano {order}, id {order}";
     /// <summary>
     /// A window read as Postgres runs it (TOBS-199): the project's logs in the window, narrowed by the explorer's filters,
     /// strictly before the keyset when paging (TOBS-150), newest (or oldest) first by time and then id, at most a page.
-    /// The same predicates, order and limit as the floor's window read, through the expressions its TimeUnixNano index is
-    /// built over, with the plain time bound beside the keyset as the floor writes it, so the index stays in play.
+    /// The same predicates, order and limit as the floor's window read, through the expressions its (project, time) index
+    /// (TOBS-201) is built over, with the plain time bound beside the keyset as the floor writes it, so the index stays in play.
     /// </summary>
     private string LogWindowRemoteSql(LogQuery query)
     {
@@ -431,7 +433,7 @@ ORDER BY received_us, id";
     private static string PgGuid(Guid value) => $"'{value:D}'::uuid";
 
     /// <summary>A numeric member of a telemetry row as Marten builds its computed index over it (its StartUnixNano and
-    /// TimeUnixNano indexes), so a range on it is an index range.</summary>
+    /// TimeUnixNano indexes, and the (project, time) indexes TOBS-201 added), so a range on it is an index range.</summary>
     private static string PgTime(string member) => $"CAST(data ->> '{member}' as bigint)";
 
     /// <summary>A row's received time as the floor compares it and as Marten's ReceivedAt index (and the log table's
@@ -494,8 +496,9 @@ ORDER BY received_us, id";
 
     // The occurrence reads (TOBS-199) select in Postgres, as the floor selects them: the project, the match and "has a
     // fingerprint" where the floor asks for one, and the newest (or oldest) first with the limit, so at most the rows
-    // served cross into DuckDB rather than both whole tables. No index serves a fingerprint or a session on either tier;
-    // the trace match reads through the TraceId index.
+    // served cross into DuckDB rather than both whole tables. The fingerprint and session matches read through the
+    // floor's (project, fingerprint, time) and (project, session, time) indexes (TOBS-201), whose conditions ("has a
+    // fingerprint", "has a session") these predicates imply; the trace match reads through the TraceId index.
     private static readonly (string Table, string TimeField, string Source)[] Signals =
         [(SpanTable, "StartUnixNano", "span"), (LogTable, "TimeUnixNano", "log")];
 
@@ -1148,7 +1151,8 @@ FROM {Remote(table, $"{PgProject} = {PgGuid(projectId)} AND {match}", fields, $"
     /// through the floor's indexes. A row's chart time is either its event time or its received time (<see cref="ChartTime"/>),
     /// and a rollup bucket starting in the window holds chart times within one grid width of it, so the row's event time
     /// or its received time is in the window widened by a grid width and <see cref="ReceivedSlackNano"/>: a range over
-    /// the event time index or over the ReceivedAt index. The rows it keeps beyond the window are dropped by OnGrid.
+    /// the floor's (project, event time) and (project, received) indexes (TOBS-188, TOBS-201). The rows it keeps beyond
+    /// the window are dropped by OnGrid.
     /// </summary>
     private string PgChartWindow(string timeField, TimeWindow window)
     {
@@ -1175,13 +1179,14 @@ FROM {Remote(table, $"{PgProject} = {PgGuid(projectId)} AND {match}", fields, $"
         $"{sortedList}[({percent} * {count} + 99) // 100]";
 
     // The span scope as Postgres compares it (TOBS-199): the project and the optional service, environment and version,
-    // compared as uuid as Marten compares a Guid member, so the ServiceId and VersionId indexes can serve them.
+    // compared as uuid as Marten compares a Guid member, so the ServiceId and VersionId indexes can serve them. The
+    // floor's own percentile and operation-issue reads compare them with these same expressions (TOBS-202).
     private static string PgSpanScope(SpanQuery query) =>
         $"{PgProject} = {PgGuid(query.ProjectId)}"
         + (query.ServiceId is Guid serviceId ? $" AND {PgUuid("ServiceId")} = {PgGuid(serviceId)}" : "")
         + PgDimensions(query.EnvironmentId, query.VersionId);
 
-    // The span scope in the exact window of each span's own start, through the StartUnixNano index, as the floor
+    // The span scope in the exact window of each span's own start, through the (project, start) index, as the floor
     // writes the document reads' window (its percentiles and operation issues).
     private static string PgSpanWhere(SpanQuery query)
     {

@@ -109,11 +109,12 @@ public sealed class TelemetryRetentionTests(PostgresFixture pg) : IClassFixture<
         await using var conn = new NpgsqlConnection(_conn);
         await conn.OpenAsync();
 
-        // Marten's computed index over ReceivedAt, the one the statements below must reach.
+        // Marten's computed index over ReceivedAt, the one the statements below must reach (not the observer's own
+        // (project, received) indexes, TOBS-188 and TOBS-201, which lead with the project).
         string index;
         await using (var idx = new NpgsqlCommand(
             "SELECT indexname FROM pg_indexes WHERE schemaname = 'observer' AND tablename = @t " +
-            "AND indexdef LIKE '%mt_immutable_timestamptz%' AND indexdef LIKE '%ReceivedAt%'", conn))
+            "AND indexdef LIKE '%mt_immutable_timestamptz%' AND indexdef LIKE '%ReceivedAt%' AND indexdef NOT LIKE '%ProjectId%'", conn))
         {
             idx.Parameters.AddWithValue("t", table);
             index = Assert.IsType<string>(await idx.ExecuteScalarAsync());

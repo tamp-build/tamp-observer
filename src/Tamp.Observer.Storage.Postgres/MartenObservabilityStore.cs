@@ -34,26 +34,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         // integer ceil(percent * n / 100): each double sits at or just below its decimal, so f * n never rounds up
         // past an integer, and the error is far too small to cross one from above. PercentileDiscRankTests holds the
         // two definitions to the same rank for every count up to ten million.
-        // The time predicate is written as Marten's computed index on the time field is.
-        var sql = "SELECT COUNT(*), COUNT(*) FILTER (WHERE CAST(data ->> 'StatusCode' as integer) = 2), "
-            + "percentile_disc(@f) WITHIN GROUP (ORDER BY CAST(data ->> 'DurationNano' as bigint)) "
-            + $"FROM {ObserverStoreConfiguration.SchemaName}.mt_doc_ingestedspan "
-            + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
-            + "AND data ->> 'ProjectId' = @p "
-            + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
-            + (query.EnvironmentId is not null ? "AND data ->> 'EnvironmentId' = @env " : "")
-            + (query.VersionId is not null ? "AND data ->> 'VersionId' = @ver " : "");
+        var (sql, bind) = LatencyQuery(query);
         try
         {
             await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("f", RawPercentiles.Select(DiscFraction).ToArray());
-            cmd.Parameters.AddWithValue("p", query.ProjectId.ToString());
-            cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
-            cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
-            if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
-            if (query.EnvironmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
-            if (query.VersionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
+            bind(cmd);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct) || reader.GetInt64(0) == 0)
                 return new LatencyPercentiles(0, 0, 0, 0);
@@ -118,28 +104,13 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         // An empty fingerprint belongs to no Issue (TOBS-76/77), so "has a fingerprint" means non-empty everywhere.
         // Grouped in the database (one row per operation and fingerprint, never one per span), so a long window on a
         // busy project costs a GROUP BY rather than a large read; the top-per-operation pick is shared with DuckDB.
-        // The time predicate is written as Marten's computed index on the time field is.
-        var sql = "SELECT data ->> 'Name', data ->> 'Fingerprint', COUNT(*) FROM "
-            + $"{ObserverStoreConfiguration.SchemaName}.mt_doc_ingestedspan "
-            + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
-            + "AND data ->> 'ProjectId' = @p "
-            + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
-            + (query.EnvironmentId is not null ? "AND data ->> 'EnvironmentId' = @env " : "")
-            + (query.VersionId is not null ? "AND data ->> 'VersionId' = @ver " : "")
-            + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
-            + "AND data ->> 'Name' IS NOT NULL "
-            + "GROUP BY 1, 2";
+        var (sql, bind) = OperationIssuesQuery(query);
         var rows = new List<(string, string, long)>();
         try
         {
             await using var conn = await OpenAsync(ct);
             await using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("p", query.ProjectId.ToString());
-            cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
-            cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
-            if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
-            if (query.EnvironmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
-            if (query.VersionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
+            bind(cmd);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
@@ -149,6 +120,50 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             // No span documents written yet: nothing to group.
         }
         return OperationIssue.TopPerOperation(rows);
+    }
+
+    /// <summary>The SQL and parameters of <see cref="GetLatencyPercentilesAsync"/>. Exposed for the index test.</summary>
+    internal static (string Sql, Action<NpgsqlCommand> Bind) LatencyQuery(SpanQuery query) =>
+        ("SELECT COUNT(*), COUNT(*) FILTER (WHERE CAST(data ->> 'StatusCode' as integer) = 2), "
+            + "percentile_disc(@f) WITHIN GROUP (ORDER BY CAST(data ->> 'DurationNano' as bigint)) "
+            + $"FROM {SpanTable} WHERE {SpanWindowScope(query)}",
+            cmd =>
+            {
+                cmd.Parameters.AddWithValue("f", RawPercentiles.Select(DiscFraction).ToArray());
+                BindSpanWindowScope(cmd, query);
+            });
+
+    /// <summary>The SQL and parameters of <see cref="GetOperationIssuesAsync"/>. Exposed for the index test.</summary>
+    internal static (string Sql, Action<NpgsqlCommand> Bind) OperationIssuesQuery(SpanQuery query) =>
+        ($"SELECT data ->> 'Name', data ->> 'Fingerprint', COUNT(*) FROM {SpanTable} WHERE {SpanWindowScope(query)} "
+            + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
+            + "AND data ->> 'Name' IS NOT NULL "
+            + "GROUP BY 1, 2",
+            cmd => BindSpanWindowScope(cmd, query));
+
+    private const string SpanTable = ObserverStoreConfiguration.SchemaName + "." + TelemetryIndexes.SpanTable;
+
+    /// <summary>
+    /// The scope of the span document reads (the percentiles and the operation issues): the spans that started in the
+    /// window, the time written as Marten's StartUnixNano index and the (project, start) index are built over it, and
+    /// the project, service, environment and version compared as uuid (TOBS-202), the way Marten compares a Guid member
+    /// and builds its ServiceId and VersionId indexes, so a narrowed read can use them. Compared as text, as they were,
+    /// no index matched. Every stored id is a Guid Marten wrote, so the rows selected are the same. The DuckDB tier
+    /// pushes the same expressions into Postgres (its PgSpanWhere).
+    /// </summary>
+    private static string SpanWindowScope(SpanQuery q) =>
+        $"{TelemetryIndexes.SpanStart} >= @s AND {TelemetryIndexes.SpanStart} < @e AND {TelemetryIndexes.Project} = @p"
+        + (q.ServiceId is not null ? $" AND {TelemetryIndexes.Uuid("ServiceId")} = @svc" : "")
+        + (q.EnvironmentId is not null ? $" AND {TelemetryIndexes.Uuid("EnvironmentId")} = @env" : "")
+        + (q.VersionId is not null ? $" AND {TelemetryIndexes.Uuid("VersionId")} = @ver" : "");
+
+    private static void BindSpanWindowScope(NpgsqlCommand cmd, SpanQuery q)
+    {
+        cmd.Parameters.AddWithValue("p", q.ProjectId);
+        cmd.Parameters.AddWithValue("s", q.Window.StartUnixNano);
+        cmd.Parameters.AddWithValue("e", q.Window.EndUnixNano);
+        if (q.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc);
+        AddDimensions(cmd, q.EnvironmentId, q.VersionId);
     }
 
     public async Task<IReadOnlyDictionary<string, long>> GetEnvironmentFingerprintCountsAsync(
@@ -198,6 +213,9 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return new TraceView(spans, logs);
     }
 
+    // The window read is one project's logs in a window, newest (or oldest) first: Marten compares the project as a uuid
+    // cast and the time as a bigint cast, the expressions the (project, time) index is built over (TelemetryIndexes,
+    // TOBS-201), so a page is a walk along that index over this project's rows only.
     public async Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
@@ -279,6 +297,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return q;
     }
 
+    // The occurrence reads by fingerprint or session (here, the exception and the session reads below) are served by the
+    // (project, fingerprint, time) and (project, session, time) indexes (TelemetryIndexes, TOBS-201): Marten writes the
+    // indexed expressions, and its predicates imply the indexes' conditions (a fingerprint and a session are present), so
+    // the newest occurrence is the first entry of a range rather than a walk back over every project's rows.
     public async Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
