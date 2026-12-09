@@ -151,6 +151,48 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
         Assert.Equal(0, await RemainingAsync(kind));
     }
 
+    [Theory]
+    [MemberData(nameof(Buckets))]
+    public async Task A_telemetry_tier_refusing_every_attempt_counts_once_and_quarantines_once(string kind)
+    {
+        // A failure that is not transient, on every attempt up to the poison limit: each retry writes only the
+        // telemetry tier, so the Issue and the Postgres rollup stay counted once, and at the limit the item's one
+        // resource gets one quarantine record (not a whole-item record on top).
+        await LandAsync(kind, "traces", Traces());
+        const int limit = 3;
+        var tiered = new CompositeTieredEventSink(new MartenEventSink(_store), new RefusingTelemetrySink(), new PostgresAdmissionLedger(_store));
+        await using var reader = new OpenReader(kind == "spool"
+            ? new FileSpoolRawBucketReader(_spoolDir) { RetryBackoff = TimeSpan.Zero, MaxAttempts = limit }
+            : new ValkeyRawBucketReader(valkey.ConnectionString, _stream) { RetryBackoff = TimeSpan.Zero, MaxDeliveries = limit });
+        var evaluator = NewEvaluator(reader.Reader, tiered);
+        var counted = new Snapshot(Spans: 0, Logs: 0, IssueCount: 1, Issues: 1, SignalEvents: 3, Operations: 3, IssueRollup: 1, Alerts: 1, Ledger: 1, Pending: 1);
+
+        var failures = 0;
+        DrainStats? last = null;
+        while (last is null && failures <= limit + 1)
+        {
+            try
+            {
+                last = await evaluator.DrainAsync();
+            }
+            catch (InvalidOperationException)
+            {
+                failures++;
+                Assert.Equal(counted, await SnapshotAsync());
+            }
+        }
+
+        Assert.Equal(limit, failures);
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), last);
+        Assert.Equal(counted, await SnapshotAsync());
+        await using var q = _store.QuerySession();
+        var record = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.Equal(0, record.ResourceIndex);
+        Assert.StartsWith("admitted to the system of record, but its telemetry never reached the telemetry tier", record.Reason);
+        Assert.Equal(3, record.RecordCount);
+        Assert.Equal(0, await RemainingAsync(kind));
+    }
+
     [Fact]
     public async Task The_same_receipt_twice_in_one_batch_is_admitted_once()
     {
@@ -240,6 +282,13 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
             inner.FindAsync(receiptIds, ct);
 
         public Task TelemetryWrittenAsync(string receiptId, CancellationToken ct = default) => throw new SimulatedCrash();
+    }
+
+    // The telemetry tier refusing every write with an error that is not transient (the same every time).
+    private sealed class RefusingTelemetrySink : IEventSink
+    {
+        public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default) =>
+            throw new InvalidOperationException("the telemetry tier refuses this write");
     }
 
     private sealed class ListBucket(params RawBucketItem[] items) : IRawBucketReader

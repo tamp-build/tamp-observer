@@ -211,7 +211,10 @@ So admission is made idempotent by receipt, with a processed-receipt ledger in t
   alone: no Issue, Postgres rollup row, alert or entity is written again. ClickHouse drops whatever part of the first
   write did land by its deduplication tokens, which derive from the receipt (TOBS-85). Clearing the mark costs one
   small Postgres update per item on that tier; without it a redelivery long after the write (past ClickHouse's
-  deduplication window) would duplicate the telemetry there.
+  deduplication window) would duplicate the telemetry there. A ClickHouse failure that is not transient is retried this
+  way up to the poison limit (section 7) and the item is then not quarantined whole, which would record its rejected
+  resources twice and claim its admitted ones were never stored: each admitted resource gets one quarantine record,
+  with its bytes, saying its telemetry never reached the tier.
 * **It is pruned by the retention pass**, by admission time, after `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS`
   (default 7). That window has to outlast every way an admitted item can be delivered again: the next drain after a
   failed acknowledgement takes seconds; a spool file the evaluator cannot delete is held and retried in process

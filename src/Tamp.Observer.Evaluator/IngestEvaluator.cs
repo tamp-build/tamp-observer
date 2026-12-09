@@ -210,13 +210,13 @@ public sealed partial class IngestEvaluator(
         // The bucket gave up on this item (TOBS-132, TOBS-133): it failed the evaluator, other than transiently, on
         // every attempt, or it is malformed. Quarantine it whole, with its bytes and the bucket's reason, so it stops
         // blocking everything behind it. One whose system-of-record part committed and whose telemetry tier write kept
-        // failing says so, since its Issues and counts are already in the store.
+        // failing (TOBS-134) is not quarantined whole: its resources already have their outcome, so only the ones that
+        // were admitted are recorded, for the telemetry they never got to the tier.
         if (item.QuarantineReason is { } givenUp)
         {
-            var reason = state == AdmissionState.TelemetryPending
-                ? $"admitted to the system of record, but its telemetry never reached the telemetry tier: {givenUp}"
-                : givenUp;
-            await QuarantineItemAsync(item, reason, CountRecords(item), ct);
+            if (state == AdmissionState.TelemetryPending)
+                return new ItemOutcome(Admitted: false, Quarantined: await QuarantineUnlandedTelemetryAsync(item, givenUp, ct));
+            await QuarantineItemAsync(item, givenUp, CountRecords(item), ct);
             return new ItemOutcome(Admitted: false, Quarantined: 1);
         }
 
@@ -596,6 +596,56 @@ public sealed partial class IngestEvaluator(
         QuarantinePayloads.Enqueue(session, [new QuarantinedResource(record, item.Payload)]);
         await session.SaveChangesAsync(ct);
         LogQuarantined(item.Envelope.ReceiptId, record.Reason);
+    }
+
+    /// <summary>
+    /// Quarantine what an item admitted to the system of record never got to the telemetry tier (TOBS-134): the tier
+    /// refused its write, other than transiently, until the raw bucket gave up. Its Issues, rollup and entities are
+    /// committed and its rejected resources already have their quarantine records, written in the same transaction, so
+    /// a whole-item record would count those resources twice. Instead each resource without a record yet (the ones that
+    /// were admitted) gets one, under its own receipt-derived id, keeping its standalone bytes; every resource ends with
+    /// at most one quarantine record, and writing this again keeps the same ones. Returns the records written.
+    /// </summary>
+    private async Task<int> QuarantineUnlandedTelemetryAsync(RawBucketItem item, string givenUp, CancellationToken ct)
+    {
+        IReadOnlyList<ParsedResource> resources;
+        try
+        {
+            resources = OtlpParser.Parse(item.Envelope.Signal, item.Payload);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            resources = [];
+        }
+        var reason = $"admitted to the system of record, but its telemetry never reached the telemetry tier: {givenUp}";
+        if (resources.Count == 0)
+        {
+            // Not reachable for an item that was admitted (it parsed then); kept so the item is never dropped silently.
+            await QuarantineItemAsync(item, reason, recordCount: 0, ct);
+            return 1;
+        }
+
+        await EnsureQuarantineAsync(ct);
+        await using var session = _store.LightweightSession();
+        var ids = Enumerable.Range(0, resources.Count).Select(i => QuarantineIds.For(item.Envelope.ReceiptId, i)).ToArray();
+        var recorded = (await session.LoadManyAsync<QuarantinedEvent>(ct, ids)).Select(e => e.Id).ToHashSet();
+        var at = DateTimeOffset.UtcNow;
+        var kept = new List<QuarantinedResource>();
+        for (var index = 0; index < resources.Count; index++)
+        {
+            if (recorded.Contains(ids[index]))
+                continue;
+            var res = resources[index];
+            kept.Add(RejectResource(item, res, index, reason, res.Attributes.Get(ResourceKeys.ProjectKey),
+                res.Attributes.Get(ResourceKeys.ServiceName), at));
+        }
+        if (kept.Count == 0)
+            return 0;
+        QuarantinePayloads.Enqueue(session, kept);
+        await session.SaveChangesAsync(ct);
+        foreach (var r in kept)
+            LogQuarantinedResource(item.Envelope.ReceiptId, r.Record.ResourceIndex ?? 0, r.Record.RecordCount, r.Record.Reason);
+        return kept.Count;
     }
 
     private async Task EnsureQuarantineAsync(CancellationToken ct)

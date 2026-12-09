@@ -376,9 +376,12 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   outage or an overload, retried for as long as it lasts) or the evaluator dies in between, the next delivery writes
   only the ClickHouse part again (`its telemetry tier write was not confirmed; writing only the telemetry`), and
   ClickHouse drops any part of the first write that did land. An item whose ClickHouse write keeps failing with an
-  error that is not transient is still quarantined after the attempt limit; its quarantine reason then starts with
-  `admitted to the system of record, but its telemetry never reached the telemetry tier`, because its Issues and
-  Postgres rollup are already counted and replaying its bytes would count them again.
+  error that is not transient is retried up to the attempt limit, each time on ClickHouse alone, so its Issues and
+  Postgres rollup stay counted once. At the limit it is not quarantined whole: each resource that was admitted gets
+  one quarantine record, with its bytes, whose reason starts with `admitted to the system of record, but its telemetry
+  never reached the telemetry tier` (a resource rejected on the first attempt keeps the record it got then). Those
+  bytes are for putting the telemetry into ClickHouse; resending them to the collector would count their Issues and
+  rollup a second time.
 * The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted.
   An item delivered again after that is admitted again. The only path that can take that long is a spool file the
   evaluator cannot delete, which the Storage & health page reports as a raw-bucket fault; fix the permissions within
