@@ -264,6 +264,7 @@ public sealed class CorrelationBuilderTests
         }
 
         public Task UpsertAsync(ReplaySession session, CancellationToken ct = default) => throw new InvalidOperationException();
+        public Task<ReplaySession> AdvanceAsync(Guid projectId, string sessionId, Func<ReplaySession?, ReplaySession> advance, CancellationToken ct = default) => throw new InvalidOperationException();
         public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(Guid projectId, int limit = 50, CancellationToken ct = default) => throw new InvalidOperationException();
     }
 }

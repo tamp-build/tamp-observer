@@ -96,30 +96,69 @@ public static class ReplayIngest
         return null;
     }
 
-    /// <summary>Store one validated chunk for a project. Returns the session metadata as persisted.</summary>
+    /// <summary>
+    /// Store one validated chunk for a project. Returns the session metadata as persisted.
+    /// <para>The events are written to the blob store first, then the session metadata is advanced through
+    /// <see cref="IReplaySessionStore.AdvanceAsync"/>, which retries on top of whatever another chunk of the same
+    /// session saved meanwhile, so concurrent chunks are each counted once and concurrent first chunks converge on
+    /// one session (TOBS-125). When the metadata cannot be recorded (the store fails, the session stays contended,
+    /// the request is aborted), the chunk's blob is taken back before the failure propagates: the read path serves
+    /// whatever the blob store holds, so a chunk the sender was told failed must not be served.</para>
+    /// </summary>
     public static async Task<ReplaySession> AcceptAsync(
         Guid projectId, ReplayChunkRequest body, IReplayBlobStore blobs, IReplaySessionStore sessions,
         DateTimeOffset now, CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(body);
+        ArgumentNullException.ThrowIfNull(blobs);
+        ArgumentNullException.ThrowIfNull(sessions);
         var raw = Encoding.UTF8.GetBytes(body.Events.GetRawText());
-        await blobs.AppendChunkAsync(projectId, body.SessionId, raw, ct);
+        var events = body.Events.GetArrayLength();
+        var attributes = ReplaySessionAttributes.Sanitize(body.Attributes);
 
-        var session = await sessions.FindAsync(projectId, body.SessionId, ct)
-            ?? new ReplaySession
+        var chunkKey = await blobs.AppendChunkAsync(projectId, body.SessionId, raw, ct);
+        try
+        {
+            // Runs again on fresh metadata if another chunk saves first, so it derives everything from `current`.
+            return await sessions.AdvanceAsync(projectId, body.SessionId, current =>
             {
-                Id = Guid.NewGuid(),
-                SessionId = body.SessionId,
-                ProjectId = projectId,
-                StartedAtUtc = now,
-                StartUrl = body.StartUrl,
-                UserAgent = body.UserAgent,
-            };
-        session.LastEventAtUtc = now;
-        session.ChunkCount += 1;
-        session.EventCount += body.Events.GetArrayLength();
-        session.PayloadBytes += raw.LongLength;
-        ReplaySessionAttributes.Merge(session, ReplaySessionAttributes.Sanitize(body.Attributes));
-        await sessions.UpsertAsync(session, ct);
-        return session;
+                var session = current ?? new ReplaySession
+                {
+                    Id = Guid.NewGuid(),
+                    SessionId = body.SessionId,
+                    ProjectId = projectId,
+                    StartedAtUtc = now,
+                    StartUrl = body.StartUrl,
+                    UserAgent = body.UserAgent,
+                };
+                // A chunk that lost a race may carry an earlier arrival time than the one that won: never go back.
+                if (now > session.LastEventAtUtc)
+                    session.LastEventAtUtc = now;
+                session.ChunkCount += 1;
+                session.EventCount += events;
+                session.PayloadBytes += raw.LongLength;
+                ReplaySessionAttributes.Merge(session, attributes);
+                return session;
+            }, ct);
+        }
+        catch (Exception)
+        {
+            await TakeBackAsync(blobs, projectId, body.SessionId, chunkKey);
+            throw;
+        }
+    }
+
+    // Best effort, and not cancellable: an aborted request is one of the failures this cleans up after. If the delete
+    // fails too, the original failure is the one worth reporting.
+    private static async Task TakeBackAsync(IReplayBlobStore blobs, Guid projectId, string sessionId, string chunkKey)
+    {
+        try
+        {
+            await blobs.DeleteChunkAsync(projectId, sessionId, chunkKey, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Swallowed on purpose: see above.
+        }
     }
 }

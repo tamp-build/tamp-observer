@@ -186,14 +186,89 @@ public sealed class ReplayIngestTests
         Assert.Equal(System.Net.HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    [Fact]
+    public async Task A_chunk_whose_metadata_cannot_be_recorded_is_taken_back_from_the_blob_store()
+    {
+        // TOBS-125: the read path serves whatever the blob store holds, so a chunk the sender was told failed must not
+        // stay there to be served (and then served twice once the sender retries it).
+        var blobs = new BlobStore();
+        var failure = new ReplaySessionContendedException();
+        var store = new SessionStore { Failure = failure };
+
+        var thrown = await Assert.ThrowsAsync<ReplaySessionContendedException>(() =>
+            ReplayIngest.AcceptAsync(Project, Chunk(), blobs, store, T0, default));
+
+        Assert.Same(failure, thrown);
+        Assert.Empty(blobs.Chunks);
+        Assert.Single(blobs.Deleted);
+    }
+
+    [Fact]
+    public async Task The_original_failure_survives_a_take_back_that_fails_too()
+    {
+        var blobs = new BlobStore { FailDeletes = true };
+        var store = new SessionStore { Failure = new InvalidOperationException("database down") };
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ReplayIngest.AcceptAsync(Project, Chunk(), blobs, store, T0, default));
+
+        Assert.Equal("database down", thrown.Message);
+    }
+
+    [Fact]
+    public async Task A_chunk_that_lost_a_race_is_counted_on_top_of_the_winner_and_never_moves_time_back()
+    {
+        // TOBS-125: the store runs the advance again on the metadata another chunk saved first. Everything must come
+        // from that metadata: a new session built on the first attempt is thrown away, not saved over the winner.
+        var winner = new ReplaySession
+        {
+            Id = Guid.NewGuid(), SessionId = Session, ProjectId = Project, StartedAtUtc = T0, LastEventAtUtc = T0.AddSeconds(9),
+            ChunkCount = 4, EventCount = 40, PayloadBytes = 400,
+            Attributes = new Dictionary<string, string> { [ReplaySessionAttributes.Masking] = "strict" },
+        };
+        var store = new SessionStore { RaceWith = winner };
+
+        var s = await ReplayIngest.AcceptAsync(Project, Chunk(attrs: new() { [ReplaySessionAttributes.Masking] = "none" }),
+            new BlobStore(), store, T0.AddSeconds(5), default);
+
+        Assert.Same(winner, s);
+        Assert.Equal(5, s.ChunkCount);
+        Assert.Equal(42, s.EventCount);
+        Assert.Equal(T0, s.StartedAtUtc);
+        Assert.Equal(T0.AddSeconds(9), s.LastEventAtUtc);
+        Assert.Equal("strict", s.Attributes[ReplaySessionAttributes.Masking]);
+    }
+
     private sealed class SessionStore : IReplaySessionStore
     {
         public ReplaySession? Saved { get; private set; }
+
+        /// <summary>Thrown by <see cref="AdvanceAsync"/> instead of saving.</summary>
+        public Exception? Failure { get; init; }
+
+        /// <summary>When set, the first advance is given what was stored and then discarded, as if another chunk saved
+        /// this session first; the second is given this session.</summary>
+        public ReplaySession? RaceWith { get; init; }
 
         public Task UpsertAsync(ReplaySession session, CancellationToken ct = default)
         {
             Saved = session;
             return Task.CompletedTask;
+        }
+
+        public Task<ReplaySession> AdvanceAsync(
+            Guid projectId, string sessionId, Func<ReplaySession?, ReplaySession> advance, CancellationToken ct = default)
+        {
+            if (Failure is not null)
+                throw Failure;
+            var current = Saved is { } s && s.ProjectId == projectId && s.SessionId == sessionId ? s : null;
+            if (RaceWith is not null)
+            {
+                _ = advance(current);
+                current = RaceWith;
+            }
+            Saved = advance(current);
+            return Task.FromResult(Saved);
         }
 
         public Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
@@ -205,11 +280,28 @@ public sealed class ReplayIngestTests
 
     private sealed class BlobStore : IReplayBlobStore
     {
-        public List<byte[]> Chunks { get; } = [];
+        private readonly List<string> _keys = [];
 
-        public Task AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
+        public List<byte[]> Chunks { get; } = [];
+        public List<string> Deleted { get; } = [];
+        public bool FailDeletes { get; init; }
+
+        public Task<string> AppendChunkAsync(Guid projectId, string sessionId, ReadOnlyMemory<byte> chunk, CancellationToken ct = default)
         {
+            var key = Guid.NewGuid().ToString("N");
+            _keys.Add(key);
             Chunks.Add(chunk.ToArray());
+            return Task.FromResult(key);
+        }
+
+        public Task DeleteChunkAsync(Guid projectId, string sessionId, string chunkKey, CancellationToken ct = default)
+        {
+            if (FailDeletes)
+                throw new IOException("disk gone");
+            var i = _keys.IndexOf(chunkKey);
+            _keys.RemoveAt(i);
+            Chunks.RemoveAt(i);
+            Deleted.Add(chunkKey);
             return Task.CompletedTask;
         }
 

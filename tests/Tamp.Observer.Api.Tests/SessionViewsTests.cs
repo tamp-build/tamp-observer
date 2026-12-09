@@ -142,6 +142,10 @@ public sealed class SessionViewsTests
 
         public Task UpsertAsync(ReplaySession session, CancellationToken ct = default) => Task.CompletedTask;
 
+        public Task<ReplaySession> AdvanceAsync(
+            Guid projectId, string sessionId, Func<ReplaySession?, ReplaySession> advance, CancellationToken ct = default) =>
+            throw new InvalidOperationException();
+
         public Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
             Task.FromResult(sessionId == SessionA
                 ? new ReplaySession

@@ -4,11 +4,17 @@
 # What it changes vs the floor: the collector lands OTLP into a Valkey Stream instead of the file spool, and
 # the evaluator drains that stream (OBSERVER_RAWBUCKET=valkey). Storage stays Postgres-only; this dials only
 # the raw-bucket tier. The shared spool volume from the floor is simply unused in this mode.
+#
+# Persistence (TOBS-132): the collector tells a sender its data is accepted once the XADD succeeds, so Valkey keeps the
+# stream in an append-only file on the observer-valkey volume, fsynced every second. A restart then loses at most the
+# last second of writes instead of everything not yet drained. RDB snapshots stay off; the AOF is the record.
 services:
   valkey:
     image: valkey/valkey:8-alpine
     container_name: tamp-observer-valkey
-    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    command: ["valkey-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", ""]
+    volumes:
+      - observer-valkey:/data
     ports:
       - "6379:6379"
     healthcheck:
@@ -41,3 +47,15 @@ services:
         condition: service_healthy
       valkey:
         condition: service_healthy
+
+  # The API reads the stream's length and lag for Storage & health and the health rules (TOBS-145). Without the
+  # address it reports the raw bucket as the file spool while Valkey is in use.
+  api:
+    environment:
+      OBSERVER_VALKEY: "valkey:6379"
+    depends_on:
+      valkey:
+        condition: service_healthy
+
+volumes:
+  observer-valkey:

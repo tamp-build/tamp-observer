@@ -8,8 +8,14 @@ Postgres + the Go collector`; every higher tier is additive and independently om
 
 ```
 docker compose up --build
-docker compose run --rm evaluator create-project my-app    # create a trust-root Project (ADR 0007)
+docker compose run --rm evaluator create-project my-app              # create a trust-root Project (ADR 0007)
+docker compose run --rm evaluator allow-user dev@tamp.local admin    # admit the first user (ADR 0013)
 ```
+
+Sign-in is external (ADR 0013) and admission is an explicit list: a signed-in identity whose email is not on it
+sees "Not on the admission list". `allow-user <email> [viewer|editor|admin]` adds one (the role defaults to
+viewer); the bundled Dex dev user is `dev@tamp.local` (see [Authentication](#authentication)). Admit your first
+admin this way; further users can then be managed under **Users & roles**.
 
 Then point your app's OTLP exporter at `localhost:4317` (gRPC) or `:4318` (HTTP) and open `http://localhost:8080`.
 Telemetry must carry a `tamp.project.key` resource attribute matching the Project key, or it is quarantined,
@@ -20,16 +26,48 @@ accept OTLP from another host, read [Ingest authentication](#ingest-authenticati
 
 ### Session replay (rrweb)
 
-The SPA records its own session with rrweb and ships it to the replay front door, keyed to the project
-`spa-demo` by default (`VITE_REPLAY_PROJECT_KEY`). Create that project so the demo has somewhere to land, then
-open the app, sign in, and use the **Session replay** panel to list and play sessions:
+The observer UI can record its own sessions with rrweb (at the strict masking level) and ship them to the replay
+front door, under the project named by `OBSERVER_SELF_PROJECT` (default `tamp-observer`). It records only when the
+API's own telemetry is turned on (`OBSERVER_SELF_OTLP`, or `OBSERVER_SELF_OTLP_HTTP` for the browser relay alone);
+otherwise the UI records nothing. To try it, create that project, set `OBSERVER_SELF_OTLP` on the api (for example
+`http://collector:4317`), then open the app,
+sign in, and use the **Session replay** panel to list and play sessions:
 
 ```
-docker compose run --rm evaluator create-project spa-demo "SPA Demo"
+docker compose run --rm evaluator create-project tamp-observer "tamp-observer"
 ```
 
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
 (a filesystem path by default). Consent and smart-capture (ADR 0011) are not wired yet.
+
+#### Browser ingest limits
+
+The two browser front doors have explicit caps (TOBS-125). Each is read once at startup; a missing or invalid value
+falls back to the default, so a typo never fails startup.
+
+* **Replay chunks** (`POST /ingest/replay`): `OBSERVER_REPLAY_MAX_CHUNK_MB` (default 16, 1 to 256). A chunk over the
+  cap is refused with **413** and a problem body that states the limit, before anything is stored; one that
+  declares its length is refused before the body is read, and one sent without a length as soon as it passes the
+  cap. The largest chunks are the first ones of a page (rrweb's full snapshot), so raise the cap rather than lower it
+  if pages with large inline styles or many nodes are refused. The recorder does not retry a 413: it drops that
+  chunk and counts it.
+* **Browser telemetry** (`POST /ingest/client`): the batch body is capped by `OBSERVER_CLIENT_MAX_BATCH_KB` (default
+  1024) and the number of events in it by `OBSERVER_CLIENT_MAX_EVENTS` (default 100); either over the cap is refused
+  with **413**. The SPA and the Blazor connector send at most 25 events a batch. A string in a batch longer than
+  `OBSERVER_CLIENT_MAX_FIELD_CHARS` (default 16384: an event's message, stack, URL, kind or level, and the batch's
+  session id and user agent) is cut to the cap, ending in an ellipsis, and the batch is still accepted, so one long
+  stack never costs the errors around it.
+
+A proxy or ingress in front of the API needs a body limit at least as large as the replay cap; the chart's nginx
+ingress follows the larger of the replay and source-map caps (see "Source-map limits"). In the chart these are
+`api.ingest.replayMaxChunkMb`, `api.ingest.clientMaxBatchKb`, `api.ingest.clientMaxEvents` and
+`api.ingest.clientMaxFieldChars`; in compose, set the variables in `.env`.
+
+Concurrent chunks of one session are each counted once: the session's metadata is versioned and a chunk that loses
+a race is recounted on top of the winner. If a session stays contended past the retry bound, the chunk is refused
+with **503** and `Retry-After: 1`, and nothing is kept for it. The recorder retries network failures, `408`, `429`
+and `5xx` with capped exponential backoff (honouring `Retry-After`), sends one chunk at a time in capture order, and
+keeps at most two minutes of undelivered chunks while delivery fails, dropping the oldest and counting them.
 
 The floor is Postgres-only: no Valkey, no ClickHouse. The collector lands OTLP to a file spool, the evaluator
 drains it to Postgres, and the API serves both the read interface and the built Svelte SPA (ADR 0014) from one
@@ -163,7 +201,8 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
 ### What each tier is
 
 * **Valkey buffer** (ADR 0004): the raw-bucket high tier. The collector `XADD`s raw OTLP to a Valkey stream;
-  the evaluator drains it with a consumer group. Valkey is a transient buffer (persistence off), not storage.
+  the evaluator drains it with a consumer group. Valkey is a buffer, not storage, but it is durable: see
+  [Valkey durability](#valkey-durability).
 * **ClickHouse tier** (ADR 0005): the analytical telemetry tier. Spans and logs are written to and read from
   ClickHouse; entities, issues, auth, and symbols stay in Postgres (the system of record). The evaluator uses
   a composite sink to fan the one admitted batch across both engines. The time-bucketed rollup behind the
@@ -198,9 +237,43 @@ TAMP_API_PORT=8088 docker compose \
 
 `deploy/compose.dogfood.yml` adds `restart: always` and a parameterized API host port (`TAMP_API_PORT`,
 default 8080; set it when 8080 is taken). Data lives in the `pgdata` and `chdata` named volumes and survives
-restarts, so manage this instance with `stop`/`up`, never `down -v`. Valkey is a transient buffer by design.
+restarts, so manage this instance with `stop`/`up`, never `down -v`. Valkey's not-yet-drained entries live in the
+`observer-valkey` volume, which `down -v` deletes too.
 Send OTLP to `localhost:4317`/`:4318` and open the UI on your chosen port. (The bundled Dex dev client already
 allows the 8080, 8088, and 5173 origins.)
+
+### Valkey durability
+
+The collector tells a sender its data is accepted as soon as the `XADD` succeeds, so until the evaluator drains an
+entry, Valkey holds the only copy. Two things keep it (TOBS-132):
+
+* **Valkey persists the stream.** The overlay and the Helm chart run Valkey with the append-only file on
+  (`--appendonly yes --appendfsync everysec`) on a volume: `observer-valkey` in compose, a PersistentVolumeClaim in
+  Helm (`valkey.persistence`, on by default). A restart or a crash loses at most the last second of writes, instead
+  of every entry not yet drained. RDB snapshots stay off; the append-only file is the record.
+
+  The trade-off: Valkey now writes every `XADD`, `XACK` and `XDEL` to disk, so it needs a volume (size it for the
+  backlog you want to survive an evaluator outage; Valkey rewrites the file as it grows, so it stays within about
+  twice that), costs some disk bandwidth, and replays the file on start, which takes longer with a large backlog. The
+  one-second window remains: `appendfsync always` would close it at a large cost in write throughput, so it is not
+  the default. Helm installs that would rather keep the old memory-only buffer set `valkey.persistence.enabled=false`;
+  every Valkey restart then drops whatever was not yet drained.
+
+* **The evaluator redelivers what it did not finish.** Every read first hands back the entries this evaluator was
+  given and never acknowledged (it failed part way through a batch, or was killed), oldest first, before reading new
+  ones. It reads under one fixed consumer name (`evaluator`, or `OBSERVER_VALKEY_CONSUMER`), so a restarted or
+  recreated evaluator picks them up at once. Entries another consumer has left pending longer than
+  `OBSERVER_VALKEY_CLAIM_IDLE_SEC` are claimed, which covers the per-host consumer names older releases used, and a
+  consumer that holds nothing and has been idle as long is removed from the group. The Helm chart runs the evaluator
+  with the `Recreate` strategy, so two pods never read under the same name.
+
+  An entry that keeps failing is retried with a backoff (1 s, doubling to 1 min), so a short outage of the store
+  does not exhaust it. Once it has been delivered more than `OBSERVER_VALKEY_MAX_DELIVERIES` times it is quarantined
+  with the last error the evaluator hit on it (or a note that the evaluator stopped while handling it, when it was
+  killed), so it stops holding back the entries behind it. That limit is a trade-off too: an outage of the telemetry
+  store longer than the retries (about 4 minutes at the default 10) quarantines the entry at the head of the stream,
+  and a quarantined event keeps its metadata, not its payload. Raise it if your store's outages run longer. An entry
+  that is malformed (no envelope, or one that is not JSON) is quarantined on its first delivery.
 
 ## Configuration dials (env)
 
@@ -209,6 +282,9 @@ The overlays set these; you can also set them directly.
 | Variable            | Host      | Values                          | Default    | Meaning                                              |
 |---------------------|-----------|---------------------------------|------------|------------------------------------------------------|
 | `OBSERVER_RAWBUCKET`| evaluator | `file` \| `valkey`              | `file`     | Raw-bucket tier the evaluator drains (ADR 0004).     |
+| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts, distinct per concurrently running evaluator. |
+| `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
+| `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
@@ -218,6 +294,10 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
 | `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". |
 | `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. |
+| `OBSERVER_REPLAY_MAX_CHUNK_MB`   | api | MB (1 to 256)            | `16`       | Largest replay chunk `/ingest/replay` accepts; larger gets 413. See "Browser ingest limits". |
+| `OBSERVER_CLIENT_MAX_BATCH_KB`   | api | KB (1 to 65536)          | `1024`     | Largest browser-telemetry batch `/ingest/client` accepts; larger gets 413. |
+| `OBSERVER_CLIENT_MAX_EVENTS`     | api | events (1 to 10000)      | `100`      | Most events in one browser-telemetry batch; more gets 413. |
+| `OBSERVER_CLIENT_MAX_FIELD_CHARS`| api | characters (256 to 1048576) | `16384` | Longest string kept in a browser-telemetry event; longer is cut, not refused. |
 | `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
@@ -260,7 +340,8 @@ failed or was missed. An optional component that is not configured (Valkey on th
 ClickHouse read tiers) reads as "not configured", never as down, so it never opens an event. One API replica writes at a time (a Postgres advisory lock; the others skip their tick). A
 warning opens only after it has held for the open delay and closes only after it has been clear for the close
 delay, one event per component and rule, and open events survive an API restart. Opening and resolving an event
-sends a "Health warning" alert through the notification channels' routing matrix. A gracefully stopped replica
+raises a "Health warning" alert, written to the alert outbox with the event and sent through the notification
+channels' routing matrix by the API's delivery worker (see [Alert delivery](#alert-delivery)). A gracefully stopped replica
 releases the lock at once, and a replica that takes the lock starts its restart counts afresh, so restarts from
 before it became the writer are not reported. Retention activity is logged as one informational event per UTC
 day, rewritten after each pass that removed rows with the day's totals and pass count (an hourly schedule would
@@ -291,14 +372,15 @@ tick the "Health warning" row on the Notification channels page to start receivi
 
 ## Alert history
 
-Every alert that is fanned out to the notification channels is recorded (TOBS-99) in a plain Postgres table,
+Every alert that is delivered to the notification channels is recorded (TOBS-99) in a plain Postgres table,
 `observer.observer_alert`, whatever the telemetry tier: new and regressed Issue alerts from the evaluator, and health
 alerts from the API's health watcher. Each row keeps the kind, project, Issue (with its short id), service, version,
 title and when it fired, and for every enabled channel what happened to it: **sent**, **failed** (with the error,
 a timeout included), **skipped** (a reachback channel refused under enforcing mode) or **not routed** (the routing
 matrix leaves that channel out for the kind). An alert raised with no channel enabled is recorded with no
-deliveries. Recording is best-effort like delivery (ADR 0016): a failed write is logged and never fails an ingest
-pass or a health tick, and there is no redelivery. Every replica reads the same table.
+deliveries. An alert is recorded once, when its delivery finishes (TOBS-128, see [Alert delivery](#alert-delivery)):
+with each channel's final outcome, and a failure only after the last retry. Recording never fails an ingest pass or a
+health tick. Every replica reads the same table.
 
 A health event's "Send to a channel" action on the Storage & health event log is recorded too (TOBS-102), as a
 manual alert linked to the event with that one channel's outcome and the email of the administrator who sent it:
@@ -323,6 +405,43 @@ A missing or invalid value falls back to the default. With the Helm chart, set i
 helm upgrade --install observer deploy/helm/tamp-observer --set evaluator.retention.alertDays=90
 ```
 
+### Alert delivery
+
+Alerts are delivered off the ingest path through a transactional outbox (TOBS-128, ADR 0016),
+`observer.observer_alert_outbox`, in Postgres whatever the telemetry tier. A new or regressed Issue alert is written
+in the same transaction as the Issue, and a health alert in the same transaction as its health-event log row, so an
+alert exists exactly when its cause committed, and the evaluator acknowledges each raw-bucket item as soon as its admit
+commits. A delivery worker in each host then sends them. The evaluator's sends Issue alerts, falling back to the
+channels set in its environment (`OBSERVER_ALERT_SMTP_*`, `_SLACK_*` and `_TELEGRAM_*`) when the saved settings enable
+none, and linking to `OBSERVER_PUBLIC_URL`. The API's sends health alerts, through the saved settings only, and runs
+when the health watcher does. Replicas share the work and never claim the same alert.
+
+Each channel send is cut off at the channel timeout, so an unresponsive SMTP relay or webhook delays only its own
+alert, never ingest or a health tick. A channel that fails is retried after a backoff that starts at the retry base and
+doubles per attempt up to the retry cap; a channel that accepted the alert is never sent it again. After the last
+attempt the alert is recorded in the alert history with the failure. An alert whose worker was stopped mid-send is
+picked up again after about the channel timeout times four plus 30 seconds. The worker reads the channel settings,
+routing and enforcement mode on every attempt, so edits apply to the next one. Delivered alerts stay in the outbox for
+the alert history's keep window, then the retention pass removes them; pending ones are never removed.
+
+| Variable                             | Host           | Values                  | Default | Meaning                                                  |
+|--------------------------------------|----------------|-------------------------|---------|----------------------------------------------------------|
+| `OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC` | evaluator, api | seconds (> 0, <= 300)   | `10`    | How long one channel may take to accept one alert.       |
+| `OBSERVER_ALERT_MAX_ATTEMPTS`        | evaluator, api | 1 to 100                | `5`     | Delivery attempts per alert, the first included.         |
+| `OBSERVER_ALERT_RETRY_BASE_SEC`      | evaluator, api | seconds (> 0, <= 3600)  | `10`    | Wait before the first retry; doubled for each later one. |
+| `OBSERVER_ALERT_RETRY_MAX_SEC`       | evaluator, api | seconds (> 0, <= 86400) | `300`   | Longest wait between attempts (at least the base).       |
+
+A missing or invalid value falls back to the default. With the Helm chart, set them as `alerting.channelTimeoutSec`,
+`alerting.maxAttempts`, `alerting.retryBaseSec` and `alerting.retryMaxSec`; both the evaluator and the api read them:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer --set alerting.channelTimeoutSec=5
+```
+
+A channel is sent an alert once with two exceptions, since no channel takes an idempotency key: a channel that
+accepted it just before its worker died, before that was saved, and a channel that ignored the timeout and finished
+anyway. Both are sent it again on the next attempt.
+
 ## Authentication
 
 Authentication is **always external** (ADR 0013): tamp-observer never stores passwords. It validates OIDC
@@ -338,7 +457,8 @@ requires a valid token, checked through the single RBAC chokepoint.
 
 What that means in practice, for a dev or an IT admin kicking the tires:
 
-* `docker compose up --build`, open `http://localhost:8080`, click **Sign in**. The UI shows a yellow
+* `docker compose up --build`, admit the dev user once (`docker compose run --rm evaluator allow-user dev@tamp.local admin`),
+  open `http://localhost:8080`, click **Sign in**. The UI shows a yellow
   "Development / demo mode" banner so nobody mistakes it for real auth.
 * Log in at the Dex page with the preconfigured dev user: **`dev@tamp.local` / `password`**.
 * You are redirected back signed in; the SPA attaches your token to every `/api` call automatically (browser
@@ -402,7 +522,13 @@ with a message saying the setting was removed; `valkey.enabled: true` is what th
 | `valkey.enabled=false` (left over from an older values file) | Refused: the setting was removed, Valkey is always deployed |
 | `valkey.enabled=true` (left over) | Ignored |
 
-Valkey runs with persistence off (ADR 0004): it is a transient buffer, so it has no volume.
+**Valkey's data volume.** Valkey keeps its stream in an append-only file on a ReadWriteOnce PersistentVolumeClaim at
+`/data` (`valkey.persistence`: `enabled: true`, `size: 8Gi`, `storageClass`), so a restart keeps what the evaluator
+has not drained yet; see [Valkey durability](#valkey-durability) for the trade-off. Valkey runs as uid 999 with a
+read-only root, so `/data` is the only place it writes, and the pod sets `fsGroup: 1000` with
+`fsGroupChangePolicy: OnRootMismatch` so uid 999 (group 1000) can write a volume provisioned root-owned. Valkey runs
+with the `Recreate` strategy, one pod at a time, since the volume is ReadWriteOnce. `valkey.persistence.enabled=false`
+renders the old memory-only Valkey with no volume.
 
 **The api's replay volume.** The api runs as the image's non-root user, uid 1654 in group 1654, and writes replay
 chunks to its PersistentVolumeClaim at `/data/replay`. The pod sets `securityContext.fsGroup: 1654` with
@@ -420,7 +546,10 @@ its config from a ConfigMap, the log agent runs as root against host paths, and 
 `fsGroup` because its official image starts as root, takes ownership of `PGDATA` and sets it `0700` before dropping to
 the `postgres` user. `HelmLint` fails if any rendered pod that mounts a PersistentVolumeClaim sets no `fsGroup`
 (Postgres is the one listed exception), if the collector and evaluator do not both use Valkey, if any of the
-refused values above renders, and if the leftover `valkey.enabled=true` does not.
+refused values above renders, and if the leftover `valkey.enabled=true` does not. It also fails if Valkey, with
+persistence on, lacks its data PVC at `/data`, the append-only flags or `fsGroup: 1000`, if Valkey with persistence
+off still has a volume or the append-only file, and if Valkey or the evaluator is not on the `Recreate` strategy.
+`ComposeLint` holds every compose stacking with Valkey to the same append-only flags and a named volume at `/data`.
 
 **Upgrading an existing install.** Adding the securityContext changes the api's pod template, so `helm upgrade`
 replaces the api pod (it uses the `Recreate` strategy, so there is a short gap). On the first mount, if the replay
@@ -439,7 +568,7 @@ Every pod the chart runs sets `securityContext.runAsNonRoot: true` (TOBS-122), e
 | collector | 65532 (distroless `nonroot`, from the image) | `runAsNonRoot` | hardened, read-only root |
 | evaluator, and the provision Job (same image) | 1654 (from the image) | `runAsNonRoot` | hardened, read-only root |
 | api | 1654 (from the image) | `runAsNonRoot`, `fsGroup` (above) | unchanged |
-| valkey | 999:1000 (pinned by the chart) | `runAsNonRoot`, `runAsUser: 999`, `runAsGroup: 1000` | hardened, read-only root |
+| valkey | 999:1000 (pinned by the chart) | `runAsNonRoot`, `runAsUser: 999`, `runAsGroup: 1000`, `fsGroup: 1000` | hardened, read-only root, data volume at `/data` |
 | dex | 1001:1001 (pinned by the chart) | `runAsNonRoot`, `runAsUser: 1001`, `runAsGroup: 1001` | hardened, read-only root, in-memory `/tmp` |
 | postgres | root, then `postgres` | none | unchanged: the image starts as root to own `PGDATA` |
 | log agent (opt-in) | root | `runAsUser: 0` | unchanged: it reads root-owned node log files |
@@ -452,7 +581,8 @@ Why the two upstream images get a pinned user:
 
 - **Valkey** (`valkey/valkey:8-alpine`) declares no user: it starts as root and its entrypoint drops to its `valkey`
   user (uid 999, gid 1000). The chart starts it as that user directly, so the entrypoint skips its root-only `chown`
-  and the pod never holds root. Persistence is off (ADR 0004), so Valkey writes nothing and the read-only root is fine.
+  and the pod never holds root. It writes only its append-only file, to the data volume at `/data` (writable through
+  `fsGroup`), so the read-only root is fine.
 - **Dex** (`dexidp/dex`) runs as its `dex` user, but declares it by name, and the kubelet cannot check a name against
   `runAsNonRoot`, so the chart pins uid 1001. Dex keeps its state in memory, but its entrypoint renders the config to a
   temporary file under `/tmp` before starting, so the chart mounts a 1 Mi in-memory `emptyDir` there.
@@ -473,9 +603,10 @@ to drop it and let the platform supply its own (an OpenShift restricted SCC assi
 or its pinned user, or if Dex's `/tmp` volume is missing.
 
 **Upgrading an existing install.** The new securityContexts change the pod templates of the collector, evaluator,
-Valkey and Dex, so `helm upgrade` rolls those four. Valkey's buffer is in memory, so anything the evaluator had not
-drained yet is lost with the old pod, as on any Valkey restart; upgrade at a quiet moment or let the evaluator catch
-up first. Dex keeps its sessions and signing keys in memory too, so, as on any Dex restart, signed-in users may have to
+Valkey and Dex, so `helm upgrade` rolls those four. On the upgrade that turns Valkey persistence on (TOBS-132), the
+old Valkey pod still holds its buffer only in memory, so anything the evaluator had not drained yet is lost with it;
+upgrade at a quiet moment or let the evaluator catch up first. From then on a Valkey restart keeps the undrained
+entries. Dex keeps its sessions and signing keys in memory too, so, as on any Dex restart, signed-in users may have to
 sign in again. If your values set `valkey.enabled: false`, remove it before upgrading; the render refuses it.
 
 ### Using your own identity provider (production, connected dev, or air-gapped)
@@ -590,8 +721,9 @@ ingress in front of the API has its own body limit, which must be at least as la
 1 MB, raised with the `nginx.ingress.kubernetes.io/proxy-body-size` annotation.
 
 The chart sets that annotation for you when `ingress.className` is `nginx` (or, with no class name, when
-`ingress.annotations` carries `kubernetes.io/ingress.class: nginx`): it follows `api.symbols.maxUploadMb`, so the
-default cap renders `proxy-body-size: "20m"`, and an out-of-range cap renders the same 20 MB fallback the API uses.
+`ingress.annotations` carries `kubernetes.io/ingress.class: nginx`): it follows the larger of
+`api.symbols.maxUploadMb` and the replay chunk cap `api.ingest.replayMaxChunkMb`, so the defaults render
+`proxy-body-size: "20m"`, and an out-of-range cap counts as the same fallback the API uses (20 and 16 MB).
 The chart has a single ingress for the API, sign-in and OTLP/HTTP hosts, so the limit applies to all three. A
 `nginx.ingress.kubernetes.io/proxy-body-size` you set yourself in `ingress.annotations` always wins, for example to
 allow larger OTLP batches:

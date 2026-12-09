@@ -53,6 +53,15 @@ clickhouse:
 # valkey.enabled=false fails the render with that reason (true is accepted and ignored; delete it).
 valkey:
   image: valkey/valkey:8-alpine
+  # Persistence (TOBS-132). The collector acknowledges a sender once its XADD succeeds, so an entry the evaluator has
+  # not drained yet exists only in Valkey. On (the default), Valkey keeps the stream in an append-only file on a
+  # ReadWriteOnce PVC, fsynced every second: a restart or reschedule loses at most the last second of writes. Off, the
+  # buffer is memory only and every Valkey restart drops whatever was not yet drained. Size it for the backlog you
+  # want to survive an evaluator outage: Valkey rewrites the file as it grows, so it stays within about twice that.
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: 500m, memory: 1Gi }
@@ -62,12 +71,17 @@ valkey:
   # valkey.image to one with a different user, set runAsUser/runAsGroup to match. Override like
   # api.podSecurityContext: null the whole map (`podSecurityContext: null` in a values file, or
   # --set valkey.podSecurityContext=null) or single keys; an empty {} merges with these defaults and changes nothing.
+  # fsGroup (TOBS-132) has the kubelet give the data volume to group 1000, so uid 999 can write its append-only file
+  # even when the storage class provisions the volume root-owned; OnRootMismatch limits that to a first mount. It is
+  # harmless with persistence off.
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 999
     runAsGroup: 1000
-  # Container securityContext (TOBS-122). Persistence is off (ADR 0004), so Valkey writes nothing to disk and runs on
-  # a read-only root filesystem. Same null/{} semantics as podSecurityContext.
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+  # Container securityContext (TOBS-122). The root filesystem is read-only: with persistence on, Valkey writes only to
+  # the mounted data volume. Same null/{} semantics as podSecurityContext.
   containerSecurityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -131,6 +145,17 @@ logAgent:
   resources:
     requests: { cpu: 50m, memory: 96Mi }
     limits: { cpu: 300m, memory: 256Mi }
+
+# ---- Alert delivery (TOBS-128): read by both the evaluator (Issue alerts) and the api (health alerts) ----
+# Alerts go through a transactional outbox and are sent by a delivery worker, off the ingest path. Each channel send
+# is cut off after channelTimeoutSec; a failed channel is retried after retryBaseSec, doubling per attempt up to
+# retryMaxSec, for at most maxAttempts attempts in all, then recorded as failed in the alert history. A missing or
+# invalid value falls back to the default shown here. See docs/deployment.md, "Alert delivery".
+alerting:
+  channelTimeoutSec: 10   # > 0, at most 300
+  maxAttempts: 5          # 1 to 100
+  retryBaseSec: 10        # > 0, at most 3600
+  retryMaxSec: 300        # > 0, at most 86400; raised to retryBaseSec if lower
 
 # ---- Evaluator: drains the raw bucket, admits, writes storage ----
 evaluator:
@@ -211,6 +236,17 @@ api:
   symbols:
     maxUploadMb: 20
     cacheMb: 128
+  # Browser front-door caps (TOBS-125). replayMaxChunkMb is the largest replay chunk /ingest/replay accepts
+  # (OBSERVER_REPLAY_MAX_CHUNK_MB, 1 to 256); a larger one is refused with 413, and with ingress.className nginx the
+  # chart's proxy-body-size follows the larger of this and symbols.maxUploadMb. clientMaxBatchKb (1 to 65536) and
+  # clientMaxEvents (1 to 10000) cap a browser-telemetry batch on /ingest/client by size and by event count (over
+  # either is refused with 413); clientMaxFieldChars (256 to 1048576) is the longest string kept in a batch, longer
+  # is cut. A missing or invalid value falls back to the default shown here.
+  ingest:
+    replayMaxChunkMb: 16
+    clientMaxBatchKb: 1024
+    clientMaxEvents: 100
+    clientMaxFieldChars: 16384
   selfTelemetry:
     enabled: false
     otlp: ""              # e.g. http://<release>-collector:4317
@@ -277,8 +313,9 @@ dex:
 # ---- Ingress (optional) ----
 # Off by default: some installs reach the Services another way (a tunnel or an existing proxy). Enable it on a
 # normal cluster. gRPC (4317) needs backend-protocol GRPC on the collector host. With className nginx the chart adds
-# nginx.ingress.kubernetes.io/proxy-body-size from api.symbols.maxUploadMb (ingress-nginx's own default of 1m would
-# refuse larger source-map uploads); an annotation of the same name in annotations below overrides it.
+# nginx.ingress.kubernetes.io/proxy-body-size from the larger of api.symbols.maxUploadMb and api.ingest.replayMaxChunkMb
+# (ingress-nginx's own default of 1m would refuse larger source-map uploads and replay chunks); an annotation of the
+# same name in annotations below overrides it.
 ingress:
   enabled: false
   className: nginx
