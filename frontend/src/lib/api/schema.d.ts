@@ -1708,7 +1708,7 @@ export interface operations {
                 start: number | string;
                 end: number | string;
                 service?: string;
-                limit: number | string;
+                limit?: number | string;
             };
             header?: never;
             path: {
@@ -1750,7 +1750,7 @@ export interface operations {
                 end: number | string;
                 service?: string;
                 buckets?: number | string;
-                limit: number | string;
+                limit?: number | string;
             };
             header?: never;
             path: {

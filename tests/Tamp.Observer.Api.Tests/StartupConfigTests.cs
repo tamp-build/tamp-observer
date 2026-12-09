@@ -62,6 +62,25 @@ public sealed class StartupConfigTests
     }
 
     [Fact]
+    public async Task Storage_health_reports_the_tier_selected_at_startup()
+    {
+        // The read store is chosen once, at boot. Changing the environment afterwards must not change what the
+        // storage health report claims the process is reading from (TOBS-67).
+        using var env = new EnvScope(("OBSERVER_STORE", "duckdb"), ("OBSERVER_CLICKHOUSE", null));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+        _ = app.Services;
+
+        Environment.SetEnvironmentVariable("OBSERVER_STORE", "clickhouse");
+        Environment.SetEnvironmentVariable("OBSERVER_CLICKHOUSE", "Host=127.0.0.1;Port=1");
+        var health = await client.GetFromJsonAsync<StorageHealth>("/api/health/storage");
+
+        Assert.IsType<DuckDbObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+        Assert.Equal(new StorageHealth("postgres", "duckdb", false), health);
+    }
+
+    [Fact]
     public void The_duckdb_tier_reads_through_duckdb()
     {
         using var env = new EnvScope(("OBSERVER_STORE", "duckdb"));

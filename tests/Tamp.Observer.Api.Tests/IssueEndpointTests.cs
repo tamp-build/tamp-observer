@@ -272,6 +272,28 @@ public sealed class IssueEndpointTests
     }
 
     [Fact]
+    public async Task Stacktrace_parses_a_browser_error_stack()
+    {
+        // A client error carries a JS Error.stack: named and anonymous frames, with URLs shortened to the file.
+        using var app = new ApiFactory();
+        var issue = NewIssue("fp-js", errorType: "TypeError");
+        app.Issues.Issues.Add(issue);
+        const string raw = "TypeError: x is undefined\n" +
+                           "    at handleClick (https://app.example.test/assets/app.js:12:34)\n" +
+                           "    at https://app.example.test/node_modules/lib/index.js:1:2";
+        app.Store.Exceptions["fp-js"] = new ExceptionDetail("TypeError", "x is undefined", raw);
+        using var client = app.CreateAuthedClient();
+
+        var view = await client.GetFromJsonAsync<StackTraceView>($"/api/projects/{Project}/issues/{issue.Id}/stacktrace");
+
+        Assert.Equal("TypeError", view!.ErrorType);
+        Assert.Equal(
+            new (string, string?, int?)[] { ("handleClick", "app.js", 12), ("(anonymous)", "index.js", 1) },
+            view.Frames.Select(f => (f.Function, f.File, f.Line)));
+        Assert.True(view.Frames[0].InApp);
+    }
+
+    [Fact]
     public async Task Stacktrace_without_a_captured_exception_falls_back_to_the_issue()
     {
         using var app = new ApiFactory();
