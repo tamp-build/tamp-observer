@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -32,6 +33,81 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         if (serviceId is { } svc)
             q = q.Where(i => i.ServiceId == svc);
         return await q.OrderByDescending(i => i.LastSeenAtUtc).Take(limit <= 0 ? 100 : limit).ToListAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        if (filter.MatchesNothing)
+            return [];
+
+        await using var s = _store.QuerySession();
+        var projectId = filter.ProjectId;
+        var q = s.Query<Issue>().Where(i => i.ProjectId == projectId);
+        if (filter.Statuses is { Count: > 0 } statuses)
+        {
+            var st = statuses.Distinct().ToArray();
+            q = q.Where(i => st.Contains(i.Status));
+        }
+        if (filter.ServiceIds is { Count: > 0 } serviceIds)
+        {
+            var ids = serviceIds.Distinct().ToArray();
+            q = q.Where(i => ids.Contains(i.ServiceId));
+        }
+        if (filter.Fingerprints is { Count: > 0 } fingerprints)
+        {
+            var fps = fingerprints.Distinct(StringComparer.Ordinal).ToArray();
+            q = q.Where(i => fps.Contains(i.Fingerprint));
+        }
+        if (filter.Versions is { Count: > 0 } versions)
+            q = q.Where(AnyOf(versions.Distinct().Select(VersionMatch)));
+        foreach (var term in filter.Text ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(term))
+                q = q.Where(TextMatch(term.Trim().ToLowerInvariant()));
+        }
+
+        var limit = filter.Limit <= 0 ? 100 : filter.Limit;
+        var ordered = filter.Sort switch
+        {
+            IssueSort.FirstSeen => q.OrderByDescending(i => i.FirstSeenAtUtc),
+            IssueSort.Events => q.OrderByDescending(i => i.Count).ThenByDescending(i => i.LastSeenAtUtc),
+            _ => q.OrderByDescending(i => i.LastSeenAtUtc),
+        };
+        return await ordered.Take(limit).ToListAsync(ct);
+    }
+
+    // An issue is affected by a version when it is on that version's Service and lists its sequence (ADR 0008:
+    // sequences are per-Service). Each call captures its own locals so the expression carries constants.
+    private static Expression<Func<Issue, bool>> VersionMatch(IssueVersionRef v)
+    {
+        var svc = v.ServiceId;
+        var seq = v.Sequence;
+        return i => i.ServiceId == svc && i.AffectedVersionSequences.Contains(seq);
+    }
+
+    // Free text: a case-insensitive substring of the title or error type, or a fingerprint prefix.
+    private static Expression<Func<Issue, bool>> TextMatch(string term) =>
+        i => i.Title.ToLower().Contains(term)
+            || (i.ErrorType != null && i.ErrorType.ToLower().Contains(term))
+            || i.Fingerprint.StartsWith(term);
+
+    // OR a set of predicates over one shared parameter, so Marten sees a single boolean expression.
+    private static Expression<Func<Issue, bool>> AnyOf(IEnumerable<Expression<Func<Issue, bool>>> predicates)
+    {
+        var parameter = Expression.Parameter(typeof(Issue), "i");
+        Expression? body = null;
+        foreach (var p in predicates)
+        {
+            var rebound = new Rebind(p.Parameters[0], parameter).Visit(p.Body);
+            body = body is null ? rebound : Expression.OrElse(body, rebound);
+        }
+        return Expression.Lambda<Func<Issue, bool>>(body ?? Expression.Constant(false), parameter);
+    }
+
+    private sealed class Rebind(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
+    {
+        protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : node;
     }
 
     public async Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default)

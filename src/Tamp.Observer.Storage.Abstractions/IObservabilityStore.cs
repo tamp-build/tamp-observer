@@ -26,6 +26,30 @@ public sealed record IssueSeries(string Fingerprint, IReadOnlyList<long> Buckets
 /// window (TOBS-25). Drives the Overview operations table's per-op p95 and calls sparkline.</summary>
 public sealed record OperationSeries(string Operation, long Count, long ErrorCount, long P95Nano, IReadOnlyList<SeriesBucket> Buckets);
 
+/// <summary>The issue hit most often on an operation over the window (TOBS-32): the fingerprint stamped on the
+/// operation's error spans with the highest occurrence count, and that count. Drives the Overview operations
+/// table's top-issue column.</summary>
+public sealed record OperationIssue(string Operation, string Fingerprint, long Count)
+{
+    /// <summary>Fold (operation, fingerprint, count) rows into the single most frequent fingerprint per operation;
+    /// ties break on the fingerprint so the answer is stable. Shared by the providers that group in memory.</summary>
+    public static IReadOnlyList<OperationIssue> TopPerOperation(IEnumerable<(string Operation, string Fingerprint, long Count)> rows)
+    {
+        var totals = new Dictionary<(string Operation, string Fingerprint), long>();
+        foreach (var (op, fp, n) in rows)
+            totals[(op, fp)] = totals.GetValueOrDefault((op, fp)) + n;
+        return totals
+            .GroupBy(kv => kv.Key.Operation, StringComparer.Ordinal)
+            .Select(g => g
+                .OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key.Fingerprint, StringComparer.Ordinal)
+                .Select(kv => new OperationIssue(g.Key, kv.Key.Fingerprint, kv.Value))
+                .First())
+            .OrderBy(o => o.Operation, StringComparer.Ordinal)
+            .ToList();
+    }
+}
+
 /// <summary>The latest value of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the
 /// current gauge value and per-service up/down tiles.</summary>
 public sealed record MetricLatest(string Name, Guid ServiceId, double Value, long TimeUnixNano);
@@ -116,6 +140,11 @@ public interface IObservabilityStore
     /// (TOBS-25). Providers back this from their rollup; the default is empty until a provider implements it.</summary>
     Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<OperationSeries>>([]);
+
+    /// <summary>For each operation (span name) with error occurrences in the window, the Issue fingerprint it hit
+    /// most often (TOBS-32). Default empty until a provider implements it.</summary>
+    Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<OperationIssue>>([]);
 
     /// <summary>Latest value per (metric name, service) over the window (TOBS-43). Default empty until a provider
     /// implements the metric store reads.</summary>

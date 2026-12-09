@@ -1,0 +1,136 @@
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Api;
+
+/// <summary>The issue hit most often on an operation over the window (TOBS-32), resolved to its Issue for the
+/// Overview operations table. Count is the operation's error occurrences carrying that issue's fingerprint.</summary>
+public sealed record OperationTopIssue(
+    string Operation, Guid IssueId, string Title, string? ErrorType, IssueStatus Status, long Count);
+
+/// <summary>Span volume and failures over one side of a release (TOBS-32). Rate is errors / requests, or null when
+/// there were no requests in the window, so "no traffic" is never shown as "0% errors".</summary>
+public sealed record ReleaseWindow(long StartUnixNano, long EndUnixNano, long Requests, long Errors, double? Rate);
+
+/// <summary>
+/// One release on the Overview Releases rail (TOBS-32): a discovered Service version, its deploy time (when the
+/// version was first seen at the collector, ADR 0008; we do not take deploy events), the issues it introduced,
+/// brought back and closed, and the span error rate in equal windows either side of the deploy.
+/// <see cref="After"/> is clipped at now, so a fresh release reports what it has so far.
+/// </summary>
+public sealed record ReleaseView(
+    Guid VersionId,
+    Guid ServiceId,
+    string ServiceName,
+    string Version,
+    long Sequence,
+    DateTimeOffset DeployedAtUtc,
+    int NewIssues,
+    int RegressedIssues,
+    int ResolvedIssues,
+    ReleaseWindow? Before,
+    ReleaseWindow? After);
+
+/// <summary>Builds the Overview's derived reads (TOBS-32) from the store and the project's catalog. Pure apart from
+/// the store calls, so the rules are unit-testable with a fake store.</summary>
+public static class OverviewReads
+{
+    private const long NanosPerTick = 100;
+
+    /// <summary>Join each operation's top fingerprint to its Issue. Operations whose fingerprint has no Issue (it
+    /// was pruned, or projected into another project) are dropped rather than shown with a dangling link.</summary>
+    public static async Task<IReadOnlyList<OperationTopIssue>> TopIssuePerOperationAsync(
+        SpanQuery query, IObservabilityStore store, IIssueStore issues, CancellationToken ct = default)
+    {
+        var top = await store.GetOperationIssuesAsync(query, ct);
+        if (top.Count == 0)
+            return [];
+        var fingerprints = top.Select(t => t.Fingerprint).Distinct(StringComparer.Ordinal).ToList();
+        var found = await issues.QueryAsync(
+            new IssueFilter(query.ProjectId, Fingerprints: fingerprints, Limit: fingerprints.Count), ct);
+        var byFp = found.GroupBy(i => i.Fingerprint, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        return top
+            .Where(t => byFp.ContainsKey(t.Fingerprint))
+            .Select(t =>
+            {
+                var issue = byFp[t.Fingerprint];
+                return new OperationTopIssue(t.Operation, issue.Id, issue.Title, issue.ErrorType, issue.Status, t.Count);
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// The newest <paramref name="limit"/> real (non-synthetic) versions across the project's services, newest
+    /// deploy first, each with its issue deltas and before/after error rate over <paramref name="window"/>.
+    /// </summary>
+    public static async Task<IReadOnlyList<ReleaseView>> ReleasesAsync(
+        Guid projectId,
+        IReadOnlyList<ServiceVersion> versions,
+        IReadOnlyList<Service> services,
+        IReadOnlyList<Issue> issues,
+        IObservabilityStore store,
+        DateTimeOffset now,
+        TimeSpan window,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        var names = services.ToDictionary(s => s.Id, s => s.ServiceName);
+        var recent = versions
+            .Where(v => v.ProjectId == projectId && !v.IsSynthetic)
+            .OrderByDescending(v => v.FirstSeenAtUtc)
+            .ThenByDescending(v => v.Sequence)
+            .Take(Math.Clamp(limit, 1, 50))
+            .ToList();
+
+        var result = new List<ReleaseView>(recent.Count);
+        foreach (var v in recent)
+        {
+            var deploy = ToNanos(v.FirstSeenAtUtc);
+            var span = window.Ticks * NanosPerTick;
+            var nowNanos = ToNanos(now);
+            var before = await RateAsync(store, projectId, v.ServiceId, deploy - span, deploy, ct);
+            var after = deploy < nowNanos
+                ? await RateAsync(store, projectId, v.ServiceId, deploy, Math.Min(deploy + span, nowNanos), ct)
+                : null;
+
+            var onService = issues.Where(i => i.ServiceId == v.ServiceId).ToList();
+            result.Add(new ReleaseView(
+                v.Id,
+                v.ServiceId,
+                names.GetValueOrDefault(v.ServiceId, "unknown service"),
+                v.VersionString,
+                v.Sequence,
+                v.FirstSeenAtUtc,
+                onService.Count(i => i.FirstSeenVersionSequence == v.Sequence),
+                onService.Count(i => RegressedIn(i) == v.Sequence),
+                onService.Count(i => i.Status == IssueStatus.Resolved && i.ResolvedInVersionSequence == v.Sequence),
+                before,
+                after));
+        }
+        return result;
+    }
+
+    /// <summary>The version an issue regressed in: the first affected version after the one it was resolved in.
+    /// Null unless the issue is currently regressed with a recorded later version.</summary>
+    public static long? RegressedIn(Issue issue)
+    {
+        ArgumentNullException.ThrowIfNull(issue);
+        if (issue.Status != IssueStatus.Regressed || issue.ResolvedInVersionSequence is not { } resolved)
+            return null;
+        var later = issue.AffectedVersionSequences.Where(s => s > resolved).ToList();
+        return later.Count > 0 ? later.Min() : null;
+    }
+
+    private static async Task<ReleaseWindow?> RateAsync(
+        IObservabilityStore store, Guid projectId, Guid serviceId, long start, long end, CancellationToken ct)
+    {
+        if (end <= start)
+            return null;
+        var buckets = await store.GetSpanSeriesAsync(new SpanQuery(projectId, new TimeWindow(start, end), serviceId), 1, ct);
+        var requests = buckets.Sum(b => b.Count);
+        var errors = buckets.Sum(b => b.ErrorCount);
+        return new ReleaseWindow(start, end, requests, errors, requests > 0 ? (double)errors / requests : null);
+    }
+
+    private static long ToNanos(DateTimeOffset t) => (t.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * NanosPerTick;
+}

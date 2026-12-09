@@ -208,7 +208,8 @@ public sealed class FakeAllowedIdentityStore(bool allow, Role role = Role.Admin)
         Task.FromResult<IReadOnlyList<AllowedIdentity>>(_added.ToList());
 }
 
-/// <summary>An in-memory issue store so issue endpoints resolve without a database. Empty unless seeded.</summary>
+/// <summary>An in-memory issue store so issue endpoints resolve without a database. Empty unless seeded. Records
+/// the last list and query filters so endpoint tests can assert how the API translated a request.</summary>
 public sealed class FakeIssueStore : IIssueStore
 {
     public List<Issue> Issues { get; } = [];
@@ -222,6 +223,17 @@ public sealed class FakeIssueStore : IIssueStore
         return Task.FromResult<IReadOnlyList<Issue>>(Issues
             .Where(i => i.ProjectId == projectId && (status is null || i.Status == status))
             .Take(limit)
+            .ToList());
+    }
+
+    public IssueFilter? LastFilter { get; private set; }
+
+    public Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default)
+    {
+        LastFilter = filter;
+        return Task.FromResult<IReadOnlyList<Issue>>(Issues
+            .Where(i => i.ProjectId == filter.ProjectId && (filter.Statuses is null || filter.Statuses.Contains(i.Status)))
+            .Take(filter.Limit)
             .ToList());
     }
 
@@ -288,7 +300,7 @@ public sealed class FakeReplayBlobStore : IReplayBlobStore
 /// seed data and inspect what an endpoint asked the store for. The health watcher is off: it would otherwise
 /// create its table and take the advisory lock on whatever Postgres the default connection string reaches (a
 /// developer's local database), and the fast lane must never touch a real database.</summary>
-public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) : WebApplicationFactory<Program>
+public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, FakeIssueStore? issues = null) : WebApplicationFactory<Program>
 {
     // A document store aimed at a port nothing listens on. Every endpoint that reads Marten directly would
     // otherwise fall through to the API's default connection string (a developer's local Postgres), so a fast
@@ -297,7 +309,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) 
         "Host=127.0.0.1;Port=1;Database=none;Username=none;Password=none;Timeout=2";
 
     public FakeObservabilityStore Store { get; } = new();
-    public FakeIssueStore Issues { get; } = new();
+    public FakeIssueStore Issues { get; } = issues ?? new();
     public FakeReplaySessionStore Replays { get; } = new();
     public FakeReplayBlobStore Blobs { get; } = new();
     public FakeAllowedIdentityStore Allowlist { get; } = new(allowlisted, role);

@@ -830,21 +830,32 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Issues: the error-grouping surface (ADR 0015). ViewErrors.
+// Issues: the error-grouping surface (ADR 0015). ViewErrors. `q` is the list's query grammar (TOBS-32:
+// is:/service:/version:/area: + free text, see IssueQueryParser), evaluated in the store so it reaches every
+// issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
 api.MapGet("/projects/{projectId:guid}/issues", async (
-        Guid projectId, string? status, Guid? service, int? limit,
-        HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, CancellationToken ct) =>
+        Guid projectId, string? status, Guid? service, int? limit, string? q, string? sort,
+        HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
         IssueStatus? st = Enum.TryParse<IssueStatus>(status, ignoreCase: true, out var parsed) ? parsed : null;
-        var list = await issues.ListAsync(projectId, st, service, limit ?? 100, ct);
-        return Results.Ok(list);
+        var terms = IssueQueryParser.Parse(q);
+        if (!terms.IsValid)
+            return Results.BadRequest(string.Join("; ", terms.Errors));
+        if (!IssueQueryParser.TryParseSort(sort, out var order))
+            return Results.BadRequest("sort must be one of: last, first, events");
+        var (catalogServices, catalogVersions) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
+        var filter = IssueQueryResolver.Resolve(projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100);
+        return Results.Ok(await issues.QueryAsync(filter, ct));
     })
     .WithName("ListIssues")
     .Produces<IReadOnlyList<Issue>>()
+    .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status403Forbidden);
+
+api.MapOverviewEndpoints();
 
 api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}", async (
         Guid projectId, Guid issueId,

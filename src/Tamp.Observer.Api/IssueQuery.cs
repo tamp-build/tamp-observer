@@ -1,0 +1,260 @@
+using System.Text;
+using Marten;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Api;
+
+/// <summary>
+/// The parsed terms of an issue-list query (TOBS-32). Values within one key OR together; keys AND together.
+/// <see cref="Errors"/> holds human-readable problems (an unknown status, a key with no value); a query with
+/// errors is refused rather than half-applied.
+/// </summary>
+public sealed record IssueQueryTerms(
+    IReadOnlyList<IssueStatus> Statuses,
+    IReadOnlyList<string> Services,
+    IReadOnlyList<string> Versions,
+    IReadOnlyList<string> Areas,
+    IReadOnlyList<string> Text,
+    IReadOnlyList<string> Errors)
+{
+    public bool IsValid => Errors.Count == 0;
+}
+
+/// <summary>
+/// The small, explicit query grammar of the Issues list (TOBS-32). It is deliberately NOT the cross-signal search
+/// language (TOBS-37); it covers exactly the terms the list's search field advertises:
+/// <code>
+/// query := term*                     (whitespace separated)
+/// term  := key ':' values | text
+/// key   := is | service | version | area      (case-insensitive)
+/// values:= value (',' value)*                  (OR within a key)
+/// value := bare-word | '"' quoted text '"'
+/// is    := unresolved | regressed | resolved | muted | ignored | open   (open = unresolved + regressed)
+/// </code>
+/// A token whose prefix is not one of the keys (a URL, "57014: canceling") is free text, so ordinary error
+/// messages never need escaping. Free text matches the title / error type as a case-insensitive substring.
+/// </summary>
+public static class IssueQueryParser
+{
+    private static readonly Dictionary<string, IssueStatus[]> StatusWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["unresolved"] = [IssueStatus.Unresolved],
+        ["regressed"] = [IssueStatus.Regressed],
+        ["resolved"] = [IssueStatus.Resolved],
+        ["muted"] = [IssueStatus.Ignored],
+        ["ignored"] = [IssueStatus.Ignored],
+        ["open"] = [IssueStatus.Unresolved, IssueStatus.Regressed],
+    };
+
+    private static readonly string[] Keys = ["is", "service", "version", "area"];
+
+    public static IssueQueryTerms Parse(string? query)
+    {
+        var statuses = new List<IssueStatus>();
+        var services = new List<string>();
+        var versions = new List<string>();
+        var areas = new List<string>();
+        var text = new List<string>();
+        var errors = new List<string>();
+
+        foreach (var token in Tokenize(query ?? ""))
+        {
+            var colon = token.Raw.IndexOf(':');
+            var key = colon > 0 && !token.KeyQuoted ? token.Raw[..colon].ToLowerInvariant() : null;
+            if (key is null || !Keys.Contains(key))
+            {
+                text.Add(token.Value);
+                continue;
+            }
+
+            var values = SplitValues(token.Value[(colon + 1)..]);
+            if (values.Count == 0)
+            {
+                errors.Add($"{key}: needs a value");
+                continue;
+            }
+            foreach (var v in values)
+            {
+                switch (key)
+                {
+                    case "is" when StatusWords.TryGetValue(v, out var st):
+                        foreach (var s in st)
+                            if (!statuses.Contains(s)) statuses.Add(s);
+                        break;
+                    case "is":
+                        errors.Add($"is:{v} is not a status (use unresolved, regressed, resolved, muted or open)");
+                        break;
+                    case "service":
+                        AddDistinct(services, v);
+                        break;
+                    case "version":
+                        AddDistinct(versions, v);
+                        break;
+                    default:
+                        AddDistinct(areas, v);
+                        break;
+                }
+            }
+        }
+
+        return new IssueQueryTerms(statuses, services, versions, areas, text, errors);
+    }
+
+    /// <summary>The sort query parameter: <c>last</c> (default), <c>first</c> or <c>events</c>.</summary>
+    public static bool TryParseSort(string? sort, out IssueSort result)
+    {
+        switch (sort?.Trim().ToLowerInvariant())
+        {
+            case null or "" or "last" or "lastseen":
+                result = IssueSort.LastSeen;
+                return true;
+            case "first" or "firstseen":
+                result = IssueSort.FirstSeen;
+                return true;
+            case "events" or "count":
+                result = IssueSort.Events;
+                return true;
+            default:
+                result = IssueSort.LastSeen;
+                return false;
+        }
+    }
+
+    private static void AddDistinct(List<string> list, string v)
+    {
+        if (!list.Contains(v, StringComparer.OrdinalIgnoreCase)) list.Add(v);
+    }
+
+    private static List<string> SplitValues(string raw) =>
+        raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
+    // A token keeps its raw form (for key detection) and its value with quotes removed. A quote opened at the
+    // very start marks the whole token as text, so "is:open" in quotes searches for that literal string.
+    private readonly record struct Token(string Raw, string Value, bool KeyQuoted);
+
+    private static IEnumerable<Token> Tokenize(string query)
+    {
+        var raw = new StringBuilder();
+        var value = new StringBuilder();
+        var inQuotes = false;
+        var startsQuoted = false;
+        foreach (var c in query)
+        {
+            if (c == '"')
+            {
+                if (raw.Length == 0) startsQuoted = true;
+                inQuotes = !inQuotes;
+                raw.Append(c);
+                continue;
+            }
+            if (char.IsWhiteSpace(c) && !inQuotes)
+            {
+                if (raw.Length > 0) yield return Emit();
+                continue;
+            }
+            raw.Append(c);
+            value.Append(c);
+        }
+        if (raw.Length > 0) yield return Emit();
+
+        Token Emit()
+        {
+            var t = new Token(raw.ToString(), value.ToString(), startsQuoted);
+            raw.Clear();
+            value.Clear();
+            startsQuoted = false;
+            return t;
+        }
+    }
+}
+
+/// <summary>
+/// Maps parsed query terms onto entity ids (TOBS-32): service names, version strings and areas resolve against the
+/// project's discovered Services and ServiceVersions. An Area today is the Service's OTel
+/// <c>service.namespace</c> (the connector's Area facet), so <c>area:billing</c> selects the services in that
+/// namespace. A term that matches nothing yields an empty constraint, so the list is honestly empty.
+/// </summary>
+public static class IssueQueryResolver
+{
+    /// <summary>True when resolving the terms needs the project's services/versions catalog.</summary>
+    public static bool NeedsCatalog(IssueQueryTerms terms) =>
+        terms.Services.Count > 0 || terms.Versions.Count > 0 || terms.Areas.Count > 0;
+
+    /// <summary>Load the catalog the issue query resolves names against, only when the terms need it.</summary>
+    public static async Task<(IReadOnlyList<Service> Services, IReadOnlyList<ServiceVersion> Versions)> LoadCatalogAsync(
+        IDocumentStore docs, Guid projectId, IssueQueryTerms terms, CancellationToken ct)
+    {
+        if (!NeedsCatalog(terms))
+            return ([], []);
+        await using var s = docs.QuerySession();
+        var services = await s.Query<Service>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
+        IReadOnlyList<ServiceVersion> versions = terms.Versions.Count > 0
+            ? await s.Query<ServiceVersion>().Where(v => v.ProjectId == projectId).ToListAsync(ct)
+            : [];
+        return (services, versions);
+    }
+
+    public static IssueFilter Resolve(
+        Guid projectId,
+        IssueQueryTerms terms,
+        IReadOnlyList<Service> services,
+        IReadOnlyList<ServiceVersion> versions,
+        IssueStatus? status = null,
+        Guid? serviceId = null,
+        IssueSort sort = IssueSort.LastSeen,
+        int limit = 100)
+    {
+        ArgumentNullException.ThrowIfNull(terms);
+
+        // is: terms win over the tab's status parameter: the query is the more specific statement.
+        IReadOnlyList<IssueStatus>? statuses = terms.Statuses.Count > 0 ? terms.Statuses
+            : status is { } st ? [st] : null;
+
+        HashSet<Guid>? serviceSet = serviceId is { } only ? [only] : null;
+        if (terms.Services.Count > 0)
+            serviceSet = Intersect(serviceSet, terms.Services.SelectMany(n => ServicesNamed(services, n)));
+        if (terms.Areas.Count > 0)
+            serviceSet = Intersect(serviceSet, services
+                .Where(s => s.Namespace is { } ns && terms.Areas.Contains(ns, StringComparer.OrdinalIgnoreCase))
+                .Select(s => s.Id));
+
+        List<IssueVersionRef>? versionRefs = null;
+        if (terms.Versions.Count > 0)
+        {
+            versionRefs = versions
+                .Where(v => terms.Versions.Contains(v.VersionString, StringComparer.OrdinalIgnoreCase))
+                .Where(v => serviceSet is null || serviceSet.Contains(v.ServiceId))
+                .Select(v => new IssueVersionRef(v.ServiceId, v.Sequence))
+                .Distinct()
+                .ToList();
+        }
+
+        var text = terms.Text.Select(t => t.Trim()).Where(t => t.Length > 0).ToList();
+        return new IssueFilter(
+            projectId,
+            statuses,
+            serviceSet?.ToList(),
+            versionRefs,
+            text.Count > 0 ? text : null,
+            Sort: sort,
+            Limit: Math.Clamp(limit <= 0 ? 100 : limit, 1, 1000));
+    }
+
+    // A service name matches exactly (case-insensitive) when some service has that exact name; only otherwise is
+    // it a substring, so service:api picks "api" alone when it exists, and still finds "orders-api" when not.
+    private static IEnumerable<Guid> ServicesNamed(IReadOnlyList<Service> services, string name)
+    {
+        var exact = services.Where(s => string.Equals(s.ServiceName, name, StringComparison.OrdinalIgnoreCase)).ToList();
+        var matched = exact.Count > 0 ? exact : services.Where(s => s.ServiceName.Contains(name, StringComparison.OrdinalIgnoreCase));
+        return matched.Select(s => s.Id);
+    }
+
+    private static HashSet<Guid> Intersect(HashSet<Guid>? current, IEnumerable<Guid> next)
+    {
+        var set = next.ToHashSet();
+        if (current is not null)
+            set.IntersectWith(current);
+        return set;
+    }
+}

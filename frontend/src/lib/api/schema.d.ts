@@ -500,6 +500,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{projectId}/operations/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["OperationTopIssues"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{projectId}/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ListReleases"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{projectId}/issues/{issueId}": {
         parameters: {
             query?: never;
@@ -1102,6 +1134,16 @@ export interface components {
             /** Format: int64 */
             errorCount: number | string;
         };
+        OperationTopIssue: {
+            operation: string;
+            /** Format: uuid */
+            issueId: string;
+            title: string;
+            errorType: null | string;
+            status: components["schemas"]["IssueStatus"];
+            /** Format: int64 */
+            count: number | string;
+        };
         PgTier: {
             /** Format: int32 */
             connections: number | string;
@@ -1133,6 +1175,38 @@ export interface components {
             id: string;
             key: string;
             name: string;
+        };
+        ReleaseView: {
+            /** Format: uuid */
+            versionId: string;
+            /** Format: uuid */
+            serviceId: string;
+            serviceName: string;
+            version: string;
+            /** Format: int64 */
+            sequence: number | string;
+            /** Format: date-time */
+            deployedAtUtc: string;
+            /** Format: int32 */
+            newIssues: number | string;
+            /** Format: int32 */
+            regressedIssues: number | string;
+            /** Format: int32 */
+            resolvedIssues: number | string;
+            before: null | components["schemas"]["ReleaseWindow"];
+            after: null | components["schemas"]["ReleaseWindow"];
+        };
+        ReleaseWindow: {
+            /** Format: int64 */
+            startUnixNano: number | string;
+            /** Format: int64 */
+            endUnixNano: number | string;
+            /** Format: int64 */
+            requests: number | string;
+            /** Format: int64 */
+            errors: number | string;
+            /** Format: double */
+            rate: null | number | string;
         };
         ReplayChunkRequest: {
             sessionId: string;
@@ -2239,6 +2313,8 @@ export interface operations {
                 status?: string;
                 service?: string;
                 limit?: number | string;
+                q?: string;
+                sort?: string;
             };
             header?: never;
             path: {
@@ -2255,6 +2331,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Issue"][];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    OperationTopIssues: {
+        parameters: {
+            query: {
+                start: number | string;
+                end: number | string;
+                service?: string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationTopIssue"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ListReleases: {
+        parameters: {
+            query?: {
+                limit?: number | string;
+                hours?: number | string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseView"][];
                 };
             };
             /** @description Forbidden */

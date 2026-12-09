@@ -87,6 +87,26 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {top}";
         return result;
     }
 
+    public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
+    {
+        // Error occurrences grouped natively by (operation, fingerprint); the top-per-operation pick is shared.
+        var (where, bind) = SpanWhere(query);
+        var sql = $@"
+SELECT json_extract_string(data,'$.Name') AS name,
+       json_extract_string(data,'$.Fingerprint') AS fp,
+       count(*) AS c
+FROM {_spans} WHERE {where} AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
+GROUP BY name, fp";
+
+        await using var lease = await OpenAsync(ct);
+        await using var cmd = Command(lease.Conn, sql, bind);
+        var rows = new List<(string, string, long)>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            rows.Add(((string)reader["name"], (string)reader["fp"], Convert.ToInt64(reader["c"])));
+        return OperationIssue.TopPerOperation(rows);
+    }
+
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
     {
         await using var lease = await OpenAsync(ct);

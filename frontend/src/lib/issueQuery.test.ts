@@ -1,0 +1,90 @@
+import { describe, expect, it } from "vitest";
+import { areasFrom, nextSort, ratePct, releaseTrend, setTerm, tabFor, termValues, tokenize } from "./issueQuery";
+
+describe("tokenize", () => {
+  it("splits on whitespace and keeps quoted runs together", () => {
+    expect(tokenize('  is:open  service:"orders api" "statement timeout" x ')).toEqual([
+      "is:open",
+      'service:"orders api"',
+      '"statement timeout"',
+      "x",
+    ]);
+  });
+  it("is empty for an empty query", () => {
+    expect(tokenize("")).toEqual([]);
+  });
+});
+
+describe("termValues", () => {
+  it("collects a key's values across terms and comma lists, case-insensitively", () => {
+    expect(termValues("SERVICE:api,web service:\"orders api\" area:x", "service")).toEqual(["api", "web", "orders api"]);
+  });
+  it("ignores quoted keys and unknown keys", () => {
+    expect(termValues('"service:api" foo:bar', "service")).toEqual([]);
+  });
+});
+
+describe("setTerm", () => {
+  it("replaces every term for the key and appends the new one last", () => {
+    expect(setTerm("service:a timeout service:b is:open", "service", "api")).toBe("timeout is:open service:api");
+  });
+  it("quotes values with spaces", () => {
+    expect(setTerm("", "area", "core billing")).toBe('area:"core billing"');
+  });
+  it("drops the key when the value is null or blank", () => {
+    expect(setTerm("area:x timeout", "area", null)).toBe("timeout");
+    expect(setTerm("area:x", "area", "  ")).toBe("");
+  });
+  it("leaves free text that merely contains a colon alone", () => {
+    expect(setTerm("57014: area:x", "area", "y")).toBe("57014: area:y");
+  });
+});
+
+describe("tabFor", () => {
+  it("maps a single is: value to its tab", () => {
+    expect(tabFor("is:regressed timeout")).toBe("Regressed");
+    expect(tabFor("is:ignored")).toBe("Muted");
+    expect(tabFor("IS:Resolved")).toBe("Resolved");
+  });
+  it("is null for is:open, several statuses, unknown values or no is: term", () => {
+    expect(tabFor("is:open")).toBeNull();
+    expect(tabFor("is:resolved,muted")).toBeNull();
+    expect(tabFor("is:nope")).toBeNull();
+    expect(tabFor("timeout")).toBeNull();
+  });
+});
+
+describe("nextSort", () => {
+  it("cycles last, events, first", () => {
+    expect(nextSort("last")).toBe("events");
+    expect(nextSort("events")).toBe("first");
+    expect(nextSort("first")).toBe("last");
+  });
+});
+
+describe("areasFrom", () => {
+  it("dedupes, trims, drops empties and sorts", () => {
+    expect(areasFrom(["billing", null, " core ", "", undefined, "billing"])).toEqual(["billing", "core"]);
+  });
+});
+
+describe("releaseTrend", () => {
+  it("is unknown when either side has no traffic", () => {
+    expect(releaseTrend(null, 0.2)).toBe("unknown");
+    expect(releaseTrend(0.1, undefined)).toBe("unknown");
+  });
+  it("needs a full percentage point to call a direction", () => {
+    expect(releaseTrend(0.11, 0.3)).toBe("worse");
+    expect(releaseTrend(0.3, 0.11)).toBe("better");
+    expect(releaseTrend(0.1, 0.105)).toBe("same");
+  });
+});
+
+describe("ratePct", () => {
+  it("formats rates and names missing traffic", () => {
+    expect(ratePct(null)).toBe("no traffic");
+    expect(ratePct(0)).toBe("0%");
+    expect(ratePct(0.054)).toBe("5.4%");
+    expect(ratePct(0.3)).toBe("30%");
+  });
+});

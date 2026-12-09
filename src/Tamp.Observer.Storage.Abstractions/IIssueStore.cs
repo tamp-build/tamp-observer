@@ -13,6 +13,10 @@ public interface IIssueStore
     Task<IReadOnlyList<Issue>> ListAsync(
         Guid projectId, IssueStatus? status = null, Guid? serviceId = null, int limit = 100, CancellationToken ct = default);
 
+    /// <summary>The issue-list query (TOBS-32): status / service / version / fingerprint constraints plus free-text
+    /// terms, evaluated by the store so filtering reaches every issue, not just a loaded page.</summary>
+    Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default);
+
     /// <summary>One issue by id within a project, or null.</summary>
     Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default);
 
