@@ -47,7 +47,8 @@ public static class HealthLogic
 
     /// <summary>The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey
     /// is not a fault: there is no buffering to read, so it neither degrades nor fails the banner.</summary>
-    public static (string Status, string? Message) Overall(ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk)
+    public static (string Status, string? Message) Overall(
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, RawBucketStatus? rawBucket = null)
     {
         var lagging = valkey?.LaggingCount ?? 0;
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
@@ -58,7 +59,27 @@ public static class HealthLogic
             return ("critical", "Postgres is unreachable.");
         if (lagging > 0)
             return ("degraded", $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.");
+        if (RawBucketFaultMessage(rawBucket) is { } fault)
+            return ("degraded", fault);
         return ("healthy", null);
+    }
+
+    /// <summary>
+    /// The raw-bucket removal fault (TOBS-116) in one sentence, or null when there is none: consumed events the
+    /// evaluator could not remove from the raw bucket (a spool file it can read but not delete). They are held and
+    /// never admitted twice, so nothing is duplicated, but the bucket does not drain; at the reader's cap, admission
+    /// pauses.
+    /// </summary>
+    public static string? RawBucketFaultMessage(RawBucketStatus? status)
+    {
+        if (status is not { IsFaulted: true })
+            return null;
+        var since = status.FaultSince is { } at ? $" since {at.UtcDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)} UTC" : "";
+        var effect = status.AdmissionPaused
+            ? "Admission is paused until they can be removed."
+            : "They are held as consumed and not admitted again; check the evaluator's write access to the spool.";
+        var error = string.IsNullOrWhiteSpace(status.LastError) ? "" : $" Last error: {status.LastError}";
+        return $"The evaluator could not remove {status.HeldItems:N0} consumed event(s) from the raw bucket{since}. {effect}{error}";
     }
 
     /// <summary>
@@ -67,7 +88,8 @@ public static class HealthLogic
     /// cannot be reached reads as down.
     /// </summary>
     public static IReadOnlyList<PipelineStage> Pipeline(
-        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, string storeTier, bool clickHouse, long quarantineTotal)
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, string storeTier, bool clickHouse, long quarantineTotal,
+        RawBucketStatus? rawBucket = null)
     {
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var lagging = valkey?.LaggingCount ?? 0;
@@ -83,7 +105,15 @@ public static class HealthLogic
                         ? ["unreachable"]
                         : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
                 null),
-            new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
+            // A raw-bucket removal fault (TOBS-116) is the evaluator's: it consumed events it could not remove.
+            rawBucket is { IsFaulted: true } fault
+                ? new("Evaluator", "warn",
+                    [".NET workers", $"{quarantineTotal} quarantined",
+                        fault.AdmissionPaused
+                            ? $"{fault.HeldItems:N0} consumed not removable · admission paused"
+                            : $"{fault.HeldItems:N0} consumed not removable from the raw bucket"],
+                    null)
+                : new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
             new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write"),
             new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read"),
             new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),

@@ -88,6 +88,7 @@ public static class HealthReport
         var valkeyConfigured = !string.IsNullOrWhiteSpace(valkeyConn);
         var valkey = valkeyConfigured ? await TryValkeyAsync(valkeyConn!, ct) : null;
         var (rejected24h, quarantineTotal) = await QuarantineAsync(docs, ct);
+        var rawBucket = await RawBucketStatusAsync(docs, ct);
         var pods = await K8sMetrics.TryReadAsync(ct);
         var thresholds = HealthLogic.Thresholds(
             Environment.GetEnvironmentVariable("OBSERVER_HEALTH_FRESHNESS_TARGET_SEC"),
@@ -114,8 +115,8 @@ public static class HealthReport
             Dropped24h: 0, Rejected24h: rejected24h, DeadLetters: quarantineTotal);
 
         var pgOk = pg is not null;
-        var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal);
-        var (overall, overallMsg) = HealthLogic.Overall(valkey, valkeyConfigured, pgOk);
+        var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal, rawBucket);
+        var (overall, overallMsg) = HealthLogic.Overall(valkey, valkeyConfigured, pgOk, rawBucket);
         var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now);
 
         return new HealthView(
@@ -158,6 +159,20 @@ public static class HealthReport
         {
             await using var s = docs.QuerySession();
             return await s.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The evaluator's raw-bucket removal fault report (TOBS-116), or null when absent or unreadable.</summary>
+    public static async Task<RawBucketStatus?> RawBucketStatusAsync(IDocumentStore docs, CancellationToken ct)
+    {
+        try
+        {
+            await using var s = docs.QuerySession();
+            return await s.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

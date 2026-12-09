@@ -25,6 +25,7 @@ public static class HealthRuleKeys
     public const string Status = "status";
     public const string Freshness = "freshness";
     public const string RawBucketLag = "raw-bucket-lag";
+    public const string RawBucketFault = "raw-bucket-fault";
     public const string Restarts = "restarts";
     public const string RetentionFailed = "retention-failed";
     public const string RetentionMissed = "retention-missed";
@@ -36,6 +37,7 @@ public static class HealthRuleKeys
         Status => "Component status",
         Freshness => "Freshness p95 over target",
         RawBucketLag => "Raw-bucket lag over threshold",
+        RawBucketFault => "Raw bucket cannot remove consumed events",
         Restarts => "Restarts",
         RetentionFailed => "Retention pass failed",
         RetentionMissed => "Retention pass missed",
@@ -152,7 +154,8 @@ public static class HealthRules
     /// a condition. Restart counters are fed into <paramref name="restarts"/> as a side effect.
     /// </summary>
     public static IReadOnlyList<HealthCondition> Evaluate(
-        HealthView view, RetentionStatus? retention, HealthThresholds thresholds, RestartTracker restarts, DateTimeOffset now)
+        HealthView view, RetentionStatus? retention, HealthThresholds thresholds, RestartTracker restarts, DateTimeOffset now,
+        RawBucketStatus? rawBucket = null)
     {
         var conditions = new List<HealthCondition>();
 
@@ -181,6 +184,12 @@ public static class HealthRules
                 conditions.Add(new HealthCondition("Raw bucket", HealthRuleKeys.RawBucketLag, "warn",
                     $"Raw-bucket wait reached {Sec(wait)}, over the {Sec(thresholds.LagThresholdSec)} lag threshold."));
         }
+
+        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116): critical once admission has
+        // paused, a warning while they are only held.
+        if (HealthLogic.RawBucketFaultMessage(rawBucket) is { } fault)
+            conditions.Add(new HealthCondition("Raw bucket", HealthRuleKeys.RawBucketFault,
+                rawBucket!.AdmissionPaused ? "crit" : "warn", fault));
 
         switch (HealthLogic.SchedulerState(retention, now))
         {

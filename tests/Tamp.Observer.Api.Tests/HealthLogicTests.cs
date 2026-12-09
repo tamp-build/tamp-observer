@@ -101,6 +101,73 @@ public sealed class HealthLogicTests
         Assert.Empty(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now));
     }
 
+    // ----- raw-bucket removal fault (TOBS-116) -----
+
+    private static RawBucketStatus RawBucket(int held, bool paused = false) => new()
+    {
+        HeldItems = held,
+        FaultSince = held > 0 ? new DateTimeOffset(2026, 12, 9, 11, 30, 0, TimeSpan.Zero) : null,
+        LastError = held > 0 ? "Access to the path is denied." : null,
+        AdmissionPaused = paused,
+        ReportedAt = Now,
+    };
+
+    [Fact]
+    public void A_healthy_or_absent_raw_bucket_report_changes_nothing()
+    {
+        foreach (var report in new[] { null, RawBucket(0) })
+        {
+            Assert.Null(HealthLogic.RawBucketFaultMessage(report));
+            Assert.Equal(("healthy", (string?)null), HealthLogic.Overall(null, false, true, report));
+            var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 2, report).Single(p => p.Name == "Evaluator");
+            Assert.Equal(("ok", 2), (stage.Status, stage.Facts.Count));
+            var view = new HealthView(
+                "healthy", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+                false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+            Assert.Empty(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        }
+    }
+
+    [Fact]
+    public void Undeletable_consumed_events_degrade_the_banner_the_evaluator_stage_and_raise_a_condition()
+    {
+        var report = RawBucket(3);
+
+        var (status, msg) = HealthLogic.Overall(null, false, true, report);
+        Assert.Equal("degraded", status);
+        Assert.Equal(
+            "The evaluator could not remove 3 consumed event(s) from the raw bucket since 2026-12-09 11:30 UTC. "
+            + "They are held as consumed and not admitted again; check the evaluator's write access to the spool. "
+            + "Last error: Access to the path is denied.", msg);
+
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal("warn", stage.Status);
+        Assert.Contains("3 consumed not removable from the raw bucket", stage.Facts);
+
+        var view = new HealthView(
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        Assert.Equal(("Raw bucket", HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Component, condition.Rule, condition.Severity, condition.Message));
+        Assert.Equal("Raw bucket cannot remove consumed events", HealthRuleKeys.Label(HealthRuleKeys.RawBucketFault));
+    }
+
+    [Fact]
+    public void A_raw_bucket_fault_that_paused_admission_is_critical()
+    {
+        var report = RawBucket(50_000, paused: true);
+        Assert.Contains("Admission is paused until they can be removed.", HealthLogic.RawBucketFaultMessage(report));
+        Assert.Contains("50,000 consumed not removable · admission paused",
+            HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator").Facts);
+
+        var view = new HealthView(
+            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        Assert.Equal("crit", Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report)).Severity);
+    }
+
     // ----- components -----
 
     [Fact]

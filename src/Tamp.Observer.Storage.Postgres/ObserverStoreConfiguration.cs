@@ -106,6 +106,10 @@ public static class ObserverStoreConfiguration
         // Storage and health page for keep windows, last purge and next purge.
         options.Schema.For<RetentionStatus>();
 
+        // Raw-bucket removal fault singleton (TOBS-116): written by the evaluator when consumed events cannot be
+        // removed from the bucket, read by the Storage and health page and the health watcher.
+        options.Schema.For<RawBucketStatus>();
+
         // Native RBAC grants (ADR 0013): looked up by subject.
         options.Schema.For<RoleAssignment>()
             .Index(x => x.SubjectId);
