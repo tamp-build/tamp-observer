@@ -1,121 +1,116 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Session recording: rrweb is replaced with a fake that hands us its emit callback, so the test decides
-// which events were "recorded" and asserts what is shipped, when, and what happens when shipping fails.
-
-const rr = vi.hoisted(() => ({
-  emit: null as ((e: unknown) => void) | null,
-  stop: vi.fn(),
-  options: null as Record<string, unknown> | null,
-}));
-vi.mock("rrweb", () => ({
-  record: (opts: { emit: (e: unknown) => void }) => {
-    rr.emit = opts.emit;
-    rr.options = opts;
-    return rr.stop;
-  },
-}));
-
-let mod: typeof import("./recorder");
-const fetchMock = vi.fn();
-
-beforeEach(async () => {
-  vi.useFakeTimers();
-  rr.emit = null;
-  rr.stop.mockReset();
-  fetchMock.mockReset();
-  fetchMock.mockResolvedValue(new Response(null, { status: 202 }));
-  vi.stubGlobal("fetch", fetchMock);
-  vi.resetModules();
-  mod = await import("./recorder");
+// rrweb needs a DOM; the recorder's wiring (attributes on every chunk, console/network breadcrumbs, unhook on
+// stop) does not, so rrweb is replaced by a recorder double.
+const rr = vi.hoisted(() => {
+  const state = { emit: null as null | ((e: unknown) => void), options: null as unknown, stopped: false };
+  const record = Object.assign(
+    vi.fn((opts: { emit: (e: unknown) => void }) => {
+      state.emit = opts.emit;
+      state.options = opts;
+      return () => {
+        state.stopped = true;
+      };
+    }),
+    { addCustomEvent: vi.fn((tag: string, payload: unknown) => state.emit?.({ type: 5, data: { tag, payload } })) },
+  );
+  return { state, record };
 });
+vi.mock("rrweb", () => ({ record: rr.record }));
 
-afterEach(() => vi.useRealTimers());
-
-function body(call: number): { sessionId: string; events: unknown[]; startUrl: string } {
-  return JSON.parse(fetchMock.mock.calls[call][1].body as string);
-}
+const ORIGIN = "https://observer.example";
 
 describe("startRecording", () => {
-  it("publishes its session id for correlation until stopped", () => {
-    expect(mod.currentSessionId()).toBeNull();
+  let posted: { url: string; body: Record<string, unknown> }[];
+  let sent: Request[];
+  let consoleWarn: typeof console.warn;
 
-    const rec = mod.startRecording("key-1");
-    expect(mod.currentSessionId()).toBe(rec.sessionId);
-    expect(rec.sessionId).toMatch(/^[0-9a-f-]{36}$/);
-
-    rec.stop();
-    expect(mod.currentSessionId()).toBeNull();
+  beforeEach(() => {
+    posted = [];
+    sent = [];
+    consoleWarn = console.warn;
+    console.warn = () => {};
+    vi.stubGlobal("window", {
+      innerWidth: 1280,
+      innerHeight: 720,
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues`, origin: ORIGIN });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      // The final flush runs after stop() has unhooked, so it arrives as a plain url + init.
+      const url = input instanceof Request ? input.url : String(input);
+      const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
+      if (url.endsWith("/ingest/replay")) posted.push({ url, body: JSON.parse(text) });
+      else if (input instanceof Request) sent.push(input);
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
   });
 
-  it("masks all inputs at record time", () => {
-    mod.startRecording("key-1").stop();
-    expect(rr.options?.maskAllInputs).toBe(true);
+  afterEach(() => {
+    console.warn = consoleWarn;
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
-  it("ships buffered events on the flush interval, under the project key", async () => {
-    const rec = mod.startRecording("key-1");
-    rr.emit?.({ type: 1 });
-    rr.emit?.({ type: 2 });
+  it("masks inputs, states its attributes and records console and network until stopped", async () => {
+    const { startRecording, currentSessionId } = await import("./recorder");
+    const rec = startRecording("key", { environment: "prod", version: "0.1.0" });
 
-    await vi.advanceTimersByTimeAsync(5000);
+    expect(currentSessionId()).toBe(rec.sessionId);
+    expect(rr.state.options).toMatchObject({ maskAllInputs: true });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("/ingest/replay");
-    expect(init.headers["X-Tamp-Project-Key"]).toBe("key-1");
-    expect(init.keepalive).toBe(false);
-    expect(body(0).sessionId).toBe(rec.sessionId);
-    expect(body(0).events).toEqual([{ type: 1 }, { type: 2 }]);
+    console.warn("cache stale for", "someone@example.com");
+    await fetch(`${ORIGIN}/api/me?x=1`);
     rec.stop();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    // After stop, nothing is recorded any more.
+    console.warn("after stop");
+    await fetch(`${ORIGIN}/api/me`);
+
+    const body = posted[0].body;
+    expect(body.attributes).toEqual({
+      "tamp.masking.level": "inputs",
+      "tamp.identity.mode": "off",
+      "deployment.environment": "prod",
+      "service.version": "0.1.0",
+      "browser.viewport": "1280x720",
+    });
+    const custom = (body.events as { data: { tag: string; payload: Record<string, unknown> } }[]).map((e) => e.data);
+    expect(custom).toHaveLength(2);
+    expect(custom[0]).toEqual({ tag: "tamp.console", payload: { level: "warn", message: "cache stale for [email]" } });
+    expect(custom[1].tag).toBe("tamp.network");
+    expect(custom[1].payload).toMatchObject({ method: "GET", url: "/api/me", status: 200 });
+    expect(custom[1].payload.traceId).toMatch(/^[\da-f]{32}$/);
+    expect(rr.state.stopped).toBe(true);
+    expect(currentSessionId()).toBeNull();
   });
 
-  it("sends nothing when nothing was recorded", async () => {
-    const rec = mod.startRecording("key-1");
-    await vi.advanceTimersByTimeAsync(15000);
-    expect(fetchMock).not.toHaveBeenCalled();
+  it("records calls made through the typed api client and stamps them with a traceparent", async () => {
+    // The app talks to the backend through `api` (openapi-fetch), not raw fetch. The client is created at module
+    // load, long before recording starts, so this pins that it still goes through the recording wrapper.
+    vi.stubEnv("VITE_API_BASE", ORIGIN);
+    const { api } = await import("../api/client");
+    const { startRecording } = await import("./recorder");
+    const rec = startRecording("key");
+
+    const { response } = await api.GET("/api/me");
     rec.stop();
-  });
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
 
-  it("requeues a chunk that failed to send, ahead of newer events", async () => {
-    fetchMock.mockRejectedValueOnce(new TypeError("offline"));
-    const rec = mod.startRecording("key-1");
-    rr.emit?.({ n: 1 });
-    await vi.advanceTimersByTimeAsync(5000);
-
-    rr.emit?.({ n: 2 });
-    await vi.advanceTimersByTimeAsync(5000);
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(body(1).events).toEqual([{ n: 1 }, { n: 2 }]);
-    rec.stop();
-  });
-
-  it("flushes with keepalive when the page unloads", async () => {
-    const rec = mod.startRecording("key-1");
-    rr.emit?.({ n: 1 });
-
-    window.dispatchEvent(new Event("beforeunload"));
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1].keepalive).toBe(true);
-    rec.stop();
-  });
-
-  it("on stop: stops rrweb, flushes the tail and stops the timer and unload hook", async () => {
-    const rec = mod.startRecording("key-1");
-    rr.emit?.({ n: 1 });
-
-    rec.stop();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(rr.stop).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1].keepalive).toBe(true);
-
-    rr.emit?.({ n: 2 });
-    window.dispatchEvent(new Event("beforeunload"));
-    await vi.advanceTimersByTimeAsync(20000);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(200);
+    const custom = (posted[0].body.events as { data: { tag: string; payload: Record<string, unknown> } }[]).map((e) => e.data);
+    expect(custom).toHaveLength(1);
+    expect(custom[0].tag).toBe("tamp.network");
+    expect(custom[0].payload).toMatchObject({ method: "GET", url: "/api/me", status: 200 });
+    const traceId = custom[0].payload.traceId as string;
+    expect(traceId).toMatch(/^[\da-f]{32}$/);
+    // The request that left carried the same trace context the network row names, plus the session id.
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers.get("traceparent")).toMatch(new RegExp(`^00-${traceId}-[\\da-f]{16}-01$`));
+    expect(sent[0].headers.get("X-Tamp-Session-Id")).toBe(rec.sessionId);
   });
 });

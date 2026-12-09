@@ -83,6 +83,7 @@ public sealed class SessionViewsTests
         Assert.NotNull(view);
         Assert.Equal(SessionA, view!.SessionId);
         Assert.Equal(3, view.ChunkCount);
+        Assert.Equal("off", view.Attributes[ReplaySessionAttributes.Identity]); // stated attributes reach the read path
         Assert.Equal([1_000L, 2_000L, 3_000L, 4_000L], view.ServerErrors.Select(e => e.AtUnixNano));
         Assert.Equal(issueId, view.ServerErrors[0].IssueId);
         Assert.Equal("NullReference", view.ServerErrors[0].ErrorType);

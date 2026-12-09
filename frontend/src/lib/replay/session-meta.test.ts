@@ -51,6 +51,8 @@ describe("privacy pills", () => {
   it("reports masking from metadata, unknown otherwise", () => {
     expect(maskingPill({ [Attr.Masking]: "Strict" })).toMatchObject({ known: true, value: "strict · text and images obfuscated at capture" });
     expect(maskingPill({ [Attr.Masking]: "default" }).value).toMatch(/^default/);
+    expect(maskingPill({ [Attr.Masking]: "inputs" })).toMatchObject({ known: true, value: "inputs \u00b7 input values masked at capture" });
+    expect(maskingPill({ [Attr.Masking]: "none" })).toMatchObject({ known: true, value: "none" });
     expect(maskingPill({ [Attr.Masking]: "custom-x" })).toMatchObject({ known: true, value: "custom-x" });
     expect(maskingPill({})).toMatchObject({ known: false, value: "not recorded" });
     expect(maskingPill(null).known).toBe(false);
@@ -59,6 +61,8 @@ describe("privacy pills", () => {
   it("summarizes masking for the overlay", () => {
     expect(maskingNote({ [Attr.Masking]: "strict" })).toBe("strict masking: layout and interactions only");
     expect(maskingNote({ [Attr.Masking]: "default" })).toBe("inputs and PII masked at capture");
+    expect(maskingNote({ [Attr.Masking]: "inputs" })).toBe("input values masked at capture");
+    expect(maskingNote({ [Attr.Masking]: "none" })).toBe("no masking applied");
     expect(maskingNote({ [Attr.Masking]: "Custom" })).toBe("custom masking");
     expect(maskingNote({})).toBe("masking level not recorded");
   });
@@ -100,6 +104,8 @@ describe("header facts", () => {
     expect(viewportOf([{ type: 3, timestamp: 0 }, { type: 4, timestamp: 1, data: { width: 800, height: 600 } }])).toBe("800×600");
     expect(viewportOf([{ type: 4, timestamp: 1, data: {} }])).toBeNull();
     expect(viewportOf(null)).toBeNull();
+    expect(viewportOf([], { [Attr.Viewport]: "1280x720" })).toBe("1280\u00d7720");
+    expect(viewportOf([], { [Attr.Viewport]: "huge" })).toBeNull();
   });
   it("formats clocks and spans", () => {
     expect(fmtClock(0)).toBe("0:00");

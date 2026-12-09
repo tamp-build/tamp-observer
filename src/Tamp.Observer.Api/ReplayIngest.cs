@@ -1,0 +1,121 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Api;
+
+/// <summary>
+/// The session attributes a capture may state about itself (TOBS-63): what masking it applied, which identity
+/// mode it ran under, and where it ran. They drive the replay header's privacy pills and tags, so the front door
+/// only keeps values it can vouch for the shape of. Anything else is dropped, and a key that is absent stays
+/// unknown: the server never fills in a privacy claim on the capture's behalf.
+/// </summary>
+public static partial class ReplaySessionAttributes
+{
+    public const string Masking = "tamp.masking.level";
+    public const string Identity = "tamp.identity.mode";
+    public const string Environment = "deployment.environment";
+    public const string Version = "service.version";
+    public const string Viewport = "browser.viewport";
+
+    /// <summary>Masking levels a capture can claim (ADR 0010 section 5). "inputs" masks input values only.</summary>
+    public static readonly IReadOnlySet<string> MaskingLevels = new HashSet<string>(StringComparer.Ordinal)
+        { "strict", "default", "inputs", "none" };
+
+    /// <summary>Identity modes (ADR 0013 section 4).</summary>
+    public static readonly IReadOnlySet<string> IdentityModes = new HashSet<string>(StringComparer.Ordinal)
+        { "off", "pseudonymous-hash", "full" };
+
+    /// <summary>Longest environment/version label kept.</summary>
+    public const int MaxLabelLength = 64;
+
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9 ._+\-/]*$")]
+    private static partial Regex LabelPattern();
+
+    [GeneratedRegex(@"^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$")]
+    private static partial Regex ViewportPattern();
+
+    /// <summary>The attributes worth keeping from a chunk: known keys with well-formed values, normalized.
+    /// Unknown keys and malformed values are dropped (never rejected), so a bad attribute cannot cost a chunk.</summary>
+    public static Dictionary<string, string> Sanitize(IReadOnlyDictionary<string, string>? raw)
+    {
+        var kept = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (raw is null)
+            return kept;
+        foreach (var (key, value) in raw)
+        {
+            var v = value?.Trim() ?? string.Empty;
+            if (v.Length == 0)
+                continue;
+            switch (key)
+            {
+                case Masking when MaskingLevels.Contains(v.ToLowerInvariant()):
+                case Identity when IdentityModes.Contains(v.ToLowerInvariant()):
+                    kept[key] = v.ToLowerInvariant();
+                    break;
+                case Environment or Version when v.Length <= MaxLabelLength && LabelPattern().IsMatch(v):
+                    kept[key] = v;
+                    break;
+                case Viewport when ViewportPattern().IsMatch(v):
+                    kept[key] = v;
+                    break;
+            }
+        }
+        return kept;
+    }
+
+    /// <summary>Fold accepted attributes into a session. First write wins: the claims describe how capture was set
+    /// up when the session began, so a later chunk cannot rewrite an earlier privacy claim.</summary>
+    public static void Merge(ReplaySession session, IReadOnlyDictionary<string, string> accepted)
+    {
+        foreach (var (key, value) in accepted)
+            session.Attributes.TryAdd(key, value);
+    }
+}
+
+/// <summary>
+/// The body of the replay front door once the project key has resolved (ADR 0010): validate the chunk, append
+/// the events to the blob, and advance the session metadata (counts, timing, attributes). Kept out of
+/// Program.cs so it is unit-testable against store doubles.
+/// </summary>
+public static class ReplayIngest
+{
+    /// <summary>Why a chunk was refused, or null when it is well-formed.</summary>
+    public static string? Validate(ReplayChunkRequest body)
+    {
+        if (!Guid.TryParse(body.SessionId, out _))
+            return "sessionId must be a UUID";
+        if (body.Events.ValueKind != JsonValueKind.Array)
+            return "events must be a JSON array";
+        return null;
+    }
+
+    /// <summary>Store one validated chunk for a project. Returns the session metadata as persisted.</summary>
+    public static async Task<ReplaySession> AcceptAsync(
+        Guid projectId, ReplayChunkRequest body, IReplayBlobStore blobs, IReplaySessionStore sessions,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        var raw = Encoding.UTF8.GetBytes(body.Events.GetRawText());
+        await blobs.AppendChunkAsync(projectId, body.SessionId, raw, ct);
+
+        var session = await sessions.FindAsync(projectId, body.SessionId, ct)
+            ?? new ReplaySession
+            {
+                Id = Guid.NewGuid(),
+                SessionId = body.SessionId,
+                ProjectId = projectId,
+                StartedAtUtc = now,
+                StartUrl = body.StartUrl,
+                UserAgent = body.UserAgent,
+            };
+        session.LastEventAtUtc = now;
+        session.ChunkCount += 1;
+        session.EventCount += body.Events.GetArrayLength();
+        session.PayloadBytes += raw.LongLength;
+        ReplaySessionAttributes.Merge(session, ReplaySessionAttributes.Sanitize(body.Attributes));
+        await sessions.UpsertAsync(session, ct);
+        return session;
+    }
+}

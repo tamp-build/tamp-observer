@@ -1213,6 +1213,9 @@ export interface components {
             startUrl: null | string;
             userAgent: null | string;
             events: components["schemas"]["JsonElement"];
+            attributes?: null | {
+                [key: string]: string;
+            };
         };
         ReplayLink: {
             sessionId: string;

@@ -48,7 +48,11 @@ const authMiddleware: Middleware = {
   },
 };
 
+// openapi-fetch captures `fetch` once, when the client is created (module load). The replay recorder swaps
+// globalThis.fetch for a recording wrapper only while a session runs, so resolve it per call: otherwise no api.*
+// request would be recorded or carry the minted traceparent (TOBS-64).
 export const api = createClient<paths>({
   baseUrl: import.meta.env.VITE_API_BASE ?? "",
+  fetch: (request) => globalThis.fetch(request),
 });
 api.use(authMiddleware);

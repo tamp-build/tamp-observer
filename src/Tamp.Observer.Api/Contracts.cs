@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Marten;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
@@ -104,5 +105,62 @@ public sealed record ClientEvent(
 public sealed record ClientTelemetryRequest(string? SessionId, string? UserAgent, ClientEvent[] Events);
 
 /// <summary>One delivered replay chunk from the browser SDK (ADR 0010): a batch of rrweb events plus the
-/// session identity and first-chunk context. <see cref="Events"/> is the raw rrweb events JSON array.</summary>
-public sealed record ReplayChunkRequest(string SessionId, string? StartUrl, string? UserAgent, JsonElement Events);
+/// session identity and first-chunk context. <see cref="Events"/> is the raw rrweb events JSON array.
+/// <see cref="Attributes"/> is what the capture states about itself (masking level, identity mode, environment,
+/// version, viewport; TOBS-63), validated by <see cref="ReplaySessionAttributes"/> before it is kept. It binds
+/// leniently (<see cref="LenientStringMapConverter"/>) so a malformed attribute can never fail the chunk.</summary>
+public sealed record ReplayChunkRequest(
+    string SessionId, string? StartUrl, string? UserAgent, JsonElement Events,
+    [property: JsonConverter(typeof(LenientStringMapConverter))] Dictionary<string, string>? Attributes = null);
+
+/// <summary>
+/// Reads a JSON object of string values, dropping any entry whose value is not a string (a number, a boolean,
+/// null, a nested object or array) instead of failing the whole request. Anything other than an object reads as
+/// null. Used where a strict <c>Dictionary&lt;string, string&gt;</c> bind would turn one bad value into a 400
+/// for the entire body (the replay chunk's attributes, TOBS-63).
+/// </summary>
+public sealed class LenientStringMapConverter : JsonConverter<Dictionary<string, string>?>
+{
+    public override bool HandleNull => true;
+
+    public override Dictionary<string, string>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            SkipValue(ref reader);
+            return null;
+        }
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            var key = reader.GetString()!;
+            reader.Read();
+            if (reader.TokenType == JsonTokenType.String)
+                map[key] = reader.GetString()!;
+            else
+                SkipValue(ref reader);
+        }
+        return map;
+    }
+
+    // Skip() refuses on a streamed (partial) reader even when the value is buffered, which it always is for a
+    // custom converter: the serializer reads the whole value ahead before calling Read. TrySkip works there.
+    private static void SkipValue(ref Utf8JsonReader reader)
+    {
+        if (!reader.TrySkip())
+            throw new JsonException("Incomplete JSON value.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, Dictionary<string, string>? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+        writer.WriteStartObject();
+        foreach (var (key, v) in value)
+            writer.WriteString(key, v);
+        writer.WriteEndObject();
+    }
+}

@@ -9,7 +9,7 @@
   import { session } from "./lib/stores/session.svelte";
   import { instance } from "./lib/stores/instance.svelte";
   import { router } from "./lib/router.svelte";
-  import { loadConfig } from "./lib/config";
+  import { loadConfig, environmentFromServer } from "./lib/config";
 
   import AppShell from "./lib/components/shell/AppShell.svelte";
   import NotAdmitted from "./lib/components/access/NotAdmitted.svelte";
@@ -76,7 +76,10 @@
     if (!session.notAdmitted) {
       await instance.load();
       const cfg = await loadConfig();
-      recording = startRecording(cfg.clientProjectKey || "spa");
+      recording = startRecording(cfg.clientProjectKey || "spa", {
+        environment: environmentFromServer() ? cfg.environment : null,
+        version: __TAMP_WEB_VERSION__,
+      });
       // Land the user back where they were before the IdP round-trip, if anywhere (TOBS-40).
       const returnTo = takeReturnTo();
       if (returnTo && returnTo !== "/" && returnTo !== route.path) {
