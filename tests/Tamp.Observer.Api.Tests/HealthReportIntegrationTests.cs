@@ -107,7 +107,7 @@ public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixtu
         // Valkey is optional: not configured reads as off (never critical), so a default install is healthy.
         Assert.Equal("healthy", view.OverallStatus);
         Assert.Equal("off", view.Components.Single(c => c.Name == "Valkey").Status);
-        Assert.Equal("off", view.Pipeline.Single(p => p.Name == "Valkey streams").Status);
+        Assert.Equal(("off", StageReasons.NotConfigured), (view.Pipeline.Single(p => p.Name == "Valkey streams").Status, view.Pipeline.Single(p => p.Name == "Valkey streams").Reason));
         Assert.Null(view.Valkey);
         Assert.Null(view.Kpis.IngestRatePerSec);
         Assert.Null(view.Kpis.FreshnessP95Sec);

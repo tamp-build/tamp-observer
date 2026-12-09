@@ -208,6 +208,209 @@ public sealed class HealthLogicTests
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report)).Severity);
     }
 
+    // ----- stage reasons (TOBS-119): a warn stage is not always lagging -----
+
+    private static string? ReasonOf(IReadOnlyList<PipelineStage> pipeline, string name) =>
+        pipeline.Single(p => p.Name == name).Reason;
+
+    [Fact]
+    public void A_healthy_pipeline_carries_no_reason_on_any_stage()
+    {
+        var pipeline = HealthLogic.Pipeline(Valkey(("raw", 0, "ok")), true, true, "duckdb", clickHouse: true, 0, RawBucket(0));
+        Assert.All(pipeline, p => Assert.Equal(("ok", (string?)null), (p.Status, p.Reason)));
+    }
+
+    [Fact]
+    public void A_lagging_stream_gives_the_valkey_stage_the_lagging_reason()
+    {
+        var pipeline = HealthLogic.Pipeline(Valkey(("raw", 9000, "warn")), true, true, "postgres", false, 0);
+        Assert.Equal(("warn", StageReasons.Lagging), (pipeline.Single(p => p.Name == "Valkey streams").Status, ReasonOf(pipeline, "Valkey streams")));
+        Assert.Null(ReasonOf(pipeline, "Evaluator"));
+    }
+
+    [Fact]
+    public void Unreachable_components_carry_the_unreachable_reason()
+    {
+        var pipeline = HealthLogic.Pipeline(null, valkeyConfigured: true, postgresOk: false, "postgres", false, 0);
+        Assert.Equal(("crit", StageReasons.Unreachable), (pipeline.Single(p => p.Name == "Valkey streams").Status, ReasonOf(pipeline, "Valkey streams")));
+        Assert.Equal(("crit", StageReasons.Unreachable), (pipeline.Single(p => p.Name == "Postgres").Status, ReasonOf(pipeline, "Postgres")));
+    }
+
+    [Fact]
+    public void Unconfigured_optional_tiers_carry_the_not_configured_reason()
+    {
+        var pipeline = HealthLogic.Pipeline(null, valkeyConfigured: false, postgresOk: true, "postgres", clickHouse: false, 0);
+        foreach (var name in new[] { "Valkey streams", "DuckDB", "ClickHouse" })
+            Assert.Equal(("off", StageReasons.NotConfigured), (pipeline.Single(p => p.Name == name).Status, ReasonOf(pipeline, name)));
+    }
+
+    [Fact]
+    public void A_raw_bucket_fault_gives_the_evaluator_stage_the_delete_failing_reason_not_lagging()
+    {
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, RawBucket(3)).Single(p => p.Name == "Evaluator");
+        Assert.Equal(("warn", StageReasons.DeleteFailing), (stage.Status, stage.Reason));
+    }
+
+    [Fact]
+    public void A_raw_bucket_fault_that_paused_admission_makes_the_evaluator_stage_critical_with_the_admission_paused_reason()
+    {
+        // Critical, matching the health event the same fault raises (HealthRules: crit once admission has paused).
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, RawBucket(50_000, paused: true)).Single(p => p.Name == "Evaluator");
+        Assert.Equal(("crit", StageReasons.AdmissionPaused), (stage.Status, stage.Reason));
+    }
+
+    [Fact]
+    public void Raw_bucket_fault_status_is_crit_when_admission_paused_warn_when_held_else_ok()
+    {
+        Assert.Equal("ok", HealthLogic.RawBucketFaultStatus(null));
+        Assert.Equal("ok", HealthLogic.RawBucketFaultStatus(RawBucket(0)));
+        Assert.Equal("ok", HealthLogic.RawBucketFaultStatus(RawBucket(0, paused: true)));
+        Assert.Equal("warn", HealthLogic.RawBucketFaultStatus(RawBucket(3)));
+        Assert.Equal("crit", HealthLogic.RawBucketFaultStatus(RawBucket(3, paused: true)));
+    }
+
+    private static string EvaluatorRow(ValkeyHealth? valkey, RawBucketStatus? report) =>
+        HealthLogic.Components(valkey, valkey is not null, postgresOk: true, [], Now, report).Single(c => c.Name == "Evaluator").Status;
+
+    [Fact]
+    public void The_evaluator_component_row_reflects_the_raw_bucket_fault_not_only_lag()
+    {
+        Assert.Equal("ok", EvaluatorRow(null, null));
+        Assert.Equal("ok", EvaluatorRow(null, RawBucket(0)));
+        Assert.Equal("warn", EvaluatorRow(Valkey(("raw", 9000, "warn")), null));
+        Assert.Equal("warn", EvaluatorRow(null, RawBucket(3)));
+        Assert.Equal("crit", EvaluatorRow(null, RawBucket(3, paused: true)));
+        // The worse of the two wins: a paused fault is critical even while a stream also lags.
+        Assert.Equal("crit", EvaluatorRow(Valkey(("raw", 9000, "warn")), RawBucket(3, paused: true)));
+        Assert.Equal("warn", EvaluatorRow(Valkey(("raw", 9000, "warn")), RawBucket(3)));
+    }
+
+    [Fact]
+    public void The_evaluator_component_row_and_stage_agree_on_a_raw_bucket_fault()
+    {
+        foreach (var report in new[] { RawBucket(0), RawBucket(3), RawBucket(3, paused: true) })
+            Assert.Equal(
+                HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator").Status,
+                EvaluatorRow(null, report));
+    }
+
+    [Fact]
+    public void Reason_helpers_map_each_state()
+    {
+        Assert.Equal(StageReasons.NotConfigured, HealthLogic.ValkeyReason("off"));
+        Assert.Equal(StageReasons.Unreachable, HealthLogic.ValkeyReason("crit"));
+        Assert.Equal(StageReasons.Lagging, HealthLogic.ValkeyReason("warn"));
+        Assert.Null(HealthLogic.ValkeyReason("ok"));
+        Assert.Null(HealthLogic.RawBucketReason(null));
+        Assert.Null(HealthLogic.RawBucketReason(RawBucket(0)));
+        Assert.Null(HealthLogic.RawBucketReason(RawBucket(0, paused: true)));
+        Assert.Equal(StageReasons.DeleteFailing, HealthLogic.RawBucketReason(RawBucket(1)));
+        Assert.Equal(StageReasons.AdmissionPaused, HealthLogic.RawBucketReason(RawBucket(1, paused: true)));
+        Assert.Equal(StageReasons.ReadFailing, HealthLogic.RawBucketReason(new RawBucketStatus { UnreadableItems = 2 }));
+        Assert.Equal(StageReasons.OrphansUndeletable, HealthLogic.RawBucketReason(new RawBucketStatus { UndeletableOrphans = 1 }));
+        // Removed orphans alone are not a fault: no reason.
+        Assert.Null(HealthLogic.RawBucketReason(new RawBucketStatus { OrphansRemoved = 4 }));
+    }
+
+    // ----- several raw-bucket faults at once (TOBS-118 kinds): the worst wins, on the stage and the row alike -----
+
+    public static TheoryData<RawBucketStatus, string, string> RawBucketFaultKinds => new()
+    {
+        { new RawBucketStatus { UndeletableOrphans = 1 }, "warn", StageReasons.OrphansUndeletable },
+        { new RawBucketStatus { UnreadableItems = 2 }, "warn", StageReasons.ReadFailing },
+        { new RawBucketStatus { UnreadableItems = 2, UndeletableOrphans = 1 }, "warn", StageReasons.ReadFailing },
+        { new RawBucketStatus { HeldItems = 3 }, "warn", StageReasons.DeleteFailing },
+        { new RawBucketStatus { HeldItems = 3, UnreadableItems = 2, UndeletableOrphans = 1 }, "warn", StageReasons.DeleteFailing },
+        { new RawBucketStatus { HeldItems = 3, UnreadableItems = 2, UndeletableOrphans = 1, AdmissionPaused = true }, "crit", StageReasons.AdmissionPaused },
+    };
+
+    [Theory]
+    [MemberData(nameof(RawBucketFaultKinds))]
+    public void Each_raw_bucket_fault_kind_gives_the_evaluator_stage_and_row_the_worst_status_and_reason(
+        RawBucketStatus report, string status, string reason)
+    {
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal((status, reason), (stage.Status, stage.Reason));
+        Assert.Equal(status, EvaluatorRow(null, report));
+        // A lagging stream on top never lowers the row, and never raises a warn fault past warn.
+        Assert.Equal(status, EvaluatorRow(Valkey(("raw", 9000, "warn")), report));
+    }
+
+    // ----- one health event per raw-bucket fault (TOBS-119) -----
+
+    private static IReadOnlyList<HealthCondition> Conditions(ValkeyHealth? valkey, RawBucketStatus? report, IReadOnlyList<PodMetrics>? pods = null)
+    {
+        var view = new HealthView(
+            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], valkey, null, new DuckTier(false, "postgres"),
+            false, HealthLogic.Components(valkey, valkey is not null, postgresOk: true, pods ?? [], Now, report), null,
+            new RetentionView("ok", null, null, null, null, null, [], "note"));
+        return HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report);
+    }
+
+    [Theory]
+    [MemberData(nameof(RawBucketFaultKinds))]
+    public void A_raw_bucket_fault_alone_opens_only_the_raw_bucket_event_not_an_evaluator_status_event(
+        RawBucketStatus report, string status, string reason)
+    {
+        _ = reason;
+        var condition = Assert.Single(Conditions(null, report));
+        Assert.Equal(("Raw bucket", HealthRuleKeys.RawBucketFault, status), (condition.Component, condition.Rule, condition.Severity));
+    }
+
+    [Fact]
+    public void Valkey_lag_still_opens_the_evaluator_status_event_with_or_without_a_raw_bucket_fault()
+    {
+        var lag = Valkey(("raw", 9000, "warn"));
+        var alone = Assert.Single(Conditions(lag, null));
+        Assert.Equal(("Evaluator", HealthRuleKeys.Status, "warn", "Evaluator is degraded."), (alone.Component, alone.Rule, alone.Severity, alone.Message));
+
+        // With a paused-admission fault too: the fault's own event is critical, and the Evaluator event stays the
+        // lag's warning rather than taking the fault's severity.
+        var both = Conditions(lag, RawBucket(3, paused: true));
+        Assert.Equal(2, both.Count);
+        Assert.Contains(both, c => c is { Component: "Evaluator", Rule: HealthRuleKeys.Status, Severity: "warn", Message: "Evaluator is degraded." });
+        Assert.Contains(both, c => c is { Component: "Raw bucket", Rule: HealthRuleKeys.RawBucketFault, Severity: "crit" });
+    }
+
+    [Fact]
+    public void A_not_ready_evaluator_pod_still_opens_its_status_event_alongside_a_raw_bucket_fault()
+    {
+        var pods = new[] { Pod("obs-tamp-observer-evaluator-a", ready: false) };
+        var conditions = Conditions(null, RawBucket(3), pods);
+        Assert.Contains(conditions, c => c is { Component: "Evaluator", Rule: HealthRuleKeys.Status, Severity: "warn", Message: "Evaluator is degraded (0 / 1 ready)." });
+        Assert.Contains(conditions, c => c.Rule == HealthRuleKeys.RawBucketFault);
+    }
+
+    [Fact]
+    public void The_row_without_the_fault_is_kept_only_where_the_fault_applies_and_is_not_on_the_wire()
+    {
+        var rows = HealthLogic.Components(Valkey(("raw", 9000, "warn")), true, true, [], Now, RawBucket(3, paused: true));
+        var evaluator = rows.Single(c => c.Name == "Evaluator");
+        Assert.Equal(("crit", "warn"), (evaluator.Status, evaluator.StatusWithoutRawBucketFault));
+        Assert.All(rows.Where(c => c.Name != "Evaluator"), c => Assert.Null(c.StatusWithoutRawBucketFault));
+        Assert.Null(HealthLogic.Components(null, false, true, [], Now, null).Single(c => c.Name == "Evaluator").StatusWithoutRawBucketFault);
+        Assert.DoesNotContain("statusWithoutRawBucketFault",
+            System.Text.Json.JsonSerializer.Serialize(evaluator, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+    }
+
+    [Fact]
+    public void A_view_whose_fault_cleared_before_the_rules_ran_still_judges_the_row_by_its_own_status()
+    {
+        // The report and the rules read the fault separately: with no fault at rule time the row's status stands.
+        var view = new HealthView(
+            "degraded", null, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, HealthLogic.Components(null, false, true, [], Now, RawBucket(3)), null,
+            new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, null));
+        Assert.Equal(("Evaluator", HealthRuleKeys.Status), (condition.Component, condition.Rule));
+    }
+
+    [Fact]
+    public void A_stage_built_without_a_reason_defaults_to_none()
+    {
+        Assert.Null(new PipelineStage("Receivers", "ok", [], null).Reason);
+    }
+
     // ----- components -----
 
     [Fact]
