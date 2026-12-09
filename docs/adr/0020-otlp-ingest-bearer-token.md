@@ -1,4 +1,4 @@
-# ADR 0019: OTLP ingest authentication starts as a shared-secret bearer token
+# ADR 0020: OTLP ingest authentication starts as a shared-secret bearer token
 
 * Status: Proposed
 * Date: 2026-12-08

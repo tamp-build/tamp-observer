@@ -48,7 +48,7 @@ spec:
             - "--config"
             - {{ ternary "/etc/observer/collector.valkey.yaml" "/etc/observer/collector.yaml" $valkey | quote }}
             {{- if $ingestAuth.enabled }}
-            # OTLP ingest auth (ADR 0019): merge the bearer-token fragment over the gateway config.
+            # OTLP ingest auth (ADR 0020): merge the bearer-token fragment over the gateway config.
             - "--config"
             - "/etc/observer/ingest-auth.bearer.yaml"
             {{- end }}

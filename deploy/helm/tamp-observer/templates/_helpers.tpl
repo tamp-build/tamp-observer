@@ -47,7 +47,7 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "tamp-observer.valkeyHost" -}}{{ printf "%s-valkey" (include "tamp-observer.fullname" .) }}{{- end -}}
 {{- define "tamp-observer.collectorHost" -}}{{ printf "%s-collector" (include "tamp-observer.fullname" .) }}{{- end -}}
 
-{{/* OTLP ingest auth (ADR 0019): the Secret holding the token(s), existing or chart-created */}}
+{{/* OTLP ingest auth (ADR 0020): the Secret holding the token(s), existing or chart-created */}}
 {{- define "tamp-observer.ingestAuthSecretName" -}}
 {{- .Values.collector.ingestAuth.existingSecret | default (printf "%s-ingest-auth" (include "tamp-observer.fullname" .)) -}}
 {{- end -}}

@@ -107,7 +107,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
-| `OBSERVER_OTLP_TOKEN` | collector | a random token             | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0019). |
+| `OBSERVER_OTLP_TOKEN` | collector | a random token             | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020). |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 
@@ -298,7 +298,7 @@ Remove the dev default from `docker-compose.yml` (and the `tamp-observer-ci-dev`
 when you point at a real IdP.
 ## Ingest authentication
 
-The OTLP front door (gRPC `4317`, HTTP `4318`) can require a **shared-secret bearer token** (ADR 0019). It is
+The OTLP front door (gRPC `4317`, HTTP `4318`) can require a **shared-secret bearer token** (ADR 0020). It is
 **off by default**: with no token configured the collector admits any OTLP that reaches it, exactly as before.
 Remember that `tamp.project.key` is a routing label, not a secret; it is not what keeps strangers out.
 
@@ -311,7 +311,7 @@ or a wrong one is refused by the collector itself, before the pipeline, and neve
 | HTTP      | `401 Unauthorized`       |
 
 This is meant for **server-side senders**, which can keep a secret. Do not put the token in a browser or mobile
-app; anything shipped to a client is public (browser senders are a separate, future design, see ADR 0019).
+app; anything shipped to a client is public (browser senders are a separate, future design, see ADR 0020).
 
 ### Never expose the collector publicly
 

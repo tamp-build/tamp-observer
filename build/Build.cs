@@ -306,7 +306,7 @@ class Build : TampBuild
 
     Target CollectorTest => _ => _
         .Description("Run every collector module's Go unit tests with coverage (feeds SonarCloud Go coverage), "
-            + "including the config tests that run the shipped collector configs in-process (ingest auth, ADR 0019).")
+            + "including the config tests that run the shipped collector configs in-process (ingest auth, ADR 0020).")
         .Executes(() =>
         {
             System.IO.Directory.CreateDirectory(GoCoverageDir.Value);
@@ -403,7 +403,7 @@ class Build : TampBuild
     // ----- Helm chart (dogfood Tamp.Helm, rule #3; k8s deploy) -----
 
     Target HelmLint => _ => _
-        .Description("Lint (strict) and render the tamp-observer Helm chart once per OTLP ingest-auth mode (ADR 0019).")
+        .Description("Lint (strict) and render the tamp-observer Helm chart once per OTLP ingest-auth mode (ADR 0020).")
         .Executes(() => HelmModes.SelectMany(mode => new[]
         {
             Helm.Lint(HelmBin, s =>

@@ -84,7 +84,7 @@ spec:
             - "--config"
             - "/etc/observer/collector.logagent.yaml"
             {{- if .Values.collector.ingestAuth.enabled }}
-            # The gateway requires the OTLP ingest token (ADR 0019): this fragment sends it as a bearer header.
+            # The gateway requires the OTLP ingest token (ADR 0020): this fragment sends it as a bearer header.
             - "--config"
             - "/etc/observer/collector.logagent.auth.yaml"
             {{- end }}

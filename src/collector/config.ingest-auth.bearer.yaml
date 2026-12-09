@@ -1,4 +1,4 @@
-# OTLP ingest auth fragment: ON (ADR 0019). Merged after any gateway config (config.docker.yaml,
+# OTLP ingest auth fragment: ON (ADR 0020). Merged after any gateway config (config.docker.yaml,
 # config.docker.valkey.yaml) with a second --config, it requires a shared-secret bearer token on both OTLP front
 # doors:
 #   gRPC  :4317  metadata  authorization: Bearer <token>   (else codes.Unauthenticated)

@@ -19,7 +19,7 @@ Next steps:
   3. Point apps' OTLP at the collector service (or your ingress host); open the UI on the api host and sign in.
 {{- if .Values.collector.ingestAuth.enabled }}
 
-OTLP ingest auth (ADR 0019) is ON: senders must send `Authorization: Bearer <token>` on gRPC 4317 and HTTP 4318,
+OTLP ingest auth (ADR 0020) is ON: senders must send `Authorization: Bearer <token>` on gRPC 4317 and HTTP 4318,
   else gRPC Unauthenticated / HTTP 401. Token: Secret "{{ include "tamp-observer.ingestAuthSecretName" . }}", key "{{ .Values.collector.ingestAuth.tokenKey }}".
   {{- if .Values.api.selfTelemetry.enabled }}
   WARNING: api.selfTelemetry is enabled, but the api does not send the ingest token yet, so its own telemetry and

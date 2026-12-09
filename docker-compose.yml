@@ -8,7 +8,7 @@
 #   docker compose run --rm evaluator create-project my-app      # create a trust-root Project (ADR 0007)
 # Then point your app's OTLP exporter at localhost:4317 (gRPC) or :4318 (HTTP), and open http://localhost:8080.
 #
-# OTLP ingest is unauthenticated unless you set OBSERVER_OTLP_TOKEN (ADR 0019), and the collector ports are bound to
+# OTLP ingest is unauthenticated unless you set OBSERVER_OTLP_TOKEN (ADR 0020), and the collector ports are bound to
 # 127.0.0.1 unless you set OBSERVER_OTLP_BIND. See docs/deployment.md, "Ingest authentication".
 #
 # AuthN is always external (ADR 0013): set OBSERVER_OIDC_AUTHORITY/AUDIENCE to your IdP to reach /api. The SPA,
@@ -47,7 +47,7 @@ services:
       context: .
       dockerfile: src/collector/Dockerfile
     container_name: tamp-observer-collector
-    # OTLP ingest auth (ADR 0019). The second --config is the auth fragment, chosen by the token itself: a set,
+    # OTLP ingest auth (ADR 0020). The second --config is the auth fragment, chosen by the token itself: a set,
     # non-empty OBSERVER_OTLP_TOKEN selects ingest-auth.bearer.yaml (bearer token required on 4317 and 4318);
     # otherwise ingest-auth.yaml, which adds nothing, so with no token the floor behaves exactly as before.
     # Put the token in .env (gitignored) or the shell, never in this file.

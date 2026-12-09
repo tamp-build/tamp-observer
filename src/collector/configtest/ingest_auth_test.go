@@ -1,6 +1,6 @@
 // Package configtest runs the collector's shipped config files through a real in-process collector built from the
 // same components as the distribution (otelcol-builder.yaml). It is where the config-level behaviour that no single
-// component test can see is pinned down: today, OTLP ingest auth (ADR 0019).
+// component test can see is pinned down: today, OTLP ingest auth (ADR 0020).
 package configtest
 
 import (
