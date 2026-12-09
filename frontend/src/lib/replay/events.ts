@@ -7,6 +7,7 @@
 // equivalent custom events. The list shows what is there and never invents rows.
 
 import { issueKey, issuePath } from "../issueKey";
+import { nanosToMs } from "../nanos";
 
 /** The subset of an rrweb event this module reads. */
 export interface RrEvent {
@@ -268,8 +269,7 @@ function customRow(atMs: number, data: any): EventRow {
 
 /** Offset (ms from session start) of a server error. */
 export function serverErrorOffset(e: ServerError, startMs: number): number {
-  const nanos = typeof e.atUnixNano === "string" ? Number(e.atUnixNano) : e.atUnixNano;
-  return nanos / 1_000_000 - startMs;
+  return nanosToMs(e.atUnixNano) - startMs;
 }
 
 function serverRow(e: ServerError, startMs: number): EventRow {

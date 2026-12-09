@@ -188,6 +188,9 @@ builder.Services.AddSingleton<IHealthEventReader>(new PostgresHealthEventReader(
 // The API's alert history writer: the health watcher's alerts and the event log's manual sends (TOBS-102).
 builder.Services.AddSingleton<IAlertRecorder>(new PostgresAlertRecorder(connectionString));
 
+// Unix-nanosecond timestamps go out as strings so a browser reads them exactly (TOBS-139); see UnixNanoJson.
+builder.Services.ConfigureHttpJsonOptions(o => UnixNanoJson.Apply(o.SerializerOptions));
+
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
 
@@ -727,6 +730,22 @@ api.MapGet("/projects/{projectId:guid}/issues/series", async (
     })
     .WithName("IssueSeries")
     .Produces<IReadOnlyList<IssueSeries>>()
+    .Produces(StatusCodes.Status403Forbidden);
+
+// Distinct sessions that hit any Issue over the window (TOBS-140): the Overview's "sessions hit an error". Not the sum
+// of the per-Issue session counts above, which counts a session once per Issue it hit. Sessions is null when the
+// storage tier cannot answer. ViewErrors.
+api.MapGet("/projects/{projectId:guid}/issues/sessions", async (
+        Guid projectId, long start, long end,
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
+        if (denied is not null)
+            return denied;
+        return Results.Ok(new IssueSessionCount(await store.GetIssueSessionCountAsync(projectId, new TimeWindow(start, end), ct)));
+    })
+    .WithName("IssueSessionCount")
+    .Produces<IssueSessionCount>()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Top operations by frequency with error counts over the window (read interface, ADR 0006).

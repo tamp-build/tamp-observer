@@ -70,6 +70,11 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         var issues = await fx.Reads.GetIssueSeriesAsync(project, new TimeWindow(t0, t0 + 12 * Bucket), 12);
         Assert.True(issues.Count >= 3);
         Assert.Contains(issues, i => i.Sessions > 1);
+        // Sessions hit several Issues, so the distinct count is below the per-Issue sum (TOBS-140).
+        var distinct = await fx.Reads.GetIssueSessionCountAsync(project, new TimeWindow(t0, t0 + 12 * Bucket));
+        Assert.InRange(distinct!.Value, 2, issues.Sum(i => i.Sessions) - 1);
+        var latency = await fx.Reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(t0, t0 + 12 * Bucket)));
+        Assert.InRange(latency.ErrorCount, 1, latency.Count - 1);
     }
 
     /// <summary>
@@ -143,6 +148,19 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
             Assert.Equal(
                 Flatten(await _pg.GetIssueSeriesAsync(project, window, buckets)),
                 Flatten(await ch.GetIssueSeriesAsync(project, window, buckets)));
+        }
+
+        // The Overview's totals (TOBS-140): distinct sessions across every Issue, and the request count with its
+        // failures from the one latency read.
+        foreach (var window in windows)
+        {
+            Assert.Equal(await _pg.GetIssueSessionCountAsync(project, window), await ch.GetIssueSessionCountAsync(project, window));
+            foreach (var svc in scopes)
+            {
+                var q = new SpanQuery(project, window, svc);
+                var (pg, chl) = (await _pg.GetLatencyPercentilesAsync(q), await ch.GetLatencyPercentilesAsync(q));
+                Assert.Equal((pg.Count, pg.ErrorCount), (chl.Count, chl.ErrorCount));
+            }
         }
 
         // Top operations: the floor serves them from the rollup, ClickHouse from an exact raw GROUP BY. Over a

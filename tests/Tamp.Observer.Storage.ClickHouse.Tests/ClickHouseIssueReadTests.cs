@@ -211,6 +211,36 @@ public sealed class ClickHouseIssueReadTests(ClickHouseFixture fx)
         Assert.Empty(await _reads.GetIssueSeriesAsync(Guid.NewGuid(), window, buckets: 4));
     }
 
+    /// <summary>TOBS-140: the Overview's "sessions hit an error" counts each session once across every Issue, with
+    /// the per-Issue windowing (latest hit per Issue and service in the window).</summary>
+    [Fact]
+    public async Task Issue_session_count_is_distinct_across_issues()
+    {
+        const long m = RollupAccumulator.DefaultBucketNanos;
+        var t0 = ClickHouseRollupTests.RecentBucket() - 40 * m;
+        var project = Guid.NewGuid();
+        var (svcA, svcB) = (Guid.NewGuid(), Guid.NewGuid());
+        var version = Guid.NewGuid();
+        await WriteWithRollup(
+        [
+            Span(project, svcA, version, "t", "op", t0 + 1, 5, 2, "fp-1", Session("sess-1")),
+            Span(project, svcA, version, "t", "op", t0 + 2, 5, 2, "fp-2", Session("sess-1")), // same session, other issue
+            Span(project, svcB, version, "t", "op", t0 + 3, 5, 2, "fp-1", Session("sess-1")), // other service
+            Span(project, svcA, version, "t", "op", t0 + 4, 5, 2, "fp-2", Session("sess-2")),
+            Span(project, svcA, version, "t", "op", t0 + 9 * m, 5, 2, "fp-1", Session("sess-late")), // outside the window
+        ],
+        [Log(project, svcA, version, null, "e", t0 + m, 17, "fp-3", Session("sess-3"))]);
+
+        var window = new TimeWindow(t0, t0 + 4 * m);
+        Assert.Equal(4, (await _reads.GetIssueSeriesAsync(project, window, buckets: 1)).Sum(i => i.Sessions));
+        Assert.Equal(3, await _reads.GetIssueSessionCountAsync(project, window));
+
+        // sess-2's only pair moves out of the window; sess-1 still counts once.
+        await WriteWithRollup([Span(project, svcA, version, "t", "op", t0 + 8 * m, 5, 2, "fp-2", Session("sess-2"))], []);
+        Assert.Equal(2, await _reads.GetIssueSessionCountAsync(project, window));
+        Assert.Equal(0, await _reads.GetIssueSessionCountAsync(Guid.NewGuid(), window));
+    }
+
     // Admit like the evaluator does: the telemetry plus the rollup deltas its accumulator folds from it.
     private Task WriteWithRollup(IReadOnlyList<IngestedSpan> spans, IReadOnlyList<IngestedLog> logs)
     {

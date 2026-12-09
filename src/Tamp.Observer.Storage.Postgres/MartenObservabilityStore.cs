@@ -20,7 +20,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
-        var durations = (await WindowedSpans(session, query).ToListAsync(ct))
+        var spans = await WindowedSpans(session, query).ToListAsync(ct);
+        var durations = spans
             .Select(s => s.DurationNano)
             .OrderBy(d => d)
             .ToArray();
@@ -32,7 +33,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             durations.Length,
             Percentile(durations, 50),
             Percentile(durations, 95),
-            Percentile(durations, 99));
+            Percentile(durations, 99),
+            spans.Count(s => s.StatusCode == 2));
     }
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
@@ -395,6 +397,30 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         });
 
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+    }
+
+    /// <summary>Distinct sessions over the session dedup set, with the per-Issue windowing of
+    /// <see cref="GetIssueSeriesAsync"/>: each (fingerprint, service, session) pair counts when its latest sighting
+    /// falls in the window, and the sessions of every such pair are counted once.</summary>
+    public async Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        long count = 0;
+        await RollupSchema.ReadWithBackfillFallbackAsync(async withBackfill =>
+        {
+            await using var conn = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(
+                "SELECT COUNT(DISTINCT session_id) FROM ("
+                + "SELECT fingerprint, service_id, session_id, MAX(last_seen_nano) AS last_seen FROM "
+                + RollupSchema.LiveAndBackfill(RollupSchema.SessionTable, "fingerprint, service_id, session_id, last_seen_nano",
+                    "project_id = @p AND last_seen_nano >= @s", withBackfill)
+                + " u GROUP BY fingerprint, service_id, session_id) pairs "
+                + "WHERE last_seen < @e", conn);
+            cmd.Parameters.AddWithValue("p", projectId);
+            cmd.Parameters.AddWithValue("s", window.StartUnixNano);
+            cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+            count = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture);
+        });
+        return count;
     }
 
     public async Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default)

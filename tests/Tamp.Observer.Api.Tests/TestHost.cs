@@ -54,7 +54,7 @@ public sealed class TestAuthHandler(
 /// </summary>
 public sealed class FakeObservabilityStore : IObservabilityStore
 {
-    public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99);
+    public static readonly LatencyPercentiles Latency = new(42, 10, 95, 99, ErrorCount: 7);
 
     public SpanQuery? LastSpanQuery { get; private set; }
     public LogQuery? LastLogQuery { get; private set; }
@@ -119,6 +119,15 @@ public sealed class FakeObservabilityStore : IObservabilityStore
         LastWindow = window;
         LastBuckets = buckets;
         return Task.FromResult<IReadOnlyList<IssueSeries>>(IssueSeriesRows);
+    }
+
+    /// <summary>What <see cref="GetIssueSessionCountAsync"/> answers; null is a tier that cannot.</summary>
+    public long? IssueSessions { get; set; }
+
+    public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        LastWindow = window;
+        return Task.FromResult(IssueSessions);
     }
 
     public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
