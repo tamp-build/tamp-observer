@@ -9,6 +9,7 @@ using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using OpenTelemetry.Proto.Common.V1;
 using OpenTelemetry.Proto.Logs.V1;
+using OtlpMetrics = OpenTelemetry.Proto.Metrics.V1;
 using OpenTelemetry.Proto.Resource.V1;
 using OpenTelemetry.Proto.Trace.V1;
 using Tamp.Observer.Storage.Abstractions;
@@ -132,11 +133,106 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
             (quarantined.Reason, quarantined.ClaimedProjectKey, quarantined.ClaimedServiceName));
     }
 
+    /// <summary>TOBS-192: whitespace around a tamp.project.key is not part of it, so a padded key names the project
+    /// the bare key does instead of being quarantined as an unknown project.</summary>
+    [Theory]
+    [InlineData(" acme")]
+    [InlineData("acme ")]
+    [InlineData("\tacme\n")]
+    public async Task A_project_key_with_surrounding_whitespace_names_the_project(string sent)
+    {
+        await SeedProjectAsync("acme");
+        LandTraces(sent, service: "svc", version: "1.0", environment: "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var project = await q.Query<Project>().SingleAsync();
+        Assert.Equal(project.Id, (await q.Query<IngestedSpan>().SingleAsync()).ProjectId);
+        Assert.Equal(project.Id, (await q.Query<Service>().SingleAsync()).ProjectId);
+    }
+
+    /// <summary>TOBS-192: a padded key that names no project is quarantined under the key it trims to.</summary>
+    [Fact]
+    public async Task An_unknown_padded_project_key_is_quarantined_under_its_trimmed_name()
+    {
+        LandTraces("  ghost  ", service: "svc", version: "1.0", environment: "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var quarantined = await q.Query<QuarantinedEvent>().SingleAsync();
+        Assert.Equal(("unknown project 'ghost'", "ghost"), (quarantined.Reason, quarantined.ClaimedProjectKey));
+    }
+
+    /// <summary>TOBS-193: OTLP times are unsigned 64-bit, and one past the signed range used to be stored negative.
+    /// It is no real time, so a span, log record and metric point carrying one are stored at their received time,
+    /// as one sent without a time is (TOBS-175).</summary>
+    [Fact]
+    public async Task Events_with_a_time_past_the_signed_range_are_stored_at_their_received_time()
+    {
+        await SeedProjectAsync("acme");
+        var before = UnixNano(DateTimeOffset.UtcNow) - 1_000_000_000L;
+        LandSpan("acme", "api", "v1", new Span
+        {
+            TraceId = ByteString.CopyFrom(new byte[16]),
+            SpanId = ByteString.CopyFrom(new byte[8]),
+            Name = "far future",
+            StartTimeUnixNano = ulong.MaxValue,
+            EndTimeUnixNano = ulong.MaxValue,
+        });
+        var record = new LogRecord
+        {
+            TimeUnixNano = ulong.MaxValue, ObservedTimeUnixNano = 9_223_372_036_854_775_808UL,
+            SeverityNumber = SeverityNumber.Info, Body = new AnyValue { StringValue = "far future" },
+        };
+        Land("logs", new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { Resource = BuildResource("acme", "api", "v1", "prod"), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        }.ToByteArray());
+        var point = new OtlpMetrics.NumberDataPoint { TimeUnixNano = ulong.MaxValue, AsDouble = 1 };
+        Land("metrics", new OtlpMetrics.MetricsData
+        {
+            ResourceMetrics =
+            {
+                new OtlpMetrics.ResourceMetrics
+                {
+                    Resource = BuildResource("acme", "api", "v1", "prod"),
+                    ScopeMetrics =
+                    {
+                        new OtlpMetrics.ScopeMetrics
+                        {
+                            Metrics = { new OtlpMetrics.Metric { Name = "far.future", Gauge = new OtlpMetrics.Gauge { DataPoints = { point } } } },
+                        },
+                    },
+                },
+            },
+        }.ToByteArray());
+        var after = UnixNano(DateTimeOffset.UtcNow) + 1_000_000_000L;
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(new DrainStats(Admitted: 3, Quarantined: 0), await evaluator.DrainAsync());
+
+        await using var q = _store.QuerySession();
+        var span = await q.Query<IngestedSpan>().SingleAsync();
+        Assert.InRange(span.StartUnixNano, before, after);
+        Assert.Equal((span.StartUnixNano, 0L), (span.EndUnixNano, span.DurationNano));
+        Assert.InRange((await q.Query<IngestedLog>().SingleAsync()).TimeUnixNano, before, after);
+        Assert.InRange((await q.Query<IngestedMetric>().SingleAsync()).TimeUnixNano, before, after);
+    }
+
+    private static long UnixNano(DateTimeOffset t) => (t.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) * 100;
+
     /// <summary>TOBS-189: a span with a start time and no end time, or one that ends before it starts, is stored with
-    /// a duration of 0, as the rollup counts it, never a negative one.</summary>
+    /// a duration of 0, as the rollup counts it, never a negative one. An end past the signed range is no end time
+    /// (TOBS-193): stored as 0, never negative.</summary>
     [Theory]
     [InlineData(0UL)]
     [InlineData(4_000UL)]
+    [InlineData(ulong.MaxValue)]
+    [InlineData(9_223_372_036_854_775_808UL)]
     public async Task A_span_without_a_valid_end_is_stored_with_zero_duration(ulong end)
     {
         await SeedProjectAsync("acme");
@@ -154,7 +250,7 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
 
         await using var q = _store.QuerySession();
         var span = await q.Query<IngestedSpan>().SingleAsync();
-        Assert.Equal((5_000L, (long)end, 0L), (span.StartUnixNano, span.EndUnixNano, span.DurationNano));
+        Assert.Equal((5_000L, OtlpParser.UnixNano(end), 0L), (span.StartUnixNano, span.EndUnixNano, span.DurationNano));
     }
 
     /// <summary>A blank service.name names no service, exactly like a missing one: the resource is quarantined

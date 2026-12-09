@@ -154,6 +154,27 @@ public sealed class AdminAndIngestEndpointTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    /// <summary>TOBS-192: a blank key names no project, so every front door refuses it before any lookup. Added
+    /// without validation so the blank value reaches the API as sent.</summary>
+    [Theory]
+    [InlineData("GET", "/ingest/replay/policy")]
+    [InlineData("POST", "/ingest/replay")]
+    [InlineData("POST", "/ingest/client")]
+    public async Task A_blank_project_key_is_unauthorized_at_every_front_door(string method, string path)
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        Assert.True(client.DefaultRequestHeaders.TryAddWithoutValidation(ProjectKeyHeader, " \t "));
+        var body = path == "/ingest/client"
+            ? """{"events":[{"kind":"error","level":"error","message":"boom","atUnixMs":1}]}"""
+            : $$"""{"sessionId":"{{Guid.NewGuid()}}","events":[{"n":1}]}""";
+
+        var response = await client.SendAsync(Request(method, path, method == "GET" ? null : body));
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Empty(app.Replays.Sessions);
+    }
+
     [Fact]
     public async Task Replay_ingest_refuses_a_session_id_that_is_not_a_uuid()
     {

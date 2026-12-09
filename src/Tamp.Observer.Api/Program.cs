@@ -317,8 +317,9 @@ app.MapPost("/ingest/replay", async (
             http, limits.ReplayMaxChunkBytes, "Replay chunk too large", ct);
         if (unreadable is not null)
             return unreadable;
-        var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
-        if (string.IsNullOrEmpty(key))
+        // Trimmed (TOBS-192): a padded key names the same project as the bare one.
+        var key = Project.NormalizeKey(http.Request.Headers["X-Tamp-Project-Key"].ToString());
+        if (key is null)
             return Results.Unauthorized();
         if (ReplayIngest.Validate(body!) is { } invalid)
             return Results.BadRequest(invalid);
@@ -360,8 +361,9 @@ app.MapPost("/ingest/replay", async (
 // the project enforces strict masking, which any capture refused at the front door would learn anyway.
 app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs, CancellationToken ct) =>
     {
-        var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
-        if (string.IsNullOrEmpty(key))
+        // Trimmed (TOBS-192): a padded key names the same project as the bare one.
+        var key = Project.NormalizeKey(http.Request.Headers["X-Tamp-Project-Key"].ToString());
+        if (key is null)
             return Results.Unauthorized();
         await using var qs = docs.QuerySession();
         if (await ReplayMaskingPolicy.ResolveAsync(qs, key, ct) is not { } front)
@@ -391,8 +393,9 @@ app.MapPost("/ingest/client", async (
             http, limits.ClientMaxBatchBytes, "Client batch too large", ct);
         if (unreadable is not null)
             return unreadable;
-        var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
-        if (string.IsNullOrEmpty(key))
+        // Trimmed (TOBS-192): a padded key names the same project as the bare one.
+        var key = Project.NormalizeKey(http.Request.Headers["X-Tamp-Project-Key"].ToString());
+        if (key is null)
             return Results.Unauthorized();
         if (read!.Events is null || read.Events.Length == 0)
             return Results.NoContent();
