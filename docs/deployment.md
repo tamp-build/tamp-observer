@@ -191,6 +191,15 @@ live rollup, and it only writes what the live rollup has not already counted, so
   same series as running it once, and a window that is part backfilled and part live comes out the same as a
   clean run;
 * it is safe to run while the evaluator is admitting, and telemetry admitted after a run is never counted twice;
+* it does not count again what an earlier release's evaluator counted. Releases from before agent clocks were
+  checked (see [Agent clocks and the charts](#agent-clocks-and-the-charts)) counted an event from an agent whose
+  clock was far off at the agent's time, where it stays; today the same event charts when it was received. On the
+  Postgres floor the backfill treats such a live count as covering the event where it charts now, as far as the live
+  row at the agent's time holds more than the events charted there, so the event (its count, slowest span and
+  session sighting alike) is not written a second time; on ClickHouse the backfill never reads an event the live
+  rollup counted. The one case the floor cannot tell apart is a minute holding both such an event and an event
+  stored before the rollup existed, from the same service: the read total stays right, but the two can each show in
+  the other's minute;
 * a run is a single Postgres transaction: one that fails or is interrupted leaves the previous result in place,
   and a second run started while one is in progress is refused.
 
@@ -220,7 +229,11 @@ alike), so a rollup row is kept at least that long after its events were receive
 uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
 two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
-events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
+events admitted afterwards, and to backfilled history the next time the rollup is backfilled; what the live rollup
+already counted stays where it was charted. After narrowing them, the backfill reconciles those live counts as it does
+an earlier release's (see [Backfilling the rollup](#backfilling-the-rollup)). After widening them it does not: an event
+the live rollup counted at its received time that now charts at its own time would be written there again, so do not
+run the backfill over a window admitted under narrower bounds.
 
 ### Metric readings and the staleness window
 

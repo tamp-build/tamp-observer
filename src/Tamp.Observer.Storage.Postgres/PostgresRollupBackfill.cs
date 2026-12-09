@@ -17,7 +17,9 @@ namespace Tamp.Observer.Storage.Postgres;
 /// counted is never counted again. This needs no per-row marker, so it is exact for telemetry admitted before
 /// this backfill existed as well: the whole run reads one REPEATABLE READ snapshot, in which every stored event
 /// and its live rollup contribution are either both visible or both not (admission writes them in one
-/// transaction).</item>
+/// transaction). Live rows an evaluator from before TOBS-156 wrote hold a skewed agent's events at their own time,
+/// not where they chart today; the reconcile counts those where they chart (<see cref="OwnTimeLiveRows"/>, TOBS-170),
+/// so they are not written again.</item>
 /// <item><b>Idempotent.</b> The live tables are only read; the twins are emptied and rebuilt on every run, inside
 /// the same transaction, so a re-run produces the same tables rather than adding to them, a failed or cancelled
 /// run leaves the previous result in place, and readers see the old twins until the new ones commit. Two runs at
@@ -86,26 +88,52 @@ public static class PostgresRollupBackfill
             await ExecAsync(conn, tx, $"DELETE FROM {Schema}.{RollupSchema.Backfill(table)}", ct);
 
         long spans = 0, logs = 0, rows = 0;
+        var ownTime = new OwnTimeLiveRows();
         foreach (var day in await PendingDaysAsync(conn, tx, cutoff, ct))
         {
             var (from, to) = DayRange(day, cutoff);
-            var fold = newFold();
+            // The events charted at their own time, where every accumulator has put them, and the skewed ones (charted
+            // at their received time) folded per own-time bucket: where an evaluator from before TOBS-156 counted them
+            // (TOBS-170, OwnTimeLiveRows). Together they are the fold of the day.
+            var plain = newFold();
+            var skewed = new SortedDictionary<long, RollupFold>();
+            RollupFold Fold(long own, long chart)
+            {
+                if (chart == own)
+                    return plain;
+                var bucket = Floor(own, BucketNanos);
+                return skewed.TryGetValue(bucket, out var f) ? f : skewed[bucket] = newFold();
+            }
             spans += await StreamAsync(conn, tx, SpanDocTable, SpanTime, from, to, r =>
             {
                 var span = serializer.FromJson<IngestedSpan>(r, 0);
-                if (!InDay(skew.ChartTime(span.StartUnixNano, span.ReceivedAt), from, to)) return false;
-                fold.AddSpan(span);
+                var chart = skew.ChartTime(span.StartUnixNano, span.ReceivedAt);
+                if (!InDay(chart, from, to)) return false;
+                Fold(span.StartUnixNano, chart).AddSpan(span);
                 return true;
             }, ct);
             logs += await StreamAsync(conn, tx, LogDocTable, LogTime, from, to, r =>
             {
                 var log = serializer.FromJson<IngestedLog>(r, 0);
-                if (!InDay(skew.ChartTime(log.TimeUnixNano, log.ReceivedAt), from, to)) return false;
-                fold.AddLog(log);
+                var chart = skew.ChartTime(log.TimeUnixNano, log.ReceivedAt);
+                if (!InDay(chart, from, to)) return false;
+                Fold(log.TimeUnixNano, chart).AddLog(log);
                 return true;
             }, ct);
-            var folded = fold.Build();
-            var residual = RollupResidual.Subtract(folded, await LiveAsync(conn, tx, folded, ct));
+            var plainDelta = plain.Build();
+            if (skewed.Count == 0)
+            {
+                rows += await WriteAsync(conn, tx, RollupResidual.Subtract(plainDelta, await LiveAsync(conn, tx, plainDelta, ct)), ct);
+                continue;
+            }
+            var moves = skewed.Select(kv => new OwnTimeLiveRows.Move(kv.Key, kv.Value.Build())).ToList();
+            var folded = OwnTimeLiveRows.Sum([plainDelta, .. moves.Select(m => m.Charted)]);
+            var unknown = ownTime.Unknown(moves);
+            if (unknown.Count > 0)
+                ownTime.Learn(unknown, await LiveAsync(conn, tx, OwnTimeLiveRows.KeysAsDelta(unknown), ct),
+                    await ChartedAtAsync(conn, tx, serializer, skew, newFold, unknown.Select(k => k.Bucket), ct));
+            var (live, covered) = ownTime.Apply(await LiveAsync(conn, tx, folded, ct), moves);
+            var residual = OwnTimeLiveRows.Uncounted(RollupResidual.Subtract(folded, live), plainDelta, moves, covered);
             rows += await WriteAsync(conn, tx, residual, ct);
         }
 
@@ -128,6 +156,60 @@ public static class PostgresRollupBackfill
 
     /// <summary>The chart-time range of Unix day <paramref name="day"/>, clipped below at the cutoff.</summary>
     internal static (long From, long To) DayRange(long day, long cutoff) => (Math.Max(day * DayNanos, cutoff), (day + 1) * DayNanos);
+
+    // The fold of every stored event charted in one of the given buckets (TOBS-170): what today's accumulator puts
+    // there, which is what a live row at that key would hold had it counted nothing else. Read a run of consecutive
+    // buckets at a time, so a skewed agent's contiguous own times cost one read per run.
+    private static async Task<RollupDelta> ChartedAtAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, ISerializer serializer, ClockSkewTolerance skew,
+        Func<RollupFold> newFold, IEnumerable<long> buckets, CancellationToken ct)
+    {
+        var signals = new List<SignalRollupRow>();
+        var ops = new List<OperationRollupRow>();
+        var issues = new List<IssueRollupRow>();
+        foreach (var (from, to) in Runs(buckets))
+        {
+            var fold = newFold();
+            await StreamAsync(conn, tx, SpanDocTable, SpanTime, from, to, r =>
+            {
+                var span = serializer.FromJson<IngestedSpan>(r, 0);
+                if (!InDay(skew.ChartTime(span.StartUnixNano, span.ReceivedAt), from, to)) return false;
+                fold.AddSpan(span);
+                return true;
+            }, ct);
+            await StreamAsync(conn, tx, LogDocTable, LogTime, from, to, r =>
+            {
+                var log = serializer.FromJson<IngestedLog>(r, 0);
+                if (!InDay(skew.ChartTime(log.TimeUnixNano, log.ReceivedAt), from, to)) return false;
+                fold.AddLog(log);
+                return true;
+            }, ct);
+            var built = fold.Build();
+            signals.AddRange(built.Signals);
+            ops.AddRange(built.Operations);
+            issues.AddRange(built.Issues);
+        }
+        return new RollupDelta(signals, ops, issues, []);
+    }
+
+    /// <summary>Bucket starts merged into half-open ranges of consecutive buckets, in order.</summary>
+    internal static IEnumerable<(long From, long To)> Runs(IEnumerable<long> buckets)
+    {
+        long? from = null, to = null;
+        foreach (var b in buckets.Distinct().Order())
+        {
+            if (to == b)
+            {
+                to = b + BucketNanos;
+                continue;
+            }
+            if (from is { } f)
+                yield return (f, to!.Value);
+            (from, to) = (b, b + BucketNanos);
+        }
+        if (from is { } last)
+            yield return (last, to!.Value);
+    }
 
     // The JSON event-time field as bigint, written exactly as Marten's computed index on it so the index serves it.
     private static string Time(string field) => $"CAST(data ->> '{field}' as bigint)";

@@ -149,6 +149,16 @@ internal static class SeededTelemetry
     /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
     public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };
 
+    /// <summary>The batch as an evaluator released before TOBS-156 admitted it: its rollup holds every event at the
+    /// event's own time, however far its agent's clock was off (TOBS-170). Bytes are off, as for a backfill.</summary>
+    public static AdmittedBatch PreChartTime(AdmittedBatch batch)
+    {
+        var ownTime = new RollupAccumulator(clockSkew: new ClockSkewTolerance(ClockSkewTolerance.MaxBound, ClockSkewTolerance.MaxBound));
+        foreach (var s in batch.Spans) ownTime.AddStoredSpan(s);
+        foreach (var l in batch.Logs) ownTime.AddStoredLog(l);
+        return batch with { Rollups = ownTime.Build() };
+    }
+
     /// <summary>A batch whose rollup carries raw-bucket waits (received to admitted), as live admit records them, for
     /// the ingest-health reads (TOBS-33): spans, logs and metric points across several services and 60s buckets, each
     /// admitted a different, seeded, delay after it was received.</summary>
