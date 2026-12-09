@@ -171,6 +171,52 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         await AssertParity(chReads, legacy, services[2], t0);
     }
 
+    /// <summary>
+    /// TOBS-170: live rollup rows an evaluator from before TOBS-156 wrote hold a skewed agent's events at their own
+    /// times. Neither tier's backfill may count those events again where they chart today: Postgres reconciles against
+    /// where the old rows put them, and ClickHouse folds only raw rows the live rollup never counted (rolled_up = 0).
+    /// </summary>
+    [Fact]
+    public async Task Live_rows_from_before_chart_time_are_counted_once_by_both_backfills()
+    {
+        var project = Guid.NewGuid();
+        var services = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        var t0 = Origin();
+        var ch = await fx.CreateEnsuredDatabaseAsync("skew_prechart");
+        var chSink = new ClickHouseEventSink(ch);
+        var chReads = new ClickHouseObservabilityStore(ch, _pg);
+        // Stored before the rollup existed, then admitted by an evaluator from before TOBS-156, then admitted today.
+        var legacy = SkewedBatches(project, services, t0, minutes: 4, attributeBytes: false, seed: 1701);
+        var old = SkewedBatches(project, services, t0 + 4 * Bucket, minutes: 4, attributeBytes: false, seed: 1702);
+        var today = SkewedBatches(project, services, t0 + 8 * Bucket, minutes: 4, attributeBytes: false, seed: 1703);
+        foreach (var batch in legacy.Select(Legacy).Concat(old.Select(PreChartTime)).Concat(today))
+        {
+            await _pgSink.WriteAsync(batch);
+            await chSink.WriteAsync(batch);
+        }
+
+        await PostgresRollupBackfill.RunAsync(_store, _conn, NewFold);
+        var folded = await ClickHouseRollupBackfill.RunAsync(ch, NewFold);
+        Assert.Equal(legacy.Sum(b => b.Spans.Count), folded.Spans);
+
+        // Charted now: the old history's honest agent, and all of the other two, each once.
+        var window = new TimeWindow(t0, t0 + 12 * Bucket);
+        var charted = old.Sum(b => b.Spans.Count(s => s.ServiceId == services[0]))
+                      + today.Sum(b => b.Spans.Count) + legacy.Sum(b => b.Spans.Count);
+        Assert.Equal(charted, (await _pg.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.Equal(charted, (await chReads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        // Every rollup read agrees across the tiers, issue sessions and the latency maximum included: neither backfill
+        // restates them for events the live rollup already holds at their own time.
+        await AssertParity(chReads, project, services[1], t0);
+        await AssertParity(chReads, project, services[2], t0);
+
+        // The old history's fast agent still sits two days ahead, where its live rows put it, on both tiers.
+        var ahead = new TimeWindow(t0 + AgentClockOffsets[2], t0 + AgentClockOffsets[2] + 12 * Bucket);
+        var fast = old.Sum(b => b.Spans.Count(s => s.ServiceId == services[2]));
+        Assert.Equal(fast, (await _pg.GetSpanSeriesAsync(new SpanQuery(project, ahead), 1))[0].Count);
+        Assert.Equal(fast, (await chReads.GetSpanSeriesAsync(new SpanQuery(project, ahead), 1))[0].Count);
+    }
+
     internal static RollupFold NewFold()
     {
         var accum = new RollupAccumulator();

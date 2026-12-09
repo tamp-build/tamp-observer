@@ -145,6 +145,63 @@ public sealed class ClockSkewRollupTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(liveBefore, await Snapshot(_reads, legacy, window));
     }
 
+    [Fact]
+    public async Task Live_rows_from_before_chart_time_are_not_counted_again_by_the_backfill()
+    {
+        // TOBS-170: the same agents over three stretches of history, in the order an install lives them: stored before
+        // the rollup existed, then admitted by an evaluator from before TOBS-156, whose live rollup holds the skewed
+        // agents' events at their own times (a year back and two days ahead), then admitted today, at their received
+        // times. The reference project was admitted live throughout, the middle stretch as then and the rest as
+        // today. The backfill must fold the first stretch alone: before, it found no live count where the middle
+        // stretch's skewed events chart today and wrote them there again.
+        var t0 = Origin(DateTimeOffset.UtcNow);
+        var (project, reference) = (Guid.NewGuid(), Guid.NewGuid());
+        var agents = Agents();
+        const int stretch = Minutes / 3;
+        List<AdmittedBatch> History(Guid target, int part) =>
+            SkewedBatches(target, agents, t0 + part * stretch * Bucket, stretch, attributeBytes: false, seed: 1701 + part);
+        foreach (var (target, admitted) in new[] { (project, false), (reference, true) })
+        {
+            foreach (var batch in History(target, 0)) await _sink.WriteAsync(admitted ? batch : Legacy(batch));
+            foreach (var batch in History(target, 1)) await _sink.WriteAsync(PreChartTime(batch));
+            foreach (var batch in History(target, 2)) await _sink.WriteAsync(batch);
+        }
+        var stored = History(project, 0).Sum(b => b.Spans.Count + b.Logs.Count);
+
+        TimeWindow[] windows =
+        [
+            new(t0, t0 + Minutes * Bucket),
+            .. AgentClockOffsets.Where(o => o != 0).Select(o => new TimeWindow(t0 + o, t0 + o + Minutes * Bucket)),
+        ];
+        var expected = new List<string>();
+        foreach (var w in windows)
+            expected.Add(await Snapshot(_reads, reference, w));
+        // Not vacuous: the old rows really do sit at the skewed agents' own times.
+        foreach (var w in windows.Skip(1))
+            Assert.NotEqual(0, await SpanCount(reference, w));
+
+        for (var run = 0; run < 2; run++)
+        {
+            await PostgresRollupBackfill.RunAsync(_store, _conn, NewFold);
+            for (var i = 0; i < windows.Length; i++)
+            {
+                Assert.Equal(expected[i], await Snapshot(_reads, project, windows[i]));
+                Assert.Equal(expected[i], await Snapshot(_reads, reference, windows[i]));
+            }
+            // The twins hold the history stored before the rollup, and nothing else.
+            Assert.Equal(stored, await TwinEventsAsync());
+        }
+    }
+
+    private async Task<long> TwinEventsAsync()
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(
+            $"SELECT coalesce(sum(event_count), 0) FROM {ObserverStoreConfiguration.SchemaName}.{RollupSchema.Backfill(RollupSchema.SignalTable)}", conn);
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync());
+    }
+
     private static RollupFold NewFold()
     {
         var accum = new RollupAccumulator();

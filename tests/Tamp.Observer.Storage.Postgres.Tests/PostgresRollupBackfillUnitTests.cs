@@ -127,6 +127,153 @@ public sealed class PostgresRollupBackfillUnitTests
         Assert.Equal(sessions, RollupResidual.Subtract(Delta(sessions: sessions), live).Sessions);
     }
 
+    // TOBS-170: an evaluator from before TOBS-156 counted a skewed event at its own time (bucket 60 here); today it
+    // charts at its received time (bucket 600).
+    private static RollupDelta OneSkewedEvent(long bucket) => Delta(
+        [new SignalRollupRow(P, S, "span", bucket, 1, 1, 0, H(0, 1), H(0, 0, 1))],
+        [new OperationRollupRow(P, S, "GET /a", bucket, 1, 1, H(0, 1))],
+        [new IssueRollupRow(P, S, "fp", bucket, 1)]);
+
+    private static OwnTimeLiveRows.Move[] Moves(long own, RollupDelta charted) => [new(own, charted)];
+
+    private static RollupDelta Reconcile(OwnTimeLiveRows rows, RollupDelta liveAtOwn, RollupDelta chartedAtOwn, RollupDelta fold, RollupDelta live, RollupDelta skewed)
+    {
+        var moves = Moves(60, skewed);
+        rows.Learn(rows.Unknown(moves), liveAtOwn, chartedAtOwn);
+        return RollupResidual.Subtract(fold, rows.Apply(live, moves).Live);
+    }
+
+    [Fact]
+    public void A_skewed_event_counted_at_its_own_time_is_not_written_where_it_charts()
+    {
+        var charted = OneSkewedEvent(600);
+        var r = Reconcile(new OwnTimeLiveRows(), liveAtOwn: OneSkewedEvent(60), chartedAtOwn: Delta(), fold: charted, live: Delta(), skewed: charted);
+
+        Assert.Empty(r.Signals);
+        Assert.Empty(r.Operations);
+        Assert.Empty(r.Issues);
+        // Without the move, the reconcile writes it a second time.
+        Assert.Single(RollupResidual.Subtract(charted, Delta()).Signals);
+    }
+
+    [Fact]
+    public void A_skewed_event_with_no_live_count_at_its_own_time_is_written_where_it_charts()
+    {
+        var charted = OneSkewedEvent(600);
+        var r = Reconcile(new OwnTimeLiveRows(), liveAtOwn: Delta(), chartedAtOwn: Delta(), fold: charted, live: Delta(), skewed: charted);
+
+        Assert.Equal(charted.Signals, r.Signals);
+        Assert.Equal(charted.Operations, r.Operations);
+        Assert.Equal(charted.Issues, r.Issues);
+    }
+
+    [Fact]
+    public void Only_live_counts_the_own_time_bucket_cannot_explain_are_moved()
+    {
+        // The live row at the own-time bucket holds two events, and two events are charted there today: nothing it
+        // holds can be the skewed event's, so the skewed event is written where it charts.
+        var two = Delta([new SignalRollupRow(P, S, "span", 60, 2, 0, 0, H(2), H(2))]);
+        var charted = Delta([new SignalRollupRow(P, S, "span", 600, 1, 0, 0, H(1), H(1))]);
+        var r = Reconcile(new OwnTimeLiveRows(), liveAtOwn: two, chartedAtOwn: two, fold: charted, live: Delta(), skewed: charted);
+        Assert.Equal(charted.Signals, r.Signals);
+
+        // Three live and two charted there: one is the skewed event's, and of two skewed events only one moves.
+        var three = Delta([new SignalRollupRow(P, S, "span", 60, 3, 0, 0, H(3), H(3))]);
+        var both = Delta([new SignalRollupRow(P, S, "span", 600, 2, 0, 0, H(2), H(2))]);
+        var left = Reconcile(new OwnTimeLiveRows(), liveAtOwn: three, chartedAtOwn: two, fold: both, live: Delta(), skewed: both);
+        var sig = Assert.Single(left.Signals);
+        Assert.Equal(1, sig.EventCount);
+        Assert.Equal(H(1), sig.LatHist);
+        Assert.Equal(H(1), sig.FreshHist);
+    }
+
+    [Fact]
+    public void A_live_count_moves_once_however_many_days_ask_for_it()
+    {
+        var rows = new OwnTimeLiveRows();
+        var charted = OneSkewedEvent(600);
+        Assert.Empty(Reconcile(rows, OneSkewedEvent(60), Delta(), charted, Delta(), charted).Signals);
+
+        // A second day with another event owning the same bucket finds the excess spent, and it is learned once.
+        var later = OneSkewedEvent(87_000);
+        Assert.Empty(rows.Unknown(Moves(60, later)));
+        Assert.Equal(later.Signals, RollupResidual.Subtract(later, rows.Apply(Delta(), Moves(60, later)).Live).Signals);
+    }
+
+    [Fact]
+    public void A_move_adds_to_the_live_row_already_at_the_chart_time_key()
+    {
+        var rows = new OwnTimeLiveRows();
+        var skewed = Delta([new SignalRollupRow(P, S, "span", 600, 1, 0, 0, H(1), H(0, 1))]);
+        var moves = Moves(60, skewed);
+        rows.Learn(rows.Unknown(moves), Delta([new SignalRollupRow(P, S, "span", 60, 1, 0, 0, H(1), H(0, 1))]), Delta());
+        var live = Delta([new SignalRollupRow(P, S, "span", 600, 4, 1, 512, H(4), H(4), LatMaxNano: 9)]);
+
+        var sig = Assert.Single(rows.Apply(live, moves).Live.Signals);
+        Assert.Equal((5L, 1L, 512L, 9L), (sig.EventCount, sig.ErrorCount, sig.Bytes, sig.LatMaxNano));
+        Assert.Equal(H(5), sig.LatHist);
+        Assert.Equal(H(4, 1), sig.FreshHist);
+    }
+
+    [Fact]
+    public void The_twin_restates_the_maximum_and_sessions_only_of_events_the_live_rollup_does_not_hold()
+    {
+        // Two skewed events chart at bucket 600 from two own-time buckets: the one owning 60 is held by a live row
+        // there (an old evaluator counted it), the one owning 120 is not. Its maximum and session are the twin's; the
+        // other's stay with the live row at 60.
+        SignalRollupRow Sig(long bucket, long max) => new(P, S, "span", bucket, 1, 0, 0, H(1), H(1), LatMaxNano: max);
+        RollupDelta Skewed(long max, string session) => Delta([Sig(600, max)], issues: [new(P, S, "fp", 600, 1)],
+            sessions: [new(P, S, "fp", session, 600 + max)]);
+        var held = Skewed(900, "s-held");
+        var stored = Skewed(300, "s-new");
+        OwnTimeLiveRows.Move[] moves = [new(60, held), new(120, stored)];
+        var rows = new OwnTimeLiveRows();
+        rows.Learn(rows.Unknown(moves), Delta([Sig(60, 900)], issues: [new(P, S, "fp", 60, 1)]), Delta());
+
+        var folded = OwnTimeLiveRows.Sum([Delta(), held, stored]);
+        Assert.Equal((2L, 900L), (Assert.Single(folded.Signals).EventCount, folded.Signals[0].LatMaxNano));
+        Assert.Equal(2, folded.Sessions.Count);
+
+        var (live, covered) = rows.Apply(Delta(), moves);
+        var r = OwnTimeLiveRows.Uncounted(RollupResidual.Subtract(folded, live), Delta(), moves, covered);
+
+        var sig = Assert.Single(r.Signals);
+        Assert.Equal((1L, 300L), (sig.EventCount, sig.LatMaxNano));
+        Assert.Equal(1, Assert.Single(r.Issues).Count);
+        Assert.Equal("s-new", Assert.Single(r.Sessions).SessionId);
+    }
+
+    [Fact]
+    public void Sum_adds_counts_and_cells_and_keeps_the_larger_maximum_and_sighting()
+    {
+        var a = Delta([new SignalRollupRow(P, S, "span", 60, 1, 1, 5, H(1), H(0, 1), LatMaxNano: 7)],
+            [new OperationRollupRow(P, S, "op", 60, 1, 0, H(1), 7)], [new IssueRollupRow(P, S, "fp", 60, 1)],
+            [new IssueSessionRow(P, S, "fp", "s", 10)]);
+        var b = Delta([new SignalRollupRow(P, S, "span", 60, 2, 0, 0, H(0, 2), H(2), LatMaxNano: 3)],
+            [new OperationRollupRow(P, S, "op", 60, 2, 1, H(0, 2), 9)], [new IssueRollupRow(P, S, "fp", 60, 2)],
+            [new IssueSessionRow(P, S, "fp", "s", 4)]);
+
+        var sum = OwnTimeLiveRows.Sum([a, b]);
+
+        var sig = Assert.Single(sum.Signals);
+        Assert.Equal((3L, 1L, 5L, 7L), (sig.EventCount, sig.ErrorCount, sig.Bytes, sig.LatMaxNano));
+        Assert.Equal(H(1, 2), sig.LatHist);
+        Assert.Equal(H(2, 1), sig.FreshHist);
+        var op = Assert.Single(sum.Operations);
+        Assert.Equal((3L, 1L, 9L), (op.Count, op.ErrorCount, op.LatMaxNano));
+        Assert.Equal(3, Assert.Single(sum.Issues).Count);
+        Assert.Equal(10, Assert.Single(sum.Sessions).LastSeenNano);
+    }
+
+    [Fact]
+    public void Own_time_buckets_are_read_in_runs_of_consecutive_buckets()
+    {
+        const long b = 60_000_000_000L;
+        Assert.Equal([(0L, 3 * b), (5 * b, 6 * b), (9 * b, 11 * b)],
+            PostgresRollupBackfill.Runs([10 * b, b, 0, 5 * b, 2 * b, b, 9 * b]).ToArray());
+        Assert.Empty(PostgresRollupBackfill.Runs([]));
+    }
+
     [Theory]
     [InlineData(125, 60, 120)]
     [InlineData(120, 60, 120)]
