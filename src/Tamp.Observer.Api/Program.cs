@@ -155,6 +155,14 @@ var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
 // The build-time OpenAPI generator boots this host too; it must not start polling Postgres.
 var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
 
+// Every Postgres schema object (Marten documents, rollup, health-event log, alert history and outbox, short ids) is
+// applied once as the host starts, before the workers below start and before the server takes a request, one replica
+// at a time (TOBS-152). Registered ahead of them, and run in the host's "starting" phase, which precedes every start.
+// Created lazily instead, a first request, the health watcher and the evaluator ran the same DDL at once on a fresh
+// database. OBSERVER_SCHEMA_APPLY=0 turns it off, for a test host with no database.
+if (ObserverSchemaStartup.IsEnabled(builder.Configuration[ObserverSchemaStartup.EnabledKey]) && !generatingOpenApi)
+    builder.Services.AddTampObserverSchemaStartup(connectionString);
+
 // With OBSERVER_OIDC_ALLOW_HTTP=1, stop before serving anything if the stored posture is enforcing or locked
 // (TOBS-129). Registered ahead of the background workers so it runs first; absent unless the setting is on.
 builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();
@@ -189,6 +197,18 @@ if (healthWatch.Enabled && !generatingOpenApi)
         AlertDeliveryOptions.From(key => builder.Configuration[key]),
         sp.GetRequiredService<ILogger<AlertDelivery>>()));
     builder.Services.AddHostedService<AlertDeliveryWorker>();
+}
+
+// Replay retention (TOBS-126): sessions whose last chunk arrived more than OBSERVER_REPLAY_RETENTION_DAYS ago (default
+// 30, the raw telemetry default) are removed hourly, metadata first and then their blobs, with orphan blobs swept up.
+// It runs here, not in the evaluator's retention pass, because the blobs are on this process's volume (ADR 0024
+// section 6). OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off; a test host turns it off with the same setting.
+var replayRetention = ReplayRetentionSettings.From(key => builder.Configuration[key]);
+if (replayRetention.Enabled && !generatingOpenApi)
+{
+    builder.Services.AddHostedService(sp => new ReplayRetentionService(
+        connectionString, sp.GetRequiredService<IDocumentStore>(), sp.GetRequiredService<IReplayBlobStore>(),
+        replayRetention.Policy, sp.GetRequiredService<ILogger<ReplayRetentionService>>()));
 }
 
 // The alert history (TOBS-99): the evaluator records issue alerts and the health watcher health alerts, in Postgres

@@ -65,6 +65,7 @@ if (args.Length >= 2 && args[0] == "create-project")
     var key = args[1];
     var name = args.Length >= 3 ? args[2] : key;
     using var store = ObserverStore.For(connectionString);
+    await ObserverSchema.ApplyAsync(store, connectionString);
     await using var admin = store.LightweightSession();
     admin.Store(new Project { Key = key, Name = name, CreatedAtUtc = DateTimeOffset.UtcNow });
     await admin.SaveChangesAsync();
@@ -79,6 +80,7 @@ if (args.Length >= 2 && args[0] == "allow-user")
     var email = args[1];
     var role = args.Length >= 3 && Enum.TryParse<Role>(args[2], ignoreCase: true, out var r) ? r : Role.Viewer;
     using var store = ObserverStore.For(connectionString);
+    await ObserverSchema.ApplyAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
     Console.WriteLine($"allowed '{AllowedIdentity.Normalize(email)}' as {role}");
     return;
@@ -111,6 +113,7 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse"
 if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
+    await ObserverSchema.ApplyAsync(store, connectionString);
     var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
@@ -141,19 +144,6 @@ if (sinkTier == "clickhouse")
         catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
     }
 }
-
-// The evaluator owns the materialized rollup schema (TOBS-25), as it is the writer. Postgres is always the
-// system of record, so ensure the rollup tables exist on every boot, regardless of the telemetry-tier dial.
-await RollupSchema.EnsureAsync(connectionString);
-// The health-event log (TOBS-33) is written by the API's health watcher, but the retention pass here prunes it
-// and records purges in it, so ensure it too (idempotent and serialized against the API's own ensure).
-await HealthEventSchema.EnsureAsync(connectionString);
-// The alert history (TOBS-99): the evaluator records issue alerts in it and its retention pass prunes it. The API's
-// health watcher writes it too and ensures it itself before its first write.
-await AlertHistorySchema.EnsureAsync(connectionString);
-// The alert outbox (TOBS-128): the admit transaction writes new / regressed Issue alerts into it with the Issues, and
-// the delivery worker below sends them.
-await AlertOutboxSchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
@@ -231,6 +221,13 @@ builder.Services.AddHostedService(sp => new RetentionService(
         TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
 
 var host = builder.Build();
+
+// Every Postgres schema object, applied before anything below or any worker touches the database (TOBS-152): the
+// Marten documents, the rollup (TOBS-25, written on admit), the health-event log (TOBS-33, pruned and written with
+// purges by the retention pass), the alert history (TOBS-99) and outbox (TOBS-128), and the Issue short numbers
+// (TOBS-65). Postgres is always the system of record, so this runs whatever the telemetry-tier dial. Serialized with
+// the API's own apply and any other evaluator's by an advisory lock; on an existing schema it creates nothing.
+await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
 
 // Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
 // The backfill ensures them, then numbers any Issue written before numbering existed, before the first drain:

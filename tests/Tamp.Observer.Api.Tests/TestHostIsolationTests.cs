@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -14,7 +15,11 @@ namespace Tamp.Observer.Api.Tests;
 public sealed class TestHostIsolationTests
 {
     // Integration fixtures run against a disposable Testcontainers Postgres, so their background work is fine.
-    private static readonly HashSet<Type> IntegrationHosts = [typeof(PostgresApiFixture).GetNestedType("Factory", System.Reflection.BindingFlags.NonPublic)!];
+    private static readonly HashSet<Type> IntegrationHosts =
+    [
+        typeof(PostgresApiFixture).GetNestedType("Factory", System.Reflection.BindingFlags.NonPublic)!,
+        typeof(StartupSchemaIntegrationTests.Factory),
+    ];
 
     private static IEnumerable<(Type Type, Func<WebApplicationFactory<Program>> Create)> UnitHosts() =>
     [
@@ -43,6 +48,20 @@ public sealed class TestHostIsolationTests
             using var factory = create();
             var hosted = factory.Services.GetServices<IHostedService>().Select(s => s.GetType()).ToList();
             Assert.False(hosted.Contains(typeof(HealthWatcher)), $"{type.Name} starts the health watcher");
+            Assert.False(hosted.Contains(typeof(ReplayRetentionService)), $"{type.Name} starts the replay retention pass");
+        }
+    }
+
+    /// <summary>TOBS-152: the startup schema apply would create every table on the default connection string's
+    /// database, so a unit host turns it off.</summary>
+    [Fact]
+    public void No_unit_test_host_applies_the_schema()
+    {
+        foreach (var (type, create) in UnitHosts())
+        {
+            using var factory = create();
+            var hosted = factory.Services.GetServices<IHostedService>().Select(s => s.GetType()).ToList();
+            Assert.False(hosted.Contains(typeof(ObserverSchemaStartup)), $"{type.Name} applies the schema");
         }
     }
 }

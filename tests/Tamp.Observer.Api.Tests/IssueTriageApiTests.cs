@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -178,6 +179,8 @@ public sealed class IssueTriageApiTests
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
         {
             builder.UseSetting(HealthWatchSettings.EnabledKey, "0"); // TOBS-131: no background database work
+            builder.UseSetting(ObserverSchemaStartup.EnabledKey, "0"); // TOBS-152: no schema apply either
+            builder.UseSetting(ReplayRetentionSettings.EnabledKey, "0");
             builder.ConfigureTestServices(services =>
             {
                 services.AddAuthentication(TestAuthHandler.SchemeName)

@@ -114,6 +114,10 @@ public static class ObserverStoreConfiguration
         // Storage and health page for keep windows, last purge and next purge.
         options.Schema.For<RetentionStatus>();
 
+        // Replay retention status singleton (TOBS-126): written by the API's replay retention pass, which owns the
+        // replay blobs, and read by the same page for the replay row.
+        options.Schema.For<ReplayRetentionStatus>();
+
         // Raw-bucket removal fault singleton (TOBS-116): written by the evaluator when consumed events cannot be
         // removed from the bucket, read by the Storage and health page and the health watcher.
         options.Schema.For<RawBucketStatus>();
