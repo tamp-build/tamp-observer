@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alertKindLabel, deliverySummary, deliveryTitle, healthAlertLabel, outcomeLabel, outcomeTone } from "./alerts";
+import { alertKindLabel, deliverySummary, deliveryTitle, healthAlertLabel, healthAlertTitle, outcomeLabel, outcomeTone } from "./alerts";
 
 describe("alertKindLabel", () => {
   it("names the kinds the history records and passes anything else through", () => {
@@ -59,5 +59,23 @@ describe("healthAlertLabel", () => {
     expect(healthAlertLabel({ resolved: true, severity: "crit" })).toBe("Resolved alert");
     expect(healthAlertLabel({ resolved: false, severity: null })).toBe("Alert");
     expect(healthAlertLabel({ resolved: false })).toBe("Alert");
+  });
+  it("labels an admin's manual send as such, whatever state the event was in", () => {
+    expect(healthAlertLabel({ resolved: false, severity: "crit", manual: true })).toBe("Manual send");
+    expect(healthAlertLabel({ resolved: true, severity: "warn", manual: true })).toBe("Manual send");
+    expect(healthAlertLabel({ resolved: true, severity: "warn", manual: false })).toBe("Resolved alert");
+  });
+});
+
+describe("healthAlertTitle", () => {
+  const atUtc = "2026-12-09T10:07:00Z";
+  const at = new Date(atUtc).toLocaleString();
+  it("names who made a manual send beside when", () => {
+    expect(healthAlertTitle({ atUtc, resolved: false, manual: true, sentBy: "admin@example.test" })).toBe(`${at}, sent by admin@example.test`);
+  });
+  it("is just the time for the watcher's own alerts and a manual send with no sender", () => {
+    expect(healthAlertTitle({ atUtc, resolved: false, manual: false, sentBy: null })).toBe(at);
+    expect(healthAlertTitle({ atUtc, resolved: true })).toBe(at);
+    expect(healthAlertTitle({ atUtc, resolved: false, manual: true, sentBy: null })).toBe(at);
   });
 });

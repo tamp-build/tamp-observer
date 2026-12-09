@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Tamp.Observer.Alerting;
 using Tamp.Observer.Api;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -322,6 +323,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
     public FakeAllowedIdentityStore Allowlist { get; } = new(allowlisted, role);
     public FakeAlertHistoryReader AlertHistory { get; } = new();
     public FakeHealthEventReader HealthEvents { get; } = new();
+    public FakeAlertRecorder Recorded { get; } = new();
 
     /// <summary>A client authenticated as <paramref name="subject"/> (the test IdP's asserted identity).</summary>
     public HttpClient CreateAuthedClient(string subject = "user-123")
@@ -349,6 +351,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, 
             services.AddSingleton<IReplayBlobStore>(Blobs);
             services.AddSingleton<IAlertHistoryReader>(AlertHistory);
             services.AddSingleton<IHealthEventReader>(HealthEvents);
+            services.AddSingleton<IAlertRecorder>(Recorded);
         });
     }
 }
@@ -386,5 +389,24 @@ public sealed class FakeHealthEventReader : IHealthEventReader
     {
         AskedFor = [.. eventIds];
         return Task.FromResult<IReadOnlyList<AlertHistoryRow>>([.. Alerts.Where(a => a.HealthEventId is { } id && eventIds.Contains(id))]);
+    }
+
+    public Task<HealthEventRow?> GetAsync(long id, CancellationToken ct) =>
+        Task.FromResult(Events.FirstOrDefault(e => e.Id == id));
+}
+
+/// <summary>An alert history writer that keeps what it was given (TOBS-102), so a fast-lane test can check that an
+/// endpoint recorded nothing, or exactly what.</summary>
+public sealed class FakeAlertRecorder : IAlertRecorder
+{
+    private readonly ConcurrentQueue<DispatchedAlert> _alerts = new();
+
+    public IReadOnlyList<DispatchedAlert> Alerts => [.. _alerts];
+
+    public Task RecordAsync(IReadOnlyList<DispatchedAlert> alerts, CancellationToken ct = default)
+    {
+        foreach (var a in alerts)
+            _alerts.Enqueue(a);
+        return Task.CompletedTask;
     }
 }

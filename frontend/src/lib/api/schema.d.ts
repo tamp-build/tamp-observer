@@ -1074,6 +1074,8 @@ export interface components {
             resolved: boolean;
             severity: null | string;
             deliveries: components["schemas"]["AlertDeliveryView"][];
+            manual: boolean;
+            sentBy: null | string;
         };
         HealthEventsView: {
             watcherEnabled: boolean;

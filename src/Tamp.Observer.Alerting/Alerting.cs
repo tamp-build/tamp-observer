@@ -173,8 +173,11 @@ public enum DeliveryOutcome
 public sealed record ChannelDelivery(string Channel, DeliveryOutcome Outcome, string? Reason = null);
 
 /// <summary>An alert as the dispatcher fanned it out (TOBS-99): when, and what each enabled channel did with it. An
-/// alert raised with no channel enabled has no deliveries.</summary>
-public sealed record DispatchedAlert(AlertEvent Alert, DateTimeOffset FiredAt, IReadOnlyList<ChannelDelivery> Deliveries);
+/// alert raised with no channel enabled has no deliveries. <see cref="Manual"/> marks one an admin sent to a single
+/// channel by hand instead (TOBS-102), with that one channel's outcome and <see cref="SentBy"/> the admin's
+/// email.</summary>
+public sealed record DispatchedAlert(
+    AlertEvent Alert, DateTimeOffset FiredAt, IReadOnlyList<ChannelDelivery> Deliveries, bool Manual = false, string? SentBy = null);
 
 /// <summary>
 /// Keeps the alert history (TOBS-99). The dispatcher hands it every alert after the fan-out, with the per-channel

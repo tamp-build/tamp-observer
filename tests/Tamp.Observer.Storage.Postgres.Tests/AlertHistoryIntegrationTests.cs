@@ -162,6 +162,55 @@ public sealed class AlertHistoryIntegrationTests(PostgresFixture pg) : IClassFix
         Assert.Equal(1L, Assert.Single(await AlertHistory.ForHealthEventsAsync(_conn, [1L])).HealthEventId);
     }
 
+    private static DispatchedAlert ManualFired(long eventId, DateTimeOffset at, string? sentBy = "admin@int.test") =>
+        HealthFired(eventId, at, deliveries: [new ChannelDelivery("slack", DeliveryOutcome.Sent)]) with { Manual = true, SentBy = sentBy };
+
+    [Fact]
+    public async Task Manual_sends_read_back_marked_and_capped_apart_from_the_watchers_alerts()
+    {
+        var manual = AlertHistory.MaxManualSendsPerHealthEvent + 2;
+        await new PostgresAlertRecorder(_conn).RecordAsync([
+            HealthFired(5, T0.AddMinutes(1)) with { SentBy = "not-kept@int.test" }, // only a manual send keeps a sender
+            .. Enumerable.Range(0, manual).Select(i => ManualFired(5, T0.AddMinutes(2 + i))),
+            HealthFired(5, T0.AddMinutes(30), resolved: true),
+        ]);
+
+        var rows = await AlertHistory.ForHealthEventsAsync(_conn, [5L]);
+
+        // Both of the watcher's alerts survive however many manual sends there were; the manual ones keep the newest.
+        Assert.Equal(
+            [
+                (T0.AddMinutes(1), false, (string?)null),
+                .. Enumerable.Range(2 + manual - AlertHistory.MaxManualSendsPerHealthEvent, AlertHistory.MaxManualSendsPerHealthEvent)
+                    .Select(m => (T0.AddMinutes(m), true, (string?)"admin@int.test")),
+                (T0.AddMinutes(30), false, (string?)null),
+            ],
+            rows.Select(r => (r.FiredAt, r.Manual, r.SentBy)));
+        Assert.All(rows, r => Assert.Equal(5L, r.HealthEventId));
+        Assert.Equal(new AlertDeliveryRow("slack", "sent", null), Assert.Single(rows[1].Deliveries));
+    }
+
+    [Fact]
+    public async Task A_table_made_before_the_manual_columns_reads_as_automatic_until_a_writer_adds_them()
+    {
+        await new PostgresAlertRecorder(_conn).RecordAsync([HealthFired(1, T0.AddMinutes(1))]);
+        await using (var conn = new NpgsqlConnection(_conn))
+        {
+            await conn.OpenAsync();
+            await using var drop = new NpgsqlCommand(
+                "ALTER TABLE observer.observer_alert DROP COLUMN manual, DROP COLUMN sent_by", conn);
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        var old = Assert.Single(await AlertHistory.ForHealthEventsAsync(_conn, [1L]));
+        Assert.Equal((1L, false, (string?)null), (old.HealthEventId!.Value, old.Manual, old.SentBy));
+
+        await new PostgresAlertRecorder(_conn).RecordAsync([ManualFired(1, T0.AddMinutes(2))]); // ensures, adding them
+        Assert.Equal(
+            [(T0.AddMinutes(1), false, (string?)null), (T0.AddMinutes(2), true, "admin@int.test")],
+            (await AlertHistory.ForHealthEventsAsync(_conn, [1L])).Select(r => (r.FiredAt, r.Manual, r.SentBy)));
+    }
+
     [Fact]
     public async Task History_pages_newest_first_without_skipping_or_repeating()
     {

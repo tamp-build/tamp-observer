@@ -16,7 +16,9 @@ public sealed record AlertDeliveryRow(string Channel, string Outcome, string? Re
 /// a health alert is instance-wide, so those are null and the health fields are set. <see cref="Kind"/> is the
 /// <see cref="AlertKind"/> name. <see cref="HealthEventId"/> is the logged health event that raised a health alert
 /// (TOBS-101); it is read only by <see cref="AlertHistory.ForHealthEventsAsync"/>, and null elsewhere and for alerts
-/// recorded before it was kept.
+/// recorded before it was kept. <see cref="Manual"/> marks an alert an admin sent to one channel by hand from the
+/// health-event log rather than one the dispatcher fanned out (TOBS-102), and <see cref="SentBy"/> is that admin's
+/// email; both are read only by <see cref="AlertHistory.ForHealthEventsAsync"/>, like the event id.
 /// </summary>
 public sealed record AlertHistoryRow(
     long Id,
@@ -35,7 +37,9 @@ public sealed record AlertHistoryRow(
     string? HealthSeverity,
     bool? HealthResolved,
     IReadOnlyList<AlertDeliveryRow> Deliveries,
-    long? HealthEventId = null);
+    long? HealthEventId = null,
+    bool Manual = false,
+    string? SentBy = null);
 
 /// <summary>A page of history, newest first, and the cursor for the next (older) page; null when this is the last.</summary>
 public sealed record AlertHistoryPage(IReadOnlyList<AlertHistoryRow> Rows, string? NextCursor);
@@ -56,7 +60,8 @@ public static class AlertHistorySchema
 
     // The evaluator ensures the table at startup and both writers ensure it before their first write. A
     // transaction-scoped advisory lock serializes the DDL, since concurrent CREATE ... IF NOT EXISTS can collide.
-    // The health event id (TOBS-101) came after the table did, so a table made before it gains the column here.
+    // The health event id (TOBS-101) and the manual-send columns (TOBS-102) came after the table did, so a table made
+    // before them gains them here.
     private const long DdlLockKey = 0x746F62735F616C31; // "tobs_al1"
 
     private static readonly string Create = $@"
@@ -78,9 +83,13 @@ CREATE TABLE IF NOT EXISTS {Schema}.{Table} (
     health_severity  text        NULL,
     health_resolved  boolean     NULL,
     deliveries       jsonb       NOT NULL DEFAULT '[]'::jsonb,
-    health_event_id  bigint      NULL
+    health_event_id  bigint      NULL,
+    manual           boolean     NOT NULL DEFAULT false,
+    sent_by          text        NULL
 );
 ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS health_event_id bigint NULL;
+ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS manual boolean NOT NULL DEFAULT false;
+ALTER TABLE {Schema}.{Table} ADD COLUMN IF NOT EXISTS sent_by text NULL;
 CREATE INDEX IF NOT EXISTS {Table}_project ON {Schema}.{Table} (project_id, fired_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS {Table}_issue ON {Schema}.{Table} (issue_id, fired_at DESC, id DESC) WHERE issue_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS {Table}_fired ON {Schema}.{Table} (fired_at);
@@ -122,15 +131,23 @@ CREATE INDEX IF NOT EXISTS {Table}_health_event ON {Schema}.{Table} (health_even
         return await cmd.ExecuteScalarAsync(ct) is true;
     }
 
-    /// <summary>True when the table exists and has the health event id column (TOBS-101). A table made before the
-    /// column was added gains it when a writer next ensures the schema; until then there is nothing to read.</summary>
-    internal static async Task<bool> HasHealthEventIdAsync(NpgsqlConnection conn, CancellationToken ct)
+    /// <summary>Which of the columns added after the table was first made it has: the health event id (TOBS-101) and
+    /// the manual-send pair (TOBS-102). A table made before a column was added gains it when a writer next ensures the
+    /// schema; until then a read does without it. Both false when the table does not exist.</summary>
+    internal static async Task<(bool HealthEventId, bool Manual)> LaterColumnsAsync(NpgsqlConnection conn, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(
-            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(@t) AND attname = 'health_event_id' AND NOT attisdropped)",
+            "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass(@t) AND attname = ANY(@names) AND NOT attisdropped",
             conn);
         cmd.Parameters.AddWithValue("t", $"{Schema}.{Table}");
-        return await cmd.ExecuteScalarAsync(ct) is true;
+        cmd.Parameters.AddWithValue("names", new[] { "health_event_id", "manual", "sent_by" });
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+        {
+            while (await r.ReadAsync(ct))
+                found.Add(r.GetString(0));
+        }
+        return (found.Contains("health_event_id"), found.Contains("manual") && found.Contains("sent_by"));
     }
 }
 
@@ -145,9 +162,15 @@ public static class AlertHistory
     /// <summary>The largest page a read returns.</summary>
     public const int MaxPage = 200;
 
-    /// <summary>The most alerts <see cref="ForHealthEventsAsync"/> returns for one health event (the newest). The
-    /// watcher sends two per event, one when it opens and one when it resolves; the slack only bounds the read.</summary>
+    /// <summary>The most automatic alerts <see cref="ForHealthEventsAsync"/> returns for one health event (the newest).
+    /// The watcher sends two per event, one when it opens and one when it resolves; the slack only bounds the read.
+    /// Manual sends are capped on their own (<see cref="MaxManualSendsPerHealthEvent"/>), so however many an admin
+    /// makes, they never push the watcher's own alerts out of the read.</summary>
     public const int MaxAlertsPerHealthEvent = 4;
+
+    /// <summary>The most manual sends (TOBS-102) <see cref="ForHealthEventsAsync"/> returns for one health event (the
+    /// newest), on top of its automatic alerts.</summary>
+    public const int MaxManualSendsPerHealthEvent = 4;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -176,9 +199,9 @@ public static class AlertHistory
             var cmd = new NpgsqlBatchCommand(
                 $@"INSERT INTO {T} (fired_at, kind, project_id, service_id, issue_id, issue_short_id, version_sequence, title,
                        error_type, occurrences, health_component, health_rule, health_severity, health_resolved, deliveries,
-                       health_event_id)
+                       health_event_id, manual, sent_by)
                    VALUES (@at, @kind, @project, @service, @issue, @short, @version, @title,
-                       @etype, @count, @hc, @hr, @hs, @hres, @deliveries, @hevent)");
+                       @etype, @count, @hc, @hr, @hs, @hres, @deliveries, @hevent, @manual, @sentby)");
             cmd.Parameters.AddWithValue("at", d.FiredAt.ToUniversalTime());
             cmd.Parameters.AddWithValue("kind", a.Kind.ToString());
             cmd.Parameters.Add(Nullable("project", NpgsqlDbType.Uuid, health is null ? a.ProjectId : null));
@@ -194,6 +217,8 @@ public static class AlertHistory
             cmd.Parameters.Add(Nullable("hs", NpgsqlDbType.Text, health?.Severity));
             cmd.Parameters.Add(Nullable("hres", NpgsqlDbType.Boolean, health?.Resolved));
             cmd.Parameters.Add(Nullable("hevent", NpgsqlDbType.Bigint, health?.EventId));
+            cmd.Parameters.AddWithValue("manual", d.Manual);
+            cmd.Parameters.Add(Nullable("sentby", NpgsqlDbType.Text, d.Manual ? d.SentBy : null));
             var deliveries = d.Deliveries.Select(x => new AlertDeliveryRow(x.Channel, OutcomeName(x.Outcome), x.Reason)).ToList();
             cmd.Parameters.Add(new NpgsqlParameter("deliveries", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(deliveries, Json) });
             batch.BatchCommands.Add(cmd);
@@ -271,11 +296,34 @@ public static class AlertHistory
         return await ReadAsync(cmd, ct);
     }
 
+    // The per-event reads behind ForHealthEventsAsync, newest first within each event. The automatic alerts and the
+    // manual sends are limited apart, so manual sends never crowd the watcher's own alerts out. A table that predates
+    // the manual-send columns has only automatic alerts.
+    private const string PerEvent = $"SELECT {Columns}, health_event_id";
+    private const string OfEvent = $"FROM {T} WHERE health_event_id = e.event_id AND kind = @kind";
+    private const string NewestFirst = "ORDER BY fired_at DESC, id DESC";
+
+    private const string ForHealthEventsSql = $@"SELECT {Columns}, health_event_id, manual, sent_by
+        FROM unnest(@ids) AS e(event_id)
+        CROSS JOIN LATERAL (
+            ({PerEvent}, manual, sent_by {OfEvent} AND NOT manual {NewestFirst} LIMIT @per)
+            UNION ALL
+            ({PerEvent}, manual, sent_by {OfEvent} AND manual {NewestFirst} LIMIT @manualPer)) a
+        ORDER BY fired_at, id";
+
+    private const string ForHealthEventsSqlBeforeManual = $@"SELECT {Columns}, health_event_id, manual, sent_by
+        FROM unnest(@ids) AS e(event_id)
+        CROSS JOIN LATERAL (
+            {PerEvent}, false AS manual, NULL::text AS sent_by {OfEvent} {NewestFirst} LIMIT @per) a
+        ORDER BY fired_at, id";
+
     /// <summary>
-    /// The health alerts raised by the logged health events <paramref name="eventIds"/> (TOBS-101), oldest first, at
-    /// most <see cref="MaxAlertsPerHealthEvent"/> (the newest) per event, each with its
-    /// <see cref="AlertHistoryRow.HealthEventId"/> set. One indexed lookup per event, so the read is bounded by the
-    /// ids asked for. Empty, not an error, before the table or its event id column exists.
+    /// The health alerts raised by the logged health events <paramref name="eventIds"/> (TOBS-101), oldest first, each
+    /// with its <see cref="AlertHistoryRow.HealthEventId"/> set: per event, at most the newest
+    /// <see cref="MaxAlertsPerHealthEvent"/> automatic alerts and the newest <see cref="MaxManualSendsPerHealthEvent"/>
+    /// manual sends (TOBS-102, <see cref="AlertHistoryRow.Manual"/>). One indexed lookup per event, so the read is
+    /// bounded by the ids asked for. Empty, not an error, before the table or its event id column exists; on a table
+    /// that predates the manual-send columns every alert reads as automatic.
     /// </summary>
     public static async Task<IReadOnlyList<AlertHistoryRow>> ForHealthEventsAsync(
         string connectionString, IReadOnlyCollection<long> eventIds, CancellationToken ct = default)
@@ -284,19 +332,14 @@ public static class AlertHistory
             return [];
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        if (!await AlertHistorySchema.HasHealthEventIdAsync(conn, ct))
+        var (hasEventId, hasManual) = await AlertHistorySchema.LaterColumnsAsync(conn, ct);
+        if (!hasEventId)
             return [];
-        await using var cmd = new NpgsqlCommand(
-            $@"SELECT {Columns}, health_event_id
-               FROM unnest(@ids) AS e(event_id)
-               CROSS JOIN LATERAL (
-                   SELECT {Columns}, health_event_id FROM {T}
-                   WHERE health_event_id = e.event_id AND kind = @kind
-                   ORDER BY fired_at DESC, id DESC LIMIT @per) a
-               ORDER BY fired_at, id", conn);
+        await using var cmd = new NpgsqlCommand(hasManual ? ForHealthEventsSql : ForHealthEventsSqlBeforeManual, conn);
         cmd.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = eventIds.Distinct().ToArray() });
         cmd.Parameters.AddWithValue("kind", nameof(AlertKind.Health));
         cmd.Parameters.AddWithValue("per", MaxAlertsPerHealthEvent);
+        cmd.Parameters.AddWithValue("manualPer", MaxManualSendsPerHealthEvent);
         return await ReadAsync(cmd, ct);
     }
 
@@ -355,7 +398,9 @@ public static class AlertHistory
                 r.IsDBNull(13) ? null : r.GetString(13),
                 r.IsDBNull(14) ? null : r.GetBoolean(14),
                 JsonSerializer.Deserialize<List<AlertDeliveryRow>>(r.GetString(15), Json) ?? [],
-                r.FieldCount > 16 && !r.IsDBNull(16) ? r.GetInt64(16) : null));
+                r.FieldCount > 16 && !r.IsDBNull(16) ? r.GetInt64(16) : null,
+                r.FieldCount > 17 && r.GetBoolean(17),
+                r.FieldCount > 18 && !r.IsDBNull(18) ? r.GetString(18) : null));
         }
         return rows;
     }
