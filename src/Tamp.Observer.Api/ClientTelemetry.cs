@@ -213,16 +213,14 @@ public static partial class ClientAttribution
     /// <summary>
     /// A valid <c>exception.type</c>, or null. A closed generic type's full name carries its assembly-qualified
     /// arguments (<c>App.Failure`1[[System.String, System.Private.CoreLib, Version=...]]</c>); those are stripped to
-    /// the open generic name (<c>App.Failure`1</c>) rather than dropping the type, so the class still groups as one.
+    /// the open generic name (<c>App.Failure`1</c>, <see cref="ExceptionTypeName.OpenGeneric"/>) rather than dropping
+    /// the type, so the class still groups as one.
     /// </summary>
     public static string? ExceptionType(string? value)
     {
         if (Clean(value) is not { } v)
             return null;
-        var bracket = v.IndexOf('[');
-        if (bracket > 0 && v.EndsWith(']') && v.AsSpan(0, bracket).Contains('`')
-            && v.AsSpan(bracket).Count('[') == v.AsSpan(bracket).Count(']'))
-            v = v[..bracket];
+        v = ExceptionTypeName.OpenGeneric(v);
         return v.Length <= MaxExceptionTypeLength && ExceptionTypePattern().IsMatch(v) ? v : null;
     }
 

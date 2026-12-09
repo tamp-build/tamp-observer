@@ -190,12 +190,7 @@ public sealed partial class IngestEvaluator(
             foreach (var s in resSpans)
             {
                 // Stamp the Issue fingerprint onto error occurrences so an Issue links back to its latest span.
-                string? fingerprint = null;
-                if (s.StatusCode == 2)
-                {
-                    var et = s.Attributes.GetValueOrDefault(ResourceKeys.ExceptionType);
-                    fingerprint = IssueFingerprint.Compute(service.Id, et ?? $"{s.Name}|{s.StatusMessage}");
-                }
+                var fingerprint = s.StatusCode == 2 ? IssueGrouping.ForSpan(s).Fingerprint(service.Id) : null;
 
                 spans.Add(new IngestedSpan
                 {
@@ -226,13 +221,9 @@ public sealed partial class IngestEvaluator(
 
             foreach (var l in res.Logs)
             {
-                string? fingerprint = null;
-                if (l.SeverityNumber >= 17) // OTLP SEVERITY_NUMBER_ERROR
-                {
-                    var et = l.Attributes.GetValueOrDefault(ResourceKeys.ExceptionType);
-                    var category = l.Attributes.GetValueOrDefault(ResourceKeys.LogCategory);
-                    fingerprint = IssueFingerprint.Compute(service.Id, et ?? LogGrouping.Key(l.Body, category));
-                }
+                var fingerprint = l.SeverityNumber >= 17 // OTLP SEVERITY_NUMBER_ERROR
+                    ? IssueGrouping.ForLog(l).Fingerprint(service.Id)
+                    : null;
 
                 logs.Add(new IngestedLog
                 {
@@ -280,23 +271,16 @@ public sealed partial class IngestEvaluator(
             {
                 if (s.StatusCode != 2)
                     continue;
-                var errorType = s.Attributes.GetValueOrDefault(ResourceKeys.ExceptionType);
-                var title = errorType ?? s.Name;
-                var groupingKey = errorType ?? $"{s.Name}|{s.StatusMessage}";
-                await issueProjector.ProjectAsync(project.Id, service.Id, version.Sequence, errorType, title, groupingKey, item.Envelope.ReceivedAt, ct);
+                var key = IssueGrouping.ForSpan(s);
+                await issueProjector.ProjectAsync(project.Id, service.Id, version.Sequence, key.ErrorType, key.Title, key.GroupingKey, item.Envelope.ReceivedAt, ct);
             }
 
             foreach (var l in res.Logs)
             {
                 if (l.SeverityNumber < 17) // OTLP SEVERITY_NUMBER_ERROR
                     continue;
-                var errorType = l.Attributes.GetValueOrDefault(ResourceKeys.ExceptionType);
-                var category = l.Attributes.GetValueOrDefault(ResourceKeys.LogCategory);
-                // Group by error CLASS: the fingerprint is over the category + the literal-parameterized message, so
-                // repeated occurrences collapse into one Issue (TOBS-42). Title keeps a readable sample line.
-                var key = errorType ?? LogGrouping.Key(l.Body, category);
-                var title = errorType ?? LogGrouping.Title(l.Body);
-                await issueProjector.ProjectAsync(project.Id, service.Id, version.Sequence, errorType, title, key, item.Envelope.ReceivedAt, ct);
+                var key = IssueGrouping.ForLog(l);
+                await issueProjector.ProjectAsync(project.Id, service.Id, version.Sequence, key.ErrorType, key.Title, key.GroupingKey, item.Envelope.ReceivedAt, ct);
             }
         }
 
