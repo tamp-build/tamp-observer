@@ -121,4 +121,54 @@ public sealed class ClickHouseRollupBackfillTests(ClickHouseFixture fx)
         Assert.Equal(new RollupBackfillResult(0, 0, 0, none.CutoffUnixNano), none);
         Assert.Equal(0, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
     }
+
+    [Fact]
+    public async Task Missing_backfill_tables_degrade_to_the_live_rollup_and_a_missing_live_rollup_reads_empty()
+    {
+        // TOBS-79: the API upgraded before the evaluator created the _backfill twins.
+        var db = await fx.CreateEnsuredDatabaseAsync("backfill_absent");
+        var sink = new ClickHouseEventSink(db);
+        var reads = new ClickHouseObservabilityStore(db);
+        var t0 = Origin();
+        var project = await WriteAllLive(sink, t0);
+        var window = new TimeWindow(t0, t0 + 30 * Bucket);
+
+        var withTwins = await Snapshot(reads, project, window);
+        var live = await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1);
+        Assert.True(live[0].Count > 0);
+
+        foreach (var table in ClickHouseRollupSchema.RollupTables)
+            await ExecuteAsync(db, $"DROP TABLE {ClickHouseRollupSchema.Backfill(table)}");
+
+        Assert.Equal(withTwins, await Snapshot(reads, project, window));
+        Assert.Equal(live[0].Count, (await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+
+        // Fresh install: the live rollup is missing too. Empty, not an error.
+        foreach (var table in ClickHouseRollupSchema.RollupTables)
+            await ExecuteAsync(db, $"DROP TABLE {table}");
+        Assert.All(await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 3), b => Assert.Equal(0, b.Count));
+        Assert.Empty(await reads.GetOperationSeriesAsync(new SpanQuery(project, window), 3));
+        Assert.Empty(await reads.GetIssueSeriesAsync(project, window, 3));
+    }
+
+    private static async Task ExecuteAsync(string connectionString, string sql)
+    {
+        await using var conn = new global::ClickHouse.Client.ADO.ClickHouseConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<string> Snapshot(ClickHouseObservabilityStore reads, Guid project, TimeWindow window)
+    {
+        var spans = await reads.GetSpanSeriesAsync(new SpanQuery(project, window), 10);
+        var ops = await reads.GetOperationSeriesAsync(new SpanQuery(project, window), 10);
+        var issues = await reads.GetIssueSeriesAsync(project, window, 10);
+        return string.Join("\n",
+            string.Join(";", spans.Select(b => $"{b.StartUnixNano - window.StartUnixNano}:{b.Count}:{b.ErrorCount}:{b.P95Nano}:{b.Bytes}")),
+            string.Join(";", ops.Select(o => $"{o.Operation}:{o.Count}:{o.ErrorCount}:{o.P95Nano}:{string.Join(",", o.Buckets.Select(b => b.Count))}")),
+            string.Join(";", issues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)
+                .Select(i => $"{i.Fingerprint}:{i.Sessions}:{string.Join(",", i.Buckets)}")));
+    }
 }
