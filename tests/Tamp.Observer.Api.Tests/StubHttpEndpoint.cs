@@ -15,7 +15,7 @@ internal sealed class StubHttpEndpoint : IAsyncDisposable
     private readonly WebApplication _app;
     private readonly ConcurrentQueue<StubRequest> _received = new();
 
-    private StubHttpEndpoint(int status)
+    private StubHttpEndpoint(int status, TimeSpan delay)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -27,13 +27,17 @@ internal sealed class StubHttpEndpoint : IAsyncDisposable
             await ctx.Request.Body.CopyToAsync(Stream.Null);
             var authorization = ctx.Request.Headers.Authorization.ToString();
             _received.Enqueue(new StubRequest(ctx.Request.Path, authorization.Length == 0 ? null : authorization));
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, ctx.RequestAborted).ContinueWith(_ => { }, TaskScheduler.Default);
             ctx.Response.StatusCode = status;
         });
     }
 
-    public static async Task<StubHttpEndpoint> StartAsync(int status)
+    /// <summary>Start a stub that answers with <paramref name="status"/>, after <paramref name="delay"/> when given (a
+    /// receiver slower than the caller's timeout).</summary>
+    public static async Task<StubHttpEndpoint> StartAsync(int status, TimeSpan delay = default)
     {
-        var stub = new StubHttpEndpoint(status);
+        var stub = new StubHttpEndpoint(status, delay);
         await stub._app.StartAsync();
         return stub;
     }

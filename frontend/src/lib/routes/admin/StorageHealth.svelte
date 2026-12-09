@@ -5,7 +5,8 @@
   // schedule the evaluator reports, and the persisted health-event log the API's health watcher keeps). What has
   // no honest source yet (volume capacity, replay throughput) shows "not collected" rather than fabricated
   // numbers. Polls every 15s while visible. Each logged event that raised an alert shows what every channel did with
-  // it (TOBS-101), rendered as the Alerts page renders issue alerts.
+  // it (TOBS-101), rendered as the Alerts page renders issue alerts; an admin's "send to a channel" is listed there too,
+  // labelled as a manual send (TOBS-102), and the log reloads after a send so it appears straight away.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
   import LoadingState from "../../components/ui/LoadingState.svelte";
@@ -13,7 +14,7 @@
   import Icon from "../../components/ui/Icon.svelte";
   import HealthChart from "../../components/ui/HealthChart.svelte";
   import DeliveryList from "../../components/alerts/DeliveryList.svelte";
-  import { healthAlertLabel } from "../../alerts";
+  import { healthAlertLabel, healthAlertTitle } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
   import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, until, valkeyConfigured } from "../../health";
 
@@ -83,6 +84,8 @@
     };
     sendBusy = false;
     sendingFor = null;
+    // The send is recorded against the event (TOBS-102): reload the log so it appears under the event.
+    if (d) await loadEvents();
   }
 
   async function load() {
@@ -389,8 +392,8 @@
             <span class="evrule">
               <span>{e.ruleLabel}</span><span class="muted tiny">{e.message}</span>
               {#each e.alerts as a (a.id)}
-                <span class="evalert" data-alert-id={a.id}>
-                  <span class="muted tiny" title={new Date(a.atUtc).toLocaleString()}>{healthAlertLabel(a)} · {eventTime(a.atUtc, Date.now())}</span>
+                <span class="evalert" data-alert-id={a.id} data-manual={a.manual ? "true" : undefined}>
+                  <span class="muted tiny" title={healthAlertTitle(a)}>{healthAlertLabel(a)} · {eventTime(a.atUtc, Date.now())}</span>
                   <DeliveryList deliveries={a.deliveries} />
                 </span>
               {/each}

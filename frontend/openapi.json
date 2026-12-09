@@ -3674,7 +3674,9 @@
           "atUtc",
           "resolved",
           "severity",
-          "deliveries"
+          "deliveries",
+          "manual",
+          "sentBy"
         ],
         "type": "object",
         "properties": {
@@ -3704,6 +3706,15 @@
             "items": {
               "$ref": "#/components/schemas/AlertDeliveryView"
             }
+          },
+          "manual": {
+            "type": "boolean"
+          },
+          "sentBy": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },

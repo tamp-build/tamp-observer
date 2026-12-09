@@ -225,6 +225,12 @@ matrix leaves that channel out for the kind). An alert raised with no channel en
 deliveries. Recording is best-effort like delivery (ADR 0016): a failed write is logged and never fails an ingest
 pass or a health tick, and there is no redelivery. Every replica reads the same table.
 
+A health event's "Send to a channel" action on the Storage & health event log is recorded too (TOBS-102), as a
+manual alert linked to the event with that one channel's outcome and the email of the administrator who sent it:
+sent, failed with the error, or skipped when the channel was refused under enforcing mode or is not configured. The
+event log lists manual sends under their event beside the watcher's own alerts, labelled "Manual send", keeping the
+newest four of each so manual sends never hide the watcher's alerts.
+
 The Alerts page and the Overview rail show a project's history newest first (`GET /api/projects/{id}/alerts`, paged
 with `limit` and the returned `nextCursor`, or `before=<instant>`), and an Issue's detail shows its last alert
 (`GET /api/projects/{id}/issues/{issueId}/last-alert`). The evaluator's hourly retention pass prunes alerts by when

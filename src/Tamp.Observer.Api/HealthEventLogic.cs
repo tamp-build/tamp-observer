@@ -339,9 +339,12 @@ public sealed class HealthFlapControl(TimeSpan openAfter, TimeSpan closeAfter)
 
 /// <summary>One alert a health event raised (TOBS-101): the one sent when it opened (<see cref="Resolved"/> false)
 /// or when it resolved, with the severity it carried and what each enabled channel did with it. An empty
-/// <see cref="Deliveries"/> means no channel was enabled when it fired.</summary>
+/// <see cref="Deliveries"/> means no channel was enabled when it fired. A <see cref="Manual"/> one is an admin's
+/// "send to a channel" from the event log (TOBS-102): one delivery, for the channel picked, and
+/// <see cref="SentBy"/> the admin's email (null on every automatic alert).</summary>
 public sealed record HealthEventAlertView(
-    long Id, DateTimeOffset AtUtc, bool Resolved, string? Severity, IReadOnlyList<AlertDeliveryView> Deliveries);
+    long Id, DateTimeOffset AtUtc, bool Resolved, string? Severity, IReadOnlyList<AlertDeliveryView> Deliveries,
+    bool Manual, string? SentBy);
 
 /// <summary>One health event on the Storage and health page (TOBS-33). <see cref="Severity"/> is info, warn or
 /// crit. <see cref="DurationSec"/> is end minus start for a closed warning, start to now for an ongoing one, and
@@ -422,5 +425,6 @@ public static class HealthEventViews
 
     private static HealthEventAlertView AlertView(AlertHistoryRow a) => new(
         a.Id, a.FiredAt, a.HealthResolved ?? false, a.HealthSeverity,
-        [.. a.Deliveries.Select(d => new AlertDeliveryView(d.Channel, d.Outcome, d.Reason))]);
+        [.. a.Deliveries.Select(d => new AlertDeliveryView(d.Channel, d.Outcome, d.Reason))],
+        a.Manual, a.Manual ? a.SentBy : null);
 }

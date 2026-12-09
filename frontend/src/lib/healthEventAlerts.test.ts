@@ -32,8 +32,13 @@ interface Delivery {
 
 const FIRED = "2026-12-09T10:01:00Z";
 
-function alert(id: number, resolved: boolean, severity: string, deliveries: Delivery[]) {
-  return { id, atUtc: FIRED, resolved, severity, deliveries };
+function alert(id: number, resolved: boolean, severity: string, deliveries: Delivery[], manual = false, sentBy: string | null = null) {
+  return { id, atUtc: FIRED, resolved, severity, deliveries, manual, sentBy };
+}
+
+/** An admin's "send to a channel" as the event log lists it (TOBS-102): one delivery, for the channel picked. */
+function manualSend(id: number, delivery: Delivery, sentBy = "admin@example.test") {
+  return alert(id, false, "crit", [delivery], true, sentBy);
 }
 
 function event(id: number, alerts: ReturnType<typeof alert>[], severity = "crit") {
@@ -52,14 +57,18 @@ function event(id: number, alerts: ReturnType<typeof alert>[], severity = "crit"
   };
 }
 
-function backend(events: unknown[]): void {
+/** The backend's answers. The events may change between calls (a send adds a row), so a function is read on
+ *  each GET of the event log. */
+function backend(events: unknown[] | (() => unknown[]), channels: unknown[] = []): void {
   GET.mockImplementation(async (path: string) => {
     const data =
       path === "/api/health/overview"
         ? OVERVIEW
         : path === "/api/health/events"
-          ? { watcherEnabled: true, intervalSec: 30, openAfterSec: 60, closeAfterSec: 90, hours: 24, events }
-          : undefined;
+          ? { watcherEnabled: true, intervalSec: 30, openAfterSec: 60, closeAfterSec: 90, hours: 24, events: typeof events === "function" ? events() : events }
+          : path === "/api/channels"
+            ? { mode: "Advisory", reachbackAllowed: true, channels, routing: [] }
+            : undefined;
     return data === undefined
       ? { data: undefined, response: { ok: false, status: 404, statusText: "Not Found" } }
       : { data, response: { ok: true, status: 200, statusText: "OK" } };
@@ -144,5 +153,67 @@ describe("Storage & health event log", () => {
     expect(found).toHaveLength(2);
     expect(host.querySelector(".evalert")).toBeNull();
     expect(host.querySelector(".delivery")).toBeNull();
+  });
+
+  it("labels a manual send distinctly beside the watcher's own alerts", async () => {
+    backend([
+      event(1, [
+        alert(10, false, "crit", [{ channel: "smtp", outcome: "sent", reason: null }]),
+        manualSend(12, { channel: "slack", outcome: "failed", reason: "Connection refused" }),
+        manualSend(13, { channel: "telegram", outcome: "skipped", reason: "Channel is not configured." }),
+      ]),
+    ]);
+    await render();
+
+    const [row] = await rows();
+    const alerts = [...row.querySelectorAll<HTMLElement>(".evalert")];
+    const time = eventTime(FIRED, Date.now());
+    expect(alerts.map((a) => a.querySelector(".tiny")?.textContent)).toEqual([`Critical alert · ${time}`, `Manual send · ${time}`, `Manual send · ${time}`]);
+    expect(alerts.map((a) => a.dataset.manual ?? null)).toEqual([null, "true", "true"]);
+    expect(alerts[1].querySelector(".tiny")?.getAttribute("title")).toBe(`${new Date(FIRED).toLocaleString()}, sent by admin@example.test`);
+    expect([...alerts[1].querySelectorAll(".delivery")].map((c) => c.textContent)).toEqual(["slack: Failed"]);
+    expect(alerts[2].querySelector(".delivery")?.getAttribute("title")).toBe("Skipped: Channel is not configured.");
+  });
+
+  it("reloads the log after a send so the new manual row appears under its event", async () => {
+    let sent = false;
+    backend(
+      () => [
+        event(
+          1,
+          sent
+            ? [alert(10, false, "crit", []), manualSend(11, { channel: "smtp", outcome: "sent", reason: null })]
+            : [alert(10, false, "crit", [])],
+        ),
+      ],
+      [{ type: "smtp", label: "Email (SMTP)", enabled: true, configured: true, allowedUnderMode: true }],
+    );
+    POST.mockImplementation(async () => {
+      sent = true;
+      return { data: { atUtc: FIRED, ok: true, ms: 12, error: null }, response: { ok: true, status: 200, statusText: "OK" } };
+    });
+    await render();
+    const [before] = await rows();
+    expect(before.querySelectorAll(".evalert")).toHaveLength(1);
+
+    before.querySelector<HTMLButtonElement>(".send .btn")!.click();
+    const sendButton = await vi.waitFor(() => {
+      flushSync();
+      const b = [...host.querySelectorAll<HTMLButtonElement>(".send .btn")].find((x) => x.textContent === "Send");
+      if (!b) throw new Error("no channel picker yet");
+      return b;
+    });
+    sendButton.click();
+
+    const manual = await vi.waitFor(() => {
+      flushSync();
+      const m = host.querySelector<HTMLElement>('.evalert[data-manual="true"]');
+      if (!m) throw new Error("not reloaded yet");
+      return m;
+    });
+    expect(POST).toHaveBeenCalledWith("/api/health/events/{id}/send/{type}", { params: { path: { id: 1, type: "smtp" } } });
+    expect(manual.querySelector(".tiny")?.textContent).toBe(`Manual send · ${eventTime(FIRED, Date.now())}`);
+    expect(manual.querySelector(".delivery")?.textContent).toBe("smtp: Sent");
+    expect(host.querySelector(".send .tiny")?.textContent).toBe("Sent to Email (SMTP).");
   });
 });
