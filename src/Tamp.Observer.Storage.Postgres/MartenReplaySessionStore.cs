@@ -98,7 +98,7 @@ public sealed class MartenReplaySessionStore(IDocumentStore store) : IReplaySess
             q = q.Where(x => x.Attributes[ReplaySessionFilter.VersionAttribute] == ver);
         var rows = await q
             .OrderByDescending(x => x.LastEventAtUtc)
-            .Take(limit <= 0 ? 50 : limit)
+            .Take(limit <= 0 ? 50 : Math.Min(limit, IReplaySessionStore.MaxListLimit))
             .ToListAsync(ct);
 
         return rows.Select(x => new ReplaySessionSummary(

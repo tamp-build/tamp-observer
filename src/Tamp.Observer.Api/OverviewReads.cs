@@ -1,5 +1,9 @@
+using System.Linq.Expressions;
+using Marten;
+using Marten.Linq.MatchesSql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Api;
 
@@ -63,6 +67,56 @@ public static class OverviewReads
             .ToList();
     }
 
+    /// <summary>The most releases the rail serves; a larger limit is served at this.</summary>
+    public const int MaxReleases = 50;
+
+    /// <summary>
+    /// The Releases rail read from the catalog (TOBS-176): only what the rail shows comes back. The newest
+    /// <paramref name="limit"/> real versions are picked in the database, then only their Services and only the
+    /// Issues one of them counts (first seen in, resolved in or regressed in one of those versions, on its Service),
+    /// rather than every version, Service and Issue of the project. The rail is then built by
+    /// <see cref="ReleasesAsync"/> from those, so it is the one the whole catalog would give.
+    /// </summary>
+    public static async Task<IReadOnlyList<ReleaseView>> LoadReleasesAsync(
+        Guid projectId, IQuerySession session, IObservabilityStore store, DateTimeOffset now, TimeSpan window, int limit,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        // A version written before IsSynthetic existed has no such field and reads back as false: it is real.
+        var versions = await session.Query<ServiceVersion>()
+            .Where(v => v.ProjectId == projectId && v.MatchesSql("coalesce((d.data ->> 'IsSynthetic')::boolean, false) = false"))
+            .OrderByDescending(v => v.FirstSeenAtUtc)
+            .ThenByDescending(v => v.Sequence)
+            .Take(Math.Clamp(limit, 1, MaxReleases))
+            .ToListAsync(ct);
+        if (versions.Count == 0)
+            return [];
+
+        var serviceIds = versions.Select(v => v.ServiceId).Distinct().ToArray();
+        var services = await session.Query<Service>()
+            .Where(x => x.ProjectId == projectId && serviceIds.Contains(x.Id))
+            .ToListAsync(ct);
+        var issues = await session.Query<Issue>()
+            .Where(i => i.ProjectId == projectId)
+            .Where(PredicateComposition.AnyOf(versions.Select(CountedIn)))
+            .ToListAsync(ct);
+        return await ReleasesAsync(projectId, versions, services, issues, store, now, window, limit, ct);
+    }
+
+    // The Issues a release can count (ReleasesAsync): on its Service, and first seen in it, resolved in it, or regressed
+    // with it among the affected versions (RegressedIn picks one of those). A superset of each count, never short of one.
+    // Each call captures its own locals so the expression carries constants.
+    private static Expression<Func<Issue, bool>> CountedIn(ServiceVersion v)
+    {
+        var svc = v.ServiceId;
+        var seq = v.Sequence;
+        long? resolvedIn = v.Sequence;
+        return i => i.ServiceId == svc
+            && (i.FirstSeenVersionSequence == seq
+                || (i.Status == IssueStatus.Resolved && i.ResolvedInVersionSequence == resolvedIn)
+                || (i.Status == IssueStatus.Regressed && i.AffectedVersionSequences.Contains(seq)));
+    }
+
     /// <summary>
     /// The newest <paramref name="limit"/> real (non-synthetic) versions across the project's services, newest
     /// deploy first, each with its issue deltas and before/after error rate over <paramref name="window"/>.
@@ -83,7 +137,7 @@ public static class OverviewReads
             .Where(v => v.ProjectId == projectId && !v.IsSynthetic)
             .OrderByDescending(v => v.FirstSeenAtUtc)
             .ThenByDescending(v => v.Sequence)
-            .Take(Math.Clamp(limit, 1, 50))
+            .Take(Math.Clamp(limit, 1, MaxReleases))
             .ToList();
 
         var result = new List<ReleaseView>(recent.Count);

@@ -166,6 +166,40 @@ public sealed class TierReadParityTests(ClickHouseFixture fx, PostgresFixture pg
     }
 
     [Fact]
+    public async Task Raw_percentiles_agree_for_every_count_with_ties()
+    {
+        // TOBS-176: the floor ranks in the database with percentile_disc; this tier ranks a sorted array. Counts either
+        // side of where the p95 and p99 ranks step, with ties straddling the ranked positions, and the scope narrowed.
+        var project = Guid.NewGuid();
+        var (env, ver) = (Guid.NewGuid(), Guid.NewGuid());
+        var services = new List<Guid>();
+        var spans = new List<IngestedSpan>();
+        foreach (var n in new[] { 1, 2, 3, 5, 19, 20, 21, 99, 100, 101, 201 })
+        {
+            var service = Guid.NewGuid();
+            services.Add(service);
+            var rng = new Random(n);
+            for (var i = 0; i < n; i++)
+            {
+                var span = Span(project, service, Guid.NewGuid(), "t", "op", rng.Next(0, 1000), 1000L * rng.Next(1, n / 3 + 2), i % 7 == 0 ? 2 : 0);
+                if (i % 2 == 0)
+                    (span.EnvironmentId, span.VersionId) = (env, ver);
+                spans.Add(span);
+            }
+        }
+        await WriteBoth(Telemetry(spans, []));
+
+        foreach (var service in services.Cast<Guid?>().Append(null))
+        foreach (var (e, v) in new (Guid?, Guid?)[] { (null, null), (env, null), (null, ver) })
+        {
+            var query = new SpanQuery(project, new TimeWindow(0, 1000), service, e, v);
+            var floor = await _pg.GetLatencyPercentilesAsync(query);
+            Assert.NotEqual(0, floor.Count);
+            Assert.Equal(floor, await _ch.GetLatencyPercentilesAsync(query));
+        }
+    }
+
+    [Fact]
     public async Task Session_and_trace_anchors_skip_empty_fingerprints()
     {
         var project = Guid.NewGuid();

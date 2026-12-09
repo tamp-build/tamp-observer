@@ -207,6 +207,92 @@ public sealed class ReadInterfaceTests(PostgresFixture pg) : IClassFixture<Postg
     }
 
     [Fact]
+    public async Task Latency_percentiles_are_nearest_rank_for_every_count_with_ties()
+    {
+        // TOBS-176: ranked in the database. Counts either side of the boundaries where the p95 and p99 ranks step, and
+        // durations drawn from a narrow range so ties straddle the ranked positions; each matches the in-process rule.
+        var project = Guid.NewGuid();
+        var counts = new[] { 1, 2, 3, 4, 5, 7, 19, 20, 21, 99, 100, 101, 199, 200, 201, 1000 };
+        var expected = new Dictionary<Guid, (long[] Sorted, int Errors)>();
+        await using (var s = _store.LightweightSession())
+        {
+            foreach (var n in counts)
+            {
+                var service = Guid.NewGuid();
+                var rng = new Random(n);
+                var spans = Enumerable.Range(0, n)
+                    .Select(i => (Start: 1000L + rng.Next(0, 1000), Duration: 1000L * rng.Next(1, n / 3 + 2), Status: i % 7 == 0 ? 2 : 0))
+                    .ToList();
+                foreach (var (start, duration, status) in spans)
+                    s.Store(SpanAt(project, service, start, duration, status));
+                expected[service] = (spans.Select(x => x.Duration).Order().ToArray(), spans.Count(x => x.Status == 2));
+            }
+            await s.SaveChangesAsync();
+        }
+
+        foreach (var (service, (sorted, errors)) in expected)
+        {
+            var p = await _reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(1000, 2000), service));
+            Assert.Equal(
+                new LatencyPercentiles(sorted.Length, NearestRank.Of(sorted, 50), NearestRank.Of(sorted, 95), NearestRank.Of(sorted, 99), errors),
+                p);
+        }
+        // An empty window and an unwritten project are zeros, not an error.
+        Assert.Equal(new LatencyPercentiles(0, 0, 0, 0),
+            await _reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(5000, 6000))));
+        Assert.Equal(new LatencyPercentiles(0, 0, 0, 0),
+            await _reads.GetLatencyPercentilesAsync(new SpanQuery(Guid.NewGuid(), new TimeWindow(1000, 2000))));
+    }
+
+    [Fact]
+    public async Task Latency_percentiles_are_ranked_within_the_environment_and_version()
+    {
+        // The filter bar's scope (TOBS-141) narrows the values ranked, not just the count.
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        var (staging, prod) = (Guid.NewGuid(), Guid.NewGuid());
+        var (v1, v2) = (Guid.NewGuid(), Guid.NewGuid());
+        await using (var s = _store.LightweightSession())
+        {
+            s.Store(SpanAt(project, service, 1000, 10, 0, staging, v1));
+            s.Store(SpanAt(project, service, 1010, 20, 2, staging, v2));
+            s.Store(SpanAt(project, service, 1020, 30, 0, staging, v2));
+            s.Store(SpanAt(project, service, 1030, 400, 2, prod, v1));
+            s.Store(SpanAt(project, service, 1040, 500, 0, prod, v2));
+            s.Store(SpanAt(project, service, 1050, 600, 0, null, v1));
+            await s.SaveChangesAsync();
+        }
+
+        Task<LatencyPercentiles> Read(Guid? env, Guid? ver) =>
+            _reads.GetLatencyPercentilesAsync(new SpanQuery(project, new TimeWindow(0, 2000), null, env, ver));
+
+        Assert.Equal(new LatencyPercentiles(6, 30, 600, 600, 2), await Read(null, null));
+        Assert.Equal(new LatencyPercentiles(3, 20, 30, 30, 1), await Read(staging, null));
+        Assert.Equal(new LatencyPercentiles(2, 400, 500, 500, 1), await Read(prod, null));
+        Assert.Equal(new LatencyPercentiles(3, 400, 600, 600, 1), await Read(null, v1));
+        Assert.Equal(new LatencyPercentiles(2, 20, 30, 30, 1), await Read(staging, v2));
+        Assert.Equal(new LatencyPercentiles(0, 0, 0, 0), await Read(Guid.NewGuid(), null));
+    }
+
+    private static IngestedSpan SpanAt(Guid project, Guid service, long start, long duration, int status,
+        Guid? environment = null, Guid? version = null) => new()
+    {
+        ProjectId = project,
+        ServiceId = service,
+        EnvironmentId = environment,
+        VersionId = version ?? Guid.NewGuid(),
+        TraceId = "t-rank",
+        SpanId = Guid.NewGuid().ToString("N")[..16],
+        Name = "op",
+        StartUnixNano = start,
+        EndUnixNano = start + duration,
+        DurationNano = duration,
+        StatusCode = status,
+        ReceiptId = Guid.NewGuid().ToString("N"),
+        ReceivedAt = DateTimeOffset.UtcNow,
+    };
+
+    [Fact]
     public async Task Window_and_service_filters_apply()
     {
         var project = Guid.NewGuid();

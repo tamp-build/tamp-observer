@@ -19,25 +19,52 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     private readonly IDocumentStore _store = store;
     private readonly string _connectionString = connectionString;
 
+    /// <summary>The percentiles <see cref="GetLatencyPercentilesAsync"/> reports, in the order it reports them.</summary>
+    internal static readonly int[] RawPercentiles = [50, 95, 99];
+
+    /// <summary>The fraction Postgres's <c>percentile_disc</c> is given for a percentile: the double nearest
+    /// <c>percent / 100</c>, exactly as the literal would be.</summary>
+    internal static double DiscFraction(int percent) => percent / 100.0;
+
     public async Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default)
     {
-        await using var session = _store.QuerySession();
-        var spans = await WindowedSpans(session, query).ToListAsync(ct);
-        var durations = spans
-            .Select(s => s.DurationNano)
-            .OrderBy(d => d)
-            .ToArray();
-
-        if (durations.Length == 0)
+        // Nearest-rank (TOBS-143), computed in the database (TOBS-176): one aggregate row comes back however many spans
+        // the window holds, rather than every span document. percentile_disc(f) returns the value at 1-based rank
+        // ceil(f * n) (at least 1) in double arithmetic. For 0.5, 0.95 and 0.99 that is exactly NearestRank.Rank's
+        // integer ceil(percent * n / 100): each double sits at or just below its decimal, so f * n never rounds up
+        // past an integer, and the error is far too small to cross one from above. PercentileDiscRankTests holds the
+        // two definitions to the same rank for every count up to ten million.
+        // The time predicate is written as Marten's computed index on the time field is.
+        var sql = "SELECT COUNT(*), COUNT(*) FILTER (WHERE CAST(data ->> 'StatusCode' as integer) = 2), "
+            + "percentile_disc(@f) WITHIN GROUP (ORDER BY CAST(data ->> 'DurationNano' as bigint)) "
+            + $"FROM {ObserverStoreConfiguration.SchemaName}.mt_doc_ingestedspan "
+            + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
+            + "AND data ->> 'ProjectId' = @p "
+            + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
+            + (query.EnvironmentId is not null ? "AND data ->> 'EnvironmentId' = @env " : "")
+            + (query.VersionId is not null ? "AND data ->> 'VersionId' = @ver " : "");
+        try
+        {
+            await using var conn = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("f", RawPercentiles.Select(DiscFraction).ToArray());
+            cmd.Parameters.AddWithValue("p", query.ProjectId.ToString());
+            cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
+            cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
+            if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
+            if (query.EnvironmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
+            if (query.VersionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct) || reader.GetInt64(0) == 0)
+                return new LatencyPercentiles(0, 0, 0, 0);
+            var values = reader.GetFieldValue<long[]>(2);
+            return new LatencyPercentiles(reader.GetInt64(0), values[0], values[1], values[2], reader.GetInt64(1));
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // No span documents written yet: nothing to rank.
             return new LatencyPercentiles(0, 0, 0, 0);
-
-        // Nearest-rank, the definition every tier shares (TOBS-143).
-        return new LatencyPercentiles(
-            durations.Length,
-            NearestRank.Of(durations, 50),
-            NearestRank.Of(durations, 95),
-            NearestRank.Of(durations, 99),
-            spans.Count(s => s.StatusCode == 2));
+        }
     }
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
@@ -810,20 +837,4 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     // The browser-minted correlation key, when present on the occurrence.
     private static string? Session(IReadOnlyDictionary<string, string> attrs) =>
         attrs.TryGetValue("tamp.session.id", out var v) ? v : null;
-
-    private static IQueryable<IngestedSpan> WindowedSpans(IQuerySession session, SpanQuery query)
-    {
-        var q = session.Query<IngestedSpan>()
-            .Where(s => s.ProjectId == query.ProjectId
-                && s.StartUnixNano >= query.Window.StartUnixNano
-                && s.StartUnixNano < query.Window.EndUnixNano);
-        if (query.ServiceId is Guid serviceId)
-            q = q.Where(s => s.ServiceId == serviceId);
-        if (query.EnvironmentId is Guid envId)
-            q = q.Where(s => s.EnvironmentId == envId);
-        if (query.VersionId is Guid verId)
-            q = q.Where(s => s.VersionId == verId);
-        return q;
-    }
-
 }
