@@ -119,6 +119,49 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     }
 
     [Fact]
+    public async Task Area_query_matches_triage_tags_and_falls_back_to_the_service_namespace()
+    {
+        var project = await fx.NewProjectAsync();
+        var billingSvc = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "ledger", Namespace = "billing" };
+        var otherSvc = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "gateway", Namespace = "edge" };
+        var taggedElsewhere = OnService(NewIssue(project.Id, IssueStatus.Unresolved), otherSvc.Id);
+        var untaggedInNamespace = OnService(NewIssue(project.Id, IssueStatus.Unresolved), billingSvc.Id);
+        var retaggedOutOfNamespace = OnService(NewIssue(project.Id, IssueStatus.Unresolved), billingSvc.Id);
+        var unrelated = OnService(NewIssue(project.Id, IssueStatus.Unresolved), otherSvc.Id);
+        await fx.StoreAsync(billingSvc, otherSvc, taggedElsewhere, untaggedInNamespace, retaggedOutOfNamespace, unrelated);
+        using var editor = fx.As(PostgresApiFixture.EditorEmail);
+        var areas = $"/api/projects/{project.Id}/areas";
+        var billing = await (await editor.PostAsJsonAsync(areas, new CreateAreaRequest("billing"))).Content.ReadFromJsonAsync<AreaView>();
+        var payments = await (await editor.PostAsJsonAsync(areas, new CreateAreaRequest("payments"))).Content.ReadFromJsonAsync<AreaView>();
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsync(
+            $"/api/projects/{project.Id}/issues/{taggedElsewhere.Id}/areas/{billing!.Id}", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsync(
+            $"/api/projects/{project.Id}/issues/{retaggedOutOfNamespace.Id}/areas/{payments!.Id}", null)).StatusCode);
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        async Task<List<Guid>> Ids(string q) =>
+            (await viewer.GetFromJsonAsync<List<Issue>>($"/api/projects/{project.Id}/issues?q={Uri.EscapeDataString(q)}"))!
+                .Select(i => i.Id).Order().ToList();
+        static List<Guid> Expect(params Issue[] issues) => issues.Select(i => i.Id).Order().ToList();
+
+        // Tagged billing on a service in another namespace: in. Untagged on a billing-namespace service: in through the
+        // fallback. Tagged payments on a billing-namespace service: out, its tag speaks for it.
+        Assert.Equal(Expect(taggedElsewhere, untaggedInNamespace), await Ids("area:billing"));
+        Assert.Equal(Expect(retaggedOutOfNamespace), await Ids("area:payments"));
+        // Values OR together: the edge namespace contributes only its untagged issue.
+        Assert.Equal(Expect(retaggedOutOfNamespace, unrelated), await Ids("area:edge,payments"));
+        // Other constraints still AND with it, and names are case-insensitive.
+        Assert.Equal(Expect(untaggedInNamespace), await Ids("area:BILLING service:ledger"));
+        Assert.Empty(await Ids("area:nowhere"));
+    }
+
+    private static Issue OnService(Issue issue, Guid serviceId)
+    {
+        issue.ServiceId = serviceId;
+        return issue;
+    }
+
+    [Fact]
     public async Task Enforcement_reflects_the_stored_posture()
     {
         using var client = fx.As(PostgresApiFixture.ViewerEmail);
