@@ -4,8 +4,9 @@ namespace Tamp.Observer.RawBucket.Abstractions;
 /// One ready raw event drained from the bucket: its envelope, payload bytes, and an opaque
 /// provider handle the reader uses to acknowledge consumption.
 /// </summary>
-/// <param name="QuarantineReason">Set when the reader has given up on the item (TOBS-132): it was handed out too many
-/// times without being acknowledged (it failed or crashed the evaluator each time), or it is malformed. The evaluator
+/// <param name="QuarantineReason">Set when the reader has given up on the item (TOBS-132, TOBS-133): it was handed out
+/// too many times without being acknowledged (it failed or crashed the evaluator each time, other than transiently),
+/// or it is malformed. The evaluator
 /// quarantines it with this reason instead of evaluating it, so one bad item cannot block the bucket.</param>
 public sealed record RawBucketItem(RawEnvelope Envelope, byte[] Payload, object Handle, string? QuarantineReason = null);
 
@@ -26,12 +27,16 @@ public interface IRawBucketReader
 }
 
 /// <summary>
-/// Implemented by raw-bucket readers that redeliver an unacknowledged item and give up on it after too many deliveries
-/// (TOBS-132). The evaluator reports why an item failed, so the quarantine record it eventually gets names the error.
+/// Implemented by raw-bucket readers that redeliver an unacknowledged item and give up on it after too many failed
+/// attempts (TOBS-132, TOBS-133). The evaluator reports why an item failed, so the quarantine record it eventually gets
+/// names the error, and whether the failure was transient: a transient failure (the store is unreachable or timed
+/// out) is retried as often as it takes and never counts towards giving up; any other failure does.
 /// Recording is best effort: an implementation never throws, so the original failure is what propagates.
 /// </summary>
 public interface IRawBucketFailureRecorder
 {
-    /// <summary>Remember <paramref name="error"/> as the latest reason <paramref name="item"/> could not be consumed.</summary>
-    Task RecordFailureAsync(RawBucketItem item, Exception error, CancellationToken ct = default);
+    /// <summary>Remember <paramref name="error"/> as the latest reason <paramref name="item"/> could not be consumed.
+    /// <paramref name="transient"/> is true when the failure passes on its own and must not count against the
+    /// item.</summary>
+    Task RecordFailureAsync(RawBucketItem item, Exception error, bool transient, CancellationToken ct = default);
 }

@@ -5,6 +5,13 @@ namespace Tamp.Observer.Domain;
 /// the transient raw bucket: raw is flow, quarantine is custody. Rejected events sit here with a
 /// reason, inspectable, which is the only debugging surface for an air-gapped site you cannot
 /// interrogate live.
+/// <para>
+/// A record covers either a whole raw item (it could not be parsed, held no resource, or the raw bucket gave up on it
+/// after repeated failures) or one resource of an item whose other resources were admitted (TOBS-133): the collector
+/// batches requests from different senders into one item, so each resource is judged on its own.
+/// <see cref="ResourceIndex"/> tells the two apart. The quarantined bytes themselves (the whole item, or a standalone
+/// OTLP payload holding just the rejected resource) are kept apart from the record, under the same id, for replay.
+/// </para>
 /// </summary>
 public class QuarantinedEvent
 {
@@ -32,6 +39,18 @@ public class QuarantinedEvent
     /// <summary>The project key the event claimed, if any (for triage).</summary>
     public string? ClaimedProjectKey { get; set; }
 
-    /// <summary>Size of the raw payload that was rejected.</summary>
+    /// <summary>The <c>service.name</c> the rejected resource claimed, if any (for triage). Null for a whole item.</summary>
+    public string? ClaimedServiceName { get; set; }
+
+    /// <summary>Size of the payload that was rejected: the whole item, or the standalone payload of the rejected
+    /// resource.</summary>
     public int PayloadBytes { get; set; }
+
+    /// <summary>The position of the rejected resource in the raw item (TOBS-133), or null when the whole item was
+    /// quarantined.</summary>
+    public int? ResourceIndex { get; set; }
+
+    /// <summary>The spans, log records and metric points in the rejected payload; 0 when they could not be counted
+    /// (an item that does not parse).</summary>
+    public int RecordCount { get; set; }
 }

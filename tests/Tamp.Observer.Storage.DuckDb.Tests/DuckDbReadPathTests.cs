@@ -235,8 +235,10 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Contains(new MetricLatest("queue.depth", a, 3.25, 600, MetricKinds.Gauge, 1), latest);
         Assert.Contains(new MetricLatest("queue.depth", b, 9, 150, MetricKinds.Gauge, 1), latest);
 
+        // Across services, each bucket combines every service live at its newest instant (TOBS-158): b's 9 is the
+        // gauge's other series in both, so they average with a's 2.5 and 3.25.
         var all = await Reads.GetMetricSeriesAsync(project, "queue.depth", window, buckets: 2);
-        Assert.Equal([new MetricBucket(0, 2.5), new MetricBucket(500, 3.25)], all);
+        Assert.Equal([new MetricBucket(0, 5.75), new MetricBucket(500, 6.125)], all);
 
         var onlyB = await Reads.GetMetricSeriesAsync(project, "queue.depth", window, buckets: 2, serviceId: b);
         Assert.Equal([new MetricBucket(0, 9), new MetricBucket(500, null)], onlyB);
@@ -248,10 +250,12 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
     }
 
     /// <summary>
-    /// TOBS-155: points of one metric that share a timestamp are combined the same way on both tiers, whatever order
-    /// each scan returns them in: a sum adds them (in ascending order, so 0.1 + 0.2 + 0.3 is one fixed double), a gauge
-    /// averages them, a non-finite point beside a finite one is left out, and an all-non-finite tie stays non-finite in
-    /// the latest read but is a null bucket in the series. Points stored before the kind was recorded read as gauges.
+    /// TOBS-155: the attribute sets of one metric that share a timestamp are combined the same way on both tiers,
+    /// whatever order each scan returns them in: a sum adds them (in ascending order, so 0.1 + 0.2 + 0.3 is one fixed
+    /// double), a gauge averages them, a non-finite point beside a finite one is left out, and an all-non-finite tie
+    /// stays non-finite in the latest read but is a null bucket in the series. Points stored before the kind was
+    /// recorded read as gauges. TOBS-158: the instances differ too, so DuckDB's series key, built from the document's
+    /// instance and attributes, has to match the floor's.
     /// </summary>
     [Fact]
     public async Task Tied_metric_points_combine_identically_on_Postgres_and_DuckDB()
@@ -259,17 +263,17 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         var project = Guid.NewGuid();
         var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
         await db.Save(
-            Metric(project, a, "bytes.sent", 0.3, 600, MetricKinds.Sum),
-            Metric(project, a, "bytes.sent", 0.1, 600, MetricKinds.Sum),
-            Metric(project, a, "bytes.sent", 0.2, 600, MetricKinds.Sum),
-            Metric(project, a, "bytes.sent", 50, 100, MetricKinds.Sum), // older: not part of the latest reading
-            Metric(project, a, "temp", 30, 400),
-            Metric(project, a, "temp", 20, 400),
-            Metric(project, a, "temp", double.NaN, 400),
-            Metric(project, b, "temp", 99, 300), // another service: its own reading
-            Metric(project, a, "stale", double.NaN, 700),
-            Metric(project, a, "stale", double.PositiveInfinity, 700),
-            Metric(project, a, "stale", 1, 200));
+            Metric(project, a, "bytes.sent", 0.3, 600, MetricKinds.Sum, "x"),
+            Metric(project, a, "bytes.sent", 0.1, 600, MetricKinds.Sum, "y", instance: "instance-2"),
+            Metric(project, a, "bytes.sent", 0.2, 600, MetricKinds.Sum, "z"),
+            Metric(project, a, "bytes.sent", 50, 100, MetricKinds.Sum, "x"), // older point of x: not in the latest reading
+            Metric(project, a, "temp", 30, 400, attribute: "p"),
+            Metric(project, a, "temp", 20, 400, attribute: "q"),
+            Metric(project, a, "temp", double.NaN, 400, attribute: "r"),
+            Metric(project, b, "temp", 100, 300), // another service: its own reading
+            Metric(project, a, "stale", double.NaN, 700, attribute: "s"),
+            Metric(project, a, "stale", double.PositiveInfinity, 700, attribute: "t"),
+            Metric(project, a, "stale", 1, 200, attribute: "s"));
         var window = new TimeWindow(0, 1000);
         var postgres = new Tamp.Observer.Storage.Postgres.MartenObservabilityStore(db.Store, db.ConnectionString);
 
@@ -279,7 +283,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
                 new MetricLatest("bytes.sent", a, 0.1 + 0.2 + 0.3, 600, MetricKinds.Sum, 3),
                 new MetricLatest("stale", a, double.NaN, 700, MetricKinds.Gauge, 2),
                 new MetricLatest("temp", a, 25, 400, MetricKinds.Gauge, 2),
-                new MetricLatest("temp", b, 99, 300, MetricKinds.Gauge, 1),
+                new MetricLatest("temp", b, 100, 300, MetricKinds.Gauge, 1),
             ],
             latest.OrderBy(m => m.Name, StringComparer.Ordinal).ThenByDescending(m => m.TimeUnixNano));
         Assert.Equal(await postgres.GetLatestMetricsAsync(project, window), latest);
@@ -287,7 +291,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         foreach (var (name, expected) in new (string, double?[])[]
         {
             ("bytes.sent", [50, 0.1 + 0.2 + 0.3]),
-            ("temp", [25, null]), // across services: the newest instant in the bucket is service a's
+            ("temp", [50, null]), // across services: a's 30 and 20 and b's 100, live at a's instant (TOBS-158)
             ("stale", [1, null]), // the newer bucket held only non-finite points
         })
         {

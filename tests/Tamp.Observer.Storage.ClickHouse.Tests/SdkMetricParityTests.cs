@@ -74,4 +74,28 @@ public sealed class SdkMetricParityTests(ClickHouseFixture fx, PostgresFixture p
             await postgres.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Jobs, admitted.Window, 8),
             await clickhouse.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Jobs, admitted.Window, 8));
     }
+
+    /// <summary>
+    /// TOBS-158: instances and services reporting at different times, a quiet instance and a point with no value,
+    /// admitted through the tiered sink. ClickHouse reads metrics through the Postgres store, so it must combine the
+    /// instances exactly as the floor does.
+    /// </summary>
+    [Fact]
+    public async Task Instances_reporting_at_different_times_read_the_same_on_Postgres_and_ClickHouse()
+    {
+        var tiered = new CompositeTieredEventSink(new MartenEventSink(_store), fx.Sink);
+        var admitted = await SdkMetricIngest.AdmitInstancesAsync(_store, tiered, "tobs158-ch");
+        var postgres = new MartenObservabilityStore(_store, _conn);
+        var clickhouse = new ClickHouseObservabilityStore(fx.ConnectionString, postgres);
+
+        await SdkMetricIngest.AssertInstanceReadsAsync(postgres, admitted);
+        await SdkMetricIngest.AssertInstanceReadsAsync(clickhouse, admitted);
+
+        Assert.Equal(
+            await postgres.GetLatestMetricsAsync(admitted.ProjectId, admitted.Window),
+            await clickhouse.GetLatestMetricsAsync(admitted.ProjectId, admitted.Window));
+        Assert.Equal(
+            await postgres.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Done, admitted.Window, 8),
+            await clickhouse.GetMetricSeriesAsync(admitted.ProjectId, SdkMetricIngest.Done, admitted.Window, 8));
+    }
 }

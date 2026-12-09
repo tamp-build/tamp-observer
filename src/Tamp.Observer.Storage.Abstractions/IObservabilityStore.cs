@@ -105,12 +105,13 @@ public sealed record OperationIssue(string Operation, string Fingerprint, long C
 
 /// <summary>
 /// The latest reading of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
-/// value and per-service up/down tiles. It is taken at the newest timestamp the metric reported in the window, and
-/// when several points share that timestamp (one export carrying several attribute sets of the metric) they are
-/// combined by <see cref="MetricReadings"/> (TOBS-155): a sum adds them, a gauge averages them. <paramref name="Kind"/>
-/// says which rule applied (<c>"sum"</c> or <c>"gauge"</c>) and <paramref name="Points"/> how many points it
+/// value and per-service up/down tiles. It is taken at the newest timestamp the service reported the metric at in the
+/// window (<paramref name="TimeUnixNano"/>), and combines the latest point of every series of it live then (each
+/// instance and attribute set that reported within <see cref="MetricReadings.Staleness"/> of it) by
+/// <see cref="MetricReadings"/> (TOBS-155, TOBS-158): a sum adds them, a gauge averages them. <paramref name="Kind"/>
+/// says which rule applied (<c>"sum"</c> or <c>"gauge"</c>) and <paramref name="Points"/> how many series it
 /// combined, so the panel can say "sum of 3" rather than present one attribute set's value as the metric's.
-/// <paramref name="Value"/> can be NaN or +/-Infinity (TOBS-149) when every point at that timestamp was non-finite: on
+/// <paramref name="Value"/> can be NaN or +/-Infinity (TOBS-149) when every one of those points was non-finite: on
 /// the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and <c>"-Infinity"</c>, the same
 /// representation the stored point uses, and a finite value stays a JSON number.
 /// </summary>
@@ -125,8 +126,8 @@ public sealed record MetricLatest(
 
 /// <summary>
 /// One bucket of a metric series: the bucket start (Unix nanos) and the metric's reading at the newest instant in the
-/// bucket (TOBS-43), combined across the points that share that instant exactly as <see cref="MetricLatest"/> is
-/// (TOBS-155). Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value
+/// bucket (TOBS-43), combining the latest point of every series live at that instant, across services when the read
+/// names none, exactly as <see cref="MetricLatest"/> is (TOBS-155, TOBS-158). Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value
 /// (TOBS-149), so a value is always finite. <paramref name="Value"/> is null when the bucket holds no finite point
 /// (TOBS-155): no data is a gap, never a 0 that reads like a real one.
 /// </summary>
@@ -309,7 +310,9 @@ public interface IObservabilityStore
     Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>Dense per-bucket reading of a named metric over the window (TOBS-43), optionally for one service, combined
-    /// as <see cref="MetricReadings.Series"/> combines it (TOBS-155); a bucket with no finite point is null.</summary>
+    /// as <see cref="MetricReadings.Series"/> combines it (TOBS-155); a bucket with no finite point is null. Providers
+    /// pass the reducer the <see cref="MetricReadings.Staleness"/> before the window too, so the first buckets count
+    /// every instance still live there (TOBS-158).</summary>
     Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default);
 
     /// <summary>Instance-wide ingest-health history over the window (TOBS-33): per-signal event counts, errors,

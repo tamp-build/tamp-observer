@@ -44,8 +44,13 @@ public sealed class ConcurrentEvaluatorTests(PostgresFixture pg) : IClassFixture
     {
         await SeedProjectAsync("acme");
         const int rounds = 5;
-        const int evaluators = 8;
-        const int versionsEach = 4;
+        // An admit holds up to three connections at once (its read session, the version allocation and the sink's
+        // write), so four evaluators on pools of three stay within twelve, inside the Docker host's connection
+        // allowance beside the suite's other classes, where eight on default pools did not (TOBS-158). Each takes
+        // twice the versions instead, so the race is as long.
+        const int evaluators = 4;
+        const int versionsEach = 8;
+        var bounded = TestPostgres.WithMaxPoolSize(_conn, 3);
 
         for (var round = 0; round < rounds; round++)
         {
@@ -58,7 +63,7 @@ public sealed class ConcurrentEvaluatorTests(PostgresFixture pg) : IClassFixture
             var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var runs = Enumerable.Range(0, evaluators).Select(e => Task.Run(async () =>
             {
-                using var store = ObserverStore.For(_conn);
+                using var store = ObserverStore.For(bounded);
                 var items = Enumerable.Range(0, versionsEach).Select(i => Item(service, $"e{e}-v{i}")).ToArray();
                 await start.Task;
                 await DrainAsync(store, items);

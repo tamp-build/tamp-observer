@@ -180,22 +180,149 @@ public static class SdkMetricIngest
         }
     }
 
+    /// <summary>A counter two instances of <c>api</c> and one of <c>worker</c> each add to, at different times.</summary>
+    public const string Done = "jobs.total";
+
+    /// <summary>A gauge two instances of <c>api</c> report, at different times.</summary>
+    public const string Memory = "mem.used";
+
+    /// <summary>A gauge whose newer point sets no value at all, without FLAG_NO_RECORDED_VALUE (hand-built).</summary>
+    public const string Idle = "conn.idle";
+
+    /// <summary>What <see cref="AdmitInstancesAsync"/> produced: the project, its two services and a window holding
+    /// every point, starting an hour before the fresh exports.</summary>
+    public sealed record AdmittedInstances(Guid ProjectId, Guid ApiId, Guid WorkerId, TimeWindow Window);
+
+    /// <summary>
+    /// TOBS-158: seeds a project under <paramref name="projectKey"/> and admits four payloads through
+    /// <paramref name="sink"/>, so a metric's latest point comes from several instances and services reporting at
+    /// different times. Three are exported by the real SDK, one after another: <c>api</c> instance-1 (<see cref="Done"/>
+    /// 10, <see cref="Memory"/> 100), <c>api</c> instance-2 (20 and 300) and <c>worker</c> instance-1 (<see cref="Done"/>
+    /// 5). The fourth is built from the official OTLP types to place points in time: an <c>api</c> instance that went
+    /// away twenty minutes before the others reported (<see cref="Done"/> 100, <see cref="Memory"/> 1000), and an
+    /// <see cref="Idle"/> gauge reading 4 then, followed by a point at the fresh exports' time that sets no value.
+    /// </summary>
+    public static async Task<AdmittedInstances> AdmitInstancesAsync(IDocumentStore store, IEventSink sink, string projectKey)
+    {
+        await using (var s = store.LightweightSession())
+        {
+            s.Store(new Project { Key = projectKey, Name = projectKey, CreatedAtUtc = DateTimeOffset.UtcNow });
+            await s.SaveChangesAsync();
+        }
+
+        var before = NowNanos();
+        byte[] Export(string service, string instance, long done, double? memory) =>
+            SdkOtlpExport.Metrics(SdkOtlpExport.Resource(projectKey, service, "v1", "prod", instance), meter =>
+            {
+                meter.CreateCounter<long>(Done).Add(done);
+                if (memory is double m)
+                    meter.CreateGauge<double>(Memory).Record(m);
+            });
+        var first = Export("api", "instance-1", 10, 100);
+        var second = Export("api", "instance-2", 20, 300);
+        var worker = Export("worker", "instance-1", 5, null);
+        var gone = before - (long)TimeSpan.FromMinutes(20).TotalNanoseconds;
+        var handBuilt = HandBuiltPayload(projectKey, "instance-gone",
+            new Official.Metrics.V1.Metric { Name = Done, Sum = Sum(Point(gone, asInt: 100)) },
+            new Official.Metrics.V1.Metric { Name = Memory, Gauge = Gauge(Point(gone, asDouble: 1000)) },
+            new Official.Metrics.V1.Metric
+            {
+                Name = Idle,
+                Gauge = Gauge(Point(gone, asDouble: 4), new Official.Metrics.V1.NumberDataPoint { TimeUnixNano = (ulong)NowNanos() }),
+            });
+
+        var bucket = new LandedPayloadBucket(("metrics", first), ("metrics", second), ("metrics", worker), ("metrics", handBuilt));
+        var stats = await new IngestEvaluator(store, bucket, sink, NullLogger<IngestEvaluator>.Instance).DrainAsync();
+        Assert.Equal(new DrainStats(Admitted: 4, Quarantined: 0), stats);
+
+        await using var q = store.QuerySession();
+        var project = await q.Query<Project>().SingleAsync(p => p.Key == projectKey);
+        var services = await q.Query<Service>().Where(x => x.ProjectId == project.Id).ToListAsync();
+        return new AdmittedInstances(
+            project.Id,
+            services.Single(x => x.ServiceName == "api").Id,
+            services.Single(x => x.ServiceName == "worker").Id,
+            new TimeWindow(before - (long)TimeSpan.FromHours(1).TotalNanoseconds, NowNanos() + 60_000_000_000));
+    }
+
+    /// <summary>
+    /// The reads every tier must return for <see cref="AdmitInstancesAsync"/> (TOBS-158). The latest reading combines
+    /// each live instance's latest point, not only the instance that reported last: <c>api</c>'s counter totals 10 + 20
+    /// and its gauge averages 100 and 300. The instance that went quiet twenty minutes earlier is stale by then, so its
+    /// 100 is left out, but it is the reading of the bucket it reported in. A series with no service filter combines
+    /// the services the same way, rather than taking whichever reported last, and the point that set no value was
+    /// never stored, so the gauge before it is still the latest.
+    /// </summary>
+    public static async Task AssertInstanceReadsAsync(IObservabilityStore reads, AdmittedInstances admitted)
+    {
+        var latest = (await reads.GetLatestMetricsAsync(admitted.ProjectId, admitted.Window))
+            .ToDictionary(m => (m.Name, m.ServiceId), m => (m.Value, m.Kind, m.Points));
+        Assert.Equal(4, latest.Count);
+        Assert.Equal((30.0, MetricKinds.Sum, 2), latest[(Done, admitted.ApiId)]);
+        Assert.Equal((5.0, MetricKinds.Sum, 1), latest[(Done, admitted.WorkerId)]);
+        Assert.Equal((200.0, MetricKinds.Gauge, 2), latest[(Memory, admitted.ApiId)]);
+        Assert.Equal((4.0, MetricKinds.Gauge, 1), latest[(Idle, admitted.ApiId)]);
+
+        // Four buckets of about fifteen minutes: the quiet instance's points land in the third, the fresh ones in the last.
+        async Task<double?[]> Series(string name, Guid? service) =>
+            (await reads.GetMetricSeriesAsync(admitted.ProjectId, name, admitted.Window, buckets: 4, service))
+                .Select(b => b.Value).ToArray();
+        Assert.Equal([null, null, 100.0, 30.0], await Series(Done, admitted.ApiId));
+        Assert.Equal([null, null, null, 5.0], await Series(Done, admitted.WorkerId));
+        Assert.Equal([null, null, 100.0, 35.0], await Series(Done, null));
+        Assert.Equal([null, null, 1000.0, 200.0], await Series(Memory, null));
+        Assert.Equal([null, null, 4.0, null], await Series(Idle, admitted.ApiId));
+    }
+
     private static KeyValuePair<string, object?> Tag(string key, string value) => new(key, value);
 
-    // The service resource SdkOtlpExport.Resource builds, as the official types carry it.
-    private static byte[] FlaggedPayload(string projectKey, long at)
+    private static Official.Metrics.V1.NumberDataPoint Point(long at, double? asDouble = null, long? asInt = null)
+    {
+        var dp = new Official.Metrics.V1.NumberDataPoint { TimeUnixNano = (ulong)at };
+        if (asInt is long i) dp.AsInt = i; else dp.AsDouble = asDouble ?? 0;
+        return dp;
+    }
+
+    private static Official.Metrics.V1.Gauge Gauge(params Official.Metrics.V1.NumberDataPoint[] points)
+    {
+        var gauge = new Official.Metrics.V1.Gauge();
+        gauge.DataPoints.AddRange(points);
+        return gauge;
+    }
+
+    private static Official.Metrics.V1.Sum Sum(params Official.Metrics.V1.NumberDataPoint[] points)
+    {
+        var sum = new Official.Metrics.V1.Sum
+        {
+            AggregationTemporality = Official.Metrics.V1.AggregationTemporality.Cumulative, IsMonotonic = true,
+        };
+        sum.DataPoints.AddRange(points);
+        return sum;
+    }
+
+    // The service resource SdkOtlpExport.Resource builds for api, as the official types carry it, with the metrics given.
+    private static byte[] HandBuiltPayload(string projectKey, string instance, params Official.Metrics.V1.Metric[] metrics)
     {
         var resource = new Official.Resource.V1.Resource();
         foreach (var (key, value) in new[]
         {
             (ResourceKeys.ServiceName, "api"), (ResourceKeys.ServiceVersion, "v1"),
-            (ResourceKeys.ServiceInstanceId, "instance-1"), (ResourceKeys.ProjectKey, projectKey),
+            (ResourceKeys.ServiceInstanceId, instance), (ResourceKeys.ProjectKey, projectKey),
             (ResourceKeys.DeploymentEnvironment, "prod"),
         })
             resource.Attributes.Add(new Official.Common.V1.KeyValue
             {
                 Key = key, Value = new Official.Common.V1.AnyValue { StringValue = value },
             });
+        var scope = new Official.Metrics.V1.ScopeMetrics { Scope = new Official.Common.V1.InstrumentationScope { Name = "hand.built" } };
+        scope.Metrics.AddRange(metrics);
+        var rm = new Official.Metrics.V1.ResourceMetrics { Resource = resource };
+        rm.ScopeMetrics.Add(scope);
+        return new Official.Metrics.V1.MetricsData { ResourceMetrics = { rm } }.ToByteArray();
+    }
+
+    private static byte[] FlaggedPayload(string projectKey, long at)
+    {
         var gauge = new Official.Metrics.V1.Gauge();
         gauge.DataPoints.Add(new Official.Metrics.V1.NumberDataPoint { TimeUnixNano = (ulong)at, AsDouble = 5 });
         gauge.DataPoints.Add(new Official.Metrics.V1.NumberDataPoint
@@ -204,11 +331,7 @@ public static class SdkMetricIngest
             AsDouble = 0,
             Flags = (uint)Official.Metrics.V1.DataPointFlags.NoRecordedValueMask,
         });
-        var scope = new Official.Metrics.V1.ScopeMetrics { Scope = new Official.Common.V1.InstrumentationScope { Name = "hand.built" } };
-        scope.Metrics.Add(new Official.Metrics.V1.Metric { Name = Connections, Gauge = gauge });
-        var rm = new Official.Metrics.V1.ResourceMetrics { Resource = resource };
-        rm.ScopeMetrics.Add(scope);
-        return new Official.Metrics.V1.MetricsData { ResourceMetrics = { rm } }.ToByteArray();
+        return HandBuiltPayload(projectKey, "instance-1", new Official.Metrics.V1.Metric { Name = Connections, Gauge = gauge });
     }
 
     private static long NowNanos() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;

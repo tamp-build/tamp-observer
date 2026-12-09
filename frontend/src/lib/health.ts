@@ -222,6 +222,8 @@ export interface HealthKpisLike {
   dominantStream?: string | null;
   rejected24h: Num;
   deadLetters: Num;
+  /** The spans, log records and metric points in the last 24 hours' quarantine records (TOBS-133). */
+  rejectedRecords24h?: Num;
 }
 
 /** One KPI tile. */
@@ -237,7 +239,9 @@ export interface KpiTile {
  * The KPI tiles (TOBS-147). A tile that describes a tier shows only when the tier is configured: no Valkey tile
  * without Valkey. The ingest-loss figures are defined, not implied: Rejected is what the evaluator quarantined in
  * the last 24 hours, Quarantined is everything it holds, and there is no "dropped" figure, because every event the
- * evaluator reads is stored or quarantined and nothing counts events lost before it.
+ * evaluator reads is stored or quarantined and nothing counts events lost before it. A quarantine record is a whole
+ * raw item or one rejected resource of an item whose other resources were admitted (TOBS-133), so the Rejected tile
+ * also says how many spans, log records and metric points those records hold.
  */
 export function kpiTiles(k: HealthKpisLike, t: StorageTiers, freshnessTargetSec: Num): KpiTile[] {
   const count = (v: Num) => (num(v) ?? 0).toLocaleString("en-US");
@@ -269,7 +273,7 @@ export function kpiTiles(k: HealthKpisLike, t: StorageTiers, freshnessTargetSec:
       key: "rejected",
       label: "Rejected · 24h",
       value: count(k.rejected24h),
-      note: "quarantined by the evaluator: unknown or missing project key, missing service, unparseable payload",
+      note: `quarantined by the evaluator: unknown or missing project key, missing service, unparseable payload, a write that kept failing · ${count(k.rejectedRecords24h)} records`,
     },
     {
       key: "quarantined",
