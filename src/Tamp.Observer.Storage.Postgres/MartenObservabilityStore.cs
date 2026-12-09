@@ -305,6 +305,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return list;
     }
 
+    /// <summary>Served from the signal rollup on this same Postgres (TOBS-33).</summary>
+    public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default)
+        => RollupReads.IngestHealthSeriesAsync(_connectionString, window, buckets, ct);
+
     public async Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default)
     {
         buckets = Math.Clamp(buckets, 1, 500);

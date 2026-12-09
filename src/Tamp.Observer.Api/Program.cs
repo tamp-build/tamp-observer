@@ -486,13 +486,15 @@ api.MapGet("/health/storage", async (HttpContext http, IAllowedIdentityStore all
 
 // Full Storage & health aggregation (ADR 0014, README 7.8): live Valkey + Postgres + pipeline + components.
 // AdministerInstance only. Poll from the UI while the tab is visible.
-api.MapGet("/health/overview", async (HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
+// window = 1h (default) | 6h | 24h picks the history chart window (TOBS-33).
+api.MapGet("/health/overview", async (
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, string? window, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
         var clickHouse = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
-        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouse, docs, ct);
+        var view = await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouse, docs, store, window, ct);
         return Results.Ok(view);
     })
     .WithName("HealthOverview")

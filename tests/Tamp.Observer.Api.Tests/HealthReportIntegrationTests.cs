@@ -1,0 +1,119 @@
+using Marten;
+using StackExchange.Redis;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
+using Testcontainers.PostgreSql;
+using Testcontainers.Redis;
+using Xunit;
+
+namespace Tamp.Observer.Api.Tests;
+
+/// <summary>
+/// The whole Storage and health report against a real Postgres and Valkey (TOBS-33): the rollup-backed KPIs and
+/// history, the retention section from a real scheduler pass, the Postgres tier stats and the raw-bucket stream.
+/// Proves the I/O half of <see cref="HealthReport"/> reads what the evaluator writes, and degrades to "not
+/// collected" rather than failing when a source is missing.
+/// </summary>
+[Trait("Category", "Integration")]
+public sealed class HealthReportIntegrationTests : IAsyncLifetime
+{
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly RedisContainer _valkey = new RedisBuilder("valkey/valkey:8-alpine").Build();
+    private IDocumentStore _docs = null!;
+    private string _conn = null!;
+
+    public async Task InitializeAsync()
+    {
+        await Task.WhenAll(_postgres.StartAsync(), _valkey.StartAsync());
+        _conn = _postgres.GetConnectionString();
+        _docs = ObserverStore.For(_conn);
+    }
+
+    public async Task DisposeAsync()
+    {
+        _docs.Dispose();
+        await Task.WhenAll(_postgres.DisposeAsync().AsTask(), _valkey.DisposeAsync().AsTask());
+    }
+
+    private static long[] Waits(long nanos, int count)
+    {
+        var h = LatencyHistogram.Empty();
+        for (var i = 0; i < count; i++) LatencyHistogram.Observe(h, nanos);
+        return h;
+    }
+
+    [Fact]
+    public async Task Report_reads_the_rollup_retention_postgres_and_valkey()
+    {
+        await RollupSchema.EnsureAsync(_conn);
+        // Two minutes back is inside both the 15 min KPI window and the 1 h history, and is a whole minute.
+        var bucket = HealthLogic.CompleteWindow(DateTimeOffset.UtcNow, TimeSpan.FromMinutes(2)).StartUnixNano;
+        var rows = new[]
+        {
+            new SignalRollupRow(Guid.NewGuid(), Guid.NewGuid(), "span", bucket, 90, 9, 900,
+                LatencyHistogram.Empty(), LatencyHistogram.Empty(), Waits(2_000_000_000, 90), 3_000_000_000),
+            new SignalRollupRow(Guid.NewGuid(), Guid.NewGuid(), "log", bucket, 45, 0, 450,
+                LatencyHistogram.Empty(), LatencyHistogram.Empty()),
+        };
+        await new MartenEventSink(_docs).WriteAsync(new AdmittedBatch([], [], [], [], [], [], new RollupDelta(rows, [], [], [])));
+        await RetentionRunner.RunOnceAsync(_conn, _docs,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), DateTimeOffset.UtcNow);
+
+        // A raw stream with one delivered-but-unacked entry in the evaluator group.
+        var valkeyConn = _valkey.GetConnectionString();
+        await using (var mux = await ConnectionMultiplexer.ConnectAsync(valkeyConn))
+        {
+            var db = mux.GetDatabase();
+            await db.StreamAddAsync("tamp.observer.raw", "payload", "x");
+            await db.StreamCreateConsumerGroupAsync("tamp.observer.raw", "evaluator", "0-0");
+            await db.StreamReadGroupAsync("tamp.observer.raw", "evaluator", "worker-1", ">", 1);
+        }
+
+        var view = await HealthReport.BuildAsync(
+            _conn, valkeyConn, "postgres", clickHouse: false, _docs, new MartenObservabilityStore(_docs, _conn), "1h", CancellationToken.None);
+
+        Assert.Equal("healthy", view.OverallStatus);
+        Assert.Equal(0.15, view.Kpis.IngestRatePerSec); // 135 events over 900 s
+        Assert.InRange(view.Kpis.FreshnessP95Sec!.Value, 1.0, 2.2);
+
+        var history = Assert.IsType<HealthHistory>(view.History);
+        Assert.Equal("1h", history.Window);
+        Assert.Equal(60, history.BucketSeconds);
+        Assert.Equal(60, history.FreshnessP95Sec.Count);
+        Assert.Equal(1.5, history.Throughput.Single(t => t.Signal == "span").PerSecond!.Sum());
+        Assert.Equal(0.75, history.Throughput.Single(t => t.Signal == "log").PerSecond!.Sum());
+        Assert.Equal(3.0, history.RawBucketWaitMaxSec.Single(v => v is not null));
+
+        Assert.Equal("ok", view.Retention.Status);
+        Assert.Equal(60, view.Retention.IntervalMinutes);
+        var rollup = view.Retention.Types.Single(t => t.Type == "rollup");
+        Assert.Equal(90, rollup.KeepDays);
+        Assert.True(rollup.SizeBytes > 0);
+        Assert.NotNull(rollup.Oldest);
+        Assert.Equal(30, view.Retention.Types.Single(t => t.Type == "spans").KeepDays);
+
+        Assert.NotNull(view.Postgres);
+        var stream = Assert.Single(view.Valkey!.Streams);
+        Assert.Equal((1L, 1L, 1, 1), (stream.Length, stream.Pending, stream.Consumers, stream.ConsumersExpected));
+        Assert.Equal(6, view.Components.Count);
+    }
+
+    [Fact]
+    public async Task Report_without_a_rollup_or_valkey_says_not_collected_instead_of_failing()
+    {
+        // No rollup schema and no retention pass: a fresh install before the evaluator first booted.
+        var view = await HealthReport.BuildAsync(
+            _conn, valkeyConn: null, "duckdb", clickHouse: true, _docs, new FakeObservabilityStore(), "24h", CancellationToken.None);
+
+        Assert.Equal("critical", view.OverallStatus); // Valkey is not configured, so buffering cannot be read
+        Assert.Null(view.Valkey);
+        Assert.Null(view.Kpis.IngestRatePerSec);
+        Assert.Null(view.Kpis.FreshnessP95Sec);
+        Assert.Null(view.History);
+        Assert.Equal("off", view.Retention.Status);
+        Assert.All(view.Retention.Types, t => Assert.Null(t.KeepDays));
+        Assert.True(view.Duck.Enabled);
+        Assert.Equal("ok", view.Pipeline.Single(p => p.Name == "ClickHouse").Status);
+    }
+}

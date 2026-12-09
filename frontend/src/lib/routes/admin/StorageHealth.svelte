@@ -1,17 +1,21 @@
 <script lang="ts">
   // Storage & health (README 7.8): the pipeline-health dashboard, matched to the design. Live data where the API
-  // can source it (Valkey, Postgres, pipeline, KPIs, and per-component CPU/memory/restarts/uptime from the k8s
-  // metrics API, TOBS-33); sections that need data we do not collect yet (throughput and freshness history,
-  // retention schedule, the health-event log) show an honest "not collected yet" rather than fabricated numbers.
-  // Polls every 15s while the tab is visible.
+  // can source it (Valkey, Postgres, pipeline, KPIs, per-component CPU/memory/restarts/uptime from the k8s metrics
+  // API, and from TOBS-33 the throughput, freshness and raw-bucket lag history from the rollup plus the retention
+  // schedule the evaluator reports). What has no honest source yet (volume capacity, replay throughput, the
+  // health-event log) shows "not collected" rather than fabricated numbers. Polls every 15s while visible.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
   import LoadingState from "../../components/ui/LoadingState.svelte";
   import ErrorState from "../../components/ui/ErrorState.svelte";
   import Icon from "../../components/ui/Icon.svelte";
-  import { bytes, int64 } from "../../format";
+  import HealthChart from "../../components/ui/HealthChart.svelte";
+  import { bytes, int64, timeAgo } from "../../format";
+  import { age, keep, num, rate, seconds, until } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
+  type HistoryWindow = "1h" | "6h" | "24h";
+  const windows: HistoryWindow[] = ["1h", "6h", "24h"];
 
   let data = $state<Health | null>(null);
   let loading = $state(true);
@@ -19,6 +23,7 @@
   let autoRefresh = $state(true);
   let checkedAt = $state<number>(Date.now());
   let tick = $state(0); // drives the "checked Ns ago" label
+  let win = $state<HistoryWindow>("1h");
 
   const statusClass: Record<string, string> = { ok: "ok", warn: "warn", crit: "crit", off: "off", healthy: "ok", degraded: "warn", critical: "crit" };
   function pill(s: string): string {
@@ -31,7 +36,7 @@
 
   async function load() {
     error = null;
-    const { data: d, response } = await api.GET("/api/health/overview");
+    const { data: d, response } = await api.GET("/api/health/overview", { params: { query: { window: win } } });
     if (d) {
       data = d;
       checkedAt = Date.now();
@@ -59,6 +64,14 @@
     } catch {
       /* clipboard blocked */
     }
+  }
+  function pickWindow(w: HistoryWindow) {
+    if (w === win) return;
+    win = w;
+    load();
+  }
+  function perSec(v: number | string | null | undefined): string {
+    return `${rate(v)}/s`;
   }
   function pct(used: number, max: number): number {
     return max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
@@ -95,8 +108,8 @@
 
   <!-- KPI tiles -->
   <div class="tiles">
-    <div class="tile"><span class="h">Ingest rate</span><span class="big">{data.kpis.ingestRatePerSec ?? "—"}<span class="unit"> events/s</span></span><span class="muted small">live rate not collected yet</span></div>
-    <div class="tile"><span class="h">Freshness p95</span><span class="big">{data.kpis.freshnessP95Sec ?? "—"}<span class="unit"> s</span></span><span class="muted small">received → queryable · target under 10s</span></div>
+    <div class="tile"><span class="h">Ingest rate</span><span class="big">{rate(data.kpis.ingestRatePerSec)}<span class="unit"> events/s</span></span><span class="muted small">{data.kpis.ingestRatePerSec != null ? "all signals · last 15 min" : "rollup not collected yet"}</span></div>
+    <div class="tile"><span class="h">Freshness p95</span><span class="big">{seconds(data.kpis.freshnessP95Sec)}</span><span class="muted small">received → queryable · target under {seconds(data.history?.freshnessTargetSec ?? 10)}</span></div>
     <div class="tile"><span class="h">Buffered in Valkey</span><span class="big">{int64(data.kpis.bufferedPending).toLocaleString()}<span class="unit"> pending</span></span><span class="small" style="color:var(--muted)">{data.kpis.dominantStream ? `in ${data.kpis.dominantStream}` : "drained"}</span></div>
     <div class="tile"><span class="h">Dropped · 24h</span><span class="big">{int64(data.kpis.dropped24h)}</span><span class="muted small">rejected {int64(data.kpis.rejected24h)} (bad project key)</span></div>
     <div class="tile"><span class="h">Dead letters</span><span class="big">{int64(data.kpis.deadLetters)}</span><span class="muted small">quarantined events</span></div>
@@ -120,6 +133,44 @@
         {/if}
       {/each}
     </div>
+  </section>
+
+  <!-- History (TOBS-33): throughput small multiples, then freshness and raw-bucket wait, one series per chart -->
+  <section class="history">
+    <div class="row-between">
+      <h2 class="section-title">Throughput &amp; freshness <span class="muted small">bucketed by event time, from the rollup</span></h2>
+      <div class="seg" role="group" aria-label="Chart window">
+        {#each windows as w (w)}
+          <button class="seg-btn" class:on={win === w} aria-pressed={win === w} onclick={() => pickWindow(w)}>{w}</button>
+        {/each}
+      </div>
+    </div>
+    {#if data.history}
+      {@const h = data.history}
+      <div class="panel pad">
+        <h3 class="h">Throughput by signal <span class="muted small">events/s, each on its own scale</span></h3>
+        <div class="multiples">
+          {#each h.throughput as t (t.signal)}
+            {#if t.perSecond}
+              <HealthChart label={t.label} values={t.perSecond} startUnixNano={h.startUnixNano} bucketSeconds={h.bucketSeconds} format={perSec} empty="No events in this window" />
+            {:else}
+              <div class="nochart"><span class="small muted2">{t.label}</span><span class="muted small">{t.note ?? "Not collected yet."}</span></div>
+            {/if}
+          {/each}
+        </div>
+      </div>
+      <div class="multiples two">
+        <div class="panel pad">
+          <HealthChart label="Freshness p95 · received → queryable" values={h.freshnessP95Sec} startUnixNano={h.startUnixNano} bucketSeconds={h.bucketSeconds} format={seconds} threshold={num(h.freshnessTargetSec)} thresholdLabel={`target ${seconds(h.freshnessTargetSec)}`} empty="No admissions recorded in this window" />
+        </div>
+        <div class="panel pad">
+          <HealthChart label="Raw-bucket wait · longest per bucket" values={h.rawBucketWaitMaxSec} startUnixNano={h.startUnixNano} bucketSeconds={h.bucketSeconds} format={seconds} threshold={num(h.lagThresholdSec)} thresholdLabel={`lag threshold ${seconds(h.lagThresholdSec)}`} empty="No admissions recorded in this window" />
+          <p class="muted small foot-note">How long events sat in the raw bucket before the evaluator admitted them. A rising line with pending entries in Valkey means the evaluator is falling behind.</p>
+        </div>
+      </div>
+    {:else}
+      <div class="panel pad"><p class="muted">History is not collected yet: the rollup has no data to read (the evaluator creates and fills it on admit).</p></div>
+    {/if}
   </section>
 
   <!-- Valkey -->
@@ -200,11 +251,40 @@
 
   <!-- Retention + Components -->
   <div class="two-col">
-    <section class="panel pad">
-      <h2 class="h">Retention &amp; disk</h2>
-      <div class="usage" style="margin-top:8px"><div class="row-between"><span>Postgres volume (used)</span><span class="mono">{data.postgres ? bytes(data.postgres.dbSizeBytes) : "—"}</span></div></div>
-      <p class="muted small">Per-type retention schedule and volume limits need the retention scheduler (TOBS-24), not collected yet.</p>
+    {#if data.retention}
+    {@const r = data.retention}
+    <section class="panel retention">
+      <div class="pad ret-head">
+        <h2 class="h">Retention &amp; disk</h2>
+        <span class="pill {pill(r.status)}">{r.status === "ok" ? "On schedule" : r.status === "warn" ? "Attention" : "Not reported"}</span>
+      </div>
+      <div class="pad ret-sched">
+        {#if r.lastPurgeAt}
+          <span class="small">Last purge <span class="mono">{timeAgo(r.lastPurgeAt)}</span>{r.lastPurgeRemoved != null ? ` · ${int64(r.lastPurgeRemoved).toLocaleString()} rows removed` : ""}</span>
+          <span class="small">Next purge <span class="mono">{until(r.nextPurgeAt, Date.now())}</span>{r.intervalMinutes != null ? ` · every ${r.intervalMinutes} min` : ""}</span>
+        {/if}
+        {#if r.note}<span class="small" class:warntext={r.status === "warn"} class:muted={r.status !== "warn"}>{r.note}</span>{/if}
+      </div>
+      <div class="scroll-x"><div class="ret-wrap">
+        <div class="ret th"><span>Data</span><span class="num">Keep</span><span class="num">Size</span><span class="num">Oldest</span><span>Status</span></div>
+        {#each r.types as t (t.type)}
+          <div class="ret" class:warnrow={t.status === "warn"}>
+            <span>{t.label}</span>
+            <span class="num mono">{keep(t.keepDays)}</span>
+            <span class="num mono">{t.sizeBytes != null ? bytes(t.sizeBytes) : "n/a"}</span>
+            <span class="num mono">{t.oldest ? age(t.oldest, Date.now()) : "none"}</span>
+            <span title={t.note ?? ""}><span class="pill {pill(t.status)}">{t.status === "ok" ? "OK" : t.status === "warn" ? "Overdue" : "Unknown"}</span></span>
+          </div>
+        {:else}
+          <div class="ret"><span class="muted">Table sizes could not be read from Postgres.</span></div>
+        {/each}
+      </div></div>
+      <div class="pad">
+        <div class="usage"><div class="row-between"><span>Postgres database (used)</span><span class="mono">{data.postgres ? bytes(data.postgres.dbSizeBytes) : "n/a"}</span></div></div>
+        <p class="muted small">{r.volumeNote}</p>
+      </div>
     </section>
+    {/if}
 
     <section id="components" class="panel comp-panel">
       <div class="pad"><h2 class="h">Components</h2></div>
@@ -213,12 +293,12 @@
         {#each data.components as c (c.name)}
           <div class="cmp">
             <span class="cname"><span>{c.name}</span><span class="mono muted tiny">{c.subtitle}</span></span>
-            <span class="num mono">{c.runningDesired ?? "—"}</span>
+            <span class="num mono">{c.runningDesired ?? "n/a"}</span>
             <span><span class="pill {pill(c.status)}">{c.status === "ok" ? "Healthy" : c.status === "warn" ? "Degraded" : "Down"}</span></span>
-            <span class="num mono">{c.cpuMillicores != null ? `${Math.round(Number(c.cpuMillicores))}m` : "—"}</span>
-            <span class="num mono">{c.memoryBytes ? bytes(c.memoryBytes) : "—"}</span>
-            <span class="num mono">{c.restarts != null ? c.restarts : "—"}</span>
-            <span class="num mono">{c.uptime ?? "—"}</span>
+            <span class="num mono">{c.cpuMillicores != null ? `${Math.round(Number(c.cpuMillicores))}m` : "n/a"}</span>
+            <span class="num mono">{c.memoryBytes ? bytes(c.memoryBytes) : "n/a"}</span>
+            <span class="num mono">{c.restarts != null ? c.restarts : "n/a"}</span>
+            <span class="num mono">{c.uptime ?? "n/a"}</span>
           </div>
         {/each}
       </div></div>
@@ -295,6 +375,24 @@
   .muted2 { color: var(--text-2); }
   .dim { margin: 0; color: var(--text-2); }
   .table-bar { display: grid; grid-template-columns: 110px minmax(0, 1fr) 70px; gap: var(--gap-2); align-items: center; }
+
+  .history { display: flex; flex-direction: column; gap: var(--gap-3); }
+  .history .h { margin: 0 0 var(--gap-3); }
+  .multiples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--gap-4) var(--gap-3); }
+  .multiples.two { grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); }
+  .nochart { display: flex; flex-direction: column; gap: 6px; justify-content: center; padding: 8px 0; }
+  .foot-note { margin: var(--gap-2) 0 0; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg-btn { background: transparent; border: 0; padding: 4px 12px; color: var(--text-2); cursor: pointer; font: inherit; }
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.on { background: var(--surface-2); color: var(--text); }
+  .retention { overflow: hidden; }
+  .ret-head { display: flex; align-items: center; justify-content: space-between; gap: var(--gap-2); padding-bottom: 0; }
+  .ret-head .h { margin: 0; }
+  .ret-sched { display: flex; flex-direction: column; gap: 2px; padding-top: var(--gap-2); }
+  .ret-wrap { min-width: 520px; }
+  .ret { display: grid; grid-template-columns: minmax(150px, 1.4fr) 100px 84px 84px 90px; gap: var(--gap-3); align-items: center; padding: 9px 14px; border-top: 1px solid var(--divider); }
+  .ret.th { padding: 8px 14px; font-size: var(--fs-label); color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
 
   .two-col { display: flex; flex-wrap: wrap; gap: var(--gap-3); align-items: flex-start; }
   .two-col > * { flex: 1 1 400px; min-width: 0; }

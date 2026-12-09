@@ -2,16 +2,19 @@ using Marten;
 using Npgsql;
 using StackExchange.Redis;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Api;
 
 // The Storage & health aggregation (ADR 0014, README 7.8): gathers live stats from the real pipeline components
 // the API can reach without extra infrastructure. Postgres (pg_stat_*) and Valkey (INFO + stream introspection)
-// are gathered live; the quarantine count is real from Marten. Ingest rate and freshness p95 come from the
-// materialized rollup (TOBS-25). The remaining time-series (throughput-by-signal history, raw:replay lag history),
-// per-pod CPU/memory/restarts, retention schedule and the health-event log need sources we do not collect yet
-// (history arrays on the health endpoint, the k8s metrics API, an events log) and come back null/empty, which
-// the page renders as honest "not collected yet" rather than fabricated numbers.
+// are gathered live; the quarantine count is real from Marten. Ingest rate, freshness and the throughput,
+// freshness and raw-bucket lag history come from the materialized rollup (TOBS-25, TOBS-33); the retention
+// section from the scheduler's own status report plus Postgres table sizes (TOBS-24, TOBS-33); per-pod
+// CPU/memory/restarts from the k8s metrics API. Anything with no honest source (volume capacity, the replay
+// throughput, a persisted health-event log) comes back null or with a note, which the page renders as "not
+// collected" rather than fabricated numbers. The decisions live in HealthLogic; this file is the I/O.
 
 public sealed record HealthView(
     string OverallStatus, string? OverallMessage,
@@ -21,7 +24,9 @@ public sealed record HealthView(
     PgTier? Postgres,
     DuckTier Duck,
     bool ClickHouseConfigured,
-    IReadOnlyList<ComponentHealth> Components);
+    IReadOnlyList<ComponentHealth> Components,
+    HealthHistory? History,
+    RetentionView Retention);
 
 public sealed record HealthKpis(
     double? IngestRatePerSec, double? FreshnessP95Sec, long BufferedPending, string? DominantStream,
@@ -42,25 +47,63 @@ public sealed record ComponentHealth(
     string Name, string Subtitle, string Status, string? RunningDesired,
     double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime);
 
+/// <summary>One signal's throughput small multiple: events/s per bucket, or null with a note when the signal has
+/// no history to draw.</summary>
+public sealed record SignalThroughput(string Signal, string Label, IReadOnlyList<double>? PerSecond, string? Note);
+
+/// <summary>The health history over the chart window (TOBS-33). Every array has one value per bucket starting at
+/// <see cref="StartUnixNano"/>, <see cref="BucketSeconds"/> apart. Freshness p95 is received to queryable;
+/// raw-bucket wait is the longest any event waited between landing in the raw bucket and being admitted. Both are
+/// bucketed by event time and read null for a bucket with no recorded wait.</summary>
+public sealed record HealthHistory(
+    string Window, long StartUnixNano, int BucketSeconds,
+    IReadOnlyList<SignalThroughput> Throughput,
+    IReadOnlyList<double?> FreshnessP95Sec,
+    IReadOnlyList<double?> RawBucketWaitMaxSec,
+    double FreshnessTargetSec, double LagThresholdSec);
+
+/// <summary>The retention section (TOBS-33): the scheduler's status and per-type keep / size / oldest.
+/// <see cref="Status"/> is ok, warn or off (not reported yet).</summary>
+public sealed record RetentionView(
+    string Status, string? Note, int? IntervalMinutes, DateTimeOffset? LastPurgeAt, DateTimeOffset? NextPurgeAt,
+    long? LastPurgeRemoved, IReadOnlyList<RetentionRow> Types, string VolumeNote);
+
+/// <summary>One retained data type: keep window (days, null until reported), size, oldest record and status.</summary>
+public sealed record RetentionRow(
+    string Type, string Label, int? KeepDays, long? SizeBytes, DateTimeOffset? Oldest, string Status, string? Note);
+
 public static class HealthReport
 {
     private const long PendingWarnThreshold = 5000; // raw-bucket backlog that counts as lagging
 
     public static async Task<HealthView> BuildAsync(
-        string pgConn, string? valkeyConn, string storeTier, bool clickHouse, IDocumentStore docs, CancellationToken ct)
+        string pgConn, string? valkeyConn, string storeTier, bool clickHouse, IDocumentStore docs,
+        IObservabilityStore store, string? window, CancellationToken ct)
     {
+        var now = DateTimeOffset.UtcNow;
         var pg = await TryPostgresAsync(pgConn, ct);
         var valkey = string.IsNullOrWhiteSpace(valkeyConn) ? null : await TryValkeyAsync(valkeyConn, ct);
         var (rejected24h, quarantineTotal) = await QuarantineAsync(docs, ct);
         var pods = await K8sMetrics.TryReadAsync(ct);
+        var thresholds = HealthLogic.Thresholds(
+            Environment.GetEnvironmentVariable("OBSERVER_HEALTH_FRESHNESS_TARGET_SEC"),
+            Environment.GetEnvironmentVariable("OBSERVER_HEALTH_LAG_THRESHOLD_SEC"));
 
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var dominant = valkey?.Streams.OrderByDescending(s => s.Pending).FirstOrDefault();
         var lagging = valkey?.LaggingCount ?? 0;
 
-        // Ingest rate + freshness p95 come from the materialized signal rollup (TOBS-25) over a recent window,
-        // replacing the former "not collected yet" placeholders. Null only if the rollup is unreachable.
-        var (ingestRate, freshnessP95Sec) = await RollupKpisAsync(pgConn, ct);
+        // Ingest rate, freshness and their history from the signal rollup (TOBS-25, TOBS-33), read through the
+        // store; a store with no rollup read of its own falls back to the Postgres floor, where the evaluator
+        // keeps the rollup whatever the read tier.
+        var (ingestRate, freshnessP95Sec) = HealthLogic.Kpis(
+            await IngestSeriesAsync(store, pgConn, HealthLogic.CompleteWindow(now, HealthLogic.KpiWindow), 1, ct),
+            HealthLogic.KpiWindow);
+        var historyWindow = HealthLogic.Window(window);
+        var history = HealthLogic.History(
+            await IngestSeriesAsync(store, pgConn, HealthLogic.CompleteWindow(now, historyWindow.Span), historyWindow.Buckets, ct),
+            historyWindow, thresholds);
+        var retention = HealthLogic.Retention(await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now);
 
         var kpis = new HealthKpis(
             IngestRatePerSec: ingestRate, FreshnessP95Sec: freshnessP95Sec,
@@ -68,7 +111,7 @@ public static class HealthReport
             Dropped24h: 0, Rejected24h: rejected24h, DeadLetters: quarantineTotal);
 
         var pgOk = pg is not null;
-        var valkeyStatus = valkey is null ? "crit" : lagging > 0 ? "warn" : "ok";
+        var valkeyStatus = HealthLogic.ValkeyStatus(valkey);
         var pipeline = new List<PipelineStage>
         {
             new("Receivers", "ok", ["OTLP gRPC :4317", "OTLP HTTP :4318", "POST /ingest/replay"], null),
@@ -84,89 +127,61 @@ public static class HealthReport
             new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),
         };
 
-        var overall = valkeyStatus == "crit" || !pgOk ? "critical" : lagging > 0 ? "degraded" : "healthy";
-        var overallMsg = overall switch
-        {
-            "critical" => valkey is null ? "Valkey is unreachable; ingest buffering cannot be read." : "Postgres is unreachable.",
-            "degraded" => $"{dominant?.Name ?? "a stream"} is backing up ({buffered:N0} pending). Ingest is still accepting; nothing dropped.",
-            _ => null,
-        };
+        var (overall, overallMsg) = HealthLogic.Overall(valkey, pgOk);
 
         var components = new List<ComponentHealth>
         {
-            Component("API", "api", "serves UI + DuckDB", "ok", pods),
-            Component("Collector", "collector", "Go OTel", "ok", pods),
-            Component("Evaluator", "evaluator", ".NET workers", lagging > 0 ? "warn" : "ok", pods),
-            Component("Valkey", "valkey", "streams", valkey is null ? "crit" : "ok", pods),
-            Component("Postgres", "postgres", "write store", pgOk ? "ok" : "crit", pods),
-            Component("Dex", "dex", "OIDC broker", "ok", pods),
+            HealthLogic.Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
+            HealthLogic.Component("Collector", "collector", "Go OTel", "ok", pods, now),
+            HealthLogic.Component("Evaluator", "evaluator", ".NET workers", lagging > 0 ? "warn" : "ok", pods, now),
+            HealthLogic.Component("Valkey", "valkey", "streams", valkey is null ? "crit" : "ok", pods, now),
+            HealthLogic.Component("Postgres", "postgres", "write store", pgOk ? "ok" : "crit", pods, now),
+            HealthLogic.Component("Dex", "dex", "OIDC broker", "ok", pods, now),
         };
 
         return new HealthView(
             overall, overallMsg, kpis, pipeline, valkey, pg,
-            new DuckTier(storeTier == "duckdb", storeTier), clickHouse, components);
+            new DuckTier(storeTier == "duckdb", storeTier), clickHouse, components, history, retention);
     }
 
-    // Merge the static component descriptor with live pod metrics (TOBS-33). Pods are matched to a component by
-    // the "-<token>" segment of their name (e.g. "observer-tamp-observer-api-xxxx" -> "api"). CPU/memory sum
-    // across matched pods; running/desired counts ready pods vs matched pods; restarts/uptime come from the first
-    // matched pod. When no pod matches (not in a cluster, or no RBAC) the live fields stay null and the page shows
-    // the static status with em-dashes, exactly as before.
-    private static ComponentHealth Component(string name, string token, string subtitle, string status, IReadOnlyList<PodMetrics> pods)
-    {
-        var matched = pods.Where(p => p.Pod.Contains($"-{token}", StringComparison.Ordinal)).ToList();
-        if (matched.Count == 0)
-            return new ComponentHealth(name, subtitle, status, null, null, null, null, null);
-
-        var cpu = matched.Any(p => p.CpuMillicores is not null) ? matched.Sum(p => p.CpuMillicores ?? 0) : (double?)null;
-        var mem = matched.Any(p => p.MemoryBytes is not null) ? matched.Sum(p => p.MemoryBytes ?? 0) : (long?)null;
-        var running = matched.Count(p => p.Running && p.Ready);
-        var restarts = matched.Sum(p => p.Restarts);
-        var started = matched.Where(p => p.StartedAt is not null).Select(p => p.StartedAt!.Value).DefaultIfEmpty().Min();
-        var uptime = started == default ? null : FormatUptime(DateTimeOffset.UtcNow - started);
-        // A matched pod that is not ready downgrades the component status.
-        var liveStatus = running < matched.Count && status == "ok" ? "warn" : status;
-        return new ComponentHealth(name, subtitle, liveStatus, $"{running} / {matched.Count}", cpu, mem, restarts, uptime);
-    }
-
-    private static string FormatUptime(TimeSpan up) => up switch
-    {
-        { TotalDays: >= 1 } => $"{(int)up.TotalDays}d {up.Hours}h",
-        { TotalHours: >= 1 } => $"{(int)up.TotalHours}h {up.Minutes}m",
-        { TotalMinutes: >= 1 } => $"{(int)up.TotalMinutes}m",
-        _ => $"{(int)up.TotalSeconds}s",
-    };
-
-    private const int RollupKpiWindowMinutes = 15;
-
-    // Ingest rate (events/sec) and freshness p95 (seconds) from the signal rollup over the last window (TOBS-25).
-    // Returns (null, null) if the rollup table is unreachable so the page still renders "not collected yet".
-    private static async Task<(double? Rate, double? FreshP95Sec)> RollupKpisAsync(string pgConn, CancellationToken ct)
+    // The rollup series through the store abstraction, falling back to the Postgres floor when the store has no
+    // rollup read (null). Any failure reads as "no rollup", so the page shows "not collected" instead of failing.
+    private static async Task<IReadOnlyList<IngestHealthBucket>?> IngestSeriesAsync(
+        IObservabilityStore store, string pgConn, TimeWindow window, int buckets, CancellationToken ct)
     {
         try
         {
-            await using var conn = new NpgsqlConnection(pgConn);
-            await conn.OpenAsync(ct);
-            var nowNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-            var startNano = nowNano - (long)RollupKpiWindowMinutes * 60 * 1_000_000_000L;
-            long totalEvents = 0;
-            var fresh = LatencyHistogram.Empty();
-            await using var cmd = new NpgsqlCommand(
-                "SELECT event_count, fresh_hist FROM observer.observer_rollup_signal WHERE bucket_start >= @s", conn);
-            cmd.Parameters.AddWithValue("s", startNano);
-            await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct))
-            {
-                totalEvents += r.GetInt64(0);
-                LatencyHistogram.AddInto(fresh, r.GetFieldValue<long[]>(1));
-            }
-            var rate = totalEvents / (RollupKpiWindowMinutes * 60.0);
-            var freshP95Sec = LatencyHistogram.Percentile(fresh, 0.95) / 1_000_000_000.0;
-            return (rate, freshP95Sec);
+            return await store.GetIngestHealthSeriesAsync(window, buckets, ct)
+                ?? await RollupReads.IngestHealthSeriesAsync(pgConn, window, buckets, ct);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return (null, null);
+            return null;
+        }
+    }
+
+    private static async Task<IReadOnlyList<RetentionInventoryRow>?> InventoryAsync(string pgConn, CancellationToken ct)
+    {
+        try
+        {
+            return await RetentionInventory.ReadAsync(pgConn, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<RetentionStatus?> RetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
+    {
+        try
+        {
+            await using var s = docs.QuerySession();
+            return await s.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
         }
     }
 

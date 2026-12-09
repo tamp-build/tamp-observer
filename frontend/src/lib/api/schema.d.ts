@@ -436,22 +436,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{projectId}/sessions/{sessionId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["ReplaySessionDetail"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/projects/{projectId}/sessions/{sessionId}/events": {
         parameters: {
             query?: never;
@@ -660,118 +644,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{projectId}/issues/triage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["ListIssueTriage"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{projectId}/issues/{issueId}/triage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["GetIssueTriage"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{projectId}/issues/{issueId}/assignee": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put: operations["AssignIssue"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{projectId}/issues/{issueId}/areas/{areaId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put: operations["TagIssueArea"];
-        post?: never;
-        delete: operations["UntagIssueArea"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{projectId}/areas": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["ListAreas"];
-        put?: never;
-        post: operations["CreateArea"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{projectId}/assignees": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["ListAssignees"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{projectId}/issues/{issueId}/environments": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["IssueEnvironments"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -801,17 +673,6 @@ export interface components {
         AllowUserRequest: {
             email: string;
             role: null | string;
-        };
-        AreaView: {
-            /** Format: uuid */
-            id: string;
-            name: string;
-        };
-        AssigneeView: {
-            email: string;
-        };
-        AssignIssueRequest: {
-            email: null | string;
         };
         ChannelConfigUpdate: {
             smtp: null | components["schemas"]["SmtpUpdate"];
@@ -894,9 +755,6 @@ export interface components {
             logs: null | components["schemas"]["LogsOnTrace"];
             replay: null | components["schemas"]["ReplayLink"];
         };
-        CreateAreaRequest: {
-            name: string;
-        };
         DuckTier: {
             enabled: boolean;
             store: string;
@@ -905,16 +763,24 @@ export interface components {
             mode: string;
             locked: boolean;
         };
-        EnvironmentCount: {
-            /** Format: uuid */
-            environmentId: null | string;
-            /** Format: int64 */
-            count: number | string;
-        };
         EnvironmentSummary: {
             /** Format: uuid */
             id: string;
             name: string;
+        };
+        HealthHistory: {
+            window: string;
+            /** Format: int64 */
+            startUnixNano: number | string;
+            /** Format: int32 */
+            bucketSeconds: number | string;
+            throughput: components["schemas"]["SignalThroughput"][];
+            freshnessP95Sec: (null | number | string)[];
+            rawBucketWaitMaxSec: (null | number | string)[];
+            /** Format: double */
+            freshnessTargetSec: number | string;
+            /** Format: double */
+            lagThresholdSec: number | string;
         };
         HealthKpis: {
             /** Format: double */
@@ -941,6 +807,8 @@ export interface components {
             duck: components["schemas"]["DuckTier"];
             clickHouseConfigured: boolean;
             components: components["schemas"]["ComponentHealth"][];
+            history: null | components["schemas"]["HealthHistory"];
+            retention: components["schemas"]["RetentionView"];
         };
         IngestedLog: {
             /** Format: uuid */
@@ -1054,15 +922,6 @@ export interface components {
             /** Format: int64 */
             resolvedInVersionSequence: null | number | string;
         };
-        IssueTriageView: {
-            /** Format: uuid */
-            issueId: string;
-            assigneeEmail: null | string;
-            areas: components["schemas"]["AreaView"][];
-            /** Format: date-time */
-            updatedAtUtc: null | string;
-            updatedBy: null | string;
-        };
         JsonElement: unknown;
         LatencyPercentiles: {
             /** Format: int64 */
@@ -1158,6 +1017,45 @@ export interface components {
             /** Format: int32 */
             eventCount: number | string;
         };
+        ReplaySessionSummary: {
+            sessionId: string;
+            /** Format: date-time */
+            startedAtUtc: string;
+            /** Format: date-time */
+            lastEventAtUtc: string;
+            /** Format: int32 */
+            eventCount: number | string;
+            /** Format: int64 */
+            payloadBytes: number | string;
+            startUrl: null | string;
+            userAgent: null | string;
+        };
+        RetentionRow: {
+            type: string;
+            label: string;
+            /** Format: int32 */
+            keepDays: null | number | string;
+            /** Format: int64 */
+            sizeBytes: null | number | string;
+            /** Format: date-time */
+            oldest: null | string;
+            status: string;
+            note: null | string;
+        };
+        RetentionView: {
+            status: string;
+            note: null | string;
+            /** Format: int32 */
+            intervalMinutes: null | number | string;
+            /** Format: date-time */
+            lastPurgeAt: null | string;
+            /** Format: date-time */
+            nextPurgeAt: null | string;
+            /** Format: int64 */
+            lastPurgeRemoved: null | number | string;
+            types: components["schemas"]["RetentionRow"][];
+            volumeNote: string;
+        };
         RoutingRow: {
             kind: string;
             channels: string[];
@@ -1189,52 +1087,11 @@ export interface components {
             serviceName: string;
             namespace: null | string;
         };
-        SessionDetailView: {
-            sessionId: string;
-            /** Format: date-time */
-            startedAtUtc: string;
-            /** Format: date-time */
-            lastEventAtUtc: string;
-            /** Format: int32 */
-            eventCount: number | string;
-            /** Format: int32 */
-            chunkCount: number | string;
-            /** Format: int64 */
-            payloadBytes: number | string;
-            startUrl: null | string;
-            userAgent: null | string;
-            attributes: {
-                [key: string]: string;
-            };
-            serverErrors: components["schemas"]["SessionServerError"][];
-        };
-        SessionListItem: {
-            sessionId: string;
-            /** Format: date-time */
-            startedAtUtc: string;
-            /** Format: date-time */
-            lastEventAtUtc: string;
-            /** Format: int32 */
-            eventCount: number | string;
-            /** Format: int64 */
-            payloadBytes: number | string;
-            startUrl: null | string;
-            userAgent: null | string;
-            attributes: {
-                [key: string]: string;
-            };
-            /** Format: int32 */
-            issueCount: null | number | string;
-        };
-        SessionServerError: {
-            /** Format: int64 */
-            atUnixNano: number | string;
-            source: string;
-            /** Format: uuid */
-            issueId: null | string;
-            errorType: null | string;
-            traceId: null | string;
-            spanId: null | string;
+        SignalThroughput: {
+            signal: string;
+            label: string;
+            perSecond: null | (number | string)[];
+            note: null | string;
         };
         SlackUpdate: {
             enabled: boolean;
@@ -1340,8 +1197,6 @@ export interface components {
             versionString: string;
             /** Format: int64 */
             sequence: number | string;
-            /** Format: date-time */
-            firstSeenAtUtc: string;
         };
     };
     responses: never;
@@ -1763,7 +1618,9 @@ export interface operations {
     };
     HealthOverview: {
         parameters: {
-            query?: never;
+            query?: {
+                window?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1901,7 +1758,7 @@ export interface operations {
                 start: number | string;
                 end: number | string;
                 service?: string;
-                limit?: number | string;
+                limit: number | string;
             };
             header?: never;
             path: {
@@ -1943,7 +1800,7 @@ export interface operations {
                 end: number | string;
                 service?: string;
                 buckets?: number | string;
-                limit?: number | string;
+                limit: number | string;
             };
             header?: never;
             path: {
@@ -2094,7 +1951,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SessionListItem"][];
+                    "application/json": components["schemas"]["ReplaySessionSummary"][];
                 };
             };
             /** @description Unauthorized */
@@ -2106,50 +1963,6 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    ReplaySessionDetail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SessionDetailView"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2595,334 +2408,6 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    ListIssueTriage: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IssueTriageView"][];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    GetIssueTriage: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-                issueId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IssueTriageView"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    AssignIssue: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-                issueId: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AssignIssueRequest"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IssueTriageView"];
-                };
-            };
-            /** @description Bad Request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    TagIssueArea: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-                issueId: string;
-                areaId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IssueTriageView"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    UntagIssueArea: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-                issueId: string;
-                areaId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IssueTriageView"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    ListAreas: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AreaView"][];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    CreateArea: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateAreaRequest"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AreaView"];
-                };
-            };
-            /** @description Bad Request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    ListAssignees: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                projectId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AssigneeView"][];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    IssueEnvironments: {
-        parameters: {
-            query: {
-                start: number | string;
-                end: number | string;
-            };
-            header?: never;
-            path: {
-                projectId: string;
-                issueId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EnvironmentCount"][];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not Found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };

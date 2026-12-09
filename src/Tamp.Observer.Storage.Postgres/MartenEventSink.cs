@@ -1,4 +1,5 @@
 using Marten;
+using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 
 namespace Tamp.Observer.Storage.Postgres;
@@ -45,7 +46,8 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
             foreach (var r in rollups.Signals)
                 session.QueueSqlCommand(RollupSchema.UpsertSignalSql,
                     r.ProjectId, r.ServiceId, r.Signal, r.BucketStart,
-                    r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist);
+                    r.EventCount, r.ErrorCount, r.Bytes, r.LatHist, r.FreshHist,
+                    r.AdmitHist ?? LatencyHistogram.Empty(), r.AdmitMaxNano);
             foreach (var o in rollups.Operations)
                 session.QueueSqlCommand(RollupSchema.UpsertOperationSql,
                     o.ProjectId, o.ServiceId, o.Operation, o.BucketStart, o.Count, o.ErrorCount, o.LatHist);

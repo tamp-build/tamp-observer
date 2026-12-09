@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+import { age, bucketAt, bucketStartMs, chartMax, hasValues, keep, latest, num, rate, seconds, segments, thresholdY, until } from "./health";
+
+// The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
+// sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
+
+describe("num", () => {
+  it("accepts both int64 shapes and maps absent or junk to null", () => {
+    expect(num(3)).toBe(3);
+    expect(num("2.5")).toBe(2.5);
+    expect(num(null)).toBeNull();
+    expect(num(undefined)).toBeNull();
+    expect(num("")).toBeNull();
+    expect(num("abc")).toBeNull();
+  });
+});
+
+describe("chartMax", () => {
+  it("leaves headroom above the largest value", () => {
+    expect(chartMax([1, "4", null])).toBeCloseTo(4.4);
+  });
+  it("raises the scale to keep a threshold line visible", () => {
+    expect(chartMax([1, 2], 10)).toBeCloseTo(11);
+  });
+  it("gives an all-zero or empty series a scale", () => {
+    expect(chartMax([0, 0])).toBe(1);
+    expect(chartMax([])).toBe(1);
+  });
+});
+
+describe("segments", () => {
+  it("splits at nulls so unknown buckets are gaps, not zeros", () => {
+    const s = segments([1, 1, null, 0, 0], 102, 22, 1, 1);
+    expect(s).toEqual(["1.0,1.0 26.0,1.0", "76.0,21.0 101.0,21.0"]);
+  });
+  it("keeps a lone point and clamps values above the scale", () => {
+    expect(segments([null, 5], 10, 10, 1, 0)).toEqual(["10.0,0.0"]);
+  });
+  it("is empty for an empty series", () => {
+    expect(segments([], 10, 10, 1)).toEqual([]);
+  });
+  it("puts a single value at the left edge", () => {
+    expect(segments([0.5], 10, 10, 1, 0)).toEqual(["0.0,5.0"]);
+  });
+});
+
+describe("thresholdY and bucketAt", () => {
+  it("places the threshold on the same scale as the data", () => {
+    expect(thresholdY(5, 10, 10, 0)).toBe(5);
+    expect(thresholdY(50, 10, 10, 0)).toBe(0);
+  });
+  it("maps a pointer x to the nearest bucket, clamped", () => {
+    expect(bucketAt(0, 100, 5, 0)).toBe(0);
+    expect(bucketAt(51, 100, 5, 0)).toBe(2);
+    expect(bucketAt(500, 100, 5, 0)).toBe(4);
+    expect(bucketAt(-9, 100, 5, 0)).toBe(0);
+    expect(bucketAt(40, 100, 1, 0)).toBe(0);
+  });
+  it("computes a bucket's start time", () => {
+    expect(bucketStartMs("1000000000", 60, 2)).toBe(1000 + 120_000);
+    expect(bucketStartMs(null, null, 3)).toBe(0);
+  });
+});
+
+describe("rate and seconds", () => {
+  it("formats rates by magnitude", () => {
+    expect(rate(1234.4)).toBe("1,234");
+    expect(rate(12.34)).toBe("12.3");
+    expect(rate(0.125)).toBe("0.13");
+    expect(rate(2)).toBe("2");
+    expect(rate(0)).toBe("0");
+    expect(rate(null)).toBe("n/a");
+  });
+  it("formats seconds compactly", () => {
+    expect(seconds(0.42)).toBe("420ms");
+    expect(seconds(3.25)).toBe("3.3s");
+    expect(seconds(125)).toBe("2m 5s");
+    expect(seconds(120)).toBe("2m");
+    expect(seconds(undefined)).toBe("n/a");
+  });
+});
+
+describe("latest and hasValues", () => {
+  it("finds the latest known value", () => {
+    expect(latest([1, 2, null])).toBe(2);
+    expect(latest([null, null])).toBeNull();
+  });
+  it("knows when a series has nothing to draw", () => {
+    expect(hasValues([null, null])).toBe(false);
+    expect(hasValues([null, 0])).toBe(true);
+    expect(hasValues(null)).toBe(false);
+  });
+});
+
+describe("retention labels", () => {
+  const now = Date.parse("2026-12-08T12:00:00Z");
+  it("says when the next purge is due", () => {
+    expect(until("2026-12-08T12:40:00Z", now)).toBe("in 40m");
+    expect(until("2026-12-08T14:05:00Z", now)).toBe("in 2h 5m");
+    expect(until("2026-12-08T14:00:00Z", now)).toBe("in 2h");
+    expect(until("2026-12-08T11:00:00Z", now)).toBe("due now");
+    expect(until(null, now)).toBe("n/a");
+    expect(until("nope", now)).toBe("n/a");
+  });
+  it("says how old the oldest record is", () => {
+    expect(age("2026-12-08T09:00:00Z", now)).toBe("3h old");
+    expect(age("2026-11-28T12:00:00Z", now)).toBe("10d old");
+    expect(age(undefined, now)).toBe("n/a");
+    expect(age("nope", now)).toBe("n/a");
+  });
+  it("labels a keep window, or says it was not reported", () => {
+    expect(keep(30)).toBe("30 days");
+    expect(keep("1")).toBe("1 day");
+    expect(keep(null)).toBe("not reported");
+  });
+});

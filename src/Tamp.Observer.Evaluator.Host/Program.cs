@@ -167,7 +167,8 @@ builder.Services.AddHostedService<SpoolIngestWorker>();
 
 // Retention (TOBS-24 raw telemetry + TOBS-25 rollup), pruned hourly. Windows are configured at the top; raw
 // spans/logs/metrics default to 30 days, the rollup to 90. Issues/entities/auth are never pruned.
-builder.Services.AddHostedService(_ => new RetentionService(
-    connectionString, TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1)));
+builder.Services.AddHostedService(sp => new RetentionService(
+    connectionString, sp.GetRequiredService<IDocumentStore>(),
+    new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1))));
 
 await builder.Build().RunAsync();

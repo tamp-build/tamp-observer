@@ -204,4 +204,100 @@ public sealed class RollupIntegrationTests : IAsyncLifetime
             new SpanQuery(project, new TimeWindow(b0, b0 + Bucket), a), buckets: 1);
         Assert.Equal(5, onlyA[0].Count);
     }
+
+    [Fact]
+    public async Task Ingest_health_sums_the_raw_bucket_wait_and_keeps_the_longest()
+    {
+        var b0 = Bucket * 100;
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        SignalRollupRow Span(long events, long waitNano) => new(
+            project, service, "span", b0, events, 1, 10, LatencyHistogram.Empty(), LatencyHistogram.Empty(),
+            Hist(waitNano, events), waitNano);
+        // Same key twice: the wait histogram adds element-wise and the max keeps the larger wait (TOBS-33).
+        await WriteRollup(new RollupDelta([Span(2, 4_000_000)], [], [], []));
+        await WriteRollup(new RollupDelta([Span(3, 1_000_000)], [], [], []));
+        // A metric row in the next bucket, written without any wait (the backfill shape).
+        await WriteRollup(new RollupDelta([new SignalRollupRow(Guid.NewGuid(), Guid.NewGuid(), "metric", b0 + Bucket, 4, 0, 0,
+            LatencyHistogram.Empty(), LatencyHistogram.Empty())], [], [], []));
+
+        var series = await _reads.GetIngestHealthSeriesAsync(new TimeWindow(b0, b0 + 2 * Bucket), buckets: 2);
+        Assert.NotNull(series);
+        Assert.Equal(5, series[0].CountBySignal["span"]);
+        Assert.Equal(2, series[0].ErrorCount);
+        Assert.Equal(5, series[0].AdmitHist.Sum());
+        Assert.Equal(4_000_000, series[0].AdmitMaxNano);
+        Assert.Equal(4, series[1].CountBySignal["metric"]);
+        Assert.Equal(0, series[1].AdmitHist.Sum());
+    }
+
+    [Fact]
+    public async Task Ensure_adds_the_wait_columns_to_a_table_created_before_them()
+    {
+        // Recreate the signal table in its pre-TOBS-33 shape, then ensure again: the ALTER path must upgrade it in
+        // place, and an upsert must add a wait into a row whose stored wait is NULL.
+        await using (var conn = new Npgsql.NpgsqlConnection(_conn))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new Npgsql.NpgsqlCommand(@"
+DROP TABLE observer.observer_rollup_signal;
+CREATE TABLE observer.observer_rollup_signal (
+    project_id uuid NOT NULL, service_id uuid NOT NULL, signal text NOT NULL, bucket_start bigint NOT NULL,
+    event_count bigint NOT NULL DEFAULT 0, error_count bigint NOT NULL DEFAULT 0, bytes bigint NOT NULL DEFAULT 0,
+    lat_hist bigint[] NOT NULL, fresh_hist bigint[] NOT NULL,
+    PRIMARY KEY (project_id, service_id, signal, bucket_start));
+INSERT INTO observer.observer_rollup_signal VALUES
+    ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'log', 6000000000000, 7, 0, 0,
+     array_fill(0::bigint, ARRAY[32]), array_fill(0::bigint, ARRAY[32]));", conn);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        var window = new TimeWindow(Bucket * 100, Bucket * 101);
+        Assert.Null(await RollupReads.IngestHealthSeriesAsync(_conn, window, 1)); // old shape: no wait columns yet
+
+        await RollupSchema.EnsureAsync(_conn);
+        var before = await RollupReads.IngestHealthSeriesAsync(_conn, window, 1);
+        Assert.Equal(7, before![0].CountBySignal["log"]);
+        Assert.Equal(0, before[0].AdmitHist.Sum()); // NULL wait reads as no samples
+
+        await WriteRollup(new RollupDelta([new SignalRollupRow(
+            new Guid("00000000-0000-0000-0000-000000000001"), new Guid("00000000-0000-0000-0000-000000000002"), "log",
+            Bucket * 100, 1, 0, 0, LatencyHistogram.Empty(), LatencyHistogram.Empty(), Hist(9_000_000, 1), 9_000_000)], [], [], []));
+        var after = await RollupReads.IngestHealthSeriesAsync(_conn, window, 1);
+        Assert.Equal(8, after![0].CountBySignal["log"]);
+        Assert.Equal(1, after[0].AdmitHist.Sum());
+        Assert.Equal(9_000_000, after[0].AdmitMaxNano);
+    }
+
+    [Fact]
+    public async Task Retention_pass_prunes_and_records_its_status()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var old = RetentionRunner.CutoffNano(now, TimeSpan.FromDays(100));
+        await WriteSignal(Guid.NewGuid(), Guid.NewGuid(), old - (old % Bucket), 1, 0, 0, 1_000);
+        var policy = new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromMinutes(60));
+
+        var status = await RetentionRunner.RunOnceAsync(_conn, _store, policy, now);
+        Assert.Equal((30, 90, 60), (status.TelemetryRetentionDays, status.RollupRetentionDays, status.IntervalMinutes));
+        Assert.Equal(1, status.LastRollupRemoved);
+        Assert.Null(status.LastError);
+
+        await using var q = _store.QuerySession();
+        var stored = await q.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId);
+        Assert.Equal(now.ToUnixTimeMilliseconds(), stored!.LastRunAt!.Value.ToUnixTimeMilliseconds());
+
+        var inventory = await RetentionInventory.ReadAsync(_conn);
+        Assert.Equal(new[] { "spans", "logs", "metrics", "rollup" }, inventory.Select(r => r.Type));
+        Assert.True(inventory.Single(r => r.Type == "rollup").SizeBytes > 0);
+    }
+
+    [Fact]
+    public async Task Retention_pass_records_a_failed_prune_instead_of_throwing()
+    {
+        // A connection string that cannot reach Postgres: both prunes fail, the pass still completes.
+        var status = await RetentionRunner.RunOnceAsync(
+            "Host=127.0.0.1;Port=1;Username=x;Password=x;Timeout=1", _store,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), DateTimeOffset.UtcNow);
+        Assert.Contains("telemetry prune failed", status.LastError);
+        Assert.Contains("rollup prune failed", status.LastError);
+    }
 }

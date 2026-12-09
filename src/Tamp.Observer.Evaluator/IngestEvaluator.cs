@@ -159,6 +159,9 @@ public sealed partial class IngestEvaluator(
         // Time-bucketed rollup maintained on admit (TOBS-25): one row per (service, signal, bucket) for this event.
         var rollup = new RollupAccumulator();
         var receivedAtNano = item.Envelope.ReceivedAt.ToUnixTimeMilliseconds() * 1_000_000L;
+        // Admission time for the raw-bucket wait (received to queryable, TOBS-33). Taken once per raw item: the
+        // whole item is committed in one transaction, so every event in it becomes queryable together.
+        var admittedAtNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
 
         foreach (var (res, project, serviceName) in pending)
         {
@@ -214,7 +217,7 @@ public sealed partial class IngestEvaluator(
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
                 rollup.AddSpan(project.Id, service.Id, s.Name, s.StartUnixNano, s.EndUnixNano - s.StartUnixNano,
-                    s.StatusCode == 2, fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano);
+                    s.StatusCode == 2, fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
             }
 
             foreach (var l in res.Logs)
@@ -246,7 +249,7 @@ public sealed partial class IngestEvaluator(
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
                 rollup.AddLog(project.Id, service.Id, l.TimeUnixNano, l.SeverityNumber >= 17,
-                    fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano);
+                    fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
             }
 
             foreach (var mp in res.Metrics)
@@ -265,6 +268,7 @@ public sealed partial class IngestEvaluator(
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
+                rollup.AddMetric(project.Id, service.Id, mp.TimeUnixNano, receivedAtNano, admittedAtNano);
             }
 
             // Project error signals into Issues (ADR 0015): ERROR-status spans and error-severity logs.
