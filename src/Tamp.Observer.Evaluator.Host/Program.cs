@@ -24,9 +24,10 @@ var spoolDirectory = Environment.GetEnvironmentVariable("OBSERVER_SPOOL")
 var rawBucketTier = Environment.GetEnvironmentVariable("OBSERVER_RAWBUCKET") ?? "file";
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
 // Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
-// pending are redelivered to its successor at once; set a distinct one per evaluator only when running several. Entries
-// another consumer has left pending longer than the claim idle time are claimed. An entry delivered more than the max
-// deliveries without being consumed is quarantined with its last error instead of blocking the stream.
+// pending are redelivered to its successor at once. A standby evaluator can share it, since it reads only once it holds
+// the writer lock (TOBS-136). Entries another consumer has left pending longer than the claim idle time are claimed. An
+// entry delivered more than the max deliveries without being consumed is quarantined with its last error instead of
+// blocking the stream.
 var valkeyConsumer = Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CONSUMER");
 var valkeyClaimIdle = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CLAIM_IDLE_SEC"), out var ci) && ci > 0
@@ -151,6 +152,33 @@ await AlertHistorySchema.EnsureAsync(connectionString);
 // the delivery worker below sends them.
 await AlertOutboxSchema.EnsureAsync(connectionString);
 
+// One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
+// lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
+// database logs that it is standing by and takes over when the first stops. The boot work that must not race another
+// evaluator runs once the lock is held, before the first drain:
+// * Version sequences (ADR 0008): repair any sequences duplicated by concurrent evaluators before the per-Service
+//   counter existed, then create the unique (ServiceId, Sequence) index and the counter.
+// * Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
+//   The backfill ensures them, then numbers any Issue written before numbering existed: existing Issues take the low
+//   numbers in first-seen order, and new ones continue after them.
+builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
+    connectionString,
+    async ct =>
+    {
+        var store = sp.GetRequiredService<IDocumentStore>();
+        var log = sp.GetRequiredService<ILogger<EvaluatorWriterLock>>();
+        var repair = await VersionSequences.PrepareAsync(store, ct);
+        if (repair.Versions > 0)
+            log.LogWarning(
+                "version sequences: renumbered {Versions} version(s) of {Services} service(s) that shared a sequence, and rewrote {Issues} issue(s) and {Alerts} recorded alert(s) to match",
+                repair.Versions, repair.Services, repair.Issues, repair.Alerts);
+        var backfilled = await IssueShortIds.BackfillAsync(store, connectionString, ct);
+        if (backfilled > 0)
+            log.LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
+    },
+    sp.GetRequiredService<IHostApplicationLifetime>(),
+    sp.GetRequiredService<ILogger<EvaluatorWriterLock>>()));
+
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
     "valkey" => new ValkeyRawBucketReader(valkeyConnection, consumerName: valkeyConsumer,
@@ -226,12 +254,4 @@ builder.Services.AddHostedService(sp => new RetentionService(
         TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
 
 var host = builder.Build();
-
-// Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
-// The backfill ensures them, then numbers any Issue written before numbering existed, before the first drain:
-// existing Issues take the low numbers in first-seen order, and new ones continue after them.
-var backfilled = await IssueShortIds.BackfillAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-if (backfilled > 0)
-    Console.WriteLine($"issue short ids: numbered {backfilled} existing issue(s)");
-
 await host.RunAsync();

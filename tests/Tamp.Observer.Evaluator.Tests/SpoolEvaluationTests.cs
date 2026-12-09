@@ -770,6 +770,8 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(IssueStatus.Regressed, issue!.Status);
         Assert.Equal(1L, issue.ResolvedInVersionSequence);
         Assert.Equal(2, issue.Count);
+        // v2 was first seen on the refused attempt; the re-projection reused the sequence it took then (TOBS-136).
+        Assert.Equal(2, (await q.Query<ServiceVersion>().SingleAsync(v => v.VersionString == "v2")).Sequence);
         Assert.Equal(
             [Tamp.Observer.Alerting.AlertKind.NewIssue, Tamp.Observer.Alerting.AlertKind.RegressedIssue],
             (await OutboxAlertsAsync()).Select(a => a.Kind));

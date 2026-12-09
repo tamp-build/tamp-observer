@@ -36,6 +36,22 @@ Each Version gets a server-assigned monotonic sequence number, ordered by **firs
 collector**. That arrival order is the one monotonic fact we own, and it is what the resolved/regressed
 state machine orders on. The `service.version` string is kept for identity and display, never for sorting.
 
+**Allocation (TOBS-136).** The number comes from a per-Service counter row (`observer.observer_version_counter`),
+taken with one insert-or-increment statement that returns the new value, never from reading the highest stored
+sequence and adding one. Read-then-write lets two writers that first-see different versions of a Service at the same
+moment take the same number; with the counter, Postgres serializes them on the row and they get different numbers in
+the order they asked. A unique index on (ServiceId, Sequence) is the backstop: a duplicate fails loudly instead of
+silently breaking the order. The statement commits on its own, before the batch that stores the version, so a batch
+that fails leaves a **gap**: the sequence orders versions, it does not count them, and nothing may assume `N + 1`
+exists. (A version the evaluator re-projects after an Issue conflict reuses the number it already took.) One
+evaluator writes at a time in any case (ADR 0004 section 6); the counter keeps the sequence correct even without that.
+
+A database written by concurrent evaluators before the counter may hold duplicates. The evaluator repairs them at
+boot, before the unique index is built: versions that share a sequence take consecutive numbers in first-seen, then
+id, order, every later sequence of that Service moves up past the extras (existing order and gaps are kept), and the
+Issues and recorded alerts that name those sequences are rewritten to match. Details in `docs/deployment.md`, "One
+evaluator at a time".
+
 ### 2. Parse semver opportunistically, for display only
 
 Where a version string happens to be semver (or semver-plus-build), parse it opportunistically to improve
@@ -71,6 +87,8 @@ as correctness-sensitive; invalidation on entity change is owned by the evaluato
   build after a new one). Accepted: it is the only trustworthy monotonic fact in an air-gapped setting, and
   the alternative (trusting agent timestamps/strings) is worse. The sequence reflects when the server first
   learned of a version, which is a defensible definition of order for this product.
+* **Sequences can have gaps** (a batch that fails after taking its number). Accepted: gap-free numbering would hold
+  the Service's counter locked for a whole batch commit and buys nothing for ordering.
 * **Synthetic buckets can collect noise** (`unversioned`, `unknown-instance`). Accepted: explicit,
   inspectable buckets are strictly better than fabricated identity or dropped data.
 

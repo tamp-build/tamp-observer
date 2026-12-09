@@ -115,6 +115,38 @@ Rejected events sit in quarantine with their reason, inspectable. The baseline i
 Postgres table (with cheap object/file storage as an option for the raw bytes). This is the thing that
 makes an air-gapped site you cannot interrogate live still debuggable after the fact.
 
+### 6. One evaluator writes at a time; more evaluators are standbys, not throughput (TOBS-136)
+
+Every evaluator of an installation takes the same session-level Postgres advisory lock on the observer database at
+boot and keeps it on a dedicated connection for its whole life. Nothing that writes (the drain, retention, alert
+delivery, the boot-time backfills and repairs) starts until the lock is held. A second evaluator pointed at the same
+database logs that it is standing by and waits; when the holder stops, or dies and its session ends, the standby takes
+the lock and carries on. The holder re-checks its session every few seconds, and if the session is gone it stops with
+a failing exit code instead of writing without the lock, so the restart policy brings it back as a standby.
+
+Multiple concurrent evaluators are **not** supported, and the lock says so in code rather than only in the Helm
+chart's `replicas: 1`:
+
+* **The floor raw bucket has no claim.** The file spool is read, admitted and then deleted; two evaluators on one
+  spool both admit the same event. Making it claimable is a new protocol, for a tier whose whole point is a single
+  host.
+* **Order comes from one drain.** The version sequence (ADR 0008) is "the order the server first saw versions in",
+  which a single drain in arrival order gives by construction. Two drains interleave arbitrarily.
+* **Several write paths assume it.** A Service, Environment or Issue first seen by two evaluators at once collides on
+  its natural-key index and fails a whole batch (`MartenWriteConflicts` documents the Issue case); the retention pass
+  and the raw-bucket status singleton are read-modify-write. Each could be made safe, but the evaluator is not the
+  bottleneck the ingest tier is (ADR 0003): it batches, and it is one process per database.
+
+The paths that allocate numbers are safe on their own anyway, so the window between losing the lock and noticing it,
+or a pre-TOBS-136 evaluator still running during an upgrade, cannot break them: the version sequence comes from an
+atomic per-Service counter with a unique (ServiceId, Sequence) index behind it (ADR 0008), and Issue short ids from a
+locked per-project counter and ledger (TOBS-65).
+
+Scaling the evaluator out, if it is ever needed, is a successor decision: a claimable raw bucket (Valkey consumer
+groups already are), partitioning by Project so each Project has one writer, and making the entity and Issue first
+sights retry on a unique violation. The lock is where that work would start: replace "one writer per database" with
+"one writer per partition".
+
 ## Consequences
 
 ### Positive
@@ -135,6 +167,8 @@ makes an air-gapped site you cannot interrogate live still debuggable after the 
 * **The resolution cache is correctness-sensitive.** Caching Project/Service/Version resolution to avoid
   per-event DB round-trips means cache-invalidation on entity changes is now a real concern the
   evaluator owns. Accepted: the per-event round-trip alternative does not survive ingest volume.
+* **One evaluator per database.** A second evaluator is a hot standby, not extra throughput (section 6). Accepted:
+  the evaluator batches and is not the scaling bottleneck, and failover is what a second instance is useful for.
 
 ### Neutral / future-facing
 
@@ -154,3 +188,4 @@ makes an air-gapped site you cannot interrogate live still debuggable after the 
 * Standing baseline workloads that ride the evaluator: capture-policy ADR (TOBS-12, planned).
 * Originating design note: `docs/holdfast-architecture.md`, "Pipeline", "Raw bucket", "Evaluator",
   "Quarantine / archive".
+* The single-writer lock and how to run a standby: `docs/deployment.md`, "One evaluator at a time" (TOBS-136).

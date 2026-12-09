@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Tamp.Observer.Domain;
 using Tamp.Observer.RawBucket.Abstractions;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Evaluator;
 
@@ -34,6 +35,9 @@ public sealed partial class IngestEvaluator(
     private readonly IRawBucketReader _bucket = bucket;
     private readonly IEventSink _sink = sink;
     private readonly ILogger<IngestEvaluator> _log = logger;
+
+    // New versions take their sequence from the per-Service counter (TOBS-136).
+    private readonly VersionSequenceAllocator _sequences = new(store);
 
     // The raw-bucket fault last written to the store (TOBS-116, TOBS-118); written again only when it changes.
     private bool _faultReported;
@@ -175,9 +179,11 @@ public sealed partial class IngestEvaluator(
         // If a human status change landed in between, nothing was written: re-project the whole event from a fresh
         // read on top of the newer Issue, so both the status change and this event's counts survive (and a resolved
         // Issue recurring in a later version still regresses). Out of attempts, the failure propagates and the item
-        // stays in the spool for the next drain.
+        // stays in the spool for the next drain. A version sequence taken on a refused attempt is kept for the next one,
+        // so re-projecting does not spend a second number on the same new version (TOBS-136).
+        var reservedSequences = new Dictionary<(Guid Service, string Version), long>();
         return await WriteConflictRetry.RunAsync(
-            token => AdmitAsync(item, resources, token),
+            token => AdmitAsync(item, resources, reservedSequences, token),
             ex => ex is IssueWriteConflictException,
             MaxIssueWriteAttempts,
             ct,
@@ -190,12 +196,14 @@ public sealed partial class IngestEvaluator(
 
     /// <summary>Validate, resolve, project and write one parsed event. Returns true if admitted, false if
     /// quarantined. Throws <see cref="IssueWriteConflictException"/> when an Issue changed under the projection.</summary>
-    private async Task<bool> AdmitAsync(RawBucketItem item, IReadOnlyList<ParsedResource> resources, CancellationToken ct)
+    private async Task<bool> AdmitAsync(
+        RawBucketItem item, IReadOnlyList<ParsedResource> resources,
+        IDictionary<(Guid Service, string Version), long> reservedSequences, CancellationToken ct)
     {
         // A lightweight session rather than a query-only one, used for reads only: it records the stored version of
         // each document it loads, which the Issue projection hands to the sink (TOBS-73). It is never saved.
         await using var read = _store.LightweightSession();
-        var resolver = new BatchResolver(read);
+        var resolver = new BatchResolver(read, _sequences, reservedSequences);
         var issueProjector = new IssueProjector(read);
 
         // Validate the trust-root Project and service grain for every resource first; if any resource
