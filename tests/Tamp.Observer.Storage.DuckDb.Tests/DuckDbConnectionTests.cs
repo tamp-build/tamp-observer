@@ -2,6 +2,7 @@ using System.Data;
 using DuckDB.NET.Data;
 using Npgsql;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 using static Tamp.Observer.Storage.DuckDb.Tests.DuckDbPostgresFixture;
 
@@ -105,6 +106,40 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
         var series = await reads.GetMetricSeriesAsync(project, "queue.depth", Window, buckets: 2);
         Assert.Equal([new MetricBucket(0, 0), new MetricBucket(500, 0)], series);
+    }
+
+    [Fact]
+    public async Task Reads_see_tables_created_after_the_first_attach()
+    {
+        // Regression for TOBS-59: the long-lived connection attaches an empty database and caches that catalog.
+        var cold = await CreateDatabase();
+        using var reads = new DuckDbObservabilityStore(cold);
+        var project = Guid.NewGuid();
+        var svc = Guid.NewGuid();
+        Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));
+        await Assert.ThrowsAsync<DuckDBException>(() => reads.GetTraceAsync(project, "trace"));
+        await Assert.ThrowsAsync<DuckDBException>(() => reads.GetLogsAsync(new LogQuery(project, Window)));
+        var attached = reads.SharedConnection;
+
+        // Marten creates each table on its first write.
+        using (var store = ObserverStore.For(cold))
+        {
+            await using var s = store.LightweightSession();
+            s.Store(Span(project, svc, "op", 100, 5, trace: "trace"));
+            s.Store(Log(project, svc, 200, "hello", trace: "trace"));
+            s.Store(Metric(project, svc, "queue.depth", 4, 300));
+            await s.SaveChangesAsync();
+        }
+
+        // The same connection now sees all three tables, without a restart or a reconnect.
+        Assert.Equal([new MetricLatest("queue.depth", svc, 4, 300)], await reads.GetLatestMetricsAsync(project, Window));
+        Assert.Equal([new MetricBucket(0, 4)], await reads.GetMetricSeriesAsync(project, "queue.depth", Window, buckets: 1));
+        var view = await reads.GetTraceAsync(project, "trace");
+        Assert.Equal("op", Assert.Single(view.Spans).Name);
+        Assert.Equal("hello", Assert.Single(view.Logs).Body);
+        Assert.Equal("hello", Assert.Single(await reads.GetLogsAsync(new LogQuery(project, Window))).Body);
+        Assert.Equal(1, (await reads.GetLatencyPercentilesAsync(new SpanQuery(project, Window))).Count);
+        Assert.Same(attached, reads.SharedConnection);
     }
 
     private async Task<string> CreateDatabase()

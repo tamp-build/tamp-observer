@@ -54,16 +54,15 @@ SELECT count(*) AS c,
        quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.99) AS p99
 FROM {_spans} WHERE {where}";
 
+        var result = new LatencyPercentiles(0, 0, 0, 0);
         await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        await using var cmd = Command(conn, sql, bind);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-            return new LatencyPercentiles(0, 0, 0, 0);
-        var count = Convert.ToInt64(reader["c"]);
-        if (count == 0)
-            return new LatencyPercentiles(0, 0, 0, 0);
-        return new LatencyPercentiles(count, Dbl(reader["p50"]), Dbl(reader["p95"]), Dbl(reader["p99"]));
+        await ReadAsync(lease.Conn, sql, bind, r =>
+        {
+            var count = Convert.ToInt64(r["c"]);
+            if (count > 0)
+                result = new LatencyPercentiles(count, Dbl(r["p50"]), Dbl(r["p95"]), Dbl(r["p99"]));
+        }, ct);
+        return result;
     }
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
@@ -77,13 +76,10 @@ SELECT json_extract_string(data,'$.Name') AS name,
 FROM {_spans} WHERE {where}
 GROUP BY name ORDER BY c DESC, name ASC LIMIT {top}";
 
-        await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        await using var cmd = Command(conn, sql, bind);
         var result = new List<OperationStat>();
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            result.Add(new OperationStat((string)reader["name"], Convert.ToInt64(reader["c"]), Convert.ToInt64(reader["e"])));
+        await using var lease = await OpenAsync(ct);
+        await ReadAsync(lease.Conn, sql, bind,
+            r => result.Add(new OperationStat((string)r["name"], Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]))), ct);
         return result;
     }
 
@@ -112,10 +108,7 @@ SELECT json_extract_string(data,'$.ProjectId') AS project_id,
        json_extract_string(data,'$.ReceiptId') AS receipt_id
 FROM {_spans}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.TraceId') = $traceId";
-        await using (var cmd = Command(conn, spanSql, [("projectId", projectId.ToString()), ("traceId", traceId)]))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            while (await reader.ReadAsync(ct))
+        await ReadAsync(conn, spanSql, [("projectId", projectId.ToString()), ("traceId", traceId)], reader =>
                 spans.Add(new IngestedSpan
                 {
                     ProjectId = Guid.Parse((string)reader["project_id"]),
@@ -134,8 +127,7 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_stri
                     Attributes = ParseAttrs(reader["attributes"] as string),
                     InstanceId = (string)reader["instance_id"],
                     ReceiptId = (string)reader["receipt_id"],
-                });
-        }
+                }), ct);
 
         var logs = new List<IngestedLog>();
         var logSql = $@"
@@ -151,10 +143,7 @@ SELECT json_extract_string(data,'$.ProjectId') AS project_id,
        json_extract_string(data,'$.ReceiptId') AS receipt_id
 FROM {_logs}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_string(data,'$.TraceId') = $traceId";
-        await using (var cmd = Command(conn, logSql, [("projectId", projectId.ToString()), ("traceId", traceId)]))
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            while (await reader.ReadAsync(ct))
+        await ReadAsync(conn, logSql, [("projectId", projectId.ToString()), ("traceId", traceId)], reader =>
                 logs.Add(new IngestedLog
                 {
                     ProjectId = Guid.Parse((string)reader["project_id"]),
@@ -167,8 +156,7 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_stri
                     TraceId = reader["trace_id"] as string,
                     InstanceId = (string)reader["instance_id"],
                     ReceiptId = (string)reader["receipt_id"],
-                });
-        }
+                }), ct);
 
         return new TraceView(spans, logs);
     }
@@ -256,9 +244,7 @@ SELECT json_extract_string(data,'$.ProjectId') AS project_id,
 FROM {_logs} WHERE {where}
 ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
         var logs = new List<IngestedLog>();
-        await using var cmd = Command(conn, sql, bind.ToArray());
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
+        await ReadAsync(conn, sql, bind.ToArray(), reader =>
             logs.Add(new IngestedLog
             {
                 ProjectId = Guid.Parse((string)reader["project_id"]),
@@ -275,7 +261,7 @@ ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
                 Fingerprint = reader["fingerprint"] as string,
                 InstanceId = (string)reader["instance_id"],
                 ReceiptId = (string)reader["receipt_id"],
-            });
+            }), ct);
         return logs;
     }
 
@@ -334,16 +320,15 @@ FROM {_spans} WHERE {where} GROUP BY b";
         var counts = new long[buckets];
         var errors = new long[buckets];
         var p95 = new long[buckets];
-        await using var lease = await OpenAsync(ct);
-        var conn = lease.Conn;
-        await using var cmd = Command(conn, sql, bind.ToArray());
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
+        await using (var lease = await OpenAsync(ct))
         {
-            var b = Math.Clamp(Convert.ToInt32(reader["b"]), 0, buckets - 1);
-            counts[b] += Convert.ToInt64(reader["c"]);
-            errors[b] += Convert.ToInt64(reader["e"]);
-            p95[b] = (long)Dbl(reader["p95"]);
+            await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
+            {
+                var b = Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1);
+                counts[b] += Convert.ToInt64(r["c"]);
+                errors[b] += Convert.ToInt64(r["e"]);
+                p95[b] = (long)Dbl(r["p95"]);
+            }, ct);
         }
         var list = new List<SeriesBucket>(buckets);
         for (var i = 0; i < buckets; i++)
@@ -370,10 +355,8 @@ FROM {_spans} WHERE {where} GROUP BY b";
 SELECT json_extract_string(data,'$.Name') AS op, count(*) AS c,
        count(*) FILTER (WHERE {isErr}) AS e, quantile_cont({dur}, 0.95) AS p95
 FROM {_spans} WHERE {where} GROUP BY op ORDER BY c DESC, op LIMIT {limit}";
-        await using (var cmd = Command(conn, topSql, bind))
-        await using (var r = await cmd.ExecuteReaderAsync(ct))
-            while (await r.ReadAsync(ct))
-                top.Add(((string)r["op"], Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), (long)Dbl(r["p95"])));
+        await ReadAsync(conn, topSql, bind,
+            r => top.Add(((string)r["op"], Convert.ToInt64(r["c"]), Convert.ToInt64(r["e"]), (long)Dbl(r["p95"]))), ct);
 
         // Per-(operation, bucket) call volume for the sparklines.
         var series = new Dictionary<string, (long[] C, long[] E)>(StringComparer.Ordinal);
@@ -382,16 +365,14 @@ SELECT json_extract_string(data,'$.Name') AS op,
        {Bucket("StartUnixNano")} AS b,
        count(*) AS c, count(*) FILTER (WHERE {isErr}) AS e
 FROM {_spans} WHERE {where} GROUP BY op, b";
-        await using (var cmd = Command(conn, seriesSql, bindW))
-        await using (var r = await cmd.ExecuteReaderAsync(ct))
-            while (await r.ReadAsync(ct))
-            {
-                var op = (string)r["op"];
-                if (!series.TryGetValue(op, out var agg)) series[op] = agg = (new long[buckets], new long[buckets]);
-                var b = Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1);
-                agg.C[b] += Convert.ToInt64(r["c"]);
-                agg.E[b] += Convert.ToInt64(r["e"]);
-            }
+        await ReadAsync(conn, seriesSql, bindW, r =>
+        {
+            var op = (string)r["op"];
+            if (!series.TryGetValue(op, out var agg)) series[op] = agg = (new long[buckets], new long[buckets]);
+            var b = Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1);
+            agg.C[b] += Convert.ToInt64(r["c"]);
+            agg.E[b] += Convert.ToInt64(r["e"]);
+        }, ct);
 
         return top.Select(t =>
         {
@@ -421,15 +402,13 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
         try
         {
             await using var lease = await OpenAsync(ct);
-            await using var cmd = Command(lease.Conn, sql,
-                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)]);
-            await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct))
-            {
-                var key = ((string)r["name"], (string)r["svc"]);
-                var t = Convert.ToInt64(r["t"]);
-                if (!latest.TryGetValue(key, out var cur) || t >= cur.T) latest[key] = (ParseDouble(r["val"]), t);
-            }
+            await ReadAsync(lease.Conn, sql,
+                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)], r =>
+                {
+                    var key = ((string)r["name"], (string)r["svc"]);
+                    var t = Convert.ToInt64(r["t"]);
+                    if (!latest.TryGetValue(key, out var cur) || t >= cur.T) latest[key] = (ParseDouble(r["val"]), t);
+                }, ct);
         }
         catch (DuckDBException)
         {
@@ -469,14 +448,12 @@ FROM {_metrics} WHERE {where}";
         try
         {
             await using var lease = await OpenAsync(ct);
-            await using var cmd = Command(lease.Conn, sql, bind.ToArray());
-            await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct))
+            await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
             {
                 var t = Convert.ToInt64(r["t"]);
                 var b = (int)Math.Clamp((t - window.StartUnixNano) / width, 0, buckets - 1);
                 if (!seen[b] || t >= lastAt[b]) { last[b] = ParseDouble(r["val"]); lastAt[b] = t; seen[b] = true; }
-            }
+            }, ct);
         }
         catch (DuckDBException)
         {
@@ -512,16 +489,14 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) >= $start
   AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) < $end
 GROUP BY fp, b";
-            await using var cmd = Command(conn, sql,
+            await ReadAsync(conn, sql,
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
-                 ("lastBucket", (long)(buckets - 1))]);
-            await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct))
-            {
-                var fp = (string)r["fp"];
-                if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
-                arr[Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1)] += Convert.ToInt64(r["c"]);
-            }
+                 ("lastBucket", (long)(buckets - 1))], r =>
+                {
+                    var fp = (string)r["fp"];
+                    if (!byFp.TryGetValue(fp, out var arr)) byFp[fp] = arr = new long[buckets];
+                    arr[Math.Clamp(Convert.ToInt32(r["b"]), 0, buckets - 1)] += Convert.ToInt64(r["c"]);
+                }, ct);
         }
 
         async Task Sessions(string table)
@@ -533,14 +508,12 @@ FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND json_extract_string(data,'$.Fingerprint') IS NOT NULL
   AND json_extract_string(data,'$.Attributes.""tamp.session.id""') IS NOT NULL";
-            await using var cmd = Command(conn, sql, [("projectId", projectId.ToString())]);
-            await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct))
+            await ReadAsync(conn, sql, [("projectId", projectId.ToString())], r =>
             {
                 var fp = (string)r["fp"];
                 if (!sessions.TryGetValue(fp, out var set)) sessions[fp] = set = new HashSet<string>(StringComparer.Ordinal);
                 set.Add((string)r["sid"]);
-            }
+            }, ct);
         }
 
         await Bucketize(_spans, "StartUnixNano");
@@ -587,12 +560,11 @@ FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND json_extract_string(data,'$.Fingerprint') = $fingerprint
 ORDER BY at_nano DESC LIMIT 1";
-        await using var cmd = Command(conn, sql, [("projectId", projectId.ToString()), ("fingerprint", fingerprint)]);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        if (!await r.ReadAsync(ct))
-            return null;
-        var detail = new ExceptionDetail(r["etype"] as string, r["emsg"] as string, r["estack"] as string);
-        return (detail, Convert.ToInt64(r["at_nano"]));
+        (ExceptionDetail Detail, long At)? found = null;
+        await ReadAsync(conn, sql, [("projectId", projectId.ToString()), ("fingerprint", fingerprint)], r =>
+            found = (new ExceptionDetail(r["etype"] as string, r["emsg"] as string, r["estack"] as string),
+                Convert.ToInt64(r["at_nano"])), ct);
+        return found;
     }
 
     private async Task<IssueOccurrence?> LatestOccurrence(
@@ -609,18 +581,17 @@ FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {matchSql}
 ORDER BY at_nano DESC LIMIT 1";
-        await using var cmd = Command(conn, sql, [("projectId", projectId.ToString()), ("match", matchValue)]);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-            return null;
-        return new IssueOccurrence(
-            source,
-            Convert.ToInt64(reader["at_nano"]),
-            reader["trace_id"] as string,
-            reader["span_id"] as string,
-            reader["session_id"] as string,
-            Guid.Parse((string)reader["service_id"]),
-            reader["fingerprint"] as string);
+        IssueOccurrence? found = null;
+        await ReadAsync(conn, sql, [("projectId", projectId.ToString()), ("match", matchValue)], reader =>
+            found = new IssueOccurrence(
+                source,
+                Convert.ToInt64(reader["at_nano"]),
+                reader["trace_id"] as string,
+                reader["span_id"] as string,
+                reader["session_id"] as string,
+                Guid.Parse((string)reader["service_id"]),
+                reader["fingerprint"] as string), ct);
+        return found;
     }
 
     // The bucket a row falls in: floor((t - start) / width), clamped to the last bucket so rows past the final
@@ -692,6 +663,47 @@ ORDER BY at_nano DESC LIMIT 1";
     {
         _shared?.Dispose();
         _gate.Dispose();
+    }
+
+    // Run a read, handing each row to `row`. The postgres extension caches the attached catalog for the life of the
+    // connection, so a table Marten creates after the long-lived connection attached (fresh install: first metric,
+    // span or log write) stays invisible until a restart. On a missing-table error, refresh the attached catalog and
+    // retry once (TOBS-59). Binding fails before any row is produced, so the retry never double-counts.
+    private static async Task ReadAsync(
+        DuckDBConnection conn, string sql, (string Name, object Value)[] bind, Action<DbDataReader> row, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            await using var cmd = Command(conn, sql, bind);
+            DbDataReader reader;
+            try
+            {
+                reader = await cmd.ExecuteReaderAsync(ct);
+            }
+            catch (DuckDBException ex) when (attempt == 0 && IsMissingTable(ex))
+            {
+                await RefreshCatalogAsync(conn, ct);
+                continue;
+            }
+            await using (reader)
+                while (await reader.ReadAsync(ct))
+                    row(reader);
+            return;
+        }
+    }
+
+    // Matched on the message: DuckDB.NET reports this error's ErrorType as Invalid rather than Catalog. Covers both a
+    // missing table and a missing schema (a database Marten has not written to at all).
+    private static bool IsMissingTable(DuckDBException ex) =>
+        ex.Message.Contains("Catalog Error: Table with name", StringComparison.Ordinal)
+        && ex.Message.Contains("does not exist", StringComparison.Ordinal);
+
+    // Drop the postgres extension's cached schema of every attached database; the next query reloads it.
+    private static async Task RefreshCatalogAsync(DuckDBConnection conn, CancellationToken ct)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "CALL pg_clear_cache();";
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private static DuckDBCommand Command(DuckDBConnection conn, string sql, (string Name, object Value)[] bind)
