@@ -1,7 +1,6 @@
 using Tamp.Observer.Tests.Shared;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -11,23 +10,23 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// per (project, session), and a project's sessions list most-recent-first.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class ReplaySessionStoreTests : IAsyncLifetime
+public sealed class ReplaySessionStoreTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private Marten.IDocumentStore _store = null!;
     private MartenReplaySessionStore _sessions = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync();
+        _store = ObserverStore.For(_conn);
         _sessions = new MartenReplaySessionStore(_store);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]

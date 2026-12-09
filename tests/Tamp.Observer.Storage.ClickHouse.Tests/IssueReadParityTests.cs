@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 using static Tamp.Observer.Storage.ClickHouse.Tests.Rows;
 
@@ -16,27 +15,27 @@ namespace Tamp.Observer.Storage.ClickHouse.Tests;
 /// </summary>
 [Trait("Category", "Integration")]
 [Collection(ClickHouseCollection.Name)]
-public sealed class IssueReadParityTests(ClickHouseFixture fx) : IAsyncLifetime
+public sealed class IssueReadParityTests(ClickHouseFixture fx, PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private MartenEventSink _pgSink = null!;
     private MartenObservabilityStore _pg = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        var conn = _postgres.GetConnectionString();
-        await RollupSchema.EnsureAsync(conn);
-        _store = ObserverStore.For(conn);
+        // The Postgres floor gets a database of its own per test, as it had a server of its own before (TOBS-89).
+        _conn = await pg.CreateDatabaseAsync();
+        await RollupSchema.EnsureAsync(_conn);
+        _store = ObserverStore.For(_conn);
         _pgSink = new MartenEventSink(_store);
-        _pg = new MartenObservabilityStore(_store, conn);
+        _pg = new MartenObservabilityStore(_store, _conn);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     private async Task WriteBoth(AdmittedBatch batch)

@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -14,27 +13,26 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// Also the top-issue-per-operation read over error spans. Each test scopes to a unique ProjectId.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class IssueQueryIntegrationTests : IAsyncLifetime
+public sealed class IssueQueryIntegrationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private MartenIssueStore _issues = null!;
     private MartenObservabilityStore _reads = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        var conn = _postgres.GetConnectionString();
+        // Every test scopes to its own ProjectId, so the class shares the server's database.
+        var conn = pg.ConnectionString;
         await RollupSchema.EnsureAsync(conn);
         _store = ObserverStore.For(conn);
         _issues = new MartenIssueStore(_store);
         _reads = new MartenObservabilityStore(_store, conn);
     }
 
-    public async Task DisposeAsync()
+    public Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        return Task.CompletedTask;
     }
 
     private static readonly DateTimeOffset T0 = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);

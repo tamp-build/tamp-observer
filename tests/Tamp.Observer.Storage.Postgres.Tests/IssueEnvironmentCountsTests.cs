@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -11,24 +10,23 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// <summary>Proves the issue environment breakdown (TOBS-26) on the Postgres provider: an Issue's error spans and
 /// logs in the window, counted per Environment, largest first, with unattributed occurrences as a null bucket.</summary>
 [Trait("Category", "Integration")]
-public sealed class IssueEnvironmentCountsTests : IAsyncLifetime
+public sealed class IssueEnvironmentCountsTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private MartenObservabilityStore _reads = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        var conn = _postgres.GetConnectionString();
-        _store = ObserverStore.For(conn);
-        _reads = new MartenObservabilityStore(_store, conn);
+        _conn = await pg.CreateDatabaseAsync(); // one test reads before any telemetry is written
+        _store = ObserverStore.For(_conn);
+        _reads = new MartenObservabilityStore(_store, _conn);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]
