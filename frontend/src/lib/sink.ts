@@ -1,6 +1,7 @@
 import { errors, type AppError, type ErrorKind } from "./stores/errors.svelte";
 import { loadConfig } from "./config";
 import { currentSessionId } from "./replay/recorder";
+import { scrubUrl } from "./replay/capture";
 
 // The backend sink: forwards captured errors to tamp-observer itself via the /ingest/client relay, so the
 // platform observes its own frontend and the errors correlate to session replay (tamp.session.id) and the
@@ -65,7 +66,10 @@ export function toPayload(e: AppError): ClientEventPayload {
     kind: e.kind,
     level: LEVEL_BY_KIND[e.kind],
     message: e.message,
-    url: e.url,
+    // Scrubbed before it leaves (TOBS-110): no query string or fragment, which can carry search terms or OIDC
+    // parameters; a same-origin URL becomes its path, a cross-origin one keeps its origin. The in-app error list
+    // keeps the full URL. Paths stay readable: they are the observer's own routes, needed to debug it.
+    url: e.url ? scrubUrl(e.url, location.origin) : undefined,
     status: e.status,
     stack: e.stack,
     atUnixMs: Date.parse(e.at) || Date.now(),
