@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using System.Text.Json;
 using Google.Protobuf;
 using Marten;
@@ -22,7 +23,7 @@ namespace Tamp.Observer.Evaluator.Tests;
 [Trait("Category", "Integration")]
 public sealed class SpoolEvaluationTests : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private IDocumentStore _store = null!;
     private string _spoolDir = null!;
 

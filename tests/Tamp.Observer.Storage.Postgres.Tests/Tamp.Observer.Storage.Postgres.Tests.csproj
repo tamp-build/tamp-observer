@@ -22,4 +22,8 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Symbolication\Tamp.Observer.Symbolication.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
+  </ItemGroup>
+
 </Project>

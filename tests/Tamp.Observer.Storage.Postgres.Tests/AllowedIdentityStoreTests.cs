@@ -1,3 +1,4 @@
+using Tamp.Observer.Tests.Shared;
 using System.Security.Cryptography;
 using System.Text;
 using Marten;
@@ -15,7 +16,7 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 [Trait("Category", "Integration")]
 public sealed class AllowedIdentityStoreTests : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private Marten.IDocumentStore _store = null!;
     private MartenAllowedIdentityStore _allow = null!;
 

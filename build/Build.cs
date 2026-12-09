@@ -101,7 +101,11 @@ class Build : TampBuild
     Target Test => _ => _
         .DependsOn(nameof(Compile))
         .Description("Run the full test suite (unit + integration) with coverage. Integration tests need Docker.")
-        .Executes(() => DotNet.Test(s => TestSettings(s)));
+        .Executes(() =>
+        {
+            PreferIpv4ForTestcontainers();
+            return DotNet.Test(s => TestSettings(s));
+        });
 
     Target UnitTest => _ => _
         .DependsOn(nameof(Compile))
@@ -111,7 +115,21 @@ class Build : TampBuild
     Target IntegrationTest => _ => _
         .DependsOn(nameof(Compile))
         .Description("Run integration tests only (Testcontainers: Postgres/ClickHouse/Valkey). Nightly.")
-        .Executes(() => DotNet.Test(s => TestSettings(s).SetFilter("Category=Integration")));
+        .Executes(() =>
+        {
+            PreferIpv4ForTestcontainers();
+            return DotNet.Test(s => TestSettings(s).SetFilter("Category=Integration"));
+        });
+
+    // Docker Desktop on Windows forwards published ports on both loopbacks, and the IPv6 one (::1, which "localhost"
+    // resolves to first) intermittently accepts a connection and never answers it, so integration tests fail with
+    // read timeouts at random (TOBS-89). Point Testcontainers at IPv4 unless the caller already chose a host.
+    static void PreferIpv4ForTestcontainers()
+    {
+        if (OperatingSystem.IsWindows()
+            && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TESTCONTAINERS_HOST_OVERRIDE")))
+            Environment.SetEnvironmentVariable("TESTCONTAINERS_HOST_OVERRIDE", "127.0.0.1");
+    }
 
     DotNetTestSettings TestSettings(DotNetTestSettings s) => s
         .SetProject(Solution.Path)
