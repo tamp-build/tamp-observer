@@ -59,7 +59,7 @@ public sealed class DuckDbBucketingTests(DuckDbPostgresFixture db) : IClassFixtu
         Assert.Equal([0L, 333, 666], series.Select(b => b.StartUnixNano));
         Assert.Equal([1L, 0, 2], series.Select(b => b.Count));
         Assert.Equal([0L, 0, 1], series.Select(b => b.ErrorCount));
-        // One group per output bucket, so the p95 is exact over both rows: nearest-rank, rank ceil(0.95 * 2) = 2.
+        // Both rows fold into the last bucket before the p95 is taken: the histogram estimate, clamped to the slowest.
         Assert.Equal(300, series[2].P95Nano);
 
         var op = Assert.Single(await Reads.GetOperationSeriesAsync(new SpanQuery(project, window), buckets: 3));

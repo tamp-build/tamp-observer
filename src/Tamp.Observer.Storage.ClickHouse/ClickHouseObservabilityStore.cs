@@ -170,7 +170,10 @@ FROM (
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        var where = SpanWhere(query, out var hasService);
+        // The floor serves this from its operation rollup, which can only resolve time to the rollup grid, so the raw
+        // rows are windowed by the rollup bucket each falls in, as DuckDB does (TOBS-159): on a window whose ends fall
+        // inside a minute, both count the same spans.
+        var where = SpanWhere(query, out var hasService, GridStartSql("start_unix_nano")) + " AND " + GridPrefilter("start_unix_nano");
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
 SELECT name, count() AS c, countIf(status_code = 2) AS e
@@ -183,6 +186,7 @@ GROUP BY name ORDER BY c DESC, name ASC LIMIT {{limit:UInt32}}";
         cmd.CommandText = sql;
         cmd.AddParameter("limit", "UInt32", top);
         BindSpanParams(cmd, query, hasService);
+        BindGridPrefilter(cmd, query.Window);
 
         var result = new List<OperationStat>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -737,11 +741,28 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
 
     internal static int ClampBucket(long index, int buckets) => (int)Math.Clamp(index, 0, buckets - 1);
 
-    private static string SpanWhere(SpanQuery query, out bool hasService)
+    private static string SpanWhere(SpanQuery query, out bool hasService, string time = "start_unix_nano")
     {
         hasService = query.ServiceId is not null;
-        var where = "project_id = {projectId:UUID} AND start_unix_nano >= {start:Int64} AND start_unix_nano < {end:Int64}";
+        var where = $"project_id = {{projectId:UUID}} AND {time} >= {{start:Int64}} AND {time} < {{end:Int64}}";
         return hasService ? where + " AND service_id = {serviceId:UUID}" : where;
+    }
+
+    // The start of the rollup bucket a time falls in, t - t % width, exactly as the evaluator's accumulator computes it
+    // (RollupGrid.BucketOf): ClickHouse's integer % truncates toward zero, as C#'s does.
+    private static string GridStartSql(string time) => $"({time} - {time} % {RollupGrid.BucketNanos})";
+
+    // A plain range on the time itself that holds every row whose rollup bucket is in [start, end) (a bucket start is
+    // within one width of the time), so the primary key still narrows the scan the grid predicate alone would not.
+    // Binds {gridFrom} and {gridTo} (BindGridPrefilter), widened in C# so the bounds saturate rather than wrap.
+    private static string GridPrefilter(string time) => $"{time} > {{gridFrom:Int64}} AND {time} < {{gridTo:Int64}}";
+
+    private static void BindGridPrefilter(ClickHouseCommand cmd, TimeWindow window)
+    {
+        cmd.AddParameter("gridFrom", "Int64", window.StartUnixNano < long.MinValue + RollupGrid.BucketNanos
+            ? long.MinValue : window.StartUnixNano - RollupGrid.BucketNanos);
+        cmd.AddParameter("gridTo", "Int64", window.EndUnixNano > long.MaxValue - RollupGrid.BucketNanos
+            ? long.MaxValue : window.EndUnixNano + RollupGrid.BucketNanos);
     }
 
     private static void BindSpanParams(ClickHouseCommand cmd, SpanQuery query, bool hasService)

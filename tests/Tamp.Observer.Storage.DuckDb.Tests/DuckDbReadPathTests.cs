@@ -143,7 +143,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
     }
 
     [Fact]
-    public async Task Span_series_buckets_volume_errors_and_nearest_rank_p95()
+    public async Task Span_series_buckets_volume_errors_and_histogram_p95()
     {
         var project = Guid.NewGuid();
         var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
@@ -158,7 +158,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal([0L, 250, 500, 750], all.Select(x => x.StartUnixNano));
         Assert.Equal([2L, 1, 1, 0], all.Select(x => x.Count));
         Assert.Equal([1L, 0, 0, 0], all.Select(x => x.ErrorCount));
-        Assert.Equal([300L, 1000, 50, 0], all.Select(x => x.P95Nano)); // nearest-rank over [100, 300]: rank ceil(1.9) = 2
+        Assert.Equal([300L, 1000, 50, 0], all.Select(x => x.P95Nano)); // the histogram estimate, clamped to each slowest span
 
         var onlyA = await Reads.GetSpanSeriesAsync(new SpanQuery(project, window, a), buckets: 4);
         Assert.Equal([2L, 0, 1, 0], onlyA.Select(x => x.Count));
@@ -196,7 +196,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         Assert.Equal(["GET /a", "GET /b"], top.Select(o => o.Operation)); // ties broken by name
         var opA = top[0];
         Assert.Equal((3L, 1L), (opA.Count, opA.ErrorCount));
-        Assert.Equal(300, opA.P95Nano); // nearest-rank over [100, 200, 300]: rank ceil(2.85) = 3
+        Assert.Equal(300, opA.P95Nano); // the histogram estimate over [100, 200, 300], clamped to the slowest
         Assert.Equal([2L, 0, 0, 1], opA.Buckets.Select(x => x.Count));
         Assert.Equal([1L, 0, 0, 0], opA.Buckets.Select(x => x.ErrorCount));
         Assert.Equal([0L, 250, 500, 750], opA.Buckets.Select(x => x.StartUnixNano));

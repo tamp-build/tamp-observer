@@ -234,6 +234,46 @@ public sealed class TierReadParityTests(ClickHouseFixture fx, PostgresFixture pg
     }
 
     [Fact]
+    public async Task Top_operations_count_what_the_floor_rollup_counts_on_windows_inside_a_minute()
+    {
+        // TOBS-159: this tier reads top operations from raw rows, the floor from its operation rollup, which resolves time
+        // only to the minute. Windowed by exact start time, the two counted different spans whenever a window end fell
+        // inside an occupied minute, as a deploy time or "now" does.
+        var project = Guid.NewGuid();
+        var (web, worker, v) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        const long m = RollupGrid.BucketNanos;
+        var t0 = ClickHouseRollupTests.RecentBucket() - 30 * m;
+        var rng = new Random(159);
+        // Lower-case names: the floor breaks a tie in the database's collation, this tier ordinally.
+        var ops = new[] { "op-a", "op-b", "op-c", "op-d" };
+        var spans = Enumerable.Range(0, 200).Select(_ => Span(project, rng.Next(2) == 0 ? web : worker, v, "t",
+            ops[rng.Next(ops.Length)], t0 + rng.NextInt64(0, 12 * m), rng.Next(1_000, 5_000_000), rng.Next(100) < 20 ? 2 : 0)).ToList();
+        await WriteBoth(Telemetry(spans, [], rollup: true));
+
+        var deploy = t0 + 5 * m + 23_456_789_012;
+        TimeWindow[] windows =
+        [
+            new(deploy - 4 * m, deploy),
+            new(deploy, t0 + 9 * m + 41_000_000_000),
+            new(t0 + 17_300_000_000, t0 + 11 * m + 2_000_000_000),
+            new(t0, t0 + 12 * m),
+        ];
+        var starts = spans.Select(s => s.StartUnixNano).ToList();
+        Assert.Contains(windows, w => starts.Count(t => t >= w.StartUnixNano && t < w.EndUnixNano)
+                                      != starts.Count(t => RollupGrid.BucketOf(t) >= w.StartUnixNano && RollupGrid.BucketOf(t) < w.EndUnixNano));
+
+        foreach (var window in windows)
+        foreach (var service in new Guid?[] { null, web })
+        foreach (var limit in new[] { 10, 2 })
+        {
+            var query = new SpanQuery(project, window, service);
+            var floor = await _pg.GetTopOperationsAsync(query, limit);
+            Assert.NotEmpty(floor);
+            Assert.Equal(floor, await _ch.GetTopOperationsAsync(query, limit));
+        }
+    }
+
+    [Fact]
     public async Task An_install_from_before_the_latency_maximum_and_document_id_is_upgraded_in_place()
     {
         // A database laid out as the tier was before TOBS-143: telemetry without an id column, rollup tables, inputs and
@@ -242,7 +282,8 @@ public sealed class TierReadParityTests(ClickHouseFixture fx, PostgresFixture pg
         foreach (var ddl in LegacyDdl)
             await ExecAsync(db, ddl);
         await ClickHouseSchema.EnsureAsync(db);
-        await ClickHouseSchema.EnsureAsync(db); // idempotent once upgraded
+        // Once upgraded, an ensure finds nothing missing or different and sends no DDL (TOBS-159).
+        Assert.Empty(await ClickHouseSchema.ApplyAsync(db));
 
         foreach (var view in new[] { "observer_rollup_signal_mv", "observer_rollup_operation_mv" })
             Assert.Equal(1L, await ScalarAsync(db,
@@ -260,6 +301,76 @@ public sealed class TierReadParityTests(ClickHouseFixture fx, PostgresFixture pg
         Assert.Equal(4_100_000, Assert.Single(await reads.GetSpanSeriesAsync(query, 1)).P95Nano);
         Assert.Equal(4_100_000, Assert.Single(await reads.GetOperationSeriesAsync(query, 1)).P95Nano);
         Assert.All((await reads.GetTraceAsync(project, "tr-up")).Spans, s => Assert.NotEqual(Guid.Empty, s.Id));
+    }
+
+    [Fact]
+    public async Task Rows_stored_before_the_document_id_are_given_one_derived_from_the_row_once()
+    {
+        // TOBS-159: rows written before the id column existed read the empty id, so ties among them paged by time alone
+        // and a link could not name one. The ensure gives each the id derived from its own fields, once.
+        var db = await CreateDatabaseAsync();
+        foreach (var ddl in LegacyDdl)
+            await ExecAsync(db, ddl);
+        var project = Guid.NewGuid();
+        var (svc, ver) = (Guid.NewGuid(), Guid.NewGuid());
+        // Two spans sharing a start, and three logs sharing a time: the ties the empty id could not order.
+        await ExecAsync(db, $$"""
+INSERT INTO observer_spans (project_id, service_id, environment_id, version_id, trace_id, span_id, parent_span_id, name,
+    kind, start_unix_nano, end_unix_nano, duration_nano, status_code, status_message, instance_id, attributes, fingerprint,
+    receipt_id, received_at) VALUES
+('{{project}}', '{{svc}}', NULL, '{{ver}}', 'tr-old', '00000000000000a1', NULL, 'GET /a', 2, 100, 150, 50, 0, NULL, 'host-1', '{}', NULL, 'r-1', '2026-12-01 10:00:00.123456789'),
+('{{project}}', '{{svc}}', NULL, '{{ver}}', 'tr-old', '00000000000000a2', '00000000000000a1', 'GET /b', 2, 100, 140, 40, 2, 'boom', 'host-1', '{}', 'fp-1', 'r-1', '2026-12-01 10:00:00.123456789')
+""");
+        await ExecAsync(db, $$"""
+INSERT INTO observer_logs (project_id, service_id, environment_id, version_id, time_unix_nano, severity_number, severity_text,
+    body, trace_id, span_id, instance_id, attributes, fingerprint, receipt_id, received_at) VALUES
+('{{project}}', '{{svc}}', NULL, '{{ver}}', 120, 9, 'INFO', 'one', 'tr-old', '00000000000000a1', 'host-1', '{}', NULL, 'r-2', '2026-12-01 10:00:01'),
+('{{project}}', '{{svc}}', NULL, '{{ver}}', 120, 9, 'INFO', 'two', 'tr-old', '00000000000000a1', 'host-1', '{}', NULL, 'r-2', '2026-12-01 10:00:01'),
+('{{project}}', '{{svc}}', NULL, '{{ver}}', 120, 17, 'ERROR', 'three', 'tr-old', NULL, 'host-1', '{}', 'fp-2', 'r-2', '2026-12-01 10:00:01')
+""");
+
+        await ClickHouseSchema.EnsureAsync(db);
+        await WaitForMutationsAsync(db);
+
+        var reads = new ClickHouseObservabilityStore(db, NoSystemOfRecord.Instance);
+        var view = await reads.GetTraceAsync(project, "tr-old");
+        Assert.Equal(2, view.Spans.Count);
+        Assert.Equal(3, view.Logs.Count);
+        var ids = view.Spans.Select(x => x.Id).Concat(view.Logs.Select(x => x.Id)).ToList();
+        Assert.DoesNotContain(Guid.Empty, ids);
+        Assert.Equal(ids.Count, ids.Distinct().Count());
+        // Each is the one derived from the row, so the same row is given the same id by any later run.
+        foreach (var table in new[] { ClickHouseSchema.SpansTable, ClickHouseSchema.LogsTable })
+            Assert.Equal(0L, await ScalarAsync(db, $"SELECT count() FROM {table} WHERE id != {ClickHouseSchema.DerivedIdSql(table)}"));
+
+        // The tie now has an order: the log explorer breaks it on the id, both ways.
+        foreach (var ascending in new[] { true, false })
+        {
+            var logs = await reads.GetLogsAsync(new LogQuery(project, new TimeWindow(0, 1000), Ascending: ascending));
+            var byId = logs.OrderBy(l => l.Id.ToString(), StringComparer.Ordinal).Select(l => l.Id).ToList();
+            Assert.Equal(ascending ? byId : Enumerable.Reverse(byId), logs.Select(l => l.Id));
+        }
+
+        // Once, and the index on the id is built for the parts written before it.
+        await ClickHouseSchema.EnsureAsync(db);
+        await WaitForMutationsAsync(db);
+        foreach (var table in new[] { ClickHouseSchema.SpansTable, ClickHouseSchema.LogsTable })
+        {
+            Assert.Equal(1L, await ScalarAsync(db,
+                $"SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '{table}' AND position(command, 'UPDATE id =') > 0"));
+            Assert.Equal(1L, await ScalarAsync(db,
+                $"SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '{table}' AND position(command, 'MATERIALIZE INDEX idx_id') > 0"));
+        }
+    }
+
+    private static async Task WaitForMutationsAsync(string db)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (await ScalarAsync(db, "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND NOT is_done") > 0)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "mutations did not finish within 60 s");
+            await Task.Delay(200);
+        }
     }
 
     // The pre-TOBS-143 shapes of the tables the upgrade touches (ClickHouseSchema and ClickHouseRollupSchema as they

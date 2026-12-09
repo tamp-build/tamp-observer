@@ -48,8 +48,10 @@ public sealed class ClickHouseTierTests(ClickHouseFixture fx)
         Assert.True(p.P50 <= p.P95 && p.P95 <= p.P99);
         Assert.InRange(p.P99, 40, 50);
 
-        // Top operations via GROUP BY pushdown.
-        var top = await _reads.GetTopOperationsAsync(query);
+        // Top operations via GROUP BY pushdown, windowed by rollup bucket as the floor's rollup is (TOBS-159): these
+        // spans sit in the minute starting at 0, so the window has to hold that minute's start.
+        Assert.Empty(await _reads.GetTopOperationsAsync(query));
+        var top = await _reads.GetTopOperationsAsync(query with { Window = new TimeWindow(0, 2000) });
         Assert.Equal(2, top.Count);
         Assert.Equal(new OperationStat("op1", 3, 0), top[0]);
         Assert.Equal(new OperationStat("op2", 2, 1), top[1]);

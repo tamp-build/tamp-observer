@@ -193,7 +193,7 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
         var series = await _reads.GetSpanSeriesAsync(query, buckets: 1);
         Assert.Single(series);
         Assert.Equal(5, series[0].Count);
-        Assert.Equal(50, series[0].P95Nano); // nearest-rank over [10..50]: rank ceil(0.95 * 5) = 5
+        Assert.Equal(50, series[0].P95Nano); // the histogram estimate over [10..50], clamped to the slowest
 
         var ops = await _reads.GetOperationSeriesAsync(query, buckets: 1);
         Assert.Equal(2, ops.Count);

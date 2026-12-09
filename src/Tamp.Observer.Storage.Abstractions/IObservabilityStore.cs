@@ -33,8 +33,11 @@ public sealed record LatencyPercentiles(long Count, double P50, double P95, doub
 /// <c>(p * n + 99) / 100</c> with integer division, which each dialect writes the same way, and the answer is an
 /// element lookup in the sorted values, with no floating-point step that could round differently per engine. The
 /// tiers then agree to the nanosecond on the same data, which is what lets a parity test compare them exactly.</para>
-/// <para>Series p95 values served from a rollup (the Postgres and ClickHouse series reads) are a different, approximate
-/// statistic: see <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>.</para>
+/// <para>Series p95 values (span and operation series, and an operation's overall p95) are a different, approximate
+/// statistic, the same on every tier: the estimate <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>
+/// reads from the summed per-minute latency histograms and their maximum. The Postgres and ClickHouse tiers read those
+/// from the rollup; DuckDB builds them from the raw spans on the same minute grid (TOBS-159), so a series p95 agrees
+/// to the nanosecond across tiers, while it can differ from this nearest-rank value over the same spans.</para>
 /// </summary>
 public static class NearestRank
 {
