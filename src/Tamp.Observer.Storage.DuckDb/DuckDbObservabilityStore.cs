@@ -362,7 +362,8 @@ ORDER BY received_us, id";
 
     private static int LogLimit(int limit) => limit <= 0 ? 200 : limit;
 
-    // The explorer's narrowing filters as a WHERE suffix, binding each one used. Shared by the window read and the tail.
+    // The explorer's narrowing filters as a WHERE suffix, binding each one used, for the window read. The tail writes
+    // the same filters into its Postgres query instead (TailRemoteSql, TOBS-174).
     private static string NarrowLogs(LogQuery query, List<(string, object)> bind)
     {
         var where = "";
