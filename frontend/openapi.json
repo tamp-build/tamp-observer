@@ -6381,6 +6381,19 @@
               "null",
               "string"
             ]
+          },
+          "store": {
+            "type": "string",
+            "default": "postgres"
+          },
+          "capBytes": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
           }
         }
       },
