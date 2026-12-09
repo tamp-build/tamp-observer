@@ -289,6 +289,59 @@ public sealed class PostgresRollupBackfillTests : IAsyncLifetime
         Assert.Equal((0L, 0L, 0L), (result.Spans, result.Logs, result.RollupRows));
     }
 
+    [Fact]
+    public async Task Missing_backfill_tables_degrade_to_the_live_rollup_and_a_missing_live_rollup_reads_empty()
+    {
+        // TOBS-79: the API upgraded before the evaluator created the _backfill twins.
+        var t0 = Origin();
+        var project = await WriteAllLive(t0);
+        var window = new TimeWindow(t0, t0 + 30 * Bucket);
+
+        var withTwins = await SnapshotOf(project, window);
+        var live = await _reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1);
+        Assert.True(live[0].Count > 0);
+        Assert.NotNull(await RollupReads.IngestHealthSeriesAsync(_conn, window, 4));
+
+        foreach (var table in RollupSchema.RollupTables)
+            await ExecuteAsync($"DROP TABLE observer.{RollupSchema.Backfill(table)}");
+
+        Assert.Equal(withTwins, await SnapshotOf(project, window));
+        Assert.Equal(live[0].Count, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, window), 1))[0].Count);
+        Assert.NotEmpty((await _reads.GetTopOperationsAsync(new SpanQuery(project, window))));
+        var health = await RollupReads.IngestHealthSeriesAsync(_conn, window, 4);
+        Assert.NotNull(health);
+        Assert.True(health!.Sum(b => b.CountBySignal.Values.Sum()) > 0);
+
+        // Fresh install: the live rollup is missing too. Empty, not an error.
+        foreach (var table in RollupSchema.RollupTables)
+            await ExecuteAsync($"DROP TABLE observer.{table}");
+        Assert.All(await _reads.GetSpanSeriesAsync(new SpanQuery(project, window), 3), b => Assert.Equal(0, b.Count));
+        Assert.Empty(await _reads.GetOperationSeriesAsync(new SpanQuery(project, window), 3));
+        Assert.Empty(await _reads.GetTopOperationsAsync(new SpanQuery(project, window)));
+        Assert.Empty(await _reads.GetIssueSeriesAsync(project, window, 3));
+        Assert.Null(await RollupReads.IngestHealthSeriesAsync(_conn, window, 4));
+    }
+
+    private async Task ExecuteAsync(string sql)
+    {
+        await using var conn = new NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private async Task<string> SnapshotOf(Guid project, TimeWindow window)
+    {
+        var spans = await _reads.GetSpanSeriesAsync(new SpanQuery(project, window), 10);
+        var ops = await _reads.GetOperationSeriesAsync(new SpanQuery(project, window), 10);
+        var issues = await _reads.GetIssueSeriesAsync(project, window, 10);
+        return string.Join("\n",
+            string.Join(";", spans.Select(b => $"{b.StartUnixNano - window.StartUnixNano}:{b.Count}:{b.ErrorCount}:{b.P95Nano}:{b.Bytes}")),
+            string.Join(";", ops.Select(o => $"{o.Operation}:{o.Count}:{o.ErrorCount}:{o.P95Nano}")),
+            string.Join(";", issues.OrderBy(i => i.Fingerprint, StringComparer.Ordinal)
+                .Select(i => $"{i.Fingerprint}:{i.Sessions}:{string.Join(",", i.Buckets)}")));
+    }
+
     // Sum of event counts and bytes across the live signal rollup.
     private async Task<(long Events, long Bytes)> LiveTotalsAsync() => await TotalsAsync(RollupSchema.SignalTable);
 

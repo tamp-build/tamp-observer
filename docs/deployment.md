@@ -99,6 +99,9 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   [Backfilling the rollup](#backfilling-the-rollup)) it is idempotent (each run rebuilds the backfilled history
   and never refolds what the live rollup already counted) and bounded by the rollup retention, so it is safe to
   re-run after an upgrade.
+  The `_backfill` tables are created by the evaluator's schema ensure step. An API upgraded before the evaluator
+  has created them reads the live rollup alone on both tiers (charts keep drawing, minus any not-yet-backfilled
+  history), and a tier with no rollup tables at all reads as empty, so the roll order of the two does not matter.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install

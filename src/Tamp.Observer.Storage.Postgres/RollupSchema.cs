@@ -33,9 +33,27 @@ public static class RollupSchema
     /// <summary>A derived table yielding <paramref name="columns"/> of every row of <paramref name="table"/> and of
     /// its backfill twin that match <paramref name="where"/>, for a rollup read to aggregate as one table. The live
     /// rollup and its twin never count the same event, so their rows simply add.</summary>
-    public static string LiveAndBackfill(string table, string columns, string where) =>
+    /// <param name="withBackfill">False reads the live table alone: the fallback when the twin does not exist yet
+    /// (see <see cref="ReadWithBackfillFallbackAsync"/>).</param>
+    public static string LiveAndBackfill(string table, string columns, string where, bool withBackfill = true) =>
         $"(SELECT {columns} FROM {Schema}.{table} WHERE {where} "
-        + $"UNION ALL SELECT {columns} FROM {Schema}.{Backfill(table)} WHERE {where})";
+        + (withBackfill ? $"UNION ALL SELECT {columns} FROM {Schema}.{Backfill(table)} WHERE {where}" : "")
+        + ")";
+
+    /// <summary>Run a rollup read that adds the backfill twins. An API upgraded before the evaluator's schema ensure
+    /// step has created the twins (TOBS-79) hits undefined_table on the first attempt: the read then runs again over
+    /// the live rollup alone, and only if that table is missing too (a fresh install) does it read as empty.
+    /// The error is raised while the statement is planned, before any row reaches the caller, so the retry cannot
+    /// double count. A read made of several statements wraps each one separately.</summary>
+    public static async Task ReadWithBackfillFallbackAsync(Func<bool, Task> read)
+    {
+        try { await read(true); }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            try { await read(false); }
+            catch (PostgresException ex2) when (ex2.SqlState == "42P01") { }
+        }
+    }
 
     private static string CreateSignal(string table) => $@"
 CREATE SCHEMA IF NOT EXISTS {Schema};
