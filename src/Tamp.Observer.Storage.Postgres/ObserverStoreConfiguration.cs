@@ -91,8 +91,11 @@ public static class ObserverStoreConfiguration
         // Issue triage (TOBS-26): assignee + Area tags, one document per Issue, apart from the Issue so the
         // evaluator's whole-document projection can never overwrite it. Optimistic concurrency so concurrent edits
         // to one Issue retry rather than lose each other.
+        // The issue filter's area: term (TOBS-124) tests the Area tags with containment inside the Issue query, which
+        // the GIN index over (data -> 'AreaIds') serves.
         options.Schema.For<IssueTriage>()
             .Index(x => x.ProjectId)
+            .GinIndexJsonDataMember(x => x.AreaIds)
             .UseOptimisticConcurrency(true);
 
         // Installation-wide settings singleton, incl. enforcement posture (ADR 0002).

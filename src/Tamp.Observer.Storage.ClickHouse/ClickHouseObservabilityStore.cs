@@ -122,6 +122,7 @@ FROM {ClickHouseSchema.LogsTable} WHERE project_id = {{projectId:UUID}} AND trac
         if (!string.IsNullOrEmpty(query.SessionId))
             where += " AND JSONExtractString(attributes, 'tamp.session.id') = {sessionId:String}";
         if (!string.IsNullOrEmpty(query.Search))
+            // A literal substring (TOBS-124): no LIKE pattern, so '%', '_' and '\' match only themselves.
             where += " AND positionCaseInsensitiveUTF8(body, {search:String}) > 0";
         if (query.BeforeUnixNano is not null)
             where += " AND time_unix_nano < {before:Int64}";
