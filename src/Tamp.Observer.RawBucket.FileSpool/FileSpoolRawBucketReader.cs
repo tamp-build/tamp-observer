@@ -359,6 +359,8 @@ public sealed partial class FileSpoolRawBucketReader : IRawBucketReader, IRawBuc
         }
 
         // A payload that failed before and was not attempted this pass is still unreadable as far as anyone knows.
+        if (_unreadablePayloads.Count == 0)
+            return result;
         var stillCandidates = new HashSet<string>(candidates.Select(c => c.EnvelopePath), StringComparer.Ordinal);
         _unreadablePayloads.RemoveWhere(p => !stillCandidates.Contains(p));
         foreach (var path in _unreadablePayloads)
