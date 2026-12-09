@@ -60,6 +60,13 @@ internal static class ExceptionAttributes
         activity.SetStatus(ActivityStatusCode.Error, ex.Message);
     }
 
+    // "App.Failure`1[[System.Int32, ...]]" -> "App.Failure`1"; any other name unchanged.
+    private static string OpenGeneric(string name)
+    {
+        var bracket = name.IndexOf('[');
+        return bracket > 0 && name.AsSpan(0, bracket).Contains('`') ? name[..bracket] : name;
+    }
+
     private static bool AlreadyRecorded(Activity activity, string type, string message)
     {
         foreach (var e in activity.Events)
@@ -73,7 +80,10 @@ internal static class ExceptionAttributes
                 else if (tag.Key == Message) m = tag.Value as string;
             }
 
-            if ((t == type || (t is not null && type.EndsWith("." + t, StringComparison.Ordinal))) && m == message)
+            // Another recorder may spell the type differently: the closed generic FullName (the OTel instrumentation)
+            // where TypeOf gives the open definition, or the short Type.Name. Compare in the open form.
+            var open = t is null ? null : OpenGeneric(t);
+            if ((open == type || (open is not null && type.EndsWith("." + open, StringComparison.Ordinal))) && m == message)
                 return true;
         }
 
@@ -96,10 +106,18 @@ internal sealed class ExceptionCaptureStartupFilter : IStartupFilter
 
 /// <summary>
 /// Records an unhandled request exception on the request span (exception event + Error status). It observes
-/// only: an exception that escapes the pipeline is rethrown untouched, and one the application's own exception
-/// handler (<c>UseExceptionHandler</c> / <c>IExceptionHandler</c>) turned into a response is read back from
-/// <see cref="IExceptionHandlerFeature"/> after the fact, so the application's error response never changes.
+/// only: an exception that escapes the pipeline is rethrown untouched, and one a handler inside the pipeline turned
+/// into a response is read back after the fact, so the application's error response never changes. Two handlers
+/// report what they caught: the application's own exception handler (<c>UseExceptionHandler</c> /
+/// <c>IExceptionHandler</c>) through <see cref="IExceptionHandlerFeature"/>, and the developer exception page
+/// through <see cref="DeveloperPageExceptionCapture"/>.
 /// </summary>
+/// <remarks>
+/// Recording after the pipeline returns, rather than as the handler sees the exception, is deliberate: the ASP.NET
+/// Core instrumentation reacts to the handler's diagnostic event by setting the span status to Error with no
+/// description (and, with <c>RecordException</c> on, by adding its own exception event). Recording last keeps the
+/// status message, and the once-per-exception check sees any event the instrumentation already added.
+/// </remarks>
 internal sealed class ExceptionCaptureMiddleware(RequestDelegate next)
 {
     public async Task InvokeAsync(HttpContext context)
@@ -114,10 +132,53 @@ internal sealed class ExceptionCaptureMiddleware(RequestDelegate next)
             throw;
         }
 
-        if (context.Features.Get<IExceptionHandlerFeature>()?.Error is { } handled)
+        var handled = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+        if (handled is not null)
             ExceptionAttributes.Record(RequestActivity(context), handled);
+
+        var shown = context.Features.Get<DeveloperPageExceptionFeature>()?.Error;
+        if (shown is not null && !ReferenceEquals(shown, handled))
+            ExceptionAttributes.Record(RequestActivity(context), shown);
     }
 
     private static Activity? RequestActivity(HttpContext context) =>
         context.Features.Get<IHttpActivityFeature>()?.Activity ?? Activity.Current;
+}
+
+/// <summary>The exception the developer exception page rendered for this request (TOBS-113).</summary>
+internal sealed class DeveloperPageExceptionFeature(Exception error)
+{
+    public Exception Error { get; } = error;
+}
+
+/// <summary>
+/// Hands the exception the developer exception page is about to render to <see cref="ExceptionCaptureMiddleware"/>.
+/// </summary>
+/// <remarks>
+/// <para>In Development, <c>WebApplication</c> adds the developer exception page itself, at the start of the
+/// application's pipeline. Startup-filter middleware (where the connector's capture runs) wraps that whole pipeline,
+/// so the page sits INSIDE the capture: it catches the exception, writes its response and returns normally, and
+/// unlike <c>UseExceptionHandler</c> it sets no <see cref="IExceptionHandlerFeature"/>. Without this filter the
+/// capture saw a request that simply finished, and the span carried <c>error.type</c> from the instrumentation but no
+/// exception event and no status message (TOBS-113).</para>
+/// <para><see cref="IDeveloperPageExceptionFilter"/> is the page's own extension point, and it runs only when the
+/// page is about to render an exception. The filter records nothing itself and always calls the next filter, so the
+/// page renders exactly what it would have without the connector; it only notes the exception on the request for
+/// the capture middleware to record once the page has returned.</para>
+/// </remarks>
+internal sealed class DeveloperPageExceptionCapture : IDeveloperPageExceptionFilter
+{
+    public Task HandleExceptionAsync(ErrorContext errorContext, Func<ErrorContext, Task> next)
+    {
+        try
+        {
+            errorContext.HttpContext.Features.Set(new DeveloperPageExceptionFeature(errorContext.Exception));
+        }
+        catch
+        {
+            // Telemetry never changes the error page.
+        }
+
+        return next(errorContext);
+    }
 }

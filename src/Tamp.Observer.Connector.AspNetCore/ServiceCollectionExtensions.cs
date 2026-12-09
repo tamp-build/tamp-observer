@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -123,6 +124,9 @@ public static class ServiceCollectionExtensions
         if (options.CaptureUnhandledExceptions)
         {
             services.TryAddEnumerable(ServiceDescriptor.Transient<IStartupFilter, ExceptionCaptureStartupFilter>());
+            // The developer exception page runs inside the capture middleware and reports nothing on its own; this
+            // filter tells the capture what the page rendered (TOBS-113). Inert unless the page is in the pipeline.
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IDeveloperPageExceptionFilter, DeveloperPageExceptionCapture>());
             services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, UnhandledExceptionHooks>());
         }
 
