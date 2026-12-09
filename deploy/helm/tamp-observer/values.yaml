@@ -132,6 +132,15 @@ api:
   # wildcard, and the SPA's own client id (api.oidc.clientId) is refused at startup. Empty (the default) admits no
   # machine identity, so CI uploads stay closed. A malformed value fails API startup. See docs/deployment.md.
   symbolUploadClients: ""
+  # Source maps (TOBS-80). maxUploadMb is the largest map accepted on upload, from the Symbols page and from CI
+  # alike (OBSERVER_SYMBOLS_MAX_UPLOAD_MB, 1 to 256); a larger one is refused with 413. If an ingress sits in front,
+  # its own request-body limit must be at least as large (ingress-nginx defaults to 1m: set the
+  # nginx.ingress.kubernetes.io/proxy-body-size annotation). cacheMb is the approximate memory budget for parsed
+  # maps kept between stack-trace views (OBSERVER_SYMBOLS_CACHE_MB, 0 to 16384; 0 turns the cache off). A missing or
+  # invalid value falls back to the default shown here.
+  symbols:
+    maxUploadMb: 20
+    cacheMb: 128
   selfTelemetry:
     enabled: false
     otlp: ""              # e.g. http://<release>-collector:4317

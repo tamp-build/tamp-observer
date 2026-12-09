@@ -26,7 +26,10 @@ public sealed class SourceMapFixtureTests
 
         public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default) => Task.CompletedTask;
         public Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid p, Guid? v = null, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>([]);
+            Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>(items
+                .Where(a => a.ProjectId == p && (v is null || a.VersionId == v))
+                .Select(a => new SymbolArtifactInfo(a.Id, a.ServiceId, a.VersionId, a.GeneratedFile, a.Bytes, a.UploadedAtUtc, a.UploadedBy))
+                .ToList());
         public Task<bool> DeleteAsync(Guid p, Guid s, Guid v, string file, CancellationToken ct = default) => Task.FromResult(false);
     }
 
@@ -70,7 +73,7 @@ public sealed class SourceMapFixtureTests
     }
 
     [Fact]
-    public async Task Stack_reports_present_and_missing_artifacts_and_loads_each_file_once()
+    public async Task Stack_reports_present_and_missing_artifacts_and_loads_only_mapped_files_once()
     {
         var store = new Artifacts(Map());
         var sut = new SourceMapSymbolicator(store);
@@ -82,7 +85,8 @@ public sealed class SourceMapFixtureTests
             new MinifiedFrame("vendor.min.js", 3, 17),
         ]);
 
-        Assert.Equal(2, store.Lookups);
+        // The listing says vendor.min.js has no map, so only app.min.js is loaded, once for both its frames.
+        Assert.Equal(1, store.Lookups);
         Assert.NotNull(r.Frames[0]);
         Assert.NotNull(r.Frames[1]);
         Assert.Null(r.Frames[2]);

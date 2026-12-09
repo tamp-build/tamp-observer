@@ -13,8 +13,9 @@ namespace Tamp.Observer.Api;
 /// <summary>
 /// A parsed (and, where an artifact exists, symbolicated) stack trace. <see cref="Symbolicated"/> is true when
 /// at least one frame was resolved through an uploaded artifact; <see cref="Source"/> then names those
-/// artifacts. <see cref="MissingArtifacts"/> lists the generated files with no artifact for the release
-/// (<see cref="VersionId"/>), which is what the "not symbolicated" warning reports.
+/// artifacts. <see cref="MissingArtifacts"/> lists the app's own generated files with no artifact for the release
+/// (<see cref="VersionId"/>), which is what the "not symbolicated" warning reports; third-party scripts are left
+/// out (<see cref="AppScripts"/>, TOBS-80).
 /// </summary>
 public sealed record StackTraceView(
     string? ErrorType, string? Message, bool Symbolicated, string? Source,
@@ -53,8 +54,11 @@ public static partial class StackTraceParser
     private static readonly string[] Framework =
         ["System.", "Microsoft.", "Npgsql.", "node:", "node_modules", "internal/", "anonymous"];
 
-    /// <summary>A parsed frame plus whether it is a browser-loaded script frame a source map could apply to.</summary>
-    internal sealed record ParsedFrame(StackFrameView View, bool Minifiable);
+    /// <summary>
+    /// A parsed frame plus whether it is a browser-loaded script frame a source map could apply to, and for those
+    /// the origin ("https://host[:port]") the script was served from.
+    /// </summary>
+    internal sealed record ParsedFrame(StackFrameView View, bool Minifiable, string? Origin = null);
 
     public static IReadOnlyList<StackFrameView> Parse(string? raw) => ParseFrames(raw).Select(p => p.View).ToList();
 
@@ -112,8 +116,15 @@ public static partial class StackTraceParser
         // are not minified bundles, and reporting them as "missing a map" would be noise.
         var minifiable = ln is not null && col is not null
             && (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
-        return new ParsedFrame(new StackFrameView(fn, file, ln, IsInApp(fn, raw), col, false, null, null), minifiable);
+        return new ParsedFrame(
+            new StackFrameView(fn, file, ln, IsInApp(fn, raw), col, false, null, null), minifiable, minifiable ? Origin(raw) : null);
     }
+
+    /// <summary>The scheme, host and port of an http(s) script URL, normalised ("https://Host:443/a.js" -> "https://host").</summary>
+    internal static string? Origin(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            ? uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant()
+            : null;
 
     /// <summary>True unless the function or file looks like runtime/framework/vendor code.</summary>
     public static bool IsInApp(string function, string? file) =>
@@ -132,6 +143,40 @@ public static partial class StackTraceParser
         var slash = file.LastIndexOfAny(['/', '\\']);
         return slash >= 0 && slash < file.Length - 1 ? file[(slash + 1)..] : file;
     }
+}
+
+/// <summary>
+/// Which browser script frames are the app's own and so worth a source map (TOBS-80). Any http(s) frame can be
+/// de-minified, but a script served from someone else's origin (an analytics tag, a CDN library) will never have a
+/// map uploaded for the app's release, and reporting it as missing would leave the Issue "partly symbolicated"
+/// forever. No configuration: the app's origins are learned from the artifacts themselves. An origin is the app's
+/// when a frame served from it is a file that has a map uploaded for the release; maps are only uploaded for the
+/// app's own bundles, so wherever those are served from is where the app's scripts live, including its own CDN.
+/// <list type="bullet">
+/// <item>A frame whose file has an artifact for the release always counts (and is symbolicated).</item>
+/// <item>Otherwise it counts when its origin is one of the app's origins (an unmapped chunk next to a mapped
+/// bundle is a genuinely missing map).</item>
+/// <item>A release with no artifact at all has nothing to learn from yet, so every http(s) frame still counts:
+/// that is the prompt to upload the first maps, and it narrows itself as soon as one is uploaded.</item>
+/// </list>
+/// </summary>
+internal static class AppScripts
+{
+    /// <summary>The origins serving files that have a map uploaded for the release.</summary>
+    internal static HashSet<string> Origins(IEnumerable<StackTraceParser.ParsedFrame> frames, IReadOnlySet<string> uploadedFiles) =>
+        frames
+            .Where(f => f.Minifiable && f.Origin is not null && f.View.File is { } file && uploadedFiles.Contains(file))
+            .Select(f => f.Origin!)
+            .ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>True when a minifiable frame is the app's own by the rule above.</summary>
+    internal static bool IsAppScript(
+        StackTraceParser.ParsedFrame frame, IReadOnlySet<string> uploadedFiles, IReadOnlySet<string> appOrigins,
+        bool releaseHasArtifacts) =>
+        frame.Minifiable
+        && (!releaseHasArtifacts
+            || (frame.View.File is { } file && uploadedFiles.Contains(file))
+            || (frame.Origin is { } origin && appOrigins.Contains(origin)));
 }
 
 public static class StackTraceSymbolication
@@ -194,9 +239,19 @@ public static class StackTraceSymbolication
             frames[i] = Symbolicated(frames[i], original, i + 1 < frames.Count ? originals[i + 1] : null);
         }
 
+        // Only the app's own scripts can be "missing" a map (TOBS-80): a third-party script never will have one.
+        var candidateFrames = candidates.Select(i => parsed[i]).ToList();
+        var missingFiles = new HashSet<string>(result.MissingFiles, StringComparer.Ordinal);
+        var uploaded = candidateFrames.Select(f => f.View.File!).Where(f => !missingFiles.Contains(f)).ToHashSet(StringComparer.Ordinal);
+        var releaseHasArtifacts = result.ReleaseHasArtifacts || uploaded.Count > 0;
+        var appOrigins = AppScripts.Origins(candidateFrames, uploaded);
+        var missing = result.MissingFiles
+            .Where(file => candidateFrames.Any(f => f.View.File == file && AppScripts.IsAppScript(f, uploaded, appOrigins, releaseHasArtifacts)))
+            .ToList();
+
         var symbolicated = Array.Exists(originals, o => o is not null);
         var source = symbolicated ? "source map " + string.Join(", ", result.ArtifactFiles) : rawSource;
-        return new StackTraceView(errorType, message, symbolicated, source, frames, raw, release.VersionId, release.Version, result.MissingFiles);
+        return new StackTraceView(errorType, message, symbolicated, source, frames, raw, release.VersionId, release.Version, missing);
     }
 
     private static StackFrameView Symbolicated(StackFrameView minified, OriginalFrame original, OriginalFrame? caller)
