@@ -315,7 +315,7 @@ ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
         var bind = new List<(string, object)>
         {
             ("projectId", query.ProjectId.ToString()), ("start", query.Window.StartUnixNano),
-            ("end", query.Window.EndUnixNano), ("width", width),
+            ("end", query.Window.EndUnixNano), ("width", width), ("lastBucket", (long)(buckets - 1)),
         };
         if (query.ServiceId is Guid svc)
         {
@@ -326,7 +326,7 @@ ORDER BY time_nano {order} LIMIT {(query.Limit <= 0 ? 200 : query.Limit)}";
         // (quantile_cont over span duration). The materialized rollup (TOBS-25) is the Postgres-floor
         // optimization; here native exact quantiles are cheaper and more precise than folding histograms.
         var sql = $@"
-SELECT CAST((CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) - $start) / $width AS INTEGER) AS b,
+SELECT {Bucket("StartUnixNano")} AS b,
        count(*) AS c,
        count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e,
        quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.95) AS p95
@@ -341,8 +341,8 @@ FROM {_spans} WHERE {where} GROUP BY b";
         while (await reader.ReadAsync(ct))
         {
             var b = Math.Clamp(Convert.ToInt32(reader["b"]), 0, buckets - 1);
-            counts[b] = Convert.ToInt64(reader["c"]);
-            errors[b] = Convert.ToInt64(reader["e"]);
+            counts[b] += Convert.ToInt64(reader["c"]);
+            errors[b] += Convert.ToInt64(reader["e"]);
             p95[b] = (long)Dbl(reader["p95"]);
         }
         var list = new List<SeriesBucket>(buckets);
@@ -357,7 +357,7 @@ FROM {_spans} WHERE {where} GROUP BY b";
         limit = limit <= 0 ? 10 : limit;
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
         var (where, bind) = SpanWhere(query);
-        var bindW = bind.Append(("width", (object)width)).ToArray();
+        var bindW = bind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
         const string dur = "CAST(json_extract_string(data,'$.DurationNano') AS BIGINT)";
         const string isErr = "CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2";
 
@@ -379,7 +379,7 @@ FROM {_spans} WHERE {where} GROUP BY op ORDER BY c DESC, op LIMIT {limit}";
         var series = new Dictionary<string, (long[] C, long[] E)>(StringComparer.Ordinal);
         var seriesSql = $@"
 SELECT json_extract_string(data,'$.Name') AS op,
-       CAST((CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) - $start) / $width AS INTEGER) AS b,
+       {Bucket("StartUnixNano")} AS b,
        count(*) AS c, count(*) FILTER (WHERE {isErr}) AS e
 FROM {_spans} WHERE {where} GROUP BY op, b";
         await using (var cmd = Command(conn, seriesSql, bindW))
@@ -504,7 +504,7 @@ FROM {_metrics} WHERE {where}";
         {
             var sql = $@"
 SELECT json_extract_string(data,'$.Fingerprint') AS fp,
-       CAST((CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) - $start) / $width AS INTEGER) AS b,
+       {Bucket(timeField)} AS b,
        count(*) AS c
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
@@ -513,7 +513,8 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) < $end
 GROUP BY fp, b";
             await using var cmd = Command(conn, sql,
-                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width)]);
+                [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
+                 ("lastBucket", (long)(buckets - 1))]);
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
@@ -621,6 +622,13 @@ ORDER BY at_nano DESC LIMIT 1";
             Guid.Parse((string)reader["service_id"]),
             reader["fingerprint"] as string);
     }
+
+    // The bucket a row falls in: floor((t - start) / width), clamped to the last bucket so rows past the final
+    // even-width boundary fold into it before aggregation (keeping per-bucket quantiles exact). Same rule as the
+    // Postgres provider's BucketIndex. DuckDB's "/" is float division and CAST rounds to nearest, so the integer
+    // "//" is required: "/" pushed every row in the upper half of a bucket into the next one (TOBS-58).
+    private static string Bucket(string timeField) =>
+        $"least((CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) - $start) // $width, $lastBucket)";
 
     private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query)
     {

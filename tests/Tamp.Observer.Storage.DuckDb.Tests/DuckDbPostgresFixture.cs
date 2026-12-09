@@ -8,8 +8,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 
 /// <summary>
 /// One Postgres container shared by every read-path test in a class, with the Marten schema applied up front
-/// so all three telemetry tables exist before DuckDB first attaches (the postgres extension caches the
-/// catalog per attach). Tests isolate themselves by using a fresh project id each, so they never see each
+/// (and the Postgres provider's rollup tables, for parity checks) so all telemetry tables exist before DuckDB
+/// first attaches. Tests isolate themselves by using a fresh project id each, so they never see each
 /// other's rows.
 /// </summary>
 public sealed class DuckDbPostgresFixture : IAsyncLifetime
@@ -28,6 +28,7 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         await _postgres.StartAsync();
         Store = ObserverStore.For(ConnectionString);
         await Store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+        await RollupSchema.EnsureAsync(ConnectionString);
         Reads = new DuckDbObservabilityStore(ConnectionString);
     }
 
