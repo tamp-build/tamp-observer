@@ -11,7 +11,9 @@ namespace Tamp.Observer.Domain;
 /// therefore charts every event exactly when it happened, however late it was delivered within the past bound (an
 /// exporter retrying, a browser that was offline), while a clock a year slow or a day fast charts its events when they
 /// arrived instead of in buckets that retention deletes at once or that never age out. The rollups are bucketed by
-/// it on every tier, and the reads that scan raw events in their place key on the same expression.
+/// it on every tier, and the reads that scan raw events in their place key on the same expression. Reads that return
+/// the events themselves (log search, traces, raw percentiles, metrics) stay on each event's own time, the time they
+/// display, sort and page on (TOBS-159; see <c>TimeWindow</c> in the storage abstractions).
 /// </para>
 /// <para>
 /// Because the chart time is never earlier than <c>received - Past</c>, a rollup row is kept for at least the rollup
