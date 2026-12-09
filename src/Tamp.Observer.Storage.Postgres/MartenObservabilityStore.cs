@@ -1,4 +1,5 @@
 using Marten;
+using Marten.Linq.MatchesSql;
 using Npgsql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -177,10 +178,57 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     public async Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
-        var q = session.Query<IngestedLog>()
+        var q = Narrow(session.Query<IngestedLog>()
             .Where(l => l.ProjectId == query.ProjectId
                 && l.TimeUnixNano >= query.Window.StartUnixNano
-                && l.TimeUnixNano < query.Window.EndUnixNano);
+                && l.TimeUnixNano < query.Window.EndUnixNano), query);
+        if (query.Before is { } before)
+        {
+            // Keyset on (time, id) (TOBS-150): strictly before the last row served, so rows sharing its nanosecond are
+            // neither skipped nor repeated. The plain time bound keeps the time index in play.
+            var (t, id) = (before.TimeUnixNano, before.Id);
+            q = q.Where(l => l.TimeUnixNano <= t);
+            q = q.Where(l => l.TimeUnixNano < t || l.MatchesSql("d.id < ?", id));
+        }
+        // Ties on time break on the document id, the same way on every tier (TOBS-143).
+        var ordered = query.Ascending
+            ? q.OrderBy(l => l.TimeUnixNano).ThenBy(l => l.Id)
+            : q.OrderByDescending(l => l.TimeUnixNano).ThenByDescending(l => l.Id);
+        return await ordered.Take(query.Limit <= 0 ? 200 : query.Limit).ToListAsync(ct);
+    }
+
+    public async Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default)
+    {
+        await using var session = _store.QuerySession();
+        var logs = await TailQuery(session, query).ToListAsync(ct);
+        if (logs.Count == 0)
+            return new LogTailPage(logs, null);
+        // The last row's received time as Postgres holds it: timestamptz keeps microseconds and rounds anything finer,
+        // so the value the document carries may sit a fraction of a microsecond away from the one the order used.
+        var last = logs[^1];
+        var table = session.DocumentStore.Options.FindOrResolveDocumentType(typeof(IngestedLog)).TableName.QualifiedName;
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand($"SELECT (data ->> 'ReceivedAt')::timestamptz FROM {table} WHERE id = @id", conn);
+        cmd.Parameters.AddWithValue("id", last.Id);
+        var received = (DateTime)(await cmd.ExecuteScalarAsync(ct))!;
+        return new LogTailPage(logs, new LogReceipt((received.Ticks - DateTime.UnixEpoch.Ticks) / 10, last.Id));
+    }
+
+    /// <summary>The live-tail read (TOBS-150): received strictly after the position, in received order. Marten compares
+    /// and sorts a <see cref="DateTimeOffset"/> member as timestamptz through the same expression its index on
+    /// ReceivedAt is built over, so the bound is an index range. Exposed for the index test.</summary>
+    internal static IQueryable<IngestedLog> TailQuery(IQuerySession session, LogTailQuery query)
+    {
+        var (from, id) = (query.After.ReceivedAt, query.After.Id);
+        var q = Narrow(session.Query<IngestedLog>().Where(l => l.ProjectId == query.ProjectId && l.ReceivedAt >= from),
+            query.Filters);
+        q = q.Where(l => l.ReceivedAt > from || l.MatchesSql("d.id > ?", id));
+        return q.OrderBy(l => l.ReceivedAt).ThenBy(l => l.Id).Take(query.Limit <= 0 ? 200 : query.Limit);
+    }
+
+    // The explorer's narrowing filters, shared by the window read and the tail.
+    private static IQueryable<IngestedLog> Narrow(IQueryable<IngestedLog> q, LogQuery query)
+    {
         if (query.ServiceId is Guid serviceId)
             q = q.Where(l => l.ServiceId == serviceId);
         if (query.EnvironmentId is Guid envId)
@@ -203,15 +251,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             var lowered = search.ToLowerInvariant();
             q = q.Where(l => l.Body != null && l.Body.ToLower().Contains(lowered));
         }
-        if (query.BeforeUnixNano is long before)
-            q = q.Where(l => l.TimeUnixNano < before);
-        if (query.AfterUnixNano is long after)
-            q = q.Where(l => l.TimeUnixNano > after);
-        // Ties on time break on the document id, the same way on every tier (TOBS-143).
-        var ordered = query.Ascending
-            ? q.OrderBy(l => l.TimeUnixNano).ThenBy(l => l.Id)
-            : q.OrderByDescending(l => l.TimeUnixNano).ThenByDescending(l => l.Id);
-        return await ordered.Take(query.Limit <= 0 ? 200 : query.Limit).ToListAsync(ct);
+        return q;
     }
 
     public async Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
