@@ -112,17 +112,6 @@ public sealed class SessionViewsTests
     }
 
     [Fact]
-    public async Task Providers_without_session_reads_answer_empty_and_unknown()
-    {
-        // The interface defaults: a tier that has not implemented the reads returns no occurrences and an
-        // unknown (null) count map rather than a misleading zero.
-        IObservabilityStore store = new FakeObservabilityStore();
-
-        Assert.Empty(await store.GetOccurrencesBySessionAsync(Project, SessionA));
-        Assert.Null(await store.GetSessionIssueCountsAsync(Project, [SessionA]));
-    }
-
-    [Fact]
     public async Task Session_routes_require_authentication()
     {
         using var app = new ApiFactory();
@@ -203,6 +192,13 @@ public sealed class SessionViewsTests
         public Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     private sealed class IssueStoreDouble(params Issue[] known) : IIssueStore

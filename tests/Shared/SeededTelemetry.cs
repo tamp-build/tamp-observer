@@ -77,6 +77,45 @@ internal static class SeededTelemetry
     /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
     public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };
 
+    /// <summary>A batch whose rollup carries raw-bucket waits (received to admitted), as live admit records them, for
+    /// the ingest-health reads (TOBS-33): spans, logs and metric points across several services and 60s buckets, each
+    /// admitted a different, seeded, delay after it was received.</summary>
+    public static AdmittedBatch AdmittedWithWaits(Guid project, Guid[] services, long t0, int minutes, int seed = 20261209)
+    {
+        var rng = new Random(seed);
+        var accum = new RollupAccumulator();
+        var span = minutes * Bucket;
+        for (var i = 0; i < 60; i++)
+        {
+            var svc = services[rng.Next(services.Length)];
+            var at = t0 + rng.NextInt64(span);
+            var received = at + rng.NextInt64(5_000_000_000);
+            var admitted = received + (long)Math.Pow(10, 3 + rng.NextDouble() * 7);
+            switch (i % 3)
+            {
+                case 0:
+                    accum.AddSpan(project, svc, "op", at, (long)Math.Pow(10, rng.NextDouble() * 9), rng.NextDouble() < 0.2,
+                        null, null, received, admitted);
+                    break;
+                case 1:
+                    accum.AddLog(project, svc, at, rng.NextDouble() < 0.3, null, null, received, admitted);
+                    break;
+                default:
+                    accum.AddMetric(project, svc, at, received, admitted);
+                    break;
+            }
+        }
+        accum.AttributeBytes(rng.Next(10_000, 200_000));
+        return new AdmittedBatch([], [], [], [], [], [], accum.Build());
+    }
+
+    /// <summary>An ingest-health series as one comparable string per bucket (TOBS-33). Null stays distinguishable from
+    /// an empty series, since null means "no rollup to read" rather than "nothing ingested".</summary>
+    public static List<string>? Flatten(IReadOnlyList<IngestHealthBucket>? series) =>
+        series?.Select(b =>
+            $"{b.StartUnixNano}|{string.Join(",", b.CountBySignal.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"))}"
+            + $"|{b.ErrorCount}|{b.Bytes}|{string.Join(",", b.AdmitHist)}|{b.AdmitMaxNano}").ToList();
+
     /// <summary>Every rollup-served series read for <paramref name="project"/> over <paramref name="window"/>, as one
     /// comparable string (bucket offsets relative to the window, so two projects over the same window compare).</summary>
     public static async Task<string> Snapshot(IObservabilityStore reads, Guid project, TimeWindow window)
