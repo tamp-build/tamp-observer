@@ -318,6 +318,7 @@ public sealed class StartupConfigTests
                 services.AddAuthentication(TestAuthHandler.SchemeName)
                     .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
                 services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(true, Role.Admin));
+                services.AddSingleton<IProjectDirectory>(new FakeProjectDirectory());
                 services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
                 if (instance is not null)
                     services.AddSingleton<IInstanceSettingsSource>(new FixedInstanceSettings(instance));

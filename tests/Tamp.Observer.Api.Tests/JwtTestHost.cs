@@ -177,6 +177,7 @@ public sealed class JwtApiFactory(
             services.AddSingleton<IObservabilityStore>(new FakeObservabilityStore());
             services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(humansAllowlisted, humanRole));
             services.AddSingleton<IIssueStore>(new FakeIssueStore());
+            services.AddSingleton<IProjectDirectory>(new FakeProjectDirectory());
             services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
         });
     }
