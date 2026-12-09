@@ -27,8 +27,9 @@ public sealed record AdmittedBatch(
     // the same way. Optional; null means every Issue in the batch is new.
     IReadOnlyDictionary<Guid, Guid>? IssueVersions = null,
     // A stable identity of the unit of work this batch was admitted from (the spool receipt id). A retry of the same
-    // item carries the same id, which lets a sink make a partially-landed write idempotent (TOBS-85). Optional; null
-    // means the sink cannot deduplicate a retry.
+    // item carries the same id, which lets a sink make a partially-landed write idempotent (TOBS-85), and the
+    // system-of-record sink writes it to the admission ledger in the batch's own transaction (TOBS-134), refusing a
+    // batch whose id the ledger already holds. Optional; null means the sink cannot deduplicate a retry.
     string? BatchId = null,
     // The alerts the projection raised on this batch's Issues (ADR 0016, TOBS-128). The system-of-record sink writes
     // them to the alert outbox in the same transaction as the Issues, so an alert exists exactly when its Issue change
@@ -37,8 +38,16 @@ public sealed record AdmittedBatch(
     // The resources of the same raw item that were rejected (TOBS-133): the collector batches requests from several
     // senders into one item, so each resource is admitted or quarantined on its own. The system-of-record sink writes
     // them in the same transaction as the admitted part, so an item's whole outcome commits together (and a receipt
-    // ledger can later wrap that one write). Optional; null means none.
-    IReadOnlyList<QuarantinedResource>? Quarantined = null)
+    // ledger wraps that one write, TOBS-134). Optional; null means none.
+    IReadOnlyList<QuarantinedResource>? Quarantined = null,
+    // Set on the system-of-record part of a batch whose telemetry goes to a separate tier after it commits
+    // (CompositeTieredEventSink, TOBS-134): the admission ledger records the receipt as owing that write until the
+    // tier confirms it, so a crash or a failed telemetry write in between retries only the telemetry.
+    bool TelemetryFollows = false,
+    // A redelivery of a receipt whose system-of-record part already committed and whose telemetry tier write was not
+    // confirmed (TOBS-134). Only the telemetry tier is written: the system-of-record sink writes nothing at all (no
+    // entities, Issues, rollup or ledger row), so nothing it counts is counted twice.
+    bool TelemetryOnly = false)
 {
     public bool IsEmpty =>
         NewServices.Count == 0 && NewEnvironments.Count == 0 && NewVersions.Count == 0
@@ -72,6 +81,7 @@ public interface IEventSink
 {
     /// <summary>Persist an admitted batch atomically. Throws <see cref="IssueWriteConflictException"/>, having
     /// written nothing, when an Issue changed after the version recorded in
-    /// <see cref="AdmittedBatch.IssueVersions"/>.</summary>
+    /// <see cref="AdmittedBatch.IssueVersions"/>, and <see cref="BatchAlreadyAdmittedException"/>, having written
+    /// nothing, when the admission ledger already holds <see cref="AdmittedBatch.BatchId"/> (TOBS-134).</summary>
     Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default);
 }

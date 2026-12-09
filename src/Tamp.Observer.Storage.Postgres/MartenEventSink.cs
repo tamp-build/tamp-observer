@@ -7,7 +7,8 @@ namespace Tamp.Observer.Storage.Postgres;
 /// <summary>
 /// The Postgres/Marten implementation of the write contract (ADR 0006). Persists an admitted batch in a
 /// single session so entity provisioning and telemetry land atomically (ADR 0004: an event is admitted
-/// or not, never half).
+/// or not, never half). The batch's receipt is recorded in the admission ledger in that same session
+/// (<see cref="AdmissionLedgerSchema"/>, TOBS-134), so the same receipt is never admitted twice.
 /// </summary>
 public sealed class MartenEventSink(IDocumentStore store) : IEventSink
 {
@@ -23,12 +24,30 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
     // And so is the quarantine payload table (TOBS-133), the first time a batch quarantines a resource.
     private volatile bool _quarantineReady;
 
+    // And the admission ledger (TOBS-134), the first time a batch carries a receipt.
+    private volatile bool _ledgerReady;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
-        if (batch.IsEmpty)
+        // A redelivery whose system-of-record part already committed (TOBS-134): everything this sink writes is
+        // already here, and writing the rollup or the Issues again would count them twice.
+        if (batch.TelemetryOnly)
+            return;
+        var receipt = batch.BatchId is { Length: > 0 } id ? id : null;
+        // A batch whose only content is the telemetry that follows on another tier still records its receipt.
+        if (batch.IsEmpty && !(batch.TelemetryFollows && receipt is not null))
             return;
 
         await using var session = _store.LightweightSession();
+
+        // The receipt goes in the admission ledger in this same transaction (TOBS-134), so the ledger holds it exactly
+        // when the rest of the batch committed. A receipt already there fails the whole transaction: nothing of a
+        // second admission lands, and the caller is told so.
+        if (receipt is not null)
+        {
+            await EnsureLedgerAsync(ct);
+            AdmissionLedgerSchema.Enqueue(session, receipt, batch.TelemetryFollows);
+        }
 
         // Number new Issues (and restore the number of any Issue whose copy is missing) inside this batch's
         // transaction, so a number commits with its Issue or not at all (TOBS-65, see IssueShortIds).
@@ -98,6 +117,10 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
         {
             await session.SaveChangesAsync(ct);
         }
+        catch (Exception ex) when (receipt is not null && AdmissionLedgerSchema.IsDuplicate(ex))
+        {
+            throw new BatchAlreadyAdmittedException(receipt, ex);
+        }
         catch (Exception ex) when (MartenWriteConflicts.IsWriteConflict(ex))
         {
             // One transaction, so nothing in the batch landed: the caller re-projects on top of the newer Issue.
@@ -114,6 +137,16 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
         await conn.OpenAsync(ct);
         await AlertOutboxSchema.EnsureAsync(conn, ct);
         _outboxReady = true;
+    }
+
+    private async Task EnsureLedgerAsync(CancellationToken ct)
+    {
+        if (_ledgerReady)
+            return;
+        await using var conn = _store.Storage.Database.CreateConnection();
+        await conn.OpenAsync(ct);
+        await AdmissionLedgerSchema.EnsureAsync(conn, ct);
+        _ledgerReady = true;
     }
 
     private async Task EnsureQuarantineAsync(CancellationToken ct)
