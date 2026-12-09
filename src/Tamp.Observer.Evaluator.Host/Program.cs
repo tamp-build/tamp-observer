@@ -52,6 +52,11 @@ var rollupRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSER
 var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_RETENTION_DAYS"), out var hd) && hd > 0 ? hd : 30;
 // Keep window of the alert history (TOBS-99): alerts fired longer ago than this are pruned.
 var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ALERT_HISTORY_RETENTION_DAYS"), out var ad) && ad > 0 ? ad : 30;
+// How far an event's own time may sit from when the collector received it before the agent's clock is taken to be
+// wrong and the event is charted at its received time instead (TOBS-156): OBSERVER_CLOCK_SKEW_PAST_MINUTES (default a
+// day) and OBSERVER_CLOCK_SKEW_FUTURE_MINUTES (default 15). The rollup is bucketed with it, its retention allows the
+// past bound on top of the window, and the API must be given the same values for the reads it answers from raw rows.
+var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
 
 // Admin one-shot: create the trust-root Project (ADR 0007: a human creates projects; they are never
 // auto-created from telemetry). Usage: create-project <key> [name]
@@ -88,9 +93,9 @@ if (args.Length >= 2 && args[0] == "allow-user")
 // re-run at any time, including while the evaluator is admitting. Events older than the rollup retention
 // (OBSERVER_ROLLUP_RETENTION_DAYS) are skipped. Usage: rollup-backfill (Postgres floor), or
 // OBSERVER_SINK=clickhouse rollup-backfill (ClickHouse tier, where the raw spans/logs live in ClickHouse).
-static RollupFold NewRollupFold()
+RollupFold NewRollupFold()
 {
-    var fold = new RollupAccumulator();
+    var fold = new RollupAccumulator(clockSkew: clockSkew);
     return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
 }
 
@@ -98,8 +103,8 @@ if (args.Length >= 1 && args[0] == "rollup-backfill" && Environment.GetEnvironme
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
-    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays);
-    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays);
+    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew);
+    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill (clickhouse): folded {result.Spans} spans + {result.Logs} logs into "
         + $"{result.RollupRows} rollup rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
@@ -109,7 +114,7 @@ if (args.Length >= 1 && args[0] == "rollup-backfill")
 {
     using var store = ObserverStore.For(connectionString);
     await ObserverSchema.ApplyAsync(store, connectionString);
-    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays);
+    var result = await PostgresRollupBackfill.RunAsync(store, connectionString, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill: reconciled {result.Spans} spans + {result.Logs} logs against the live rollup into "
         + $"{result.RollupRows} backfill rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
     return;
@@ -136,7 +141,7 @@ if (sinkTier == "clickhouse")
     // Retry briefly so a just-started ClickHouse that is healthy but not yet query-ready does not crash boot.
     for (var attempt = 1; ; attempt++)
     {
-        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays); break; }
+        try { await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew); break; }
         catch when (attempt < 15) { await Task.Delay(TimeSpan.FromSeconds(2)); }
     }
 }
@@ -204,6 +209,7 @@ builder.Services.AddSingleton(sp => new AlertDelivery(
     sp.GetRequiredService<ILogger<AlertDelivery>>(),
     publicUrl));
 builder.Services.AddHostedService<AlertDeliveryWorker>();
+builder.Services.AddSingleton(clockSkew);
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
@@ -213,7 +219,7 @@ builder.Services.AddHostedService<SpoolIngestWorker>();
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
-        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays))));
+        TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays), clockSkew)));
 
 var host = builder.Build();
 

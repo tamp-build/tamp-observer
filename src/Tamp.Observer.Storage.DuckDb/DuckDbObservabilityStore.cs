@@ -14,10 +14,18 @@ namespace Tamp.Observer.Storage.DuckDb;
 ///
 /// Note: the postgres extension and (first run) its download require network; an air-gapped deployment
 /// pre-bundles the extension. The span/log fields are read out of Marten's jsonb `data` column.
+///
+/// The reads the Postgres floor serves from the rollup (span, operation and issue series, top operations, issue
+/// sessions) are answered here from the raw events, so they key on the same chart time the rollup is bucketed by
+/// (TOBS-156, <see cref="ClockSkewTolerance"/>): <paramref name="clockSkew"/> must be the evaluator's tolerance (null:
+/// the default). Document reads (traces, logs, percentiles) stay on each event's own time.
 /// </summary>
-public sealed class DuckDbObservabilityStore(string postgresConnectionString, string schema = "observer")
+public sealed class DuckDbObservabilityStore(
+    string postgresConnectionString, string schema = "observer", ClockSkewTolerance? clockSkew = null)
     : IObservabilityStore, IDisposable
 {
+    private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
+
     private readonly string _attach = ToLibpq(postgresConnectionString);
     private readonly string _spans = $"pg.{schema}.mt_doc_ingestedspan";
     private readonly string _logs = $"pg.{schema}.mt_doc_ingestedlog";
@@ -75,7 +83,7 @@ FROM {_spans} WHERE {where}";
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
     {
-        var (where, bind) = SpanWhere(query);
+        var (where, bind) = SpanWhere(query, chart: true);
         var top = Math.Clamp(limit, 1, 10_000);
         var sql = $@"
 SELECT json_extract_string(data,'$.Name') AS name,
@@ -394,19 +402,8 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
     {
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
-        var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) >= $start"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) < $end";
-        var bind = new List<(string, object)>
-        {
-            ("projectId", query.ProjectId.ToString()), ("start", query.Window.StartUnixNano),
-            ("end", query.Window.EndUnixNano), ("width", width), ("lastBucket", (long)(buckets - 1)),
-        };
-        if (query.ServiceId is Guid svc)
-        {
-            where += " AND json_extract_string(data,'$.ServiceId') = $serviceId";
-            bind.Add(("serviceId", svc.ToString()));
-        }
+        var (where, scope) = SpanWhere(query, chart: true);
+        var bind = scope.Concat([("width", (object)width), ("lastBucket", (object)(long)(buckets - 1))]).ToList();
         // DuckDB is the columnar accelerator: compute volume/errors AND an exact per-bucket p95 natively
         // (quantile_cont over span duration). The materialized rollup (TOBS-25) is the Postgres-floor
         // optimization; here native exact quantiles are cheaper and more precise than folding histograms.
@@ -440,7 +437,7 @@ FROM {_spans} WHERE {where} GROUP BY b";
         buckets = Math.Clamp(buckets, 1, 500);
         limit = limit <= 0 ? 10 : limit;
         var width = Math.Max(1, (query.Window.EndUnixNano - query.Window.StartUnixNano) / buckets);
-        var (where, bind) = SpanWhere(query);
+        var (where, bind) = SpanWhere(query, chart: true);
         var bindW = bind.Append(("width", (object)width)).Append(("lastBucket", (object)(long)(buckets - 1))).ToArray();
         const string dur = "CAST(json_extract_string(data,'$.DurationNano') AS BIGINT)";
         const string isErr = "CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2";
@@ -685,8 +682,8 @@ SELECT json_extract_string(data,'$.Fingerprint') AS fp,
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {HasIssueFingerprint}
-  AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) >= $start
-  AND CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) < $end
+  AND {ChartTime(timeField)} >= $start
+  AND {ChartTime(timeField)} < $end
 GROUP BY fp, b";
             await ReadAsync(conn, sql,
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano), ("width", width),
@@ -729,7 +726,7 @@ GROUP BY fp, b";
 SELECT json_extract_string(data,'$.Fingerprint') AS fp,
        json_extract_string(data,'$.ServiceId') AS svc,
        json_extract_string(data,'$.Attributes.""tamp.session.id""') AS sid,
-       max(CAST(json_extract_string(data,'$.{timeField}') AS BIGINT)) AS last_seen
+       max({ChartTime(timeField)}) AS last_seen
 FROM {table}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND {HasIssueFingerprint}
@@ -901,14 +898,31 @@ ORDER BY at_nano DESC LIMIT 1";
     // even-width boundary fold into it before aggregation (keeping per-bucket quantiles exact). Same rule as the
     // Postgres provider's BucketIndex. DuckDB's "/" is float division and CAST rounds to nearest, so the integer
     // "//" is required: "/" pushed every row in the upper half of a bucket into the next one (TOBS-58).
-    private static string Bucket(string timeField) =>
-        $"least((CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) - $start) // $width, $lastBucket)";
+    // The output bucket of a row's chart time: only the rollup-shaped reads bucket.
+    private string Bucket(string timeField) => $"least(({ChartTime(timeField)} - $start) // $width, $lastBucket)";
 
-    private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query)
+    // A row's chart time (TOBS-156): exactly ClockSkewTolerance.ChartTime over the event time in timeField and the
+    // stored ReceivedAt, the time the rollup buckets the row at. The received time is truncated to milliseconds as the
+    // evaluator truncates it: the fraction is cut to three digits in the text, so the parse never rounds, and the
+    // epoch (a double of whole milliseconds here) is rounded back to an exact integer. A missing received time reads
+    // as 0, which charts at the event time, as it does in C#.
+    private string ChartTime(string timeField)
     {
+        var at = $"CAST(json_extract_string(data,'$.{timeField}') AS BIGINT)";
+        const string received = "coalesce(CAST(round(epoch(CAST(regexp_replace(json_extract_string(data,'$.ReceivedAt'), "
+            + @"'(\.[0-9]{3})[0-9]+', '\1') AS TIMESTAMPTZ)) * 1000) AS BIGINT) * 1000000, 0)";
+        return $"(CASE WHEN {received} <= 0 OR ({at} >= {received} - {_clockSkew.PastNano} AND {at} <= {received} + {_clockSkew.FutureNano}) "
+            + $"THEN {at} ELSE {received} END)";
+    }
+
+    // The span scope: project, window and optional service. chart windows by the row's chart time (the rollup-shaped
+    // reads), otherwise by the span's own start time (the document reads).
+    private (string Where, (string Name, object Value)[] Bind) SpanWhere(SpanQuery query, bool chart = false)
+    {
+        var time = chart ? ChartTime("StartUnixNano") : "CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT)";
         var where = "json_extract_string(data,'$.ProjectId') = $projectId"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) >= $start"
-                  + " AND CAST(json_extract_string(data,'$.StartUnixNano') AS BIGINT) < $end";
+                  + $" AND {time} >= $start"
+                  + $" AND {time} < $end";
         var bind = new List<(string, object)>
         {
             ("projectId", query.ProjectId.ToString()),

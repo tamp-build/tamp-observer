@@ -1,4 +1,5 @@
 using ClickHouse.Client.ADO;
+using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.ClickHouse;
 
@@ -85,13 +86,56 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     private static string AddFingerprintIndex(string table) =>
         $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4";
 
+    // TOBS-156: a min/max skip index on received_at. Rows arrive in received order, so each granule covers a narrow
+    // range and a read bounded by received time (a chart-time window, see ReceivedBoundSql) skips the rest.
+    private static string AddReceivedIndex(string table) =>
+        $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_received_at received_at TYPE minmax GRANULARITY 1";
+
+    /// <summary>
+    /// A raw row's chart time (TOBS-156) as a ClickHouse expression over <paramref name="timeColumn"/> (the row's own
+    /// event time) and <c>received_at</c>: exactly <see cref="ClockSkewTolerance.ChartTime(long, long)"/>, with the
+    /// received time truncated to milliseconds as <see cref="ClockSkewTolerance.ReceivedNano"/> truncates it. The
+    /// rollup buckets every event at this time, so the reads that scan raw rows in place of the rollup, and the
+    /// rollup backfill, key on it too.
+    /// </summary>
+    public static string ChartTimeSql(string timeColumn, ClockSkewTolerance skew)
+    {
+        const string received = "(intDiv(toUnixTimestamp64Nano(received_at), 1000000) * 1000000)";
+        return $"if({received} <= 0 OR ({timeColumn} >= {received} - {skew.PastNano} AND {timeColumn} <= {received} + {skew.FutureNano}), "
+            + $"{timeColumn}, {received})";
+    }
+
+    /// <summary>
+    /// A bound on <c>received_at</c> that every row charted in a window meets, over the <c>{rfrom:Int64}</c> and
+    /// <c>{rto:Int64}</c> parameters <see cref="ReceivedBound"/> computes: an event charted at its own time was
+    /// received at most <see cref="ClockSkewTolerance.Future"/> before and <see cref="ClockSkewTolerance.Past"/> after
+    /// it, and one charted at its received time was received in the window. A row with no received time charts at its
+    /// own time and is always let through. Not needed for correctness (the chart-time predicate decides), but it lets
+    /// the received_at skip index narrow a chart-time read that the event-time sort key cannot.
+    /// </summary>
+    public const string ReceivedBoundSql =
+        "(received_at < fromUnixTimestamp64Nano(toInt64(1000000), 'UTC') "
+        + "OR (received_at >= fromUnixTimestamp64Nano({rfrom:Int64}, 'UTC') AND received_at < fromUnixTimestamp64Nano({rto:Int64}, 'UTC')))";
+
+    /// <summary>The <see cref="ReceivedBoundSql"/> parameters for a chart-time window [start, end), widened by a
+    /// millisecond for the truncated received time and saturated so no bound overflows.</summary>
+    public static (long From, long To) ReceivedBound(long start, long end, ClockSkewTolerance skew)
+    {
+        const long slack = 1_000_000;
+        var from = start < long.MinValue + skew.FutureNano + slack ? 0 : Math.Max(0, start - skew.FutureNano - slack);
+        var to = end > long.MaxValue - skew.PastNano - slack ? long.MaxValue : end + skew.PastNano + slack;
+        return (from, to);
+    }
+
     /// <summary>Create the telemetry tables if they do not exist, and apply the retention TTL (TOBS-24). The
     /// ALTER MODIFY TTL ensures an existing table (created before TTL, or with a different window) adopts the
     /// configured retention. Also ensures the materialized rollup (TOBS-25, <see cref="ClickHouseRollupSchema"/>)
-    /// under its own, longer, <paramref name="rollupRetentionDays"/>.</summary>
+    /// under its own, longer, <paramref name="rollupRetentionDays"/>, extended by the past bound of
+    /// <paramref name="clockSkew"/> (TOBS-156; null: the default).</summary>
     public static async Task EnsureAsync(
         string connectionString, int retentionDays = 30,
-        int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, CancellationToken ct = default)
+        int rollupRetentionDays = ClickHouseRollupSchema.DefaultRetentionDays, ClockSkewTolerance? clockSkew = null,
+        CancellationToken ct = default)
     {
         var days = retentionDays > 0 ? retentionDays : 30;
         await using var conn = new ClickHouseConnection(connectionString);
@@ -108,6 +152,8 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             AddFingerprint(LogsTable),
             AddFingerprintIndex(SpansTable),
             AddFingerprintIndex(LogsTable),
+            AddReceivedIndex(SpansTable),
+            AddReceivedIndex(LogsTable),
             // TOBS-66: rows from before the live rollup read as 0 (not rolled up), which is what the backfill folds.
             AddRolledUp(SpansTable),
             AddRolledUp(LogsTable),
@@ -122,6 +168,6 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             await cmd.ExecuteNonQueryAsync(ct);
         }
 
-        await ClickHouseRollupSchema.EnsureAsync(connectionString, rollupRetentionDays, ct);
+        await ClickHouseRollupSchema.EnsureAsync(connectionString, rollupRetentionDays, clockSkew, ct);
     }
 }

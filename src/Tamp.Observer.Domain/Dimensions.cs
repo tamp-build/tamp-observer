@@ -9,6 +9,15 @@ public static class Synthetic
     /// <summary>Bucket for telemetry with no <c>service.version</c> (ADR 0008).</summary>
     public const string UnversionedBuild = "unversioned";
 
+    /// <summary>True when a raw <c>service.version</c> names no version (TOBS-156): missing, empty and whitespace-only
+    /// alike, so a blank value joins the <see cref="UnversionedBuild"/> bucket instead of becoming a version of its
+    /// own.</summary>
+    public static bool IsUnversioned(string? rawVersion) => string.IsNullOrWhiteSpace(rawVersion);
+
+    /// <summary>The version to file a raw <c>service.version</c> under: the value itself, or
+    /// <see cref="UnversionedBuild"/> when it <see cref="IsUnversioned">names no version</see>.</summary>
+    public static string VersionOrUnversioned(string? rawVersion) => IsUnversioned(rawVersion) ? UnversionedBuild : rawVersion!;
+
     /// <summary>Bucket for telemetry with no <c>service.instance.id</c> (ADR 0008).</summary>
     public const string UnknownInstance = "unknown-instance";
 }

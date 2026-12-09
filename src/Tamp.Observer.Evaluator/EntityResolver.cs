@@ -86,8 +86,9 @@ public sealed class BatchResolver(IQuerySession read)
 
     public async Task<ServiceVersion> ResolveVersionAsync(Guid projectId, Guid serviceId, string? versionString, DateTimeOffset firstSeen, CancellationToken ct)
     {
-        var isSynthetic = string.IsNullOrEmpty(versionString);
-        var effective = isSynthetic ? Synthetic.UnversionedBuild : versionString!;
+        // A blank service.version names no version, exactly like a missing one (TOBS-156).
+        var isSynthetic = Synthetic.IsUnversioned(versionString);
+        var effective = Synthetic.VersionOrUnversioned(versionString);
 
         var key = (serviceId, effective);
         if (_versionCache.TryGetValue(key, out var cached))

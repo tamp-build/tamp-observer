@@ -1,4 +1,5 @@
 using ClickHouse.Client.ADO;
+using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.ClickHouse;
 
@@ -18,7 +19,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// <c>ReplacingMergeTree</c> versioned by <c>last_seen_nano</c>, which is the Postgres <c>GREATEST</c> upsert.</item>
 /// </list>
 /// Merges are eventual, so every read re-aggregates (<c>sum</c>, <c>sumForEachMerge</c>, <c>max</c>); it never
-/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time.
+/// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time, which is the chart
+/// time (TOBS-156), plus the past clock-skew tolerance so it is measured from when the events were received.
 /// <para>Each rollup has a <c>_backfill</c> twin (TOBS-66) holding what <see cref="ClickHouseRollupBackfill"/>
 /// folded from telemetry stored before the live rollup existed. The twins are plain MergeTree tables with plain
 /// arrays, rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), and every
@@ -43,11 +45,17 @@ public static class ClickHouseRollupSchema
     /// default: aggregates outlive the raw events (30 days) so long-range series stay drawable.</summary>
     public const int DefaultRetentionDays = 90;
 
-    private static string Ttl(string nanoColumn, int days) =>
-        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY";
+    // Rows are bucketed by chart time (TOBS-156), never more than the past clock-skew tolerance before the events in
+    // them were received, so the TTL allows that on top of the window: every row lives at least the rollup retention
+    // after its events were received, as the raw tables' received_at TTL measures it, and as the Postgres floor's
+    // prune does (RetentionPolicy.RollupCutoffNano).
+    private static string Ttl(string nanoColumn, int days, long skewSeconds) =>
+        $"toDateTime(intDiv({nanoColumn}, 1000000000)) + INTERVAL {days} DAY + INTERVAL {skewSeconds} SECOND";
 
-    private static IEnumerable<string> Statements(int days)
+    private static IEnumerable<string> Statements(int days, ClockSkewTolerance skew)
     {
+        string Ttl(string nanoColumn, int d) => ClickHouseRollupSchema.Ttl(nanoColumn, d, (long)skew.Past.TotalSeconds);
+
         // Signal rollup: (project, signal, service, bucket) -> counts, bytes, latency + freshness histograms.
         yield return $@"
 CREATE TABLE IF NOT EXISTS {SignalTable} (
@@ -194,13 +202,16 @@ CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
     }
 
     /// <summary>Create the rollup tables and views if they do not exist (idempotent) and apply the rollup
-    /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.</summary>
-    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays, CancellationToken ct = default)
+    /// retention TTL. A non-positive <paramref name="retentionDays"/> selects <see cref="DefaultRetentionDays"/>.
+    /// <paramref name="clockSkew"/> is the tolerance the rollup is bucketed with (null: the default); its past bound
+    /// is added to the TTL.</summary>
+    public static async Task EnsureAsync(string connectionString, int retentionDays = DefaultRetentionDays,
+        ClockSkewTolerance? clockSkew = null, CancellationToken ct = default)
     {
         var days = retentionDays > 0 ? retentionDays : DefaultRetentionDays;
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
-        foreach (var ddl in Statements(days))
+        foreach (var ddl in Statements(days, clockSkew ?? ClockSkewTolerance.Default))
         {
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = ddl;
