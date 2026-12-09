@@ -34,6 +34,14 @@ public sealed record EnvironmentSummary(Guid Id, string Name);
 /// version, which the issue detail draws as the deploy marker on its occurrences chart (TOBS-26).</summary>
 public sealed record VersionSummary(Guid Id, Guid ServiceId, string VersionString, long Sequence, DateTimeOffset FirstSeenAtUtc);
 
+/// <summary>A page of the logs explorer (TOBS-150), newest first. <see cref="NextCursor"/> is set when the page is full:
+/// sent back as <c>cursor</c> it loads the next (older) page. Null when there is nothing older in the window.</summary>
+public sealed record LogPageView(IReadOnlyList<IngestedLog> Logs, string? NextCursor);
+
+/// <summary>A live-tail poll (TOBS-150): the logs received since the cursor, oldest received first, and the cursor for
+/// the next poll. A poll may repeat rows it served before (see <see cref="LogTail"/>); the client drops them by id.</summary>
+public sealed record LogTailView(IReadOnlyList<IngestedLog> Logs, string Cursor);
+
 public sealed record IssueCounts(int Unresolved, int Regressed, int Resolved, int Muted, int Total);
 
 /// <summary>How many distinct sessions hit any Issue over a window (TOBS-140). Null when the storage tier cannot

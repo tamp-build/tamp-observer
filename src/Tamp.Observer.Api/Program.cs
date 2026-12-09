@@ -110,6 +110,8 @@ builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceM
 // Browser front-door caps (TOBS-125): the replay chunk body (OBSERVER_REPLAY_MAX_CHUNK_MB) and the browser-telemetry
 // batch (OBSERVER_CLIENT_MAX_BATCH_KB, OBSERVER_CLIENT_MAX_EVENTS, OBSERVER_CLIENT_MAX_FIELD_CHARS).
 builder.Services.AddSingleton(IngestLimits.From(key => builder.Configuration[key]));
+// The clock the live tail's settle window reads (TOBS-150); a test host swaps in a fixed one.
+builder.Services.AddSingleton(TimeProvider.System);
 
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
 // connector. Off unless a collector endpoint is configured, so the floor is unaffected.
@@ -1347,52 +1349,60 @@ api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
     .Produces(StatusCodes.Status403Forbidden);
 
 // Logs explorer (read interface, ADR 0006; TOBS-38). ViewLogs. Optional filters narrow the window scan:
-// service/environment/version entity refs, minimum severity, logger category, free-text body search, the
-// trace/session correlation keys, and `before` for keyset "load older" paging (rows strictly older than it).
+// service/environment/version entity refs, minimum severity, logger category, free-text body search, and the
+// trace/session correlation keys. Newest first, `limit` per page (default 200, at most 1000). A full page carries
+// `nextCursor`, the opaque (time, id) of its last row (TOBS-150): sent back as `cursor` it loads the rows strictly
+// older than that row, so rows sharing the boundary's nanosecond are neither skipped nor repeated.
 api.MapGet("/projects/{projectId:guid}/logs", async (
         Guid projectId, long start, long end, Guid? service, int? minSeverity, int? limit,
-        string? category, string? q, Guid? environment, Guid? version, string? traceId, string? sessionId, long? before,
+        string? category, string? q, Guid? environment, Guid? version, string? traceId, string? sessionId, string? cursor,
         HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewLogs, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Window(start, end).Positive("limit", limit).Severity(minSeverity).Problem is { } invalid)
+        if (ReadQuery.Check().Window(start, end).Positive("limit", limit).Severity(minSeverity)
+                .LogPageCursor(cursor, out var before).Problem is { } invalid)
             return invalid;
+        var size = Math.Min(limit ?? 200, LogCursors.MaxPage);
         var logs = await store.GetLogsAsync(
-            new LogQuery(projectId, new TimeWindow(start, end), service, minSeverity, limit ?? 200,
+            new LogQuery(projectId, new TimeWindow(start, end), service, minSeverity, size,
                 Category: category, Search: q, EnvironmentId: environment, VersionId: version,
-                TraceId: traceId, SessionId: sessionId, BeforeUnixNano: before), ct);
-        return Results.Ok(logs);
+                TraceId: traceId, SessionId: sessionId, Before: before), ct);
+        var next = logs.Count >= size ? LogCursors.Page(LogKey.Of(logs[^1])) : null;
+        return Results.Ok(new LogPageView(logs, next));
     })
     .WithName("ProjectLogs")
-    .Produces<IReadOnlyList<IngestedLog>>()
+    .Produces<LogPageView>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Live tail (TOBS-38). ViewLogs. Pull-based: the client polls with `after` = the newest TimeUnixNano it has
-// seen and gets records strictly newer than it, oldest-first, so it appends and advances the cursor. No
-// persistent connection (SSE/WebSocket) -- a plain polled GET survives the air-gap / CF-Access front door and
+// Live tail (TOBS-38, TOBS-150). ViewLogs. Pull-based: the client polls with `cursor` = the previous poll's cursor
+// (none on the first) and gets the logs RECEIVED since, oldest received first, plus the next cursor. Received order,
+// not event time, so a row that arrives late with an old timestamp still shows. The cursor trails "now" by a short
+// settle window (LogTail), so a row that becomes readable a moment late is served too; the client drops repeats by
+// id. No persistent connection (SSE/WebSocket) -- a plain polled GET survives the air-gap / CF-Access front door and
 // reconnects for free. The same narrowing filters as /logs apply so a tail can follow one service/category/search.
 api.MapGet("/projects/{projectId:guid}/logs/tail", async (
-        Guid projectId, long after, Guid? service, int? minSeverity, int? limit,
+        Guid projectId, string? cursor, Guid? service, int? minSeverity, int? limit,
         string? category, string? q,
-        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, TimeProvider clock, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewLogs, ct);
         if (denied is not null)
             return denied;
-        if (ReadQuery.Check().Positive("limit", limit).Severity(minSeverity).Problem is { } invalid)
+        if (ReadQuery.Check().Positive("limit", limit).Severity(minSeverity)
+                .LogTailCursor(cursor, out var after).Problem is { } invalid)
             return invalid;
-        // Window lower bound = cursor, upper bound open; AfterUnixNano makes the bound strict so the cursor row
-        // is never re-sent. Ascending so the client can append in order.
-        var logs = await store.GetLogsAsync(
-            new LogQuery(projectId, new TimeWindow(after, long.MaxValue), service, minSeverity, limit ?? 200,
-                Category: category, Search: q, AfterUnixNano: after, Ascending: true), ct);
-        return Results.Ok(logs);
+        var now = clock.GetUtcNow();
+        var from = after ?? LogTail.Start(now);
+        var size = Math.Min(limit ?? 200, LogCursors.MaxPage);
+        var page = await store.TailLogsAsync(
+            new LogTailQuery(projectId, from, service, minSeverity, size, Category: category, Search: q), ct);
+        return Results.Ok(new LogTailView(page.Logs, LogCursors.Tail(LogTail.Next(from, page, size, now))));
     })
     .WithName("ProjectLogsTail")
-    .Produces<IReadOnlyList<IngestedLog>>()
+    .Produces<LogTailView>()
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 

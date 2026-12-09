@@ -204,6 +204,7 @@ public sealed class IssueTriageApiTests
         public Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default) => _inner.GetTopOperationsAsync(query, limit, ct);
         public Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default) => _inner.GetTraceAsync(projectId, traceId, ct);
         public Task<IReadOnlyList<IngestedLog>> GetLogsAsync(LogQuery query, CancellationToken ct = default) => _inner.GetLogsAsync(query, ct);
+        public Task<LogTailPage> TailLogsAsync(LogTailQuery query, CancellationToken ct = default) => _inner.TailLogsAsync(query, ct);
         public Task<IssueOccurrence?> GetLatestOccurrenceAsync(Guid projectId, string fingerprint, CancellationToken ct = default) => _inner.GetLatestOccurrenceAsync(projectId, fingerprint, ct);
         public Task<IReadOnlyList<SeriesBucket>> GetSpanSeriesAsync(SpanQuery query, int buckets, CancellationToken ct = default) => _inner.GetSpanSeriesAsync(query, buckets, ct);
         public Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default) => _inner.GetIssueSeriesAsync(projectId, window, buckets, ct);

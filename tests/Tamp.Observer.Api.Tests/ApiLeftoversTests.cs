@@ -123,7 +123,7 @@ public sealed class ApiLeftoversTests
         { $"/issues/{Guid.NewGuid()}/environments?end=1", "start" },
         { "/issues/by-fingerprint", "fingerprint" },
         { "/logs?start=0", "end" },
-        { "/logs/tail", "after" },
+        // /logs/tail has no required parameter since TOBS-150 (the tail cursor is optional).
     };
 
     [Theory]
