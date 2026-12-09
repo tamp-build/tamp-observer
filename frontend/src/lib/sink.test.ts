@@ -59,6 +59,11 @@ describe("toPayload passthrough", () => {
     expect(p.stack).toBe("at foo");
   });
 
+  it("sends the error's class as exceptionType, and nothing when there is none (TOBS-104)", () => {
+    expect(toPayload(error("render", { type: "TypeError" })).exceptionType).toBe("TypeError");
+    expect(toPayload(error("server")).exceptionType).toBeUndefined();
+  });
+
   it("parses the captured timestamp", () => {
     expect(toPayload(error("render")).atUnixMs).toBe(Date.parse("2026-11-25T12:00:00.000Z"));
   });
@@ -125,6 +130,18 @@ describe("installClientSink", () => {
     const body = JSON.parse(init.body as string);
     expect(body.sessionId).toBe("sess-1");
     expect(body.events.map((e: { message: string }) => e.message)).toEqual(["first", "second"]);
+  });
+
+  it("states no service, version or environment, so the relay files the observer's own UI as before", async () => {
+    await sink.installClientSink();
+    capture("typed", { kind: "script", type: "TypeError" });
+    await vi.advanceTimersByTimeAsync(5000);
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(body).not.toHaveProperty("serviceName");
+    expect(body).not.toHaveProperty("serviceVersion");
+    expect(body).not.toHaveProperty("deploymentEnvironment");
+    expect(body.events[0]).toMatchObject({ message: "typed", exceptionType: "TypeError" });
   });
 
   it("batches captures and ships them on the flush interval", async () => {

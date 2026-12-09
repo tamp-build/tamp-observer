@@ -24,7 +24,12 @@ export interface AppError {
   url?: string;
   status?: number;
   stack?: string;
+  /** The thrown error's class (Error.name, e.g. "TypeError"), when a real Error was caught. Sent as exception.type,
+      which the evaluator groups Issues by, as it does a server exception's type (TOBS-104). */
+  type?: string;
 }
+
+export { errorType } from "../errorType";
 
 export function errorMessage(error: unknown): string {
   if (error == null) return "Unknown error";

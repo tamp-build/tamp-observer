@@ -1,4 +1,4 @@
-import { errors, errorMessage } from "./stores/errors.svelte";
+import { errors, errorMessage, errorType } from "./stores/errors.svelte";
 
 // The client observability adapter: installed once, intrusive by design. It hooks the lowest-level browser
 // primitives so every failure is captured no matter how the calling code is written. Nothing "programs toward"
@@ -168,7 +168,13 @@ function installGlobalHooks(): void {
         });
         return;
       }
-      errors.capture({ kind: "script", context: "window.error", message: e.error ? errorMessage(e.error) : e.message, stack: e.error?.stack });
+      errors.capture({
+        kind: "script",
+        context: "window.error",
+        message: e.error ? errorMessage(e.error) : e.message,
+        stack: e.error?.stack,
+        type: errorType(e.error),
+      });
     },
     true, // capture phase so resource errors (which do not bubble) are seen
   );
@@ -179,6 +185,7 @@ function installGlobalHooks(): void {
       context: "unhandledRejection",
       message: errorMessage(e.reason),
       stack: e.reason instanceof Error ? e.reason.stack : undefined,
+      type: errorType(e.reason),
     });
   });
 }

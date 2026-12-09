@@ -7,8 +7,8 @@ namespace Tamp.Observer.Api.Tests;
 
 /// <summary>
 /// A loopback Kestrel host that answers every request with a fixed status, standing in for a webhook receiver or
-/// a collector's OTLP/HTTP receiver so a send can be observed without leaving the machine. Every request's path
-/// and <c>Authorization</c> header is recorded.
+/// a collector's OTLP/HTTP receiver so a send can be observed without leaving the machine. Every request's path,
+/// <c>Authorization</c> header and body is recorded.
 /// </summary>
 internal sealed class StubHttpEndpoint : IAsyncDisposable
 {
@@ -23,10 +23,11 @@ internal sealed class StubHttpEndpoint : IAsyncDisposable
         _app = builder.Build();
         _app.Run(async ctx =>
         {
-            // Drain the body so the reply never races the request.
-            await ctx.Request.Body.CopyToAsync(Stream.Null);
+            // Read the whole body first so the reply never races the request.
+            using var reader = new StreamReader(ctx.Request.Body);
+            var body = await reader.ReadToEndAsync();
             var authorization = ctx.Request.Headers.Authorization.ToString();
-            _received.Enqueue(new StubRequest(ctx.Request.Path, authorization.Length == 0 ? null : authorization));
+            _received.Enqueue(new StubRequest(ctx.Request.Path, authorization.Length == 0 ? null : authorization, body));
             if (delay > TimeSpan.Zero)
                 await Task.Delay(delay, ctx.RequestAborted).ContinueWith(_ => { }, TaskScheduler.Default);
             ctx.Response.StatusCode = status;
@@ -70,5 +71,5 @@ internal sealed class StubHttpEndpoint : IAsyncDisposable
     public async ValueTask DisposeAsync() => await _app.DisposeAsync();
 }
 
-/// <summary>One request the stub received: its path and its <c>Authorization</c> header (null when absent).</summary>
-internal sealed record StubRequest(string Path, string? Authorization);
+/// <summary>One request the stub received: its path, its <c>Authorization</c> header (null when absent) and its body.</summary>
+internal sealed record StubRequest(string Path, string? Authorization, string Body);

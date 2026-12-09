@@ -4,6 +4,7 @@ import {
   MAX_BATCH,
   MAX_MESSAGE,
   MAX_QUEUE,
+  MAX_TYPE,
   fromErrorEvent,
   fromRejection,
   installErrorCapture,
@@ -52,6 +53,16 @@ describe("toClientEvent", () => {
     expect(e.message).toHaveLength(MAX_MESSAGE);
     expect(toClientEvent({ message: "" }, ORIGIN, 1).message).toBe("Unknown error");
   });
+
+  it("sends the error's class as exceptionType, trimmed, and leaves out a blank or overlong one", () => {
+    expect(toClientEvent({ message: "m", type: " System.InvalidOperationException " }, ORIGIN, 1).exceptionType)
+      .toBe("System.InvalidOperationException");
+    expect(toClientEvent({ message: "m", type: "E".repeat(MAX_TYPE) }, ORIGIN, 1).exceptionType).toHaveLength(MAX_TYPE);
+    expect(toClientEvent({ message: "m", type: "E".repeat(MAX_TYPE + 1) }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+    expect(toClientEvent({ message: "m", type: "  " }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+    expect(toClientEvent({ message: "m", type: null }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+    expect(toClientEvent({ message: "m" }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+  });
 });
 
 describe("fromErrorEvent", () => {
@@ -64,11 +75,12 @@ describe("fromErrorEvent", () => {
       message: "x is undefined",
       stack: err.stack,
       url: `${ORIGIN}/app.js`,
+      type: "TypeError",
     });
   });
 
   it("reads a thrown non-error and a message-only event", () => {
-    expect(fromErrorEvent({ error: { code: 7 }, target: win }, win)).toMatchObject({ message: '{"code":7}', stack: null });
+    expect(fromErrorEvent({ error: { code: 7 }, target: win }, win)).toMatchObject({ message: '{"code":7}', stack: null, type: undefined });
     expect(fromErrorEvent({ message: "Script error.", target: win }, win)).toMatchObject({ message: "Script error.", url: null });
   });
 
@@ -90,8 +102,9 @@ describe("fromErrorEvent", () => {
 describe("fromRejection", () => {
   it("reads errors and other reasons", () => {
     const err = new Error("nope");
-    expect(fromRejection(err)).toEqual({ kind: "unhandled", message: "nope", stack: err.stack });
-    expect(fromRejection("plain")).toEqual({ kind: "unhandled", message: "plain", stack: null });
+    expect(fromRejection(err)).toEqual({ kind: "unhandled", message: "nope", stack: err.stack, type: "Error" });
+    expect(fromRejection(new RangeError("r")).type).toBe("RangeError");
+    expect(fromRejection("plain")).toEqual({ kind: "unhandled", message: "plain", stack: null, type: undefined });
     expect(fromRejection(undefined).message).toBe("undefined");
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
@@ -160,6 +173,24 @@ describe("installErrorCapture", () => {
     capture.report({ kind: "dotnet", message: "System.InvalidOperationException: bad" });
     await capture.flush();
     expect(sent[0].body.events[0]).toMatchObject({ kind: "dotnet", message: "System.InvalidOperationException: bad" });
+  });
+
+  it("states the host app's service, version and environment on every batch (TOBS-104)", async () => {
+    const { win, sent, capture } = setup({ serviceName: "shop-web", serviceVersion: "1.4.2", environment: "production" });
+    win.fire("error", { message: "boom", error: new TypeError("boom"), target: win });
+    await capture.flush();
+
+    const body = sent[0].body as unknown as Record<string, unknown>;
+    expect(body).toMatchObject({ serviceName: "shop-web", serviceVersion: "1.4.2", deploymentEnvironment: "production" });
+    expect(sent[0].body.events[0]).toMatchObject({ message: "boom", exceptionType: "TypeError" });
+  });
+
+  it("leaves an unstated identity out of the body rather than sending null", async () => {
+    const { sent, capture } = setup({ serviceName: null, serviceVersion: "", environment: undefined });
+    capture.report({ message: "m" });
+    await capture.flush();
+
+    expect(Object.keys(sent[0].body).sort()).toEqual(["events", "sessionId", "userAgent"]);
   });
 
   it("sends a full batch at once and keeps the queue bounded", async () => {

@@ -209,6 +209,22 @@ public sealed class AdminAndIngestEndpointTests
     }
 
     [Fact]
+    public async Task Client_ingest_with_a_malformed_identity_is_not_rejected()
+    {
+        // TOBS-104: a malformed service name, version, environment or exception type falls back to the defaults in
+        // the relay; it never turns a batch of real errors into a 400.
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(ProjectKeyHeader, "any-key");
+
+        var response = await client.PostAsJsonAsync("/ingest/client", new ClientTelemetryRequest(
+            "s", "ua", [new ClientEvent("error", "error", "boom", "/", null, null, 1, "<b>")],
+            ServiceName: "<script>", ServiceVersion: "v1;drop", DeploymentEnvironment: new string('e', 500)));
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Session_header_does_not_disturb_the_request()
     {
         // The session-stamping middleware only tags the current Activity; the request itself proceeds untouched.

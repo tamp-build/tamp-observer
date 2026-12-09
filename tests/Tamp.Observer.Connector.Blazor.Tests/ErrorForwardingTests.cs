@@ -46,6 +46,8 @@ public sealed class ErrorForwardingTests
         Assert.Equal("dotnet", reported.GetProperty("kind").GetString());
         Assert.Equal("error", reported.GetProperty("level").GetString());
         Assert.Equal($"{typeof(OrderFailedException).FullName}: order 42 failed", reported.GetProperty("message").GetString());
+        // The full type name, as the ASP.NET Core connector states it on the server, so the class groups the same way.
+        Assert.Equal(typeof(OrderFailedException).FullName, reported.GetProperty("type").GetString());
         Assert.Contains(nameof(An_exception_logged_at_error_is_reported_with_type_message_and_stack), reported.GetProperty("stack").GetString());
     }
 

@@ -569,6 +569,13 @@ api the same Secret key whenever `collector.ingestAuth.enabled` is on, so there 
 API reads the token at startup and never logs it. If `OBSERVER_SELF_OTLP` points at some other collector, that
 collector receives the same header.
 
+The relay serves the embedded connectors as well as the SPA. A batch may state the sending app's `serviceName`,
+`serviceVersion` and `deploymentEnvironment`, and the relay files its errors under them; a batch that states none
+(the observer's own SPA) or a value that fails validation falls back to the `tamp-observer-web` service and
+`OBSERVER_SELF_ENV`, with no version. A malformed value is dropped rather than refused, so it never costs the batch.
+Error-level events also carry `exception.type` (when the sender knows the error's class) and `exception.message`,
+which is what Issues group by and what the Issue detail shows.
+
 ### Rotating the token
 
 The collector accepts two tokens at once, so senders never all have to switch at the same instant. The token is

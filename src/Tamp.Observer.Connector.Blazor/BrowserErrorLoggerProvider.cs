@@ -4,8 +4,10 @@ using Microsoft.JSInterop;
 
 namespace Tamp.Observer.Connector.Blazor;
 
-/// <summary>One error handed to the browser module's <c>reportError</c> (the <c>ReportedError</c> shape in errors.ts).</summary>
-internal sealed record BrowserReportedError(string Kind, string Level, string Message, string? Stack);
+/// <summary>One error handed to the browser module's <c>reportError</c> (the <c>ReportedError</c> shape in errors.ts).
+/// <see cref="Type"/> is the exception's full type name, the <c>exception.type</c> the ASP.NET Core connector states on
+/// the server, so the same exception class groups the same way in WebAssembly and on the server (TOBS-104).</summary>
+internal sealed record BrowserReportedError(string Kind, string Level, string Message, string? Stack, string Type);
 
 /// <summary>
 /// WebAssembly only: forwards each exception logged at Error or above to the browser module, which ships it to the
@@ -51,11 +53,11 @@ internal sealed class BrowserErrorLoggerProvider(IServiceProvider services) : IL
         }
     }
 
-    internal static BrowserReportedError ToReported(Exception exception) => new(
-        Kind,
-        "error",
-        $"{exception.GetType().FullName ?? exception.GetType().Name}: {exception.Message}",
-        exception.ToString());
+    internal static BrowserReportedError ToReported(Exception exception)
+    {
+        var type = exception.GetType().FullName ?? exception.GetType().Name;
+        return new(Kind, "error", $"{type}: {exception.Message}", exception.ToString(), type);
+    }
 
     private sealed class BrowserErrorLogger(BrowserErrorLoggerProvider owner) : ILogger
     {

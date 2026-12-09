@@ -74,6 +74,38 @@ public sealed class SettingsTests
     }
 
     [Fact]
+    public void The_service_name_option_becomes_the_client_config()
+    {
+        var settings = Resolve(
+            o =>
+            {
+                o.ProjectKey = "k";
+                o.IngestEndpoint = "/observer";
+                o.ServiceName = " shop-web ";
+            },
+            ("OTEL_SERVICE_NAME", "env-service"));
+
+        Assert.Equal("shop-web", settings.Client!.ServiceName);
+    }
+
+    [Fact]
+    public void The_service_name_falls_back_as_the_ASP_NET_Core_connector_does()
+    {
+        // OTEL_SERVICE_NAME first, then service.name in OTEL_RESOURCE_ATTRIBUTES: by default the browser's errors land
+        // under the same service as the server's.
+        var both = Resolve(o => o.IngestEndpoint = "/",
+            ("OTEL_SERVICE_NAME", "from-env"),
+            ("OTEL_RESOURCE_ATTRIBUTES", "tamp.project.key=k,service.name=from-resource"));
+        var resourceOnly = Resolve(o => o.IngestEndpoint = "/",
+            ("OTEL_RESOURCE_ATTRIBUTES", "tamp.project.key=k,service.name=from-resource"));
+        var none = Resolve(o => o.IngestEndpoint = "/", ("OTEL_RESOURCE_ATTRIBUTES", "tamp.project.key=k"));
+
+        Assert.Equal("from-env", both.Client!.ServiceName);
+        Assert.Equal("from-resource", resourceOnly.Client!.ServiceName);
+        Assert.Null(none.Client!.ServiceName);
+    }
+
+    [Fact]
     public void No_project_key_turns_the_connector_off()
     {
         var settings = Resolve(o => o.IngestEndpoint = "https://observer.example");
@@ -144,6 +176,7 @@ public sealed class SettingsTests
             o.ProjectKey = "</script><script>alert(1)</script>";
             o.IngestEndpoint = "/observer";
             o.ServiceVersion = "1 & 2";
+            o.ServiceName = "shop-web";
         });
 
         var json = settings.ClientJson();
@@ -156,6 +189,7 @@ public sealed class SettingsTests
         Assert.Equal("</script><script>alert(1)</script>", root.GetProperty("projectKey").GetString());
         Assert.Equal("/observer", root.GetProperty("endpoint").GetString());
         Assert.Equal("1 & 2", root.GetProperty("version").GetString());
+        Assert.Equal("shop-web", root.GetProperty("serviceName").GetString());
         Assert.Equal(JsonValueKind.Null, root.GetProperty("environment").ValueKind);
         Assert.True(root.GetProperty("replay").GetBoolean());
         Assert.True(root.GetProperty("errors").GetBoolean());

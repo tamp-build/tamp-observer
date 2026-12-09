@@ -19,6 +19,8 @@ export interface ClientEventPayload {
   url?: string;
   status?: number;
   stack?: string;
+  /** The error's class (Error.name, or a .NET full type name): exception.type, which Issues group by (TOBS-104). */
+  exceptionType?: string;
   atUnixMs: number;
 }
 
@@ -63,6 +65,7 @@ export function toPayload(e: AppError): ClientEventPayload {
     url: e.url,
     status: e.status,
     stack: e.stack,
+    exceptionType: e.type,
     atUnixMs: Date.parse(e.at) || Date.now(),
   };
 }

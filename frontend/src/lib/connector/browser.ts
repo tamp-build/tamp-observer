@@ -12,6 +12,8 @@ export interface BrowserConfig {
   /** Base URL of the tamp-observer API serving /ingest/replay and /ingest/client: absolute, or a same-origin path
    *  such as "/observer" behind a reverse proxy. Required (an empty string means this origin's root). */
   endpoint: string;
+  /** The service the browser's errors are filed under (service.name). Optional: the relay has a default. */
+  serviceName?: string | null;
   environment?: string | null;
   version?: string | null;
   /** Record a session replay. Default true. */
@@ -47,6 +49,7 @@ export function normalizeConfig(config: unknown): BrowserConfig | null {
   return {
     projectKey,
     endpoint: c.endpoint.trim().replace(/\/+$/, ""),
+    serviceName: text(c.serviceName),
     environment: text(c.environment),
     version: text(c.version),
     replay: c.replay !== false,
@@ -99,6 +102,9 @@ export function start(config: unknown): string | null {
       sessionId: () => state().sessionId,
       origin: location.origin,
       userAgent: navigator.userAgent,
+      serviceName: cfg.serviceName,
+      serviceVersion: cfg.version,
+      environment: cfg.environment,
     });
   }
   if (cfg.replay) {

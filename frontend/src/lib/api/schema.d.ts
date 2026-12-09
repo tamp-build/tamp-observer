@@ -1010,11 +1010,15 @@ export interface components {
             stack: null | string;
             /** Format: int64 */
             atUnixMs: null | number | string;
+            exceptionType?: null | string;
         };
         ClientTelemetryRequest: {
             sessionId: null | string;
             userAgent: null | string;
             events: components["schemas"]["ClientEvent"][];
+            serviceName?: null | string;
+            serviceVersion?: null | string;
+            deploymentEnvironment?: null | string;
         };
         ComponentHealth: {
             name: string;

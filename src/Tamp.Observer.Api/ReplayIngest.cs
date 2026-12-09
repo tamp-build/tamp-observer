@@ -37,6 +37,10 @@ public static partial class ReplaySessionAttributes
     [GeneratedRegex(@"^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$")]
     private static partial Regex ViewportPattern();
 
+    /// <summary>True when <paramref name="value"/> (already trimmed) is an environment/version label this front door
+    /// keeps. Shared with the client relay (TOBS-104), so a session's replay and its errors accept the same labels.</summary>
+    public static bool IsLabel(string value) => value.Length <= MaxLabelLength && LabelPattern().IsMatch(value);
+
     /// <summary>The attributes worth keeping from a chunk: known keys with well-formed values, normalized.
     /// Unknown keys and malformed values are dropped (never rejected), so a bad attribute cannot cost a chunk.</summary>
     public static Dictionary<string, string> Sanitize(IReadOnlyDictionary<string, string>? raw)
@@ -55,7 +59,7 @@ public static partial class ReplaySessionAttributes
                 case Identity when IdentityModes.Contains(v.ToLowerInvariant()):
                     kept[key] = v.ToLowerInvariant();
                     break;
-                case Environment or Version when v.Length <= MaxLabelLength && LabelPattern().IsMatch(v):
+                case Environment or Version when IsLabel(v):
                     kept[key] = v;
                     break;
                 case Viewport when ViewportPattern().IsMatch(v):

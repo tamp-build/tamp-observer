@@ -435,6 +435,65 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     }
 
     [Fact]
+    public async Task Client_telemetry_is_relayed_under_the_service_it_names()
+    {
+        // TOBS-104: an embedded connector's browser errors land under the app's own service, version and environment,
+        // and an error carries exception.type and exception.message, so it groups like a server exception.
+        var project = await fx.NewProjectAsync();
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl));
+        using var browser = relay.CreateClient();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", project.Key);
+
+        var response = await browser.PostAsJsonAsync("/ingest/client", new ClientTelemetryRequest(
+            "sess-1", "test-agent",
+            [new ClientEvent("script", "error", "x is undefined", "/x", null, "TypeError: x is undefined", 1, "TypeError")],
+            ServiceName: "shop-web", ServiceVersion: "1.4.2", DeploymentEnvironment: "production"));
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        using var sent = JsonDocument.Parse(Assert.Single(collector.Received).Body);
+        var resourceLogs = sent.RootElement.GetProperty("resourceLogs")[0];
+        var resource = Strings(resourceLogs.GetProperty("resource"));
+        Assert.Equal(project.Key, resource["tamp.project.key"]);
+        Assert.Equal("shop-web", resource["service.name"]);
+        Assert.Equal("1.4.2", resource["service.version"]);
+        Assert.Equal("production", resource["deployment.environment"]);
+        var record = Strings(resourceLogs.GetProperty("scopeLogs")[0].GetProperty("logRecords")[0]);
+        Assert.Equal("TypeError", record["exception.type"]);
+        Assert.Equal("x is undefined", record["exception.message"]);
+    }
+
+    [Fact]
+    public async Task Client_telemetry_with_a_malformed_identity_is_relayed_under_the_defaults()
+    {
+        // A bad label costs the label, never the errors: the batch is accepted and filed as the observer's own UI.
+        var project = await fx.NewProjectAsync();
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl));
+        using var browser = relay.CreateClient();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", project.Key);
+
+        var response = await browser.PostAsJsonAsync("/ingest/client", new ClientTelemetryRequest(
+            null, null, [new ClientEvent(null, "error", "boom", null, null, null, 1, "not a type")],
+            ServiceName: "<script>", ServiceVersion: new string('9', 500), DeploymentEnvironment: "bad;env"));
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        using var sent = JsonDocument.Parse(Assert.Single(collector.Received).Body);
+        var resourceLogs = sent.RootElement.GetProperty("resourceLogs")[0];
+        var resource = Strings(resourceLogs.GetProperty("resource"));
+        Assert.Equal(ClientTelemetry.DefaultService, resource["service.name"]);
+        Assert.False(resource.ContainsKey("service.version"));
+        Assert.False(string.IsNullOrEmpty(resource["deployment.environment"]));
+        Assert.NotEqual("bad;env", resource["deployment.environment"]);
+        Assert.False(Strings(resourceLogs.GetProperty("scopeLogs")[0].GetProperty("logRecords")[0]).ContainsKey("exception.type"));
+    }
+
+    private static Dictionary<string, string> Strings(JsonElement withAttributes) =>
+        withAttributes.GetProperty("attributes").EnumerateArray().ToDictionary(
+            a => a.GetProperty("key").GetString()!,
+            a => a.GetProperty("value").GetProperty("stringValue").GetString()!);
+
+    [Fact]
     public async Task Client_telemetry_with_an_unknown_project_key_is_not_relayed()
     {
         await using var collector = await StubHttpEndpoint.StartAsync(200);

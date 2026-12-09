@@ -229,12 +229,18 @@ describe("global hooks", () => {
     const err = new Error("kaboom");
     window.dispatchEvent(new ErrorEvent("error", { error: err, message: "Uncaught Error: kaboom" }));
 
-    expect(errors.recent[0]).toMatchObject({ kind: "script", context: "window.error", message: "kaboom", stack: err.stack });
+    expect(errors.recent[0]).toMatchObject({ kind: "script", context: "window.error", message: "kaboom", stack: err.stack, type: "Error" });
+  });
+
+  it("captures the class of an uncaught error as its type", () => {
+    window.dispatchEvent(new ErrorEvent("error", { error: new TypeError("x is undefined"), message: "Uncaught TypeError" }));
+    expect(errors.recent[0].type).toBe("TypeError");
   });
 
   it("falls back to the event message when there is no error object", () => {
     window.dispatchEvent(new ErrorEvent("error", { message: "Script error." }));
     expect(errors.recent[0].message).toBe("Script error.");
+    expect(errors.recent[0].type).toBeUndefined();
   });
 
   it("captures a resource load failure against the element that failed", () => {
@@ -258,7 +264,7 @@ describe("global hooks", () => {
     e.reason = reason;
     window.dispatchEvent(e);
 
-    expect(errors.recent[0]).toMatchObject({ kind: "unhandled", message: "nobody awaited me", stack: reason.stack });
+    expect(errors.recent[0]).toMatchObject({ kind: "unhandled", message: "nobody awaited me", stack: reason.stack, type: "Error" });
   });
 
   it("captures a rejection with a non-Error reason without a stack", () => {
@@ -266,6 +272,6 @@ describe("global hooks", () => {
     e.reason = "plain string";
     window.dispatchEvent(e);
 
-    expect(errors.recent[0]).toMatchObject({ kind: "unhandled", message: "plain string", stack: undefined });
+    expect(errors.recent[0]).toMatchObject({ kind: "unhandled", message: "plain string", stack: undefined, type: undefined });
   });
 });
