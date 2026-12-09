@@ -590,6 +590,9 @@ SELECT op, b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WH
     // as text and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point
     // is stored as (TOBS-149) back to the same doubles the Marten reads return. The filter bar's Environment and Version
     // (TOBS-141) narrow the rows before they are ranked, as on the floor.
+    // These read the metric table through the attach, and every predicate is a JSON expression over the data column,
+    // which the attach does not push into Postgres (it pushes plain column comparisons only). So they do not use the
+    // floor's (project, time) index (TOBS-167): the scan copies the metric table into DuckDB and narrows it here.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(
         Guid projectId, TimeWindow window, Guid? environmentId = null, Guid? versionId = null, CancellationToken ct = default) =>
         MetricReadings.Latest(await LatestMetricPointsAsync(projectId, window, environmentId, versionId, ct));
