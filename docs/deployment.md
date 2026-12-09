@@ -213,7 +213,8 @@ before receipt and `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` (default 15) after it, t
 so telemetry an exporter queued through an outage or a browser sent after being offline still lands where it
 happened. Outside those bounds the agent's clock is taken to be wrong and the event is charted when it was received:
 an agent a year slow shows up now, not in a bucket that retention deletes on its next pass, and one a day fast shows
-up now, not in the future. Traces, logs and the percentile read (the Overview latency tile) still show each event's own timestamp.
+up now, not in the future. Traces, logs and the percentile read (the Overview latency tile) still show each event's
+own timestamp.
 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
