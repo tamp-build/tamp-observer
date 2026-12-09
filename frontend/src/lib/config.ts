@@ -16,6 +16,7 @@ const DEFAULTS: AppConfig = {
 };
 
 let cached: AppConfig | null = null;
+let fromServer = false;
 
 /** Load and cache /config.json. Safe to call repeatedly; never throws. */
 export async function loadConfig(): Promise<AppConfig> {
@@ -25,6 +26,7 @@ export async function loadConfig(): Promise<AppConfig> {
     if (res.ok) {
       const raw = (await res.json()) as Partial<AppConfig>;
       cached = { ...DEFAULTS, ...raw };
+      fromServer = typeof raw.environment === "string" && raw.environment.length > 0;
       return cached;
     }
   } catch {
@@ -32,6 +34,12 @@ export async function loadConfig(): Promise<AppConfig> {
   }
   cached = { ...DEFAULTS };
   return cached;
+}
+
+/** True when the environment came from the server, not the built-in default. Lets callers that make claims
+ *  about where they run (the replay recorder) say "unknown" rather than repeat a default. */
+export function environmentFromServer(): boolean {
+  return fromServer;
 }
 
 /** The loaded config, or null before loadConfig() has resolved. */

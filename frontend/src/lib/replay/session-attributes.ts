@@ -1,0 +1,34 @@
+// The session attributes the replay recorder states about itself (TOBS-63): what it actually did (masking level,
+// identity mode) and where it ran (environment, version, viewport). It states only what it knows; anything
+// unknown is left out so the server and the UI report it as unknown. Keys match the server's
+// ReplaySessionAttributes, which validates them again at the front door.
+
+/** The masking rrweb is configured with in recorder.ts: input values are masked, text and images are not. */
+export const MASKING_LEVEL = "inputs";
+/** The recorder never attaches a user identity to a session: only the opaque session id. */
+export const IDENTITY_MODE = "off";
+
+export interface CaptureContext {
+  /** The deployment environment, only when the server actually told us (null when unknown). */
+  environment?: string | null;
+  /** The SPA build version, when known. */
+  version?: string | null;
+  viewportWidth?: number;
+  viewportHeight?: number;
+}
+
+/** The attributes the recorder sends with each chunk. Keys match the server's ReplaySessionAttributes. */
+export function captureAttributes(ctx: CaptureContext): Record<string, string> {
+  const attrs: Record<string, string> = {
+    "tamp.masking.level": MASKING_LEVEL,
+    "tamp.identity.mode": IDENTITY_MODE,
+  };
+  const env = ctx.environment?.trim();
+  const ver = ctx.version?.trim();
+  if (env) attrs["deployment.environment"] = env;
+  if (ver) attrs["service.version"] = ver;
+  const w = Math.round(ctx.viewportWidth ?? 0);
+  const h = Math.round(ctx.viewportHeight ?? 0);
+  if (w > 0 && h > 0) attrs["browser.viewport"] = `${w}x${h}`;
+  return attrs;
+}

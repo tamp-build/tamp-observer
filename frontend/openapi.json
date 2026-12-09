@@ -3420,6 +3420,15 @@
           },
           "events": {
             "$ref": "#/components/schemas/JsonElement"
+          },
+          "attributes": {
+            "type": [
+              "null",
+              "object"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
           }
         }
       },

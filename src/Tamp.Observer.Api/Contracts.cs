@@ -103,5 +103,9 @@ public sealed record ClientEvent(
 public sealed record ClientTelemetryRequest(string? SessionId, string? UserAgent, ClientEvent[] Events);
 
 /// <summary>One delivered replay chunk from the browser SDK (ADR 0010): a batch of rrweb events plus the
-/// session identity and first-chunk context. <see cref="Events"/> is the raw rrweb events JSON array.</summary>
-public sealed record ReplayChunkRequest(string SessionId, string? StartUrl, string? UserAgent, JsonElement Events);
+/// session identity and first-chunk context. <see cref="Events"/> is the raw rrweb events JSON array.
+/// <see cref="Attributes"/> is what the capture states about itself (masking level, identity mode, environment,
+/// version, viewport; TOBS-63), validated by <see cref="ReplaySessionAttributes"/> before it is kept.</summary>
+public sealed record ReplayChunkRequest(
+    string SessionId, string? StartUrl, string? UserAgent, JsonElement Events,
+    Dictionary<string, string>? Attributes = null);

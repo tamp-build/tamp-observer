@@ -9,6 +9,7 @@ export const Attr = {
   Environment: "deployment.environment",
   Version: "service.version",
   User: "enduser.id",
+  Viewport: "browser.viewport",
 } as const;
 
 export type Attributes = Record<string, string> | null | undefined;
@@ -36,6 +37,14 @@ export function maskingPill(attrs: Attributes): PrivacyPill {
         known: true,
         title: "Inputs and pattern-matched PII were masked in the browser before upload and cannot be recovered.",
       };
+    case "inputs":
+      return {
+        value: "inputs \u00b7 input values masked at capture",
+        known: true,
+        title: "Input values were masked in the browser before upload and cannot be recovered. Page text and images were not masked.",
+      };
+    case "none":
+      return { value: "none", known: true, title: "The capture states that no masking was applied." };
     case undefined:
     case "":
       return {
@@ -53,6 +62,8 @@ export function maskingNote(attrs: Attributes): string {
   const raw = attrs?.[Attr.Masking]?.trim().toLowerCase();
   if (raw === "strict") return "strict masking: layout and interactions only";
   if (raw === "default") return "inputs and PII masked at capture";
+  if (raw === "inputs") return "input values masked at capture";
+  if (raw === "none") return "no masking applied";
   if (raw) return `${raw} masking`;
   return "masking level not recorded";
 }
@@ -112,10 +123,13 @@ export function summarizeUserAgent(ua: string | null | undefined): string {
   return browser ?? os ?? "Unknown browser";
 }
 
-/** The recorded viewport ("1920×1080") from the first rrweb meta event, or null. */
-export function viewportOf(events: RrEvent[] | null | undefined): string | null {
+/** The recorded viewport ("1920×1080") from the first rrweb meta event, else from the session's stated
+ *  browser.viewport attribute, or null. */
+export function viewportOf(events: RrEvent[] | null | undefined, attrs?: Attributes): string | null {
   const m = events?.find((e) => e.type === 4 && typeof e.data?.width === "number" && typeof e.data?.height === "number");
-  return m ? `${m.data.width}×${m.data.height}` : null;
+  if (m) return `${m.data.width}\u00d7${m.data.height}`;
+  const v = attrs?.[Attr.Viewport]?.match(/^(\d+)x(\d+)$/);
+  return v ? `${v[1]}\u00d7${v[2]}` : null;
 }
 
 /** m:ss for a duration in ms. */

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
@@ -6,8 +7,14 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 // the SPA and backend share an origin without CORS.
 const apiTarget = process.env.VITE_API_TARGET ?? "http://localhost:5080";
 
+// The SPA version the replay recorder states on its sessions (TOBS-63).
+const webVersion = (JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")) as { version?: string }).version ?? "";
+
 export default defineConfig({
   plugins: [svelte()],
+  define: {
+    __TAMP_WEB_VERSION__: JSON.stringify(webVersion),
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

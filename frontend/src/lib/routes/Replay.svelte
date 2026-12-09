@@ -77,7 +77,7 @@
     headerFacts({
       attrs,
       userAgent: detail?.userAgent,
-      viewport: viewportOf(rr),
+      viewport: viewportOf(rr, attrs),
       startUrl: sessionStartUrl,
       durationMs: sessionDurationMs,
       eventCount: events ? events.length : detail ? int64(detail.eventCount) : undefined,

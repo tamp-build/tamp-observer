@@ -186,36 +186,15 @@ app.MapPost("/ingest/replay", async (
         var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
         if (string.IsNullOrEmpty(key))
             return Results.Unauthorized();
-        if (!Guid.TryParse(body.SessionId, out _))
-            return Results.BadRequest("sessionId must be a UUID");
-        if (body.Events.ValueKind != JsonValueKind.Array)
-            return Results.BadRequest("events must be a JSON array");
+        if (ReplayIngest.Validate(body) is { } invalid)
+            return Results.BadRequest(invalid);
 
         await using var qs = docs.QuerySession();
         var project = await qs.Query<Project>().Where(p => p.Key == key).FirstOrDefaultAsync(ct);
         if (project is null)
             return Results.Unauthorized();
 
-        var raw = Encoding.UTF8.GetBytes(body.Events.GetRawText());
-        await blobs.AppendChunkAsync(project.Id, body.SessionId, raw, ct);
-
-        var now = DateTimeOffset.UtcNow;
-        var session = await sessions.FindAsync(project.Id, body.SessionId, ct)
-            ?? new ReplaySession
-            {
-                Id = Guid.NewGuid(),
-                SessionId = body.SessionId,
-                ProjectId = project.Id,
-                StartedAtUtc = now,
-                StartUrl = body.StartUrl,
-                UserAgent = body.UserAgent,
-            };
-        session.LastEventAtUtc = now;
-        session.ChunkCount += 1;
-        session.EventCount += body.Events.GetArrayLength();
-        session.PayloadBytes += raw.LongLength;
-        await sessions.UpsertAsync(session, ct);
-
+        await ReplayIngest.AcceptAsync(project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, ct);
         return Results.Accepted();
     })
     .AllowAnonymous()

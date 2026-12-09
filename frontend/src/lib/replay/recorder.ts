@@ -1,8 +1,10 @@
 import { record } from "rrweb";
+import { captureAttributes, type CaptureContext } from "./session-attributes";
 
 // Client-side session recording (ADR 0010): rrweb captures the DOM as a structured event log, batched into
 // bursty chunks shipped to the session front door over the session's life (ADR 0010 section 2). Masking is
-// client-side at record time (section 5); this uses default masking (mask all inputs). Consent and
+// client-side at record time (section 5); this masks all inputs (the "inputs" level the session attributes
+// state, see session-attributes.ts). Consent and
 // smart-capture (ADR 0011) are a separate concern and intentionally not here yet.
 
 const ingestUrl = (import.meta.env.VITE_API_BASE ?? "") + "/ingest/replay";
@@ -21,11 +23,19 @@ export function currentSessionId(): string | null {
 }
 
 /// Start recording the current page as one session. The project key comes from runtime config so one build
-/// reports to the right project. Returns the session id (the correlation key) and a stop handle.
-export function startRecording(projectKey: string): Recording {
+/// reports to the right project. `context` is what the caller knows about where this runs (environment,
+/// version); the recorder adds what it did itself (masking, identity mode, viewport). Returns the session id
+/// (the correlation key) and a stop handle.
+export function startRecording(projectKey: string, context: Pick<CaptureContext, "environment" | "version"> = {}): Recording {
   const sessionId = crypto.randomUUID();
   activeSessionId = sessionId;
   let buffer: unknown[] = [];
+  // Stated once, sent with every chunk: the front door keeps the first claim, so a lost first chunk loses nothing.
+  const attributes = captureAttributes({
+    ...context,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+  });
 
   async function flush(useBeacon = false): Promise<void> {
     if (buffer.length === 0) return;
@@ -35,6 +45,7 @@ export function startRecording(projectKey: string): Recording {
       sessionId,
       startUrl: location.href,
       userAgent: navigator.userAgent,
+      attributes,
       events,
     });
     try {
