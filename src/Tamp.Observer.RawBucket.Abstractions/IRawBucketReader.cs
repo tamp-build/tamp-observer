@@ -4,7 +4,10 @@ namespace Tamp.Observer.RawBucket.Abstractions;
 /// One ready raw event drained from the bucket: its envelope, payload bytes, and an opaque
 /// provider handle the reader uses to acknowledge consumption.
 /// </summary>
-public sealed record RawBucketItem(RawEnvelope Envelope, byte[] Payload, object Handle);
+/// <param name="QuarantineReason">Set when the reader has given up on the item (TOBS-132): it was handed out too many
+/// times without being acknowledged (it failed or crashed the evaluator each time), or it is malformed. The evaluator
+/// quarantines it with this reason instead of evaluating it, so one bad item cannot block the bucket.</param>
+public sealed record RawBucketItem(RawEnvelope Envelope, byte[] Payload, object Handle, string? QuarantineReason = null);
 
 /// <summary>
 /// The drain side of the raw-bucket tier dial (ADR 0004 section 2). The evaluator consumes through this
@@ -20,4 +23,15 @@ public interface IRawBucketReader
 
     /// <summary>Acknowledge an item as consumed, removing it from the bucket (delete / XACK).</summary>
     Task AcknowledgeAsync(RawBucketItem item, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Implemented by raw-bucket readers that redeliver an unacknowledged item and give up on it after too many deliveries
+/// (TOBS-132). The evaluator reports why an item failed, so the quarantine record it eventually gets names the error.
+/// Recording is best effort: an implementation never throws, so the original failure is what propagates.
+/// </summary>
+public interface IRawBucketFailureRecorder
+{
+    /// <summary>Remember <paramref name="error"/> as the latest reason <paramref name="item"/> could not be consumed.</summary>
+    Task RecordFailureAsync(RawBucketItem item, Exception error, CancellationToken ct = default);
 }

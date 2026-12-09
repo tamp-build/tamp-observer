@@ -6,6 +6,11 @@ metadata:
     {{- include "tamp-observer.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  # One evaluator at a time (TOBS-132). It reads the raw bucket under a fixed consumer name so a new pod takes over the
+  # entries the old one left pending at once; a rolling update would run both on that name, and each would be handed
+  # the same pending entries.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "evaluator") | nindent 6 }}

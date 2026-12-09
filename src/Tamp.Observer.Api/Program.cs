@@ -40,7 +40,10 @@ switch (storeTier)
     case "clickhouse":
         var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
             ?? throw new InvalidOperationException("OBSERVER_STORE=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
-        builder.Services.AddSingleton<IObservabilityStore>(new ClickHouseObservabilityStore(clickHouse));
+        // Metrics and the ingest-health rollup stay in Postgres on this tier (ADR 0005): the ClickHouse store reads
+        // those from the Postgres floor rather than answering empty (TOBS-135).
+        builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
+            clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
         break;
     default:
         throw new InvalidOperationException($"OBSERVER_STORE '{storeTier}' is not one of: postgres, duckdb, clickhouse.");

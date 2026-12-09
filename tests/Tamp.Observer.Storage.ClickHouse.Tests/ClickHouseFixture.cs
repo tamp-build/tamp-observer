@@ -1,4 +1,6 @@
+using System.Reflection;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
 using Testcontainers.ClickHouse;
 using Xunit;
 
@@ -23,7 +25,7 @@ public sealed class ClickHouseFixture : IAsyncLifetime
         ConnectionString = _clickhouse.GetConnectionString();
         await ClickHouseSchema.EnsureAsync(ConnectionString);
         Sink = new ClickHouseEventSink(ConnectionString);
-        Reads = new ClickHouseObservabilityStore(ConnectionString);
+        Reads = new ClickHouseObservabilityStore(ConnectionString, NoSystemOfRecord.Instance);
     }
 
     public Task DisposeAsync() => _clickhouse.DisposeAsync().AsTask();
@@ -44,6 +46,20 @@ public sealed class ClickHouseFixture : IAsyncLifetime
         await ClickHouseSchema.EnsureAsync(db);
         return db;
     }
+}
+
+/// <summary>
+/// The system of record for ClickHouse stores in tests that never read what it serves (metrics, the ingest-health
+/// history): any call through it fails the test loudly instead of answering empty. Tests that compare those reads
+/// pass the Postgres floor's store instead (<see cref="ReadCoverageParityTests"/>).
+/// </summary>
+public class NoSystemOfRecord : DispatchProxy
+{
+    public static IObservabilityStore Instance { get; } = Create<IObservabilityStore, NoSystemOfRecord>();
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+        throw new InvalidOperationException(
+            $"{targetMethod?.Name} reached the system of record, which this test did not wire; pass the Postgres floor's store.");
 }
 
 [CollectionDefinition(Name)]

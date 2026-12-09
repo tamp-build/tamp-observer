@@ -53,11 +53,4 @@ public sealed class IngestHealthFolderTests
 
         Assert.Equal(500, new IngestHealthFolder(new TimeWindow(0, Min), 10_000).Buckets);
     }
-
-    [Fact]
-    public async Task A_store_without_a_rollup_read_answers_null()
-    {
-        IObservabilityStore store = new FakeObservabilityStore();
-        Assert.Null(await store.GetIngestHealthSeriesAsync(new TimeWindow(0, Min), 1));
-    }
 }

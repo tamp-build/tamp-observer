@@ -85,7 +85,7 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
         var t0 = Origin();
         var ch = await fx.CreateEnsuredDatabaseAsync("parity_backfill");
         var chSink = new ClickHouseEventSink(ch);
-        var chReads = new ClickHouseObservabilityStore(ch);
+        var chReads = new ClickHouseObservabilityStore(ch, _pg);
         foreach (var batch in Batches(project, services, t0, minutes: 12, batches: 4))
         {
             await _pgSink.WriteAsync(Legacy(batch));
