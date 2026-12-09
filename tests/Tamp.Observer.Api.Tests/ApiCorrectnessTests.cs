@@ -66,6 +66,70 @@ public sealed class ApiCorrectnessTests
         Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
     }
 
+    // TOBS-162: the GET and HEAD fallback above accepts the method, so the router picks it over its own 405 for a path
+    // real routes own only for other methods. The fallback answers that 405 itself, with Allow and the TOBS-160 body.
+    [Theory]
+    [InlineData("GET", "/api/users/allow", "POST")]
+    [InlineData("GET", "/api/channels/config", "PUT")]
+    [InlineData("GET", "/api/projects/{p}/issues/{i}/status", "POST")]
+    [InlineData("GET", "/api/projects/{p}/issues/{i}/areas/{i}", "DELETE, PUT")]
+    [InlineData("GET", "/ingest/replay", "POST")]
+    [InlineData("GET", "/API/Users/Allow", "POST")]
+    public async Task A_get_to_a_path_owned_only_by_other_methods_is_a_405_problem_with_allow(string method, string path, string allow)
+    {
+        using var app = new ApiFactory();
+        using var anonymous = app.CreateClient();
+        using var authed = app.CreateAuthedClient();
+        var url = path.Replace("{p}", Project.ToString()).Replace("{i}", Guid.NewGuid().ToString());
+
+        foreach (var client in new[] { anonymous, authed })
+        {
+            var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod(method), url));
+
+            var problem = await ProblemAsync(response, HttpStatusCode.MethodNotAllowed);
+            Assert.Equal("Method Not Allowed", problem.GetProperty("title").GetString());
+            Assert.Equal(allow, string.Join(", ", response.Content.Headers.Allow));
+            Assert.Equal($"{method} is not allowed here; this path accepts {allow}.", problem.GetProperty("detail").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("/api/users/allow", "POST")]
+    [InlineData("/api/projects", "GET")]
+    public async Task A_head_to_a_path_owned_only_by_other_methods_is_a_405_with_allow(string path, string allow)
+    {
+        // HEAD is not served as GET by the API's routes, the same as without the fallback: a HEAD to a GET route is a
+        // 405 naming GET, not a 404 claiming the path does not exist.
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Head, path));
+
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
+        Assert.Equal(allow, string.Join(", ", response.Content.Headers.Allow));
+    }
+
+    [Theory]
+    [InlineData("GET", "/api/users/allow/extra")]
+    [InlineData("HEAD", "/api/does-not-exist")]
+    [InlineData("GET", "/api/projects/not-a-guid/issues")]
+    [InlineData("HEAD", "/ingest/replay/extra")]
+    public async Task A_path_no_route_owns_is_still_a_404_for_get_and_head(string method, string url)
+    {
+        // A route constraint failing (a project id that is not a GUID) on a path whose route does take the method is
+        // a 404 like any other unmatched path, not a 405. (With a method the route does not take, the router answers
+        // 405 before it looks at constraints, and so does the fallback.)
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+
+        var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod(method), url));
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Empty(response.Content.Headers.Allow);
+        if (method == "GET")
+            await ProblemAsync(response, HttpStatusCode.NotFound);
+    }
+
     [Fact]
     public async Task The_spa_fallback_still_serves_index_html_for_its_own_paths()
     {
@@ -77,12 +141,19 @@ public sealed class ApiCorrectnessTests
             using var client = app.CreateClient();
 
             var page = await client.GetAsync("/p/some-project/issues");
+            // The tail of a POST-only API route, outside the API prefix: the SPA's, not a 405 (TOBS-162).
+            var lookalike = await client.GetAsync("/users/allow");
             var api = await client.GetAsync("/api/does-not-exist");
+            var postOnly = await client.GetAsync("/api/users/allow");
 
-            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
-            Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
-            Assert.Contains("<title>spa</title>", await page.Content.ReadAsStringAsync());
+            foreach (var spa in new[] { page, lookalike })
+            {
+                Assert.Equal(HttpStatusCode.OK, spa.StatusCode);
+                Assert.Equal("text/html", spa.Content.Headers.ContentType?.MediaType);
+                Assert.Contains("<title>spa</title>", await spa.Content.ReadAsStringAsync());
+            }
             await ProblemAsync(api, HttpStatusCode.NotFound);
+            await ProblemAsync(postOnly, HttpStatusCode.MethodNotAllowed);
         }
         finally
         {
