@@ -168,6 +168,76 @@ public sealed class HealthLogicTests
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report)).Severity);
     }
 
+    // ----- stage reasons (TOBS-119): a warn stage is not always lagging -----
+
+    private static string? ReasonOf(IReadOnlyList<PipelineStage> pipeline, string name) =>
+        pipeline.Single(p => p.Name == name).Reason;
+
+    [Fact]
+    public void A_healthy_pipeline_carries_no_reason_on_any_stage()
+    {
+        var pipeline = HealthLogic.Pipeline(Valkey(("raw", 0, "ok")), true, true, "duckdb", clickHouse: true, 0, RawBucket(0));
+        Assert.All(pipeline, p => Assert.Equal(("ok", (string?)null), (p.Status, p.Reason)));
+    }
+
+    [Fact]
+    public void A_lagging_stream_gives_the_valkey_stage_the_lagging_reason()
+    {
+        var pipeline = HealthLogic.Pipeline(Valkey(("raw", 9000, "warn")), true, true, "postgres", false, 0);
+        Assert.Equal(("warn", StageReasons.Lagging), (pipeline.Single(p => p.Name == "Valkey streams").Status, ReasonOf(pipeline, "Valkey streams")));
+        Assert.Null(ReasonOf(pipeline, "Evaluator"));
+    }
+
+    [Fact]
+    public void Unreachable_components_carry_the_unreachable_reason()
+    {
+        var pipeline = HealthLogic.Pipeline(null, valkeyConfigured: true, postgresOk: false, "postgres", false, 0);
+        Assert.Equal(("crit", StageReasons.Unreachable), (pipeline.Single(p => p.Name == "Valkey streams").Status, ReasonOf(pipeline, "Valkey streams")));
+        Assert.Equal(("crit", StageReasons.Unreachable), (pipeline.Single(p => p.Name == "Postgres").Status, ReasonOf(pipeline, "Postgres")));
+    }
+
+    [Fact]
+    public void Unconfigured_optional_tiers_carry_the_not_configured_reason()
+    {
+        var pipeline = HealthLogic.Pipeline(null, valkeyConfigured: false, postgresOk: true, "postgres", clickHouse: false, 0);
+        foreach (var name in new[] { "Valkey streams", "DuckDB", "ClickHouse" })
+            Assert.Equal(("off", StageReasons.NotConfigured), (pipeline.Single(p => p.Name == name).Status, ReasonOf(pipeline, name)));
+    }
+
+    [Fact]
+    public void A_raw_bucket_fault_gives_the_evaluator_stage_the_delete_failing_reason_not_lagging()
+    {
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, RawBucket(3)).Single(p => p.Name == "Evaluator");
+        Assert.Equal(("warn", StageReasons.DeleteFailing), (stage.Status, stage.Reason));
+    }
+
+    [Fact]
+    public void A_raw_bucket_fault_that_paused_admission_gives_the_admission_paused_reason()
+    {
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, RawBucket(50_000, paused: true)).Single(p => p.Name == "Evaluator");
+        Assert.Equal(("warn", StageReasons.AdmissionPaused), (stage.Status, stage.Reason));
+    }
+
+    [Fact]
+    public void Reason_helpers_map_each_state()
+    {
+        Assert.Equal(StageReasons.NotConfigured, HealthLogic.ValkeyReason("off"));
+        Assert.Equal(StageReasons.Unreachable, HealthLogic.ValkeyReason("crit"));
+        Assert.Equal(StageReasons.Lagging, HealthLogic.ValkeyReason("warn"));
+        Assert.Null(HealthLogic.ValkeyReason("ok"));
+        Assert.Null(HealthLogic.RawBucketReason(null));
+        Assert.Null(HealthLogic.RawBucketReason(RawBucket(0)));
+        Assert.Null(HealthLogic.RawBucketReason(RawBucket(0, paused: true)));
+        Assert.Equal(StageReasons.DeleteFailing, HealthLogic.RawBucketReason(RawBucket(1)));
+        Assert.Equal(StageReasons.AdmissionPaused, HealthLogic.RawBucketReason(RawBucket(1, paused: true)));
+    }
+
+    [Fact]
+    public void A_stage_built_without_a_reason_defaults_to_none()
+    {
+        Assert.Null(new PipelineStage("Receivers", "ok", [], null).Reason);
+    }
+
     // ----- components -----
 
     [Fact]

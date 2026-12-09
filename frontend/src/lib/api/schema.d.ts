@@ -1397,6 +1397,7 @@ export interface components {
             status: string;
             facts: string[];
             tag: null | string;
+            reason?: null | string;
         };
         ProblemDetails: {
             type?: null | string;

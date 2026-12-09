@@ -32,7 +32,35 @@ public sealed record HealthView(
 public sealed record HealthKpis(
     double? IngestRatePerSec, double? FreshnessP95Sec, long BufferedPending, string? DominantStream,
     long Dropped24h, long Rejected24h, long DeadLetters);
-public sealed record PipelineStage(string Name, string Status, IReadOnlyList<string> Facts, string? Tag);
+/// <summary>
+/// One ingest pipeline stage. <paramref name="Reason"/> says why the stage is in its state, as one of the
+/// <see cref="StageReasons"/> codes the page maps to its label (TOBS-119): a warn stage is not always lagging.
+/// Null when the stage is ok, or when no reason is known; the page then falls back to a generic label for the status.
+/// </summary>
+public sealed record PipelineStage(string Name, string Status, IReadOnlyList<string> Facts, string? Tag, string? Reason = null);
+
+/// <summary>
+/// The reason codes a pipeline stage can carry (TOBS-119). Codes, not labels, so the page owns the wording; a page
+/// that meets a code it does not know shows a generic label for the status instead. Add a code here when a stage
+/// gains a new way to warn or fail.
+/// </summary>
+public static class StageReasons
+{
+    /// <summary>An optional tier that is not configured (status off).</summary>
+    public const string NotConfigured = "not-configured";
+
+    /// <summary>A configured component the API cannot reach (status crit).</summary>
+    public const string Unreachable = "unreachable";
+
+    /// <summary>A stream whose consumer group is falling behind (status warn).</summary>
+    public const string Lagging = "lagging";
+
+    /// <summary>Consumed events the evaluator could not remove from the raw bucket (status warn, TOBS-116).</summary>
+    public const string DeleteFailing = "delete-failing";
+
+    /// <summary>Removal is failing and the reader holds as many as it can track, so it admits nothing new (status warn).</summary>
+    public const string AdmissionPaused = "admission-paused";
+}
 public sealed record ValkeyHealth(ValkeyServer Server, IReadOnlyList<StreamStat> Streams, int LaggingCount);
 public sealed record ValkeyServer(
     long UsedMemoryBytes, long MaxMemoryBytes, string EvictionPolicy, string Persistence,

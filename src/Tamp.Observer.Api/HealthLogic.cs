@@ -94,17 +94,18 @@ public static class HealthLogic
         var buffered = valkey?.Streams.Sum(s => s.Pending) ?? 0;
         var lagging = valkey?.LaggingCount ?? 0;
         var duck = storeTier == "duckdb";
+        var valkeyStatus = ValkeyStatus(valkey, valkeyConfigured);
         return
         [
             new("Receivers", "ok", ["OTLP gRPC :4317", "OTLP HTTP :4318", "POST /ingest/replay"], null),
             new("Collector", "ok", ["Go OTel", valkeyConfigured ? "landing to Valkey" : "landing to the file spool"], null),
-            new("Valkey streams", ValkeyStatus(valkey, valkeyConfigured),
+            new("Valkey streams", valkeyStatus,
                 !valkeyConfigured
                     ? ["not configured", "raw bucket is the file spool"]
                     : valkey is null
                         ? ["unreachable"]
                         : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
-                null),
+                null, ValkeyReason(valkeyStatus)),
             // A raw-bucket removal fault (TOBS-116) is the evaluator's: it consumed events it could not remove.
             rawBucket is { IsFaulted: true } fault
                 ? new("Evaluator", "warn",
@@ -112,13 +113,34 @@ public static class HealthLogic
                         fault.AdmissionPaused
                             ? $"{fault.HeldItems:N0} consumed not removable · admission paused"
                             : $"{fault.HeldItems:N0} consumed not removable from the raw bucket"],
-                    null)
+                    null, RawBucketReason(fault))
                 : new("Evaluator", "ok", [".NET workers", $"{quarantineTotal} quarantined"], null),
-            new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write"),
-            new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read"),
-            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics"),
+            new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write",
+                postgresOk ? null : StageReasons.Unreachable),
+            new("DuckDB", duck ? "ok" : "off", [duck ? "read store · in-process" : "not configured"], "read",
+                duck ? null : StageReasons.NotConfigured),
+            new("ClickHouse", clickHouse ? "ok" : "off", [clickHouse ? "analytical tier" : "not configured"], "analytics",
+                clickHouse ? null : StageReasons.NotConfigured),
         ];
     }
+
+    /// <summary>The reason code for the Valkey streams stage's status (TOBS-119), null when it is ok.</summary>
+    public static string? ValkeyReason(string status) => status switch
+    {
+        "off" => StageReasons.NotConfigured,
+        "crit" => StageReasons.Unreachable,
+        "warn" => StageReasons.Lagging,
+        _ => null,
+    };
+
+    /// <summary>The reason code for a raw-bucket removal fault on the Evaluator stage (TOBS-119): admission paused
+    /// when the reader has stopped admitting, else delete failing; null when there is no fault.</summary>
+    public static string? RawBucketReason(RawBucketStatus? status) => status switch
+    {
+        not { IsFaulted: true } => null,
+        { AdmissionPaused: true } => StageReasons.AdmissionPaused,
+        _ => StageReasons.DeleteFailing,
+    };
 
     /// <summary>
     /// The components table. Valkey is optional: with none configured its row reads "off" (not configured), never

@@ -16,7 +16,7 @@
   import DeliveryList from "../../components/alerts/DeliveryList.svelte";
   import { healthAlertLabel, healthAlertTitle } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, until, valkeyConfigured } from "../../health";
+  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, stageLabel, until, valkeyConfigured } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
   type HealthEvents = components["schemas"]["HealthEventsView"];
@@ -179,7 +179,7 @@
           <div class="stage-top">
             <strong>{stage.name}</strong>
             {#if stage.tag}<span class="tag">{stage.tag}</span>{/if}
-            <span class="pill {pill(stage.status)}" style="margin-left:auto">{stage.status === "ok" ? "OK" : stage.status === "warn" ? "Lagging" : stage.status === "off" ? "Off" : "Down"}</span>
+            <span class="pill {pill(stage.status)}" style="margin-left:auto">{stageLabel(stage.status, stage.reason)}</span>
           </div>
           {#each stage.facts as f (f)}<span class="muted small">{f}</span>{/each}
         </div>
