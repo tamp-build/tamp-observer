@@ -52,7 +52,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
     {
         var project = Guid.NewGuid();
         var svc = Guid.NewGuid();
-        await db.Save(
+        await db.SaveRolledUp(
             Span(project, svc, "alpha", 1, 1), Span(project, svc, "alpha", 2, 1), Span(project, svc, "alpha", 3, 1),
             Span(project, svc, "charlie", 4, 1), Span(project, svc, "charlie", 5, 1, status: 2),
             Span(project, svc, "bravo", 6, 1, status: 2), Span(project, svc, "bravo", 7, 1, status: 2),
@@ -67,9 +67,8 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
         var two = await Reads.GetTopOperationsAsync(query, limit: 2);
         Assert.Equal([new OperationStat("alpha", 3, 0), new OperationStat("bravo", 2, 2)], two);
 
-        // A non-positive limit clamps up to one row rather than producing invalid SQL.
-        var clamped = await Reads.GetTopOperationsAsync(query, limit: 0);
-        Assert.Equal([new OperationStat("alpha", 3, 0)], clamped);
+        // A non-positive limit falls back to the default of ten on every tier (TOBS-172), as the operation series does.
+        Assert.Equal(all, await Reads.GetTopOperationsAsync(query, limit: 0));
 
         Assert.Empty(await Reads.GetTopOperationsAsync(new SpanQuery(Guid.NewGuid(), new TimeWindow(0, 100))));
     }
@@ -185,7 +184,7 @@ public sealed class DuckDbReadPathTests(DuckDbPostgresFixture db) : IClassFixtur
     {
         var project = Guid.NewGuid();
         var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
-        await db.Save(
+        await db.SaveRolledUp(
             Span(project, a, "GET /a", 10, 100), Span(project, a, "GET /a", 20, 300, status: 2),
             Span(project, a, "GET /a", 800, 200),
             Span(project, b, "GET /c", 300, 1000),

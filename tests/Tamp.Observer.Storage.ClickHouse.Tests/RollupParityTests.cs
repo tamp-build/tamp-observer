@@ -118,8 +118,7 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
 
     /// <summary>
     /// TOBS-156: agents a year slow and two days fast chart when their data arrived on both tiers, through the live
-    /// rollup and through each tier's backfill, and every rollup-shaped read agrees, including ClickHouse's top
-    /// operations, which it answers from raw rows keyed on the same chart time.
+    /// rollup and through each tier's backfill, and every rollup-shaped read agrees, the top operations included.
     /// </summary>
     [Fact]
     public async Task Skewed_agent_clocks_chart_the_same_on_both_tiers_live_and_backfilled()
@@ -214,16 +213,17 @@ public sealed class RollupParityTests(ClickHouseFixture fx, PostgresFixture pg) 
             }
         }
 
-        // Top operations: the floor serves them from the rollup, ClickHouse from an exact raw GROUP BY. Over a
-        // bucket-aligned window the two must agree. Ties are ordered by each engine's own string collation, so
-        // compare in one canonical order.
-        var aligned = new SpanQuery(project, windows[0]);
-        Assert.Equal(Canonical(await _pg.GetTopOperationsAsync(aligned)), Canonical(await ch.GetTopOperationsAsync(aligned)));
+        // Top operations: both tiers read them from the operation rollup and rank them in one order (TOBS-172), so they
+        // agree exactly on every window, aligned or not, at any limit.
+        foreach (var window in windows)
+        foreach (var svc in scopes)
+        foreach (var limit in new[] { 10, 2 })
+        {
+            var q = new SpanQuery(project, window, svc);
+            Assert.Equal(await _pg.GetTopOperationsAsync(q, limit), await ch.GetTopOperationsAsync(q, limit));
+        }
         Assert.Equal(windows.Length * 4 * scopes.Length, compared);
     }
-
-    private static List<OperationStat> Canonical(IEnumerable<OperationStat> ops) =>
-        ops.OrderByDescending(o => o.Count).ThenBy(o => o.Operation, StringComparer.Ordinal).ToList();
 
     private static List<string> Flatten(IEnumerable<OperationSeries> series) =>
         series.Select(o => $"{o.Operation}|{o.Count}|{o.ErrorCount}|{o.P95Nano}|{string.Join(",", o.Buckets)}").ToList();

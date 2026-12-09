@@ -178,6 +178,61 @@ public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixtur
     }
 
     [Fact]
+    public async Task Top_operations_outlive_raw_retention_and_break_ties_in_one_order_on_both_tiers()
+    {
+        // TOBS-172: DuckDB answered the top operations and the operation series from raw spans, which are kept for the
+        // telemetry retention only, while the floor reads its rollup, kept longer: for a window 60 days back the floor
+        // listed the operations and DuckDB none. The floor also broke a tie in the database's collation.
+        var project = Guid.NewGuid();
+        var (web, worker) = (Guid.NewGuid(), Guid.NewGuid());
+        const long m = RollupGrid.BucketNanos;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
+        var t0 = RollupGrid.Floor(now) - 60L * 24 * 60 * m;
+        // Five operations tied at three calls, whose names sort differently by a linguistic collation than ordinally,
+        // and one ahead of them. Each operation's first span failed.
+        (string Name, int Calls)[] operations = [("b-op", 3), ("_op", 3), ("a_op", 3), ("z-op", 5), ("B-op", 3), ("A-op", 3)];
+        var acc = new RollupAccumulator();
+        var spans = new List<IngestedSpan>();
+        foreach (var (name, calls) in operations)
+            for (var i = 0; i < calls; i++)
+            {
+                var start = t0 + (spans.Count % 7) * m + (spans.Count * 7_919_000_000L) % m;
+                var span = Span(project, i % 2 == 0 ? web : worker, name, start, 1_000_000 + i * 10_000, status: i == 0 ? 2 : 0);
+                spans.Add(span);
+                acc.AddStoredSpan(span);
+            }
+        await new MartenEventSink(db.Store).WriteAsync(new AdmittedBatch([], [], [], spans, [], [], acc.Build()));
+
+        // Raw retention prunes the spans; the rollup keeps them.
+        using var duck = new DuckDbObservabilityStore(db.ConnectionString);
+        var all = new SpanQuery(project, new TimeWindow(t0, t0 + 7 * m));
+        Assert.Equal(spans.Count, (await duck.GetLatencyPercentilesAsync(all)).Count);
+        await using (var session = db.Store.LightweightSession())
+        {
+            session.DeleteWhere<IngestedSpan>(x => x.ProjectId == project);
+            await session.SaveChangesAsync();
+        }
+        Assert.Equal(0, (await duck.GetLatencyPercentilesAsync(all)).Count);
+
+        // Ordinal order, whatever the collation: "A-op" < "B-op" < "_op" < "a_op" < "b-op", and the limit cuts the tie.
+        Assert.Equal([new("z-op", 5, 1), new("A-op", 3, 1), new("B-op", 3, 1)], await duck.GetTopOperationsAsync(all, 3));
+        Assert.Equal(operations.Length, (await duck.GetTopOperationsAsync(all, 0)).Count); // non-positive: the default
+        TimeWindow[] windows = [all.Window, new(t0 + 17_300_000_000, t0 + 4 * m + 2_000_000_000), new(t0 + m + 1, t0 + 6 * m - 1)];
+        foreach (var window in windows)
+        foreach (var service in new Guid?[] { null, web })
+        foreach (var limit in new[] { 10, 3, 2, int.MaxValue })
+        {
+            var query = new SpanQuery(project, window, service);
+            var floor = await Postgres.GetTopOperationsAsync(query, limit);
+            Assert.NotEmpty(floor);
+            Assert.Equal(floor, await duck.GetTopOperationsAsync(query, limit));
+            // The operations the Overview joins its p95 and sparkline from are the same rows, in the same order.
+            foreach (var tier in new IObservabilityStore[] { Postgres, duck })
+                Assert.Equal(floor, (await tier.GetOperationSeriesAsync(query, 4, limit)).Select(o => new OperationStat(o.Operation, o.Count, o.ErrorCount)));
+        }
+    }
+
+    [Fact]
     public async Task Series_p95_is_the_rollup_estimate_on_both_tiers_across_every_band_edge()
     {
         // TOBS-159: DuckDB used to report an exact nearest-rank p95 per series bucket where the floor estimates one from
@@ -244,7 +299,6 @@ public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixtur
     private async Task<List<long>> SeedOnTheProductionGrid(Guid project, Guid[] services, long t0)
     {
         var rng = new Random(143);
-        // Lower-case names: the floor breaks a top-operations tie in the database's collation, the others ordinally.
         var ops = new[] { "op-a", "op-b", "op-c" };
         var acc = new RollupAccumulator();
         var spans = new List<IngestedSpan>();

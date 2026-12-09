@@ -25,7 +25,7 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
     {
         var project = Guid.NewGuid();
         var svc = Guid.NewGuid();
-        await db.Save(Span(project, svc, "a", 1, 1), Span(project, svc, "a", 2, 1), Span(project, svc, "b", 3, 1));
+        await db.SaveRolledUp(Span(project, svc, "a", 1, 1), Span(project, svc, "a", 2, 1), Span(project, svc, "b", 3, 1));
         var query = new SpanQuery(project, Window);
 
         var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => db.Reads.GetTopOperationsAsync(query)))
@@ -85,7 +85,7 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
     public async Task Npgsql_key_aliases_translate_to_libpq()
     {
         var project = Guid.NewGuid();
-        await db.Save(Span(project, Guid.NewGuid(), "aliased", 1, 1));
+        await db.SaveRolledUp(Span(project, Guid.NewGuid(), "aliased", 1, 1));
         var b = new NpgsqlConnectionStringBuilder(db.ConnectionString);
         // Keys are matched case-insensitively and a segment without '=' is ignored rather than failing the parse.
         var aliased = $"Server={b.Host}; port={b.Port}; Database={b.Database}; User ID={b.Username}; Password={b.Password}; stray;";

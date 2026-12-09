@@ -1,6 +1,8 @@
 using Tamp.Observer.Tests.Shared;
 using Marten;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Evaluator;
+using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Testcontainers.PostgreSql;
 using Xunit;
@@ -57,6 +59,29 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
             }
         }
         await s.SaveChangesAsync();
+    }
+
+    /// <summary>Persist spans and logs as the evaluator admits them: the documents together with their rollup, which the
+    /// top operations and the operation series are read from (TOBS-172). The rollup is on the same exact (1ns) grid
+    /// <see cref="Reads"/> keys its raw series by, so the suites seeding nanosecond timestamps see every event where
+    /// they put it.</summary>
+    public async Task SaveRolledUp(params object[] docs)
+    {
+        await Save(docs);
+        await WriteRollup(Store, docs);
+    }
+
+    /// <summary>Write the rollup of the given spans and logs, on an exact (1ns) grid, to the database behind
+    /// <paramref name="store"/>, whose rollup tables must exist (<see cref="RollupSchema.EnsureAsync"/>).</summary>
+    public static async Task WriteRollup(IDocumentStore store, IEnumerable<object> docs)
+    {
+        var rollup = new RollupAccumulator(bucketNanos: 1);
+        foreach (var doc in docs)
+        {
+            if (doc is IngestedSpan span) rollup.AddStoredSpan(span);
+            else if (doc is IngestedLog log) rollup.AddStoredLog(log);
+        }
+        await new MartenEventSink(store).WriteAsync(new AdmittedBatch([], [], [], [], [], [], rollup.Build()));
     }
 
     public static IngestedSpan Span(Guid project, Guid service, string name, long start, long duration,
