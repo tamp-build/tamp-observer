@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -87,8 +88,11 @@ public sealed class IssueTriageApiTests
         using var app = new TriageApiFactory(Role.Editor);
         using var client = Client(app);
 
-        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
-            $"/api/projects/{Project}/issues/{KnownIssue}/assignee", new AssignIssueRequest("stranger@example.com"))).StatusCode);
+        var stranger = await client.PutAsJsonAsync(
+            $"/api/projects/{Project}/issues/{KnownIssue}/assignee", new AssignIssueRequest("stranger@example.com"));
+        Assert.Equal(HttpStatusCode.BadRequest, stranger.StatusCode);
+        // A validation problem keyed by the request field that named the assignee (TOBS-160).
+        Assert.Equal(new Dictionary<string, string[]> { ["email"] = [IssueTriageEndpoints.UnknownAssignee] }, await ErrorsAsync(stranger));
         Assert.Equal(HttpStatusCode.NotFound, (await client.PutAsJsonAsync(
             $"/api/projects/{Project}/issues/{Guid.NewGuid()}/assignee", new AssignIssueRequest(null))).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.PutAsync(
@@ -111,6 +115,37 @@ public sealed class IssueTriageApiTests
         var response = await client.PostAsJsonAsync($"/api/projects/{Project}/areas", new CreateAreaRequest(name));
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        // A validation problem keyed by the request field (TOBS-160), and nothing was added.
+        Assert.Equal(new Dictionary<string, string[]> { ["name"] = [IssueTriageEndpoints.AreaNameRule] }, await ErrorsAsync(response));
+        Assert.Empty((await client.GetFromJsonAsync<List<AreaView>>($"/api/projects/{Project}/areas"))!);
+    }
+
+    [Fact]
+    public async Task Area_name_and_assignee_refusals_are_documented_as_validation_problems()
+    {
+        using var app = new TriageApiFactory(Role.Viewer);
+        using var client = Client(app);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync("/openapi/v1.json"));
+        var paths = doc.RootElement.GetProperty("paths");
+
+        foreach (var (path, verb) in new[]
+                 {
+                     ("/api/projects/{projectId}/areas", "post"),
+                     ("/api/projects/{projectId}/issues/{issueId}/assignee", "put"),
+                 })
+        {
+            var content = paths.GetProperty(path).GetProperty(verb).GetProperty("responses").GetProperty("400").GetProperty("content");
+            Assert.True(content.TryGetProperty("application/problem+json", out _), $"{verb} {path}");
+        }
+    }
+
+    /// <summary>The errors of a 400 validation problem, by key.</summary>
+    private static async Task<Dictionary<string, string[]>> ErrorsAsync(HttpResponseMessage response)
+    {
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        using var doc = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        return doc.RootElement.GetProperty("errors").Deserialize<Dictionary<string, string[]>>()!;
     }
 
     [Fact]
