@@ -99,6 +99,9 @@ describe("formatting", () => {
     expect(pathOf("")).toBe("");
     expect(pathOf(undefined)).toBe("");
     expect(pathOf("http://[bad")).toBe("http://[bad");
+    expect(pathOf("data:image/png")).toBe("data:image/png");
+    expect(pathOf("blob:https://app.example")).toBe("blob:https://app.example");
+    expect(pathOf("wss://push.example")).toBe("wss://push.example");
   });
 });
 
