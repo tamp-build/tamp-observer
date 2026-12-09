@@ -111,6 +111,35 @@ public sealed class ReadEndpointTests
         Assert.Equal(2, row.Sessions);
     }
 
+    [Fact]
+    public async Task Issue_sessions_returns_the_distinct_count_over_the_window()
+    {
+        using var app = new ApiFactory();
+        app.Store.IssueSeriesRows.Add(new IssueSeries("fp-1", [1], 2));
+        app.Store.IssueSeriesRows.Add(new IssueSeries("fp-2", [1], 2));
+        app.Store.IssueSessions = 3;
+        using var client = app.CreateAuthedClient();
+
+        var view = await client.GetFromJsonAsync<IssueSessionCount>($"/api/projects/{Project}/issues/sessions?start=5&end=50");
+
+        // The tier's distinct answer, not the 4 the per-issue counts sum to.
+        Assert.Equal(3, view!.Sessions);
+        Assert.Equal(new TimeWindow(5, 50), app.Store.LastWindow);
+    }
+
+    [Fact]
+    public async Task Issue_sessions_is_null_when_the_tier_cannot_answer_and_needs_a_window()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateAuthedClient();
+
+        var view = await client.GetFromJsonAsync<IssueSessionCount>($"/api/projects/{Project}/issues/sessions?start=0&end=1");
+        Assert.Null(view!.Sessions);
+
+        var missing = await client.GetAsync($"/api/projects/{Project}/issues/sessions");
+        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+    }
+
     [Theory]
     [InlineData(0, 10)]
     [InlineData(-3, 10)]
@@ -498,6 +527,7 @@ public sealed class ReadEndpointTests
         "/latency?start=0&end=1",
         "/series?start=0&end=1",
         "/issues/series?start=0&end=1",
+        "/issues/sessions?start=0&end=1",
         "/operations?start=0&end=1&limit=1",
         "/operations/series?start=0&end=1&limit=1",
         "/metrics?start=0&end=1",

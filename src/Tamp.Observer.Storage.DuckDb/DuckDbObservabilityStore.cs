@@ -55,7 +55,8 @@ public sealed class DuckDbObservabilityStore(string postgresConnectionString, st
 SELECT count(*) AS c,
        quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.5) AS p50,
        quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.95) AS p95,
-       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.99) AS p99
+       quantile_cont(CAST(json_extract_string(data,'$.DurationNano') AS BIGINT), 0.99) AS p99,
+       count(*) FILTER (WHERE CAST(json_extract_string(data,'$.StatusCode') AS INTEGER) = 2) AS e
 FROM {_spans} WHERE {where}";
 
         var result = new LatencyPercentiles(0, 0, 0, 0);
@@ -64,7 +65,7 @@ FROM {_spans} WHERE {where}";
         {
             var count = Convert.ToInt64(r["c"]);
             if (count > 0)
-                result = new LatencyPercentiles(count, Dbl(r["p50"]), Dbl(r["p95"]), Dbl(r["p99"]));
+                result = new LatencyPercentiles(count, Dbl(r["p50"]), Dbl(r["p95"]), Dbl(r["p99"]), Convert.ToInt64(r["e"]));
         }, ct);
         return result;
     }
@@ -558,7 +559,6 @@ FROM {_metrics} WHERE {where}";
         buckets = Math.Clamp(buckets, 1, 500);
         var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
         var byFp = new Dictionary<string, long[]>();
-        var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
 
@@ -584,8 +584,31 @@ GROUP BY fp, b";
                 }, ct);
         }
 
-        // Distinct sessions per fingerprint, windowed like the Postgres provider's session dedup set: a
-        // (fingerprint, service, session) counts when its LAST occurrence (spans and logs together) falls in the window.
+        await Bucketize(_spans, "StartUnixNano");
+        await Bucketize(_logs, "TimeUnixNano");
+
+        var sessions = (await SessionsInWindowAsync(conn, projectId, window, ct))
+            .GroupBy(k => k.Fp, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Select(k => k.Sid).Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
+        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+    }
+
+    /// <summary>Distinct sessions across every Issue (TOBS-140): the (fingerprint, service, session) set that
+    /// <see cref="GetIssueSeriesAsync"/> counts per fingerprint, with each session counted once.</summary>
+    public async Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        await using var lease = await OpenAsync(ct);
+        return (await SessionsInWindowAsync(lease.Conn, projectId, window, ct))
+            .Select(k => k.Sid).Distinct(StringComparer.Ordinal).LongCount();
+    }
+
+    /// <summary>The (fingerprint, service, session) triples whose LAST occurrence (spans and logs together) falls in
+    /// the window: the windowing of the Postgres provider's session dedup set.</summary>
+    private async Task<List<(string Fp, string Svc, string Sid)>> SessionsInWindowAsync(
+        DuckDBConnection conn, Guid projectId, TimeWindow window, CancellationToken ct)
+    {
+        var lastSeen = new Dictionary<(string Fp, string Svc, string Sid), long>();
+
         async Task LastSeen(string table, string timeField)
         {
             var sql = $@"
@@ -606,16 +629,12 @@ GROUP BY fp, svc, sid";
             }, ct);
         }
 
-        await Bucketize(_spans, "StartUnixNano");
-        await Bucketize(_logs, "TimeUnixNano");
         await LastSeen(_spans, "StartUnixNano");
         await LastSeen(_logs, "TimeUnixNano");
-
-        var sessions = lastSeen
+        return lastSeen
             .Where(kv => kv.Value >= window.StartUnixNano && kv.Value < window.EndUnixNano)
-            .GroupBy(kv => kv.Key.Fp, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Select(kv => kv.Key.Sid).Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
-        return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+            .Select(kv => kv.Key)
+            .ToList();
     }
 
     public async Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)

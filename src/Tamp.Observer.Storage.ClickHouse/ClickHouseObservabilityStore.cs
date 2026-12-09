@@ -22,7 +22,8 @@ public sealed class ClickHouseObservabilityStore(string connectionString) : IObs
 SELECT count() AS c,
        quantileExact(0.5)(duration_nano) AS p50,
        quantileExact(0.95)(duration_nano) AS p95,
-       quantileExact(0.99)(duration_nano) AS p99
+       quantileExact(0.99)(duration_nano) AS p99,
+       countIf(status_code = 2) AS e
 FROM {ClickHouseSchema.SpansTable} WHERE {where}";
 
         await using var conn = new ClickHouseConnection(connectionString);
@@ -39,7 +40,7 @@ FROM {ClickHouseSchema.SpansTable} WHERE {where}";
         if (count == 0)
             return new LatencyPercentiles(0, 0, 0, 0);
 
-        return new LatencyPercentiles(count, Dbl(reader["p50"]), Dbl(reader["p95"]), Dbl(reader["p99"]));
+        return new LatencyPercentiles(count, Dbl(reader["p50"]), Dbl(reader["p95"]), Dbl(reader["p99"]), Convert.ToInt64(reader["e"]));
     }
 
     public async Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default)
@@ -323,6 +324,35 @@ GROUP BY fingerprint";
             reader => sessions[(string)reader["fingerprint"]] = Convert.ToInt32(reader["n"]), ct);
 
         return byFp.Select(kv => new IssueSeries(kv.Key, kv.Value, sessions.GetValueOrDefault(kv.Key))).ToList();
+    }
+
+    /// <summary>
+    /// Distinct sessions across every Issue over the window (TOBS-140), from the issue-session set with the windowing
+    /// of <see cref="GetIssueSeriesAsync"/> (a pair counts when its latest hit falls in the window), each session
+    /// counted once however many Issues it hit.
+    /// </summary>
+    public async Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
+    {
+        long count = 0;
+        string DistinctSessions(bool withBackfill) => $@"
+SELECT uniqExact(session_id) AS n
+FROM (
+    SELECT fingerprint, service_id, session_id, max(last_seen_nano) AS last_seen
+    FROM (
+        SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.SessionTable}
+        WHERE project_id = {{projectId:UUID}}"
+            + (!withBackfill ? "" : $@"
+        UNION ALL
+        SELECT fingerprint, service_id, session_id, last_seen_nano FROM {ClickHouseRollupSchema.Backfill(ClickHouseRollupSchema.SessionTable)}
+        WHERE project_id = {{projectId:UUID}}")
+            + @"
+    )
+    GROUP BY fingerprint, service_id, session_id
+    HAVING last_seen >= {start:Int64} AND last_seen < {end:Int64}
+)";
+        await ReadRollupAsync(DistinctSessions, cmd => BindRollupScope(cmd, projectId, window, null),
+            reader => count = Convert.ToInt64(reader["n"]), ct);
+        return count;
     }
 
     private sealed class OperationAgg(int buckets)
