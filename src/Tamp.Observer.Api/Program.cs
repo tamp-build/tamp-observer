@@ -46,6 +46,9 @@ switch (storeTier)
     default:
         throw new InvalidOperationException($"OBSERVER_STORE '{storeTier}' is not one of: postgres, duckdb, clickhouse.");
 }
+// Resolved once with the tier above, so the storage health report describes the store this process is actually
+// using rather than whatever the environment says at request time (TOBS-67).
+var clickHouseConfigured = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
 
 // AuthN: always external OIDC (ADR 0013). A configurable authority serves both the GitHub-OIDC MVP
 // (connected/dev) and the definable in-enclave IdP (Keycloak/AD) that air-gapped installs require. When no
@@ -475,9 +478,7 @@ api.MapGet("/health/storage", async (HttpContext http, IAllowedIdentityStore all
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
-        var readStore = Environment.GetEnvironmentVariable("OBSERVER_STORE") ?? "postgres";
-        var clickHouse = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE"));
-        return Results.Ok(new StorageHealth("postgres", readStore, clickHouse));
+        return Results.Ok(new StorageHealth("postgres", storeTier, clickHouseConfigured));
     })
     .WithName("StorageHealth")
     .Produces<StorageHealth>()
@@ -562,7 +563,7 @@ api.MapGet("/projects/{projectId:guid}/operations", async (
         long start,
         long end,
         Guid? service,
-        int limit,
+        int? limit,
         HttpContext http,
         IAllowedIdentityStore allow,
         IObservabilityStore store,
@@ -573,7 +574,7 @@ api.MapGet("/projects/{projectId:guid}/operations", async (
             return denied;
 
         var result = await store.GetTopOperationsAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), limit <= 0 ? 10 : limit, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service), limit is > 0 ? limit.Value : 10, ct);
         return Results.Ok(result);
     })
     .WithName("ProjectOperations")
@@ -584,14 +585,14 @@ api.MapGet("/projects/{projectId:guid}/operations", async (
 // Top operations with p95 latency and a per-operation call-volume series over the window (TOBS-25). Drives the
 // Overview operations table's p95 column and per-op calls sparkline. ViewTraces.
 api.MapGet("/projects/{projectId:guid}/operations/series", async (
-        Guid projectId, long start, long end, Guid? service, int? buckets, int limit,
+        Guid projectId, long start, long end, Guid? service, int? buckets, int? limit,
         HttpContext http, IAllowedIdentityStore allow, IObservabilityStore store, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewTraces, ct);
         if (denied is not null)
             return denied;
         var result = await store.GetOperationSeriesAsync(
-            new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 24, limit <= 0 ? 10 : limit, ct);
+            new SpanQuery(projectId, new TimeWindow(start, end), service), buckets ?? 24, limit is > 0 ? limit.Value : 10, ct);
         return Results.Ok(result);
     })
     .WithName("ProjectOperationSeries")

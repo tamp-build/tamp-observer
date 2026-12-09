@@ -127,17 +127,19 @@ public sealed class ReadEndpointTests
         Assert.Equal("GET /", Assert.Single(ops!).Operation);
     }
 
-    [Fact]
-    public async Task Top_operations_requires_a_limit()
+    [Theory]
+    [InlineData("/operations")]
+    [InlineData("/operations/series")]
+    public async Task Operations_default_to_10_when_no_limit_is_given(string path)
     {
-        // limit is a non-nullable query parameter, so omitting it is a binding failure (400), not the default.
+        // limit is optional (TOBS-67): omitting it reads the top 10 rather than failing to bind.
         using var app = new ApiFactory();
         using var client = app.CreateAuthedClient();
 
-        var response = await client.GetAsync($"/api/projects/{Project}/operations?start=0&end=10");
+        var response = await client.GetAsync($"/api/projects/{Project}{path}?start=0&end=10");
 
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Null(app.Store.LastLimit);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(10, app.Store.LastLimit);
     }
 
     [Fact]
