@@ -51,7 +51,7 @@ spec:
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
             {{- with .Values.postgres.extraEnv }}
-            # postgres.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            # postgres.extraEnv (TOBS-178): anything the chart has no value for, after the chart's own variables.
             {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:

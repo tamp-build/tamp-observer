@@ -150,7 +150,7 @@ spec:
             {{- if .Values.api.selfTelemetry.enabled }}
             - name: OBSERVER_SELF_OTLP
               value: {{ .Values.api.selfTelemetry.otlp | default (printf "http://%s:%v" (include "tamp-observer.collectorHost" .) .Values.collector.service.grpcPort) | quote }}
-            {{- /* The browser-telemetry relay's OTLP/HTTP endpoint (TOBS-HELM). Unset, the api swaps :4317 for :4318 in
+            {{- /* The browser-telemetry relay's OTLP/HTTP endpoint (TOBS-178). Unset, the api swaps :4317 for :4318 in
             OBSERVER_SELF_OTLP, which misses a collector Service on other ports, so the in-cluster default names the
             HTTP port itself; with an explicit selfTelemetry.otlp and no otlpHttp the api's own derivation applies. */}}
             {{- $selfOtlpHttp := .Values.api.selfTelemetry.otlpHttp | default (ternary (printf "http://%s:%v" (include "tamp-observer.collectorHost" .) .Values.collector.service.httpPort) "" (empty .Values.api.selfTelemetry.otlp)) }}
@@ -187,7 +187,7 @@ spec:
             - name: OBSERVER_ALERT_RETRY_MAX_SEC
               value: {{ .Values.alerting.retryMaxSec | toString | quote }}
             {{- with .Values.api.extraEnv }}
-            # api.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            # api.extraEnv (TOBS-178): anything the chart has no value for, after the chart's own variables.
             {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:

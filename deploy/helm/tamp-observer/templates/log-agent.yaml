@@ -104,7 +104,7 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
             {{- with .Values.logAgent.extraEnv }}
-            # logAgent.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            # logAgent.extraEnv (TOBS-178): anything the chart has no value for, after the chart's own variables.
             {{- toYaml . | nindent 12 }}
             {{- end }}
           volumeMounts:

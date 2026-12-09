@@ -42,7 +42,7 @@ spec:
               value: {{ include "tamp-observer.rawBucket" . | quote }}
             - name: OBSERVER_VALKEY
               value: {{ printf "%s:6379" (include "tamp-observer.valkeyHost" .) | quote }}
-            {{- /* Valkey reader (TOBS-132, TOBS-HELM). The consumer name is a fixed value, never the pod name: a recreated pod
+            {{- /* Valkey reader (TOBS-132, TOBS-178). The consumer name is a fixed value, never the pod name: a recreated pod
             must read under its predecessor's name to be handed the entries it left pending at once. */}}
             {{- with .Values.evaluator.valkey }}
             - name: OBSERVER_VALKEY_CONSUMER
@@ -96,7 +96,7 @@ spec:
                   key: observer-clickhouse
             {{- end }}
             {{- with .Values.evaluator.extraEnv }}
-            # evaluator.extraEnv (TOBS-HELM): anything the chart has no value for (the env alert channels, for one), after the
+            # evaluator.extraEnv (TOBS-178): anything the chart has no value for (the env alert channels, for one), after the
             # chart's own variables.
             {{- toYaml . | nindent 12 }}
             {{- end }}

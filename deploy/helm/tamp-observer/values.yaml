@@ -11,12 +11,12 @@ image:
   pullPolicy: IfNotPresent
   tag: ""               # defaults to .Chart.AppVersion when empty
 
-# Secrets the kubelet pulls images with (TOBS-HELM). Applied to every pod the chart runs (api, collector, evaluator, Valkey,
+# Secrets the kubelet pulls images with (TOBS-178). Applied to every pod the chart runs (api, collector, evaluator, Valkey,
 # Postgres, Dex, the log agent and the provision Job), since a private registry mirror usually serves the upstream
 # images too. Either the Kubernetes shape or bare names: [{ name: regcred }] or [regcred].
 imagePullSecrets: []
 
-# Every workload takes an extraEnv list (TOBS-HELM): container env entries in the Kubernetes shape, `name` with `value` or
+# Every workload takes an extraEnv list (TOBS-178): container env entries in the Kubernetes shape, `name` with `value` or
 # `valueFrom`, appended after the chart's own variables. It is the escape hatch for a setting the chart has no value
 # for; where the chart has one, use the value. A name the chart already sets is overridden (Kubernetes keeps the last
 # definition, and warns that it hides the earlier one). The provision Job runs the evaluator image and uses
@@ -206,7 +206,7 @@ evaluator:
   # The URL people open the UI at (e.g. https://observer.example.com). Set it and new / regressed Issue alerts link
   # straight to the Issue (/p/<project>/issues/ISS-n); empty, they name the Issue by its short id without a link.
   publicUrl: ""
-  # Reading the Valkey raw bucket (TOBS-132, TOBS-HELM); the chart always runs the evaluator on Valkey.
+  # Reading the Valkey raw bucket (TOBS-132, TOBS-178); the chart always runs the evaluator on Valkey.
   valkey:
     # The evaluator's consumer name in the stream's consumer group (OBSERVER_VALKEY_CONSUMER). Keep it fixed: a
     # recreated pod reads under its predecessor's name, so the entries the old pod left pending are handed to it at
@@ -308,7 +308,7 @@ api:
   selfTelemetry:
     enabled: false
     otlp: ""              # e.g. http://<release>-collector:4317; empty = this release's collector on its gRPC port
-    # Where the browser-telemetry relay (/ingest/client) sends OTLP/HTTP (OBSERVER_SELF_OTLP_HTTP, TOBS-HELM). Empty with otlp
+    # Where the browser-telemetry relay (/ingest/client) sends OTLP/HTTP (OBSERVER_SELF_OTLP_HTTP, TOBS-178). Empty with otlp
     # also empty = this release's collector on collector.service.httpPort; empty with otlp set = the api swaps :4317 for
     # :4318 in otlp.
     otlpHttp: ""

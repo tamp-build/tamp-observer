@@ -484,7 +484,7 @@ partial class Build : TampBuild
             + "valkey.enabled=false is refused (TOBS-122), and Valkey keeps its stream in an append-only file on a PVC "
             + "unless persistence is turned off, with Valkey and the evaluator one pod at a time (TOBS-132), and the "
             + "evaluator gets its Valkey reader settings with a fixed consumer name, the browser-telemetry relay follows "
-            + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-HELM).")
+            + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-178).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -811,7 +811,7 @@ partial class Build : TampBuild
     static bool HelmHasEnv(string doc, string name) =>
         Regex.IsMatch(doc, $@"^\s+- name: {Regex.Escape(name)}\s*$", RegexOptions.Multiline);
 
-    // TOBS-HELM: the evaluator's Valkey reader settings reach it as values, the consumer name as a fixed literal. A consumer
+    // TOBS-178: the evaluator's Valkey reader settings reach it as values, the consumer name as a fixed literal. A consumer
     // named after the pod (a downward-API fieldRef) would change on every recreate, and the entries the old pod left
     // pending would wait out the claim idle time instead of being redelivered at once (TOBS-132). The admission ledger's
     // keep window (TOBS-134) is held to its value the same way.
@@ -841,7 +841,7 @@ partial class Build : TampBuild
             + $"admission ledger {expected["OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS"]} d");
     }
 
-    // TOBS-HELM: with self-telemetry on and no explicit endpoints, the browser-telemetry relay is pointed at this release's
+    // TOBS-178: with self-telemetry on and no explicit endpoints, the browser-telemetry relay is pointed at this release's
     // collector on its HTTP port. The api's own fallback swaps :4317 for :4318, which misses a collector on other ports.
     void HelmCheckSelfTelemetryRelay(string mode, Dictionary<string, string> values)
     {
@@ -870,7 +870,7 @@ partial class Build : TampBuild
         ["log-agent"] = "logAgent",
     };
 
-    // TOBS-HELM: imagePullSecrets reach every pod spec the chart renders, the hook Job's included, and each workload's
+    // TOBS-178: imagePullSecrets reach every pod spec the chart renders, the hook Job's included, and each workload's
     // extraEnv reaches its container. A mode that sets <key>.extraEnv[0].name expects that name on every workload using
     // the key; a mode that sets imagePullSecrets expects them on every pod, and one that does not expects none.
     void HelmCheckPullSecretsAndExtraEnv(string mode, Dictionary<string, string> values)
@@ -985,7 +985,7 @@ partial class Build : TampBuild
         {
             ["valkey.persistence.enabled"] = "false",
         }),
-        // TOBS-HELM: image pull secrets in both accepted shapes reach every pod (the log agent and the provision Job too), every
+        // TOBS-178: image pull secrets in both accepted shapes reach every pod (the log agent and the provision Job too), every
         // workload's extraEnv reaches its container (a secretKeyRef on the evaluator, which the provision Job shares),
         // the evaluator's Valkey settings and admission ledger window follow their values, and the browser-telemetry relay follows the collector's
         // HTTP port.

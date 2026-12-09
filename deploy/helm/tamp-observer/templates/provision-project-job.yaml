@@ -43,7 +43,7 @@ spec:
                   name: {{ include "tamp-observer.secretName" . }}
                   key: observer-db
             {{- with .Values.evaluator.extraEnv }}
-            # The evaluator image, so the evaluator's extraEnv (TOBS-HELM), after the chart's own variables.
+            # The evaluator image, so the evaluator's extraEnv (TOBS-178), after the chart's own variables.
             {{- toYaml . | nindent 12 }}
             {{- end }}
           resources:

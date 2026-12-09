@@ -75,7 +75,7 @@ spec:
                   optional: true
             {{- end }}
             {{- with .Values.collector.extraEnv }}
-            # collector.extraEnv (TOBS-HELM): anything the chart has no value for, after the chart's own variables.
+            # collector.extraEnv (TOBS-178): anything the chart has no value for, after the chart's own variables.
             {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:

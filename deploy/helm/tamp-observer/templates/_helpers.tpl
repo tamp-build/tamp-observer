@@ -81,7 +81,7 @@ here with the change explained; true is what the chart does anyway and is ignore
 {{- end -}}
 
 {{/*
-imagePullSecrets for every pod spec the chart renders, the hook Job's included (TOBS-HELM). Takes the Kubernetes shape
+imagePullSecrets for every pod spec the chart renders, the hook Job's included (TOBS-178). Takes the Kubernetes shape
 (`- name: regcred`) or bare Secret names (`- regcred`). Renders nothing when the list is empty; each template
 includes it under `with`, nindented to the pod spec.
 */}}

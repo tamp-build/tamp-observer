@@ -73,7 +73,7 @@ spec:
           args: ["valkey-server", "--save", "", "--appendonly", "no"]
           {{- end }}
           {{- with .Values.valkey.extraEnv }}
-          # valkey.extraEnv (TOBS-HELM): the chart sets no variables of its own here.
+          # valkey.extraEnv (TOBS-178): the chart sets no variables of its own here.
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
