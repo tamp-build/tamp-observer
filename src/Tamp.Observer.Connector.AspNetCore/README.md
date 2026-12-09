@@ -240,8 +240,10 @@ Where they appear:
   exception, the inner exception). The task exception is not marked observed, so the runtime's own handling is
   unchanged.
 
-The span event and the log record use the same `exception.type` spelling (the full type name), so the same
-exception groups the same way whichever signal it arrives on.
+The connector's span event and its crash-hook log records use the same `exception.type` spelling (the full type
+name; a generic exception by its open definition). The framework's own exception logs, exported by the OTel log
+exporter, carry only the short type name; tamp-observer recovers the full name from the stack trace when grouping,
+so a request exception's span and its framework log still land in one Issue.
 
 ## Session correlation
 

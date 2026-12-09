@@ -175,6 +175,29 @@ public sealed class ExceptionCaptureTests
         Assert.Equal(typeof(BoomException).FullName, activity.GetTagItem("error.type"));
     }
 
+    private sealed class GenericBoom<T>(string message) : Exception(message);
+
+    [Fact]
+    public void A_generic_exception_already_recorded_by_its_closed_name_is_not_recorded_again()
+    {
+        using var activity = new Activity("op");
+        activity.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        activity.IsAllDataRequested = true;
+        activity.Start();
+        var ex = new GenericBoom<int>("generic");
+        // What the OTel instrumentation's RecordException writes: the closed generic FullName.
+        activity.AddEvent(new ActivityEvent("exception", tags: new ActivityTagsCollection
+        {
+            ["exception.type"] = ex.GetType().FullName,
+            ["exception.message"] = ex.Message,
+        }));
+
+        ExceptionAttributes.Record(activity, ex);
+
+        Assert.Single(activity.Events, e => e.Name == "exception");
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+    }
+
     [Fact]
     public async Task End_to_end_an_unhandled_exception_arrives_at_an_OTLP_receiver_as_an_exception_event()
     {

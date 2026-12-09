@@ -60,6 +60,13 @@ internal static class ExceptionAttributes
         activity.SetStatus(ActivityStatusCode.Error, ex.Message);
     }
 
+    // "App.Failure`1[[System.Int32, ...]]" -> "App.Failure`1"; any other name unchanged.
+    private static string OpenGeneric(string name)
+    {
+        var bracket = name.IndexOf('[');
+        return bracket > 0 && name.AsSpan(0, bracket).Contains('`') ? name[..bracket] : name;
+    }
+
     private static bool AlreadyRecorded(Activity activity, string type, string message)
     {
         foreach (var e in activity.Events)
@@ -73,7 +80,10 @@ internal static class ExceptionAttributes
                 else if (tag.Key == Message) m = tag.Value as string;
             }
 
-            if ((t == type || (t is not null && type.EndsWith("." + t, StringComparison.Ordinal))) && m == message)
+            // Another recorder may spell the type differently: the closed generic FullName (the OTel instrumentation)
+            // where TypeOf gives the open definition, or the short Type.Name. Compare in the open form.
+            var open = t is null ? null : OpenGeneric(t);
+            if ((open == type || (open is not null && type.EndsWith("." + open, StringComparison.Ordinal))) && m == message)
                 return true;
         }
 
