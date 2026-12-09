@@ -24,12 +24,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "tamp-observer.secretName" . }}
                   key: observer-db
+            {{- /* Raw-bucket tier: always Valkey on Kubernetes, from the same helper as the collector (TOBS-115). */}}
             - name: OBSERVER_RAWBUCKET
-              value: {{ ternary "valkey" "file" .Values.valkey.enabled | quote }}
-            {{- if .Values.valkey.enabled }}
+              value: {{ include "tamp-observer.rawBucket" . | quote }}
             - name: OBSERVER_VALKEY
               value: {{ printf "%s:6379" (include "tamp-observer.valkeyHost" .) | quote }}
-            {{- end }}
             - name: OBSERVER_SINK
               value: {{ .Values.evaluator.sink | quote }}
             - name: OBSERVER_TELEMETRY_RETENTION_DAYS

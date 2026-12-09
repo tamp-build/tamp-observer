@@ -60,3 +60,21 @@ app.kubernetes.io/component: {{ .component }}
       name: {{ include "tamp-observer.ingestAuthSecretName" . }}
       key: {{ .Values.collector.ingestAuth.tokenKey }}
 {{- end -}}
+
+{{/*
+Raw-bucket tier (ADR 0004, TOBS-115). On Kubernetes the raw bucket is Valkey and nothing else: the file spool is the
+single-host floor, and here the collector and evaluator are separate pods with no volume in common. Every template
+that needs the tier includes this one helper, so collector.rawBucket and valkey.enabled can never disagree in a
+render: an unsupported or contradictory pair fails the install with the reason instead.
+*/}}
+{{- define "tamp-observer.rawBucket" -}}
+{{- $tier := .Values.collector.rawBucket | toString -}}
+{{- if eq $tier "file" -}}
+{{- fail "collector.rawBucket=file is not supported by this chart: the file spool is the single-host (docker compose) raw bucket, and on Kubernetes the collector and evaluator are separate pods with no shared volume. Use collector.rawBucket=valkey with valkey.enabled=true (the defaults)." -}}
+{{- else if ne $tier "valkey" -}}
+{{- fail (printf "collector.rawBucket must be valkey (the only raw bucket this chart deploys), got %q." $tier) -}}
+{{- else if not .Values.valkey.enabled -}}
+{{- fail "collector.rawBucket=valkey needs valkey.enabled=true: the chart has no external Valkey setting, so with the bundled Valkey off the collector and evaluator would have no raw bucket. Leave valkey.enabled=true." -}}
+{{- end -}}
+{{- $tier -}}
+{{- end -}}

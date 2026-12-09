@@ -58,6 +58,13 @@ spec:
       {{- if .Values.api.healthMetrics.enabled }}
       serviceAccountName: {{ $apiName }}
       {{- end }}
+      {{- with .Values.api.podSecurityContext }}
+      # The api runs as the image's non-root user (uid 1654) and writes replay chunks to the PVC below. fsGroup makes
+      # the kubelet hand the volume to that group, so a storage class that provisions root-owned volumes still lets it
+      # write; OnRootMismatch skips the recursive ownership change once the volume root already matches (TOBS-115).
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: api
           image: {{ include "tamp-observer.image" (dict "root" . "repository" .Values.api.repository "tag" .Values.api.tag) | quote }}
