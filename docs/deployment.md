@@ -315,6 +315,8 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
+| `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
+| `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
 | `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". |
 | `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. |
@@ -501,10 +503,46 @@ What that means in practice, for a dev or an IT admin kicking the tires:
 The dev user, the client, and the fact that it is HTTP with in-memory state all live in `deploy/dex/config.yaml`.
 Edit it to add users or clients for local experimentation.
 
+Dex issues its users' tokens with `email_verified: true` (the local password users above and its GitHub
+connector alike), so the bundled setup passes the verified-email check below with no extra setting. The compose
+sets `OBSERVER_OIDC_ALLOW_HTTP=1` because this Dex is served over plain HTTP; that is only accepted while the
+instance is advisory and unlocked (see "Plain-HTTP identity provider metadata").
+
 One implementation detail worth knowing if you tinker: the issuer is `http://id.localhost:5556/dex`. The host
 `id.localhost` is deliberate so the token issuer string resolves to the *same* Dex from two places, the browser
 (browsers resolve `*.localhost` to loopback automatically) and the API container (reaches it via a
 `host-gateway` entry in `docker-compose.yml`). That sidesteps the usual OIDC-in-Docker issuer-mismatch trap.
+
+### Admission requires a verified email
+
+A valid token proves who the IdP says you are; admission then looks your `email` up in the admission list. That is
+only safe if the IdP has checked the email belongs to you, so the API also reads the token's `email_verified` claim
+(TOBS-129):
+
+| `email_verified` in the token | Default | With `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` |
+|-------------------------------|---------|---------------------------------------------------|
+| `true` (JSON boolean, or the string `"true"`) | admitted by the admission list | admitted by the admission list |
+| `false`, `"false"`, or any other value | **403** | **403** |
+| absent | **403** | admitted by the admission list |
+
+A refused token gets the same plain `403` as an identity that is not on the admission list, and the API logs
+`Admission refused:` with the reason (never the email). If every sign-in is refused and the log names the missing
+claim, your IdP does not send `email_verified`: check whether it can (most do, with the `email` scope), and set
+`OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` only if it cannot **and** users cannot choose their own email there. An
+IdP that lets a user set an arbitrary email on their account and does not verify it would otherwise let anyone sign
+in as an address on your admission list. Helm: `api.oidc.requireEmailVerified: false`.
+
+Machine identities for CI uploads (ADR 0019) carry no email and are not affected.
+
+### Plain-HTTP identity provider metadata
+
+`OBSERVER_OIDC_ALLOW_HTTP=1` lets the API fetch the IdP's discovery document and signing keys over plain HTTP, so
+anyone on that path could substitute the keys tokens are checked with. It exists for the bundled HTTP Dex. When it
+is set, the API reads the stored enforcement posture (ADR 0002) as it starts and **refuses to start** if the
+instance mode is enforcing or the instance is locked, with an error naming the setting. It also refuses to start
+if the posture cannot be read (Postgres unreachable), rather than assume advisory. The check runs at startup, so
+an instance switched to enforcing or locked is caught on the API's next restart. Without the setting nothing is
+read and HTTPS metadata is required, as before. Helm: `api.oidc.allowHttp` (default `false`).
 
 ### Hostnames on Kubernetes
 
@@ -640,7 +678,10 @@ sign in again. If your values set `valkey.enabled: false`, remove it before upgr
 Point the API at your IdP and drop the bundled one:
 
 * Set `OBSERVER_OIDC_AUTHORITY` to your issuer URL and `OBSERVER_OIDC_AUDIENCE` to the client/audience your
-  tokens carry. Remove `OBSERVER_OIDC_ALLOW_HTTP` (leave HTTPS metadata required).
+  tokens carry. Remove `OBSERVER_OIDC_ALLOW_HTTP` (leave HTTPS metadata required; an enforcing or locked
+  instance will not start with it).
+* Check that your IdP puts `email_verified: true` in the tokens it issues (see "Admission requires a verified
+  email"); if it never sends the claim, decide deliberately whether `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` is safe.
 * For the SPA, set `VITE_OIDC_AUTHORITY` and `VITE_OIDC_CLIENT_ID` at build time to match.
 * Remove the `dex` service from the compose (and its CORS `allowedOrigins` concern disappears with it).
 

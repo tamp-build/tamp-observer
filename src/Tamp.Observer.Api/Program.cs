@@ -60,7 +60,9 @@ var authority = Environment.GetEnvironmentVariable("OBSERVER_OIDC_AUTHORITY");
 var audience = Environment.GetEnvironmentVariable("OBSERVER_OIDC_AUDIENCE");
 // The SPA's OIDC client id (the IdP's public PKCE client). Distinct from the audience; served to the browser.
 var oidcClientId = Environment.GetEnvironmentVariable("OBSERVER_OIDC_CLIENT_ID") ?? "tamp-observer";
-var requireHttps = Environment.GetEnvironmentVariable("OBSERVER_OIDC_ALLOW_HTTP") != "1";
+// Plain-HTTP IdP metadata is a development convenience, refused at startup on an enforcing or locked instance (TOBS-129).
+var allowHttpMetadata = OidcHttpMetadata.Allowed(Environment.GetEnvironmentVariable(OidcHttpMetadata.AllowHttpKey));
+var requireHttps = !allowHttpMetadata;
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
@@ -83,6 +85,10 @@ builder.Services.AddAuthorizationBuilder()
         policy.AddRequirements(new AllowlistedRequirement());
     });
 builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
+// Admission by email needs the IdP to vouch for the email (TOBS-129): email_verified false is always refused, and an
+// absent claim is refused unless OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false. Read through the configuration so a test
+// host can set it.
+builder.Services.AddSingleton(EmailVerification.From(key => builder.Configuration[key]));
 
 // Machine identities for CI source-map uploads (ADR 0019, TOBS-71): an operator-configured map from an IdP
 // client-credentials client id to the projects it may upload source maps to. Same authority and audience as
@@ -149,6 +155,13 @@ var valkeyConn = Environment.GetEnvironmentVariable("OBSERVER_VALKEY");
 var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
 // The build-time OpenAPI generator boots this host too; it must not start polling Postgres.
 var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
+
+// With OBSERVER_OIDC_ALLOW_HTTP=1, stop before serving anything if the stored posture is enforcing or locked
+// (TOBS-129). Registered ahead of the background workers so it runs first; absent unless the setting is on.
+builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();
+if (allowHttpMetadata && !generatingOpenApi)
+    builder.Services.AddHostedService<OidcHttpMetadataGuard>();
+
 if (healthWatch.Enabled && !generatingOpenApi)
 {
     builder.Services.AddHostedService(sp =>
@@ -498,7 +511,9 @@ api.MapGet("/channels", async (HttpContext http, IAllowedIdentityStore allow, ID
     .Produces<ChannelsView>()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Save per-channel config. A blank secret keeps the stored one (ADR 0016).
+// Save per-channel config. A blank secret keeps the stored one (ADR 0016). Every supplied value is validated first
+// and a channel cannot be enabled unless it would be configured; any failure is a 400 ValidationProblem keyed by
+// field (smtp.host, slack.webhookUrl, ...) and nothing is saved (TOBS-148).
 api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
@@ -506,6 +521,9 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
             return denied;
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
+        var errors = ChannelMapper.Validate(settings, body);
+        if (errors.Count > 0)
+            return Results.ValidationProblem(errors, title: "The channel configuration was not saved.");
         ChannelMapper.Apply(settings, body);
         session.Store(settings);
         await session.SaveChangesAsync(ct);
@@ -513,6 +531,7 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
     })
     .WithName("SaveChannelConfig")
     .Produces<ChannelsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Save the routing matrix: the given rows replace the stored matrix (ADR 0016).
