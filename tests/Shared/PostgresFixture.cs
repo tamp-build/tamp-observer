@@ -14,12 +14,32 @@ namespace Tamp.Observer.Tests.Shared;
 /// its own from <see cref="CreateDatabaseAsync"/> (CREATE DATABASE on a running server is cheap) and so still starts
 /// from an empty one; tests that scope every read to a fresh project id can share <see cref="ConnectionString"/>.
 /// </remarks>
-public sealed class PostgresFixture : IAsyncLifetime
+public class PostgresFixture : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private readonly PostgreSqlContainer _postgres;
+
+    public PostgresFixture() : this([])
+    {
+    }
+
+    /// <summary>A server started with extra <c>-c name=value</c> settings, for a fixture that needs them.</summary>
+    protected PostgresFixture(IReadOnlyList<string> serverSettings)
+    {
+        var builder = TestPostgres.Builder();
+        if (serverSettings.Count > 0)
+            builder = builder.WithCommand([.. serverSettings.SelectMany(s => new[] { "-c", s })]);
+        _postgres = builder.Build();
+    }
 
     /// <summary>The server's default database, shared by every test in the class.</summary>
     public string ConnectionString => TestPostgres.ConnectionString(_postgres);
+
+    /// <summary>Everything the server has logged so far.</summary>
+    public async Task<string> ServerLogAsync()
+    {
+        var (stdout, stderr) = await _postgres.GetLogsAsync();
+        return stdout + stderr;
+    }
 
     public Task InitializeAsync() => _postgres.StartAsync();
 

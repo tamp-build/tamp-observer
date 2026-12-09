@@ -6,10 +6,11 @@ using Tamp.Observer.Storage.Postgres;
 namespace Tamp.Observer.Api;
 
 /// <summary>The health-event log as the watcher writes it (TOBS-33). Postgres in production
-/// (<see cref="PostgresHealthEventStore"/>); an in-memory double in the unit tests.</summary>
+/// (<see cref="PostgresHealthEventStore"/>); an in-memory double in the unit tests.
+/// The table and the alert outbox are created when the process starts (<see cref="ObserverSchema"/>, TOBS-152), never
+/// by a tick.</summary>
 public interface IHealthEventStore
 {
-    Task EnsureAsync(CancellationToken ct);
     Task<IReadOnlyList<HealthEventRow>> OpenEventsAsync(CancellationToken ct);
 
     /// <summary>Open an event; Created is false when one was already open for the same (component, rule). A created
@@ -39,12 +40,6 @@ public sealed record HealthObservation(HealthView View, RetentionStatus? Retenti
 /// Health alert to the alert outbox in the same transaction (TOBS-128), for the API's delivery worker to send.</summary>
 public sealed class PostgresHealthEventStore(string connectionString) : IHealthEventStore
 {
-    public async Task EnsureAsync(CancellationToken ct)
-    {
-        await HealthEventSchema.EnsureAsync(connectionString, ct);
-        await AlertOutboxSchema.EnsureAsync(connectionString, ct);
-    }
-
     public Task<IReadOnlyList<HealthEventRow>> OpenEventsAsync(CancellationToken ct) =>
         HealthEventLog.OpenEventsAsync(connectionString, ct);
 
@@ -124,11 +119,15 @@ public sealed class HealthWatcher(
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly HealthFlapControl _flap = new(settings.OpenAfter, settings.CloseAfter);
     private RestartTracker _restarts = new(RestartTracker.DefaultWindow);
-    private bool _ensured;
     private bool _resync = true;
+
+    private int _ticksRun;
 
     /// <summary>The flap control's open events (for tests).</summary>
     public IReadOnlyCollection<HealthKey> OpenKeys => _flap.OpenKeys;
+
+    /// <summary>Ticks the loop has finished, failed ones included (for tests to wait on).</summary>
+    public int TicksRun => Volatile.Read(ref _ticksRun);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -149,6 +148,7 @@ public sealed class HealthWatcher(
                     _resync = true;
                     log.LogWarning(ex, "Health watcher tick failed; retrying in {Interval}", settings.Interval);
                 }
+                Interlocked.Increment(ref _ticksRun);
                 try { await Task.Delay(settings.Interval, _time, stoppingToken); }
                 catch (OperationCanceledException) { break; }
             }
@@ -168,12 +168,6 @@ public sealed class HealthWatcher(
     /// </summary>
     public async Task<bool> TickAsync(CancellationToken ct)
     {
-        if (!_ensured)
-        {
-            await events.EnsureAsync(ct);
-            _ensured = true;
-        }
-
         var (held, acquiredNow) = await writerLock.TryHoldAsync(ct);
         if (!held)
             return false;

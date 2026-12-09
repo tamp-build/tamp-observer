@@ -344,9 +344,15 @@ public sealed class HealthWatcherLock(string connectionString, long key = Health
 
     private async Task ResetAsync()
     {
+        var held = _held;
         _held = false;
         if (_conn is not null)
         {
+            // Unlock before closing (TOBS-152). Closing alone only asks the server to end the session, and the lock
+            // goes when the server process gets round to exiting, so a replica trying straight after a graceful stop
+            // could still be refused. A broken session lost the lock with it; closing covers it either way.
+            if (held && _conn.State == System.Data.ConnectionState.Open)
+                await SessionAdvisoryLock.ReleaseAsync(_conn, key);
             try { await _conn.DisposeAsync(); }
             catch (Exception) { /* already broken */ }
             _conn = null;

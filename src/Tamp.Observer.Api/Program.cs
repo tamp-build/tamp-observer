@@ -158,6 +158,14 @@ var healthWatch = HealthWatchSettings.From(key => builder.Configuration[key]);
 // The build-time OpenAPI generator boots this host too; it must not start polling Postgres.
 var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
 
+// Every Postgres schema object (Marten documents, rollup, health-event log, alert history and outbox, short ids) is
+// applied once as the host starts, before the workers below start and before the server takes a request, one replica
+// at a time (TOBS-152). Registered ahead of them, and run in the host's "starting" phase, which precedes every start.
+// Created lazily instead, a first request, the health watcher and the evaluator ran the same DDL at once on a fresh
+// database. OBSERVER_SCHEMA_APPLY=0 turns it off, for a test host with no database.
+if (ObserverSchemaStartup.IsEnabled(builder.Configuration[ObserverSchemaStartup.EnabledKey]) && !generatingOpenApi)
+    builder.Services.AddTampObserverSchemaStartup(connectionString);
+
 // With OBSERVER_OIDC_ALLOW_HTTP=1, stop before serving anything if the stored posture is enforcing or locked
 // (TOBS-129). Registered ahead of the background workers so it runs first; absent unless the setting is on.
 builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();

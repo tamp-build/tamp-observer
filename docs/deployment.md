@@ -313,6 +313,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
+| `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
@@ -330,6 +331,12 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 | `OBSERVER_PUBLIC_URL` | evaluator | absolute http(s) URL         | (unset)    | Where people open the UI; Issue alerts then link to `/p/<project>/issues/ISS-n`. Helm: `evaluator.publicUrl`. |
+
+The database user in `OBSERVER_DB` needs DDL rights on its database: the API and the evaluator each create every
+Postgres table, index and function they use as they start (TOBS-152), before the API serves a request and before
+either starts its background workers. Replicas starting together take turns under an advisory lock, and on an
+existing schema the step creates nothing, so restarts and rolling upgrades stay quick. The evaluator always does
+this; `OBSERVER_SCHEMA_APPLY=0` turns it off for the API only (a test host with no database).
 
 > `OBSERVER_DB` is an **Npgsql** connection string, not a URL:
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at
