@@ -419,10 +419,13 @@ public sealed class FakeReplaySessionStore : IReplaySessionStore
 
     public ReplaySessionFilter? LastListFilter { get; private set; }
 
+    public int? LastListLimit { get; private set; }
+
     public Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(
         Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default)
     {
         LastListFilter = filter;
+        LastListLimit = limit;
         return Task.FromResult<IReadOnlyList<ReplaySessionSummary>>(Sessions.Values
             .Where(s => s.ProjectId == projectId && (filter is null || filter.Matches(s.Attributes)))
             .OrderByDescending(s => s.LastEventAtUtc)

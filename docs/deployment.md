@@ -30,8 +30,8 @@ accept OTLP from another host, read [Ingest authentication](#ingest-authenticati
 The observer UI can record its own sessions with rrweb (at the strict masking level) and ship them to the replay
 front door, under the project named by `OBSERVER_SELF_PROJECT` (default `tamp-observer`). It records only when the
 API's own telemetry is turned on (`OBSERVER_SELF_OTLP`, or `OBSERVER_SELF_OTLP_HTTP` for the browser relay alone);
-otherwise the UI records nothing. To try it, create that project, set `OBSERVER_SELF_OTLP` on the api (for example
-`http://collector:4317`), then open the app,
+otherwise the UI records nothing. To try it, create that project, set `OBSERVER_SELF_OTLP` for the api (in compose,
+`OBSERVER_SELF_OTLP=http://collector:4317` in `.env`; in the chart, `api.selfTelemetry.enabled`), then open the app,
 sign in, and use the **Session replay** panel to list and play sessions:
 
 ```
@@ -360,6 +360,12 @@ entry, Valkey holds the only copy. Two things keep it (TOBS-132):
   consumer that holds nothing and has been idle as long is removed from the group. The Helm chart runs the evaluator
   with the `Recreate` strategy, so two pods never read under the same name.
 
+  In compose the Valkey overlay passes `OBSERVER_VALKEY_CONSUMER`, `OBSERVER_VALKEY_CLAIM_IDLE_SEC` and
+  `OBSERVER_VALKEY_MAX_DELIVERIES` through from `.env`. In the chart they are `evaluator.valkey.consumer` (default
+  `evaluator`), `evaluator.valkey.claimIdleSec` (300) and `evaluator.valkey.maxDeliveries` (10), the evaluator's own
+  defaults. The consumer name is a fixed value on purpose, not the pod name: a recreated pod gets a new name, and
+  under it the old pod's pending entries would wait out the claim idle time instead of being handed over at once.
+
   An entry that keeps failing is retried with a backoff (1 s, doubling to 1 min). Once it has been delivered more
   than `OBSERVER_VALKEY_MAX_DELIVERIES` times it is quarantined, with its bytes, and the last error the evaluator hit
   on it (or a note that the evaluator stopped while handling it, when it was killed), so it stops holding back the
@@ -447,7 +453,8 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   never reached the telemetry tier` (a resource rejected on the first attempt keeps the record it got then). Those
   bytes are for putting the telemetry into ClickHouse; resending them to the collector would count their Issues and
   rollup a second time.
-* The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted.
+* The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted
+  (`evaluator.retention.admissionLedgerDays` in the chart).
   An item delivered again after that is admitted again. The only path that can take that long is a spool file the
   evaluator cannot delete, which the Storage & health page reports as a raw-bucket fault; fix the permissions within
   the window, or raise it. The table holds one small row per raw item admitted in the window (a raw item is one
@@ -526,41 +533,64 @@ one still running can store a fresh duplicate after the repair, and the next sta
 
 The overlays set these; you can also set them directly.
 
+Compose passes every tunable setting below through from `.env` (or the shell), with the default shown; the tier dials,
+addresses and connection strings are fixed by `docker-compose.yml` and the overlays. Two are not passed through:
+`OBSERVER_SCHEMA_APPLY` (leave it on) and `OBSERVER_SELF_OTLP_HTTP`, since a set but empty value turns the relay off
+instead of following `OBSERVER_SELF_OTLP`; set either in a `docker-compose.override.yml` if you need it. On Kubernetes,
+each row names its chart value where there is one; anything else goes in the workload's `extraEnv` (see
+[Extra environment and image pull secrets on Kubernetes](#extra-environment-and-image-pull-secrets-on-kubernetes)).
+
 | Variable            | Host      | Values                          | Default    | Meaning                                              |
 |---------------------|-----------|---------------------------------|------------|------------------------------------------------------|
-| `OBSERVER_RAWBUCKET`| evaluator | `file` \| `valkey`              | `file`     | Raw-bucket tier the evaluator drains (ADR 0004).     |
-| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts. A standby evaluator can share it: it reads only once it holds the writer lock (see "One evaluator at a time"). |
-| `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
-| `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
-| `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". |
-| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay longer (`OBSERVER_QUARANTINE_RETENTION_DAYS`). |
-| `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
-| `OBSERVER_QUARANTINE_RETENTION_DAYS` | evaluator | days (> 0)    | `90`       | How long quarantine records are kept, with any bytes still kept for them. |
-| `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` | evaluator | days (> 0) | `7`      | How long an admitted receipt is remembered, so a redelivery of it is not admitted twice. See "Redelivery and the admission ledger". |
-| `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
-| `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
-| `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |
-| `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
-| `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". |
-| `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. |
-| `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. |
-| `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
-| `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
+| `OBSERVER_RAWBUCKET`| evaluator | `file` \| `valkey`              | `file`     | Raw-bucket tier the evaluator drains (ADR 0004). Helm: always `valkey` (`collector.rawBucket`). |
+| `OBSERVER_VALKEY`   | evaluator, api | `host:port` (StackExchange.Redis conn string) | evaluator `localhost:6379`; api (unset) | The Valkey the evaluator drains, and the one the API reads stream length and lag from for Storage & health. Unset on the API reads as "not configured" (the file spool floor). Set both to the same address. Helm: the chart's Valkey, on both. |
+| `OBSERVER_VALKEY_ADDR` | collector | `host:port`                  | (none)     | The Valkey the collector `XADD`s into, in its Valkey config (`collector.valkey.yaml`). Required by that config. Helm: the chart's Valkey. |
+| `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts. A standby evaluator can share it: it reads only once it holds the writer lock (see "One evaluator at a time"). Helm: `evaluator.valkey.consumer`. |
+| `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. Helm: `evaluator.valkey.claimIdleSec`. |
+| `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". Helm: `evaluator.valkey.maxDeliveries`. |
+| `OBSERVER_SPOOL`    | evaluator | a directory                     | `./_spool` | File spool: where the collector lands raw items (compose mounts the shared volume at `/spool`). Not used on Kubernetes. |
+| `OBSERVER_SPOOL_ORPHAN_GRACE_SEC` | evaluator | seconds (>= 60)  | `600`      | File spool: an unpaired spool file is removed once its last write is this old. See "The spool volume and its permissions". Not used on Kubernetes. |
+| `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". Not used on Kubernetes. |
+| `OBSERVER_TELEMETRY_RETENTION_DAYS` | evaluator | days (> 0)     | `30`       | Keep window for raw spans, logs and metrics, pruned hourly (ClickHouse: native TTL). Helm: `evaluator.retention.telemetryDays`. |
+| `OBSERVER_ROLLUP_RETENTION_DAYS` | evaluator | days (> 0)        | `90`       | Keep window for the rollup behind the series charts. Helm: `evaluator.retention.rollupDays`. |
+| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay longer (`OBSERVER_QUARANTINE_RETENTION_DAYS`). Helm: `evaluator.retention.quarantinePayloadDays`. |
+| `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. Helm: `evaluator.retention.quarantinePayloadMaxMb`. |
+| `OBSERVER_QUARANTINE_RETENTION_DAYS` | evaluator | days (> 0)    | `90`       | How long quarantine records are kept, with any bytes still kept for them. Helm: `evaluator.retention.quarantineDays`. |
+| `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` | evaluator | days (> 0) | `7`      | How long an admitted receipt is remembered, so a redelivery of it is not admitted twice. See "Redelivery and the admission ledger". Helm: `evaluator.retention.admissionLedgerDays`. |
+| `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006). Helm: `evaluator.sink`. |
+| `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006). Helm: `api.store`. |
+| `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`. Helm: `clickhouse.enabled` and the Secret's `observer-clickhouse` key. |
+| `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
+| `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
+| `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. Helm: `clockSkew.futureMinutes`. |
+| `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. Helm: no value (`api.extraEnv`). |
+| `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page. Helm: `api.health.freshnessTargetSec`. |
+| `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. Helm: `api.health.lagThresholdSec`. |
+| `OBSERVER_OIDC_AUTHORITY` | api | issuer URL               | (unset)    | The OIDC issuer tokens are validated against (ADR 0013). Unset, every `/api` route answers 401. Helm: `api.oidc.authority`. |
+| `OBSERVER_OIDC_AUDIENCE`  | api | audience                 | (unset)    | The audience tokens must carry. Helm: `api.oidc.audience`. |
+| `OBSERVER_OIDC_CLIENT_ID` | api | client id                | `tamp-observer` | The SPA's public PKCE client at the IdP, served to the browser; CI upload clients may not reuse it. Helm: `api.oidc.clientId`. |
 | `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
 | `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
-| `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
-| `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". |
-| `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. |
-| `OBSERVER_REPLAY_MAX_CHUNK_MB`   | api | MB (1 to 256)            | `16`       | Largest replay chunk `/ingest/replay` accepts; larger gets 413. See "Browser ingest limits". |
-| `OBSERVER_REPLAY_RETENTION_DAYS` | api | days (> 0)               | `30`       | Keep window for replay sessions and blobs, by last chunk received. See "Replay retention". |
-| `OBSERVER_REPLAY_RETENTION_ENABLED` | api | `1` \| `0`              | `1`        | `0` turns the replay retention pass off. |
-| `OBSERVER_CLIENT_MAX_BATCH_KB`   | api | KB (1 to 65536)          | `1024`     | Largest browser-telemetry batch `/ingest/client` accepts; larger gets 413. |
-| `OBSERVER_CLIENT_MAX_EVENTS`     | api | events (1 to 10000)      | `100`      | Most events in one browser-telemetry batch; more gets 413. |
-| `OBSERVER_CLIENT_MAX_FIELD_CHARS`| api | characters (256 to 1048576) | `16384` | Longest string kept in a browser-telemetry event; longer is cut, not refused. |
-| `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
-| `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
+| `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). Helm: `api.symbolUploadClients`. |
+| `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". Helm: `api.symbols.maxUploadMb`. |
+| `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. Helm: `api.symbols.cacheMb`. |
+| `OBSERVER_REPLAY_MAX_CHUNK_MB`   | api | MB (1 to 256)            | `16`       | Largest replay chunk `/ingest/replay` accepts; larger gets 413. See "Browser ingest limits". Helm: `api.ingest.replayMaxChunkMb`. |
+| `OBSERVER_REPLAY_BLOB`           | api | a directory              | `./_replay` | Where replay chunks are stored; a volume in compose (`observer-replay`) and Helm (the api's PVC at `/data/replay`). |
+| `OBSERVER_REPLAY_RETENTION_DAYS` | api | days (> 0)               | `30`       | Keep window for replay sessions and blobs, by last chunk received. See "Replay retention". Helm: `api.replayBlob.retentionDays`. |
+| `OBSERVER_REPLAY_RETENTION_ENABLED` | api | `1` \| `0`              | `1`        | `0` turns the replay retention pass off. Helm: `api.replayBlob.retentionEnabled`. |
+| `OBSERVER_CLIENT_MAX_BATCH_KB`   | api | KB (1 to 65536)          | `1024`     | Largest browser-telemetry batch `/ingest/client` accepts; larger gets 413. Helm: `api.ingest.clientMaxBatchKb`. |
+| `OBSERVER_CLIENT_MAX_EVENTS`     | api | events (1 to 10000)      | `100`      | Most events in one browser-telemetry batch; more gets 413. Helm: `api.ingest.clientMaxEvents`. |
+| `OBSERVER_CLIENT_MAX_FIELD_CHARS`| api | characters (256 to 1048576) | `16384` | Longest string kept in a browser-telemetry event; longer is cut, not refused. Helm: `api.ingest.clientMaxFieldChars`. |
+| `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. Helm: `collector.ingestAuth` (see "Ingest authentication"). |
+| `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover. Helm: `collector.ingestAuth.previousTokenKey`. |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 | `OBSERVER_PUBLIC_URL` | evaluator | absolute http(s) URL         | (unset)    | Where people open the UI; Issue alerts then link to `/p/<project>/issues/ISS-n`. Helm: `evaluator.publicUrl`. |
+| `OBSERVER_SELF_OTLP` | api      | OTLP/gRPC URL                   | (unset)    | The API's own telemetry (ADR 0018) goes here; unset turns it off. Helm: `api.selfTelemetry.enabled` and `.otlp` (empty: this release's collector). |
+| `OBSERVER_SELF_OTLP_HTTP` | api | OTLP/HTTP URL                   | `OBSERVER_SELF_OTLP` with `:4317` made `:4318` | Where the browser-telemetry relay (`/ingest/client`) sends. Set but empty turns the relay off. Helm: `api.selfTelemetry.otlpHttp` (empty: this release's collector on `collector.service.httpPort`, while `.otlp` is empty too). |
+| `OBSERVER_SELF_PROJECT` | api   | a project key                   | `tamp-observer` | The project the API's own telemetry and recorded UI sessions are filed under. Helm: `api.selfTelemetry.project`. |
+| `OBSERVER_SELF_ENV` | api       | an environment name             | `dev`      | The `deployment.environment` of the API's own telemetry, and of browser events that state none. Helm: `api.selfTelemetry.environment` (empty: the release namespace). |
+| `OBSERVER_POD_NAMESPACE` | api  | a namespace                     | (unset)    | Kubernetes only: the namespace whose pods the Storage & health page reads CPU, memory and restarts for. Helm sets it from the downward API while `api.healthMetrics.enabled`. |
+| `OBSERVER_GATEWAY_OTLP` | log agent | `host:port`                 | (none)     | Where the edge log agent ships OTLP/gRPC. Helm: `logAgent.gatewayOtlp` (empty: this release's collector Service). |
 
 The database user in `OBSERVER_DB` needs DDL rights on its database: the API and the evaluator each create every
 Postgres table, index and function they use as they start (TOBS-152), before the API serves a request and before
@@ -704,6 +734,23 @@ A missing or invalid value falls back to the default. With the Helm chart, set t
 ```
 helm upgrade --install observer deploy/helm/tamp-observer --set alerting.channelTimeoutSec=5
 ```
+
+The channels themselves are set on the Notification channels page. The evaluator also reads a set of channels from its
+environment, used only while the saved settings enable none (a fresh install); each is off while unset or empty:
+
+| Variable                        | Host      | Meaning                                                              |
+|---------------------------------|-----------|----------------------------------------------------------------------|
+| `OBSERVER_ALERT_SLACK_WEBHOOK`  | evaluator | Slack incoming-webhook URL.                                          |
+| `OBSERVER_ALERT_TELEGRAM_TOKEN` | evaluator | Telegram bot token; needs `OBSERVER_ALERT_TELEGRAM_CHAT` too.        |
+| `OBSERVER_ALERT_TELEGRAM_CHAT`  | evaluator | Telegram chat id.                                                    |
+| `OBSERVER_ALERT_SMTP_HOST`      | evaluator | SMTP relay as `host[:port]` (port 25 when omitted); one that does not parse fails startup. Needs `_FROM` and `_TO` too. |
+| `OBSERVER_ALERT_SMTP_FROM`      | evaluator | Sender address.                                                      |
+| `OBSERVER_ALERT_SMTP_TO`        | evaluator | Recipients, comma separated.                                         |
+| `OBSERVER_ALERT_SMTP_NO_TLS`    | evaluator | `1` allows a plaintext relay; anything else keeps TLS on.            |
+
+Compose passes them through from `.env`. The chart has no values for them, since the webhook URL and bot token are
+secrets: give them to the evaluator from a Secret through `evaluator.extraEnv` (see
+[Extra environment and image pull secrets on Kubernetes](#extra-environment-and-image-pull-secrets-on-kubernetes)).
 
 A channel is sent an alert once with two exceptions, since no channel takes an idempotency key: a channel that
 accepted it just before its worker died, before that was saved, and a channel that ignored the timeout and finished
@@ -918,6 +965,42 @@ old Valkey pod still holds its buffer only in memory, so anything the evaluator 
 upgrade at a quiet moment or let the evaluator catch up first. From then on a Valkey restart keeps the undrained
 entries. Dex keeps its sessions and signing keys in memory too, so, as on any Dex restart, signed-in users may have to
 sign in again. If your values set `valkey.enabled: false`, remove it before upgrading; the render refuses it.
+
+### Extra environment and image pull secrets on Kubernetes
+
+Most settings this document describes for the api, the evaluator and the collector have a chart value, named beside
+them; the file spool's do not apply on Kubernetes. For the rest (the evaluator's environment alert channels,
+`OBSERVER_SCHEMA_APPLY`, a .NET or Dex setting, a proxy), every workload takes
+an `extraEnv` list: `api`, `collector`, `evaluator`, `valkey`, `postgres`, `dex` and `logAgent`. The entries are
+Kubernetes container env entries, `name` with `value` or `valueFrom`, and are added after the chart's own variables.
+The provision Job (`logAgent.provisionProject`) runs the evaluator image and uses `evaluator.extraEnv`.
+
+```yaml
+evaluator:
+  extraEnv:
+    - name: OBSERVER_ALERT_SLACK_WEBHOOK
+      valueFrom:
+        secretKeyRef: { name: observer-alert-channels, key: slack-webhook }
+```
+
+Prefer a chart value where one exists. A name the chart already sets is overridden by the `extraEnv` entry, since
+Kubernetes keeps the last definition of a variable, but the API server warns on apply that it hides the earlier one,
+and the chart value is what the rest of the chart (the ingress body limit, the checks below) reads.
+
+`imagePullSecrets` (top level) goes on every pod the chart runs, including Valkey, Postgres, Dex, the log agent and the
+provision Job, since a private registry mirror usually serves the upstream images as well. Give the Secrets in the
+Kubernetes shape or as bare names:
+
+```yaml
+imagePullSecrets:
+  - name: regcred
+  - registry-mirror
+```
+
+`HelmLint` renders a mode with both set and fails if any workload lacks the pull secrets or its `extraEnv`, if any pod
+has pull secrets when none are set, or if a workload is added without an `extraEnv` value. In every mode it also checks
+the evaluator's Valkey settings and admission ledger window follow their values, with a literal consumer name, and that the browser-telemetry relay
+follows `collector.service.httpPort`.
 
 ### Using your own identity provider (production, connected dev, or air-gapped)
 
@@ -1183,7 +1266,10 @@ The API sends OTLP to the collector in two places: its own self-telemetry (`OBSE
 forwards the SPA's browser errors (`/ingest/client`, to `OBSERVER_SELF_OTLP_HTTP`). Both read the current token from
 the same `OBSERVER_OTLP_TOKEN` the collector reads and send it as `Authorization: Bearer <token>`. With no token set
 they send no header, as before. Compose passes `OBSERVER_OTLP_TOKEN` to the api service, and the Helm chart gives the
-api the same Secret key whenever `collector.ingestAuth.enabled` is on, so there is nothing extra to configure. The
+api the same Secret key whenever `collector.ingestAuth.enabled` is on, so there is nothing extra to configure.
+With `api.selfTelemetry.enabled` and no endpoints of your own, the chart points self-telemetry at this release's
+collector on `collector.service.grpcPort` and the relay at it on `collector.service.httpPort`
+(`OBSERVER_SELF_OTLP_HTTP`); `api.selfTelemetry.otlp` and `.otlpHttp` override them. The
 API reads the token at startup and never logs it. If `OBSERVER_SELF_OTLP` points at some other collector, that
 collector receives the same header.
 

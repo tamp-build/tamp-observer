@@ -482,7 +482,9 @@ partial class Build : TampBuild
             + "contradictory raw-bucket choice fails the render with its reason (TOBS-115), every pod but the listed "
             + "root ones sets runAsNonRoot and the non-root components run hardened containers, and a leftover "
             + "valkey.enabled=false is refused (TOBS-122), and Valkey keeps its stream in an append-only file on a PVC "
-            + "unless persistence is turned off, with Valkey and the evaluator one pod at a time (TOBS-132).")
+            + "unless persistence is turned off, with Valkey and the evaluator one pod at a time (TOBS-132), and the "
+            + "evaluator gets its Valkey reader settings with a fixed consumer name, the browser-telemetry relay follows "
+            + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-178).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -502,6 +504,9 @@ partial class Build : TampBuild
                 HelmCheckValkeyPersistence(mode.Name, mode.Values.GetValueOrDefault("valkey.persistence.enabled") != "false");
                 HelmCheckWritableVolumes(mode.Name);
                 HelmCheckPodSecurity(mode.Name);
+                HelmCheckEvaluatorSettings(mode.Name, mode.Values);
+                HelmCheckSelfTelemetryRelay(mode.Name, mode.Values);
+                HelmCheckPullSecretsAndExtraEnv(mode.Name, mode.Values);
 
                 if (mode.IngressBodySize is not { } expected)
                     continue;
@@ -796,6 +801,113 @@ partial class Build : TampBuild
         Console.WriteLine($"  {mode}: pod security: {string.Join(", ", report)}");
     }
 
+    // A container env entry's literal value in a rendered manifest, or null when the variable is absent or not a literal.
+    static string? HelmEnvValue(string doc, string name)
+    {
+        var match = Regex.Match(doc, $@"^\s+- name: {Regex.Escape(name)}\n\s+value: ""?([^""\n]*)""?\s*$", RegexOptions.Multiline);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+
+    static bool HelmHasEnv(string doc, string name) =>
+        Regex.IsMatch(doc, $@"^\s+- name: {Regex.Escape(name)}\s*$", RegexOptions.Multiline);
+
+    // TOBS-178: the evaluator's Valkey reader settings reach it as values, the consumer name as a fixed literal. A consumer
+    // named after the pod (a downward-API fieldRef) would change on every recreate, and the entries the old pod left
+    // pending would wait out the claim idle time instead of being redelivered at once (TOBS-132). The admission ledger's
+    // keep window (TOBS-134) is held to its value the same way.
+    void HelmCheckEvaluatorSettings(string mode, Dictionary<string, string> values)
+    {
+        var evaluator = ReadRendered((Artifacts / "helm" / mode / "tamp-observer" / "templates" / "evaluator.yaml").Value);
+        // The chart's defaults are the evaluator's own (ValkeyStream.DefaultConsumerName,
+        // ValkeyRawBucketReader.DefaultClaimIdle and DefaultMaxDeliveries), unless the mode sets them.
+        var expected = new Dictionary<string, string>
+        {
+            ["OBSERVER_VALKEY_CONSUMER"] = values.GetValueOrDefault("evaluator.valkey.consumer", "evaluator"),
+            ["OBSERVER_VALKEY_CLAIM_IDLE_SEC"] = values.GetValueOrDefault("evaluator.valkey.claimIdleSec", "300"),
+            ["OBSERVER_VALKEY_MAX_DELIVERIES"] = values.GetValueOrDefault("evaluator.valkey.maxDeliveries", "10"),
+            ["OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS"] = values.GetValueOrDefault("evaluator.retention.admissionLedgerDays", "7"),
+        };
+        var problems = new List<string>();
+        foreach (var (name, value) in expected)
+        {
+            var actual = HelmEnvValue(evaluator, name);
+            if (actual != value)
+                problems.Add($"{name} is {(actual is null ? "not set as a literal value" : $"'{actual}'")}, expected '{value}'");
+        }
+        if (problems.Count > 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: evaluator settings: {string.Join("; ", problems)}.");
+        Console.WriteLine($"  {mode}: evaluator Valkey consumer '{expected["OBSERVER_VALKEY_CONSUMER"]}' (fixed), claim idle "
+            + $"{expected["OBSERVER_VALKEY_CLAIM_IDLE_SEC"]} s, max deliveries {expected["OBSERVER_VALKEY_MAX_DELIVERIES"]}, "
+            + $"admission ledger {expected["OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS"]} d");
+    }
+
+    // TOBS-178: with self-telemetry on and no explicit endpoints, the browser-telemetry relay is pointed at this release's
+    // collector on its HTTP port. The api's own fallback swaps :4317 for :4318, which misses a collector on other ports.
+    void HelmCheckSelfTelemetryRelay(string mode, Dictionary<string, string> values)
+    {
+        var api = ReadRendered((Artifacts / "helm" / mode / "tamp-observer" / "templates" / "api.yaml").Value);
+        var enabled = values.GetValueOrDefault("api.selfTelemetry.enabled") == "true";
+        var actual = HelmEnvValue(api, "OBSERVER_SELF_OTLP_HTTP");
+        var expected = enabled
+            ? $"http://lint-tamp-observer-collector:{values.GetValueOrDefault("collector.service.httpPort", "4318")}"
+            : null;
+        if (actual != expected)
+            throw new InvalidOperationException($"HelmLint: {mode}: the api's OBSERVER_SELF_OTLP_HTTP is "
+                + $"{(actual is null ? "absent" : $"'{actual}'")}, expected {(expected is null ? "absent" : $"'{expected}'")}.");
+        Console.WriteLine($"  {mode}: browser-telemetry relay {(expected is null ? "unset (self-telemetry off)" : expected)}, as expected");
+    }
+
+    // Each workload's extraEnv values key, by component label. A workload added later must be listed here.
+    static readonly Dictionary<string, string> HelmExtraEnvKeys = new()
+    {
+        ["api"] = "api",
+        ["collector"] = "collector",
+        ["evaluator"] = "evaluator",
+        ["provision-sample"] = "evaluator",   // the evaluator image, so the evaluator's values
+        ["valkey"] = "valkey",
+        ["postgres"] = "postgres",
+        ["dex"] = "dex",
+        ["log-agent"] = "logAgent",
+    };
+
+    // TOBS-178: imagePullSecrets reach every pod spec the chart renders, the hook Job's included, and each workload's
+    // extraEnv reaches its container. A mode that sets <key>.extraEnv[0].name expects that name on every workload using
+    // the key; a mode that sets imagePullSecrets expects them on every pod, and one that does not expects none.
+    void HelmCheckPullSecretsAndExtraEnv(string mode, Dictionary<string, string> values)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var pullSecrets = values.Where(kv => Regex.IsMatch(kv.Key, @"^imagePullSecrets\[\d+\](\.name)?$"))
+            .Select(kv => kv.Value).ToList();
+        var workloads = new List<string>();
+        foreach (var file in System.IO.Directory.EnumerateFiles(templates.Value, "*.yaml").Order(StringComparer.Ordinal))
+        {
+            foreach (var doc in Regex.Split(ReadRendered(file), @"^---\s*$", RegexOptions.Multiline))
+            {
+                var kind = Regex.Match(doc, @"^kind:\s*(\S+)", RegexOptions.Multiline).Groups[1].Value;
+                if (kind is not ("Deployment" or "StatefulSet" or "DaemonSet" or "Job" or "CronJob"))
+                    continue;
+                var component = Regex.Match(doc, @"app\.kubernetes\.io/component:\s*(\S+)").Groups[1].Value;
+                var where = $"the {kind} '{component}' in {System.IO.Path.GetFileName(file)}";
+                if (!HelmExtraEnvKeys.TryGetValue(component, out var key))
+                    throw new InvalidOperationException($"HelmLint: {mode}: {where} has no extraEnv value listed in HelmExtraEnvKeys.");
+
+                // spec.template.spec.imagePullSecrets sits at indent 6 in every workload kind the chart renders.
+                var pulls = Regex.Matches(YamlBlocks(doc, 6, "imagePullSecrets"), @"^\s+- name: ""?([^""\n]+)""?\s*$", RegexOptions.Multiline)
+                    .Select(m => m.Groups[1].Value).ToList();
+                if (!pulls.SequenceEqual(pullSecrets))
+                    throw new InvalidOperationException($"HelmLint: {mode}: {where} has imagePullSecrets "
+                        + $"[{string.Join(", ", pulls)}], expected [{string.Join(", ", pullSecrets)}].");
+
+                if (values.TryGetValue($"{key}.extraEnv[0].name", out var extra) && !HelmHasEnv(doc, extra))
+                    throw new InvalidOperationException($"HelmLint: {mode}: {where} does not carry {key}.extraEnv ({extra}).");
+                workloads.Add(component);
+            }
+        }
+        var extras = values.Keys.Count(k => k.EndsWith(".extraEnv[0].name", StringComparison.Ordinal));
+        Console.WriteLine($"  {mode}: imagePullSecrets [{string.Join(", ", pullSecrets)}] and {extras} extraEnv value(s) on: "
+            + string.Join(", ", workloads));
+    }
+
     // Name, whether the api must get the ingest token, the expected ingress proxy-body-size annotation (null: the
     // mode renders no ingress, empty: the ingress must not carry it), and the --set values.
     static readonly (string Name, bool ApiToken, string? IngressBodySize, Dictionary<string, string> Values)[] HelmModes =
@@ -872,6 +984,37 @@ partial class Build : TampBuild
         ("valkey-persistence-off", false, null, new()
         {
             ["valkey.persistence.enabled"] = "false",
+        }),
+        // TOBS-178: image pull secrets in both accepted shapes reach every pod (the log agent and the provision Job too), every
+        // workload's extraEnv reaches its container (a secretKeyRef on the evaluator, which the provision Job shares),
+        // the evaluator's Valkey settings and admission ledger window follow their values, and the browser-telemetry relay follows the collector's
+        // HTTP port.
+        ("extra-env-pull-secrets", false, null, new()
+        {
+            ["imagePullSecrets[0].name"] = "lint-regcred",
+            ["imagePullSecrets[1]"] = "lint-mirror",
+            ["logAgent.enabled"] = "true",
+            ["api.extraEnv[0].name"] = "LINT_EXTRA_API",
+            ["api.extraEnv[0].value"] = "api",
+            ["collector.extraEnv[0].name"] = "LINT_EXTRA_COLLECTOR",
+            ["collector.extraEnv[0].value"] = "collector",
+            ["evaluator.extraEnv[0].name"] = "OBSERVER_ALERT_SLACK_WEBHOOK",
+            ["evaluator.extraEnv[0].valueFrom.secretKeyRef.name"] = "lint-alert-channels",
+            ["evaluator.extraEnv[0].valueFrom.secretKeyRef.key"] = "slack-webhook",
+            ["valkey.extraEnv[0].name"] = "LINT_EXTRA_VALKEY",
+            ["valkey.extraEnv[0].value"] = "valkey",
+            ["postgres.extraEnv[0].name"] = "LINT_EXTRA_POSTGRES",
+            ["postgres.extraEnv[0].value"] = "postgres",
+            ["dex.extraEnv[0].name"] = "LINT_EXTRA_DEX",
+            ["dex.extraEnv[0].value"] = "dex",
+            ["logAgent.extraEnv[0].name"] = "LINT_EXTRA_LOG_AGENT",
+            ["logAgent.extraEnv[0].value"] = "log-agent",
+            ["evaluator.valkey.consumer"] = "lint-consumer",
+            ["evaluator.valkey.claimIdleSec"] = "600",
+            ["evaluator.valkey.maxDeliveries"] = "3",
+            ["evaluator.retention.admissionLedgerDays"] = "14",
+            ["api.selfTelemetry.enabled"] = "true",
+            ["collector.service.httpPort"] = "14318",
         }),
     ];
 }
