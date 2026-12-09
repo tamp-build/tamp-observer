@@ -106,6 +106,9 @@ services:
       # separated by ';'. DEV ONLY default: lets the bundled Dex's dev CI client (deploy/dex/config.yaml) upload
       # maps to the "demo" project and nothing else. Set your own (or "") when you point at a real IdP.
       OBSERVER_SYMBOL_UPLOAD_CLIENTS: "${OBSERVER_SYMBOL_UPLOAD_CLIENTS-tamp-observer-ci-dev=demo}"
+      # OTLP ingest auth (ADR 0020): the same token the collector requires. The API sends it as a bearer header on
+      # its own self-telemetry and its browser-telemetry relay; empty sends nothing, matching an auth-off collector.
+      OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
     extra_hosts:
       - "id.localhost:host-gateway"
     depends_on:

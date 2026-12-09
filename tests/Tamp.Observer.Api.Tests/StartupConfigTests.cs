@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using OpenTelemetry.Trace;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.ClickHouse;
@@ -158,6 +159,55 @@ public sealed class StartupConfigTests
 
         Assert.Equal("observer-self", config!.ClientProjectKey);
         Assert.Equal("ci", config.Environment);
+    }
+
+    [Theory]
+    [InlineData("host-token", "Bearer host-token")]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    public async Task The_browser_relay_carries_the_ingest_token_only_when_one_is_configured(string? token, string? expected)
+    {
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        using var env = new EnvScope(
+            ("OBSERVER_SELF_OTLP", null),
+            ("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl),
+            (CollectorIngestToken.EnvVar, token));
+        using var app = new BareFactory();
+        using var http = new HttpClient();
+
+        // The relay the host built from its environment; /ingest/client itself needs a database to resolve the
+        // project key, which the Postgres integration tests cover end to end.
+        var relay = app.Services.GetRequiredService<ClientTelemetryRelay>();
+        Assert.True(await relay.SendLogsAsync(http, """{"resourceLogs":[]}""", CancellationToken.None));
+
+        var request = Assert.Single(collector.Received);
+        Assert.Equal("/v1/logs", request.Path);
+        Assert.Equal(expected, request.Authorization);
+    }
+
+    [Theory]
+    [InlineData("self-token", "Bearer self-token")]
+    [InlineData(null, null)]
+    public async Task Self_telemetry_carries_the_ingest_token_only_when_one_is_configured(string? token, string? expected)
+    {
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        // http/protobuf so the stub can receive the export; no environment headers, so any Authorization seen came
+        // from the ingest token alone (CI sets OTEL_EXPORTER_OTLP_HEADERS for the build's own telemetry).
+        using var env = new EnvScope(
+            ("OBSERVER_SELF_OTLP", collector.BaseUrl),
+            ("OBSERVER_SELF_OTLP_HTTP", null),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", null),
+            (CollectorIngestToken.EnvVar, token));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+
+        // One request is one server span; flush it to the stub rather than waiting out the batch interval.
+        (await client.GetAsync("/health")).EnsureSuccessStatusCode();
+        Assert.True(app.Services.GetRequiredService<TracerProvider>().ForceFlush(5000));
+
+        var export = await collector.WaitForAsync("/v1/traces", TimeSpan.FromSeconds(10));
+        Assert.Equal(expected, export.Authorization);
     }
 
     private static string Flatten(Exception ex)
