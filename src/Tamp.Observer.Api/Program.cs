@@ -82,6 +82,14 @@ builder.Services.AddAuthorizationBuilder()
     });
 builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
 
+// Machine identities for CI source-map uploads (ADR 0019, TOBS-71): an operator-configured map from an IdP
+// client-credentials client id to the projects it may upload source maps to. Same authority and audience as
+// human logins; no credential is held here. Unset = no machine is admitted anywhere. A malformed value, or one
+// that maps the SPA's own client id, fails startup.
+builder.Services.AddSingleton(SymbolUploadClients.Parse(
+    Environment.GetEnvironmentVariable(SymbolUploadClients.EnvVar), oidcClientId));
+builder.Services.AddSingleton<ISymbolUploadTargets, MartenSymbolUploadTargets>();
+
 // Replay payload blob store (ADR 0010): the filesystem floor; object storage slots in behind the interface.
 var replayBlobDir = Environment.GetEnvironmentVariable("OBSERVER_REPLAY_BLOB") ?? "./_replay";
 builder.Services.AddSingleton<IReplayBlobStore>(new FileReplayBlobStore(replayBlobDir));
@@ -945,19 +953,23 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async 
     .Produces(StatusCodes.Status403Forbidden);
 
 // Source-map upload for one generated file of a release (ADR 0017). The body is the map JSON itself; uploading
-// the same file again replaces it. Editor+ (EditCapturePolicy is the Editor-tier verb today).
+// the same file again replaces it. Editor+ (EditCapturePolicy is the Editor-tier verb today),
+// or a mapped CI machine identity for its listed projects (ADR 0019).
 api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
         Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file, [Microsoft.AspNetCore.Mvc.FromBody] JsonElement map,
-        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, SymbolUploadClients uploadClients, ISymbolUploadTargets targets,
+        ISymbolArtifactStore artifacts, CancellationToken ct) =>
     {
-        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.EditCapturePolicy, ct);
+        // Humans: the Editor capability, unchanged. CI machine identities (ADR 0019): only a mapped client id, and
+        // only for a project its mapping lists. SaveAsync then refuses a version outside the route's project.
+        var denied = await HttpAuthorization.RequireSymbolUploadAsync(http, allow, uploadClients, targets, projectId, ct);
         if (denied is not null)
             return denied;
-        ServiceVersion? version;
-        await using (var session = docs.QuerySession())
-            version = await session.LoadAsync<ServiceVersion>(versionId, ct);
+        var version = await targets.FindVersionAsync(versionId, ct);
         return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, SymbolUpload.Uploader(http.User), ct);
     })
+    // The only endpoint that admits machine identities; every other /api route refuses them at admission.
+    .AllowSymbolUploadClients()
     .WithName("UploadSourceMap")
     .Produces<SymbolArtifactView>()
     .ProducesProblem(StatusCodes.Status400BadRequest)
@@ -1071,7 +1083,8 @@ static async Task<(Guid? IssueId, string? ErrorType)> ResolveIssue(
     return issue is null ? (null, null) : (issue.Id, issue.ErrorType ?? issue.Title);
 }
 
-// Issue triage (resolve / reopen / ignore). Editor+ (EditCapturePolicy is the Editor-tier verb today).
+// Issue triage (resolve / reopen / ignore). Editor+ (EditCapturePolicy is the Editor-tier verb today),
+// or a mapped CI machine identity for its listed projects (ADR 0019).
 api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
         Guid projectId, Guid issueId, IssueStatusRequest body,
         HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, CancellationToken ct) =>

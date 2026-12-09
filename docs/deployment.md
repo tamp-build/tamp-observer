@@ -103,6 +103,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record.                       |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
+| `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
 
 > `OBSERVER_DB` is an **Npgsql** connection string, not a URL:
 > `Host=postgres;Port=5432;Database=observer;Username=observer;Password=...`. A `postgres://` URL fails at
@@ -219,3 +220,73 @@ Point the API at your IdP and drop the bundled one:
 Examples: GitHub OIDC for connected dev; a definable in-enclave OIDC such as Keycloak or AD FS for air-gapped
 or accredited sites (ADR 0013 treats in-enclave OIDC as load-bearing for the air-gapped ceiling). The bundled
 Dex is also the working reference for how that wiring looks.
+
+### CI source-map uploads (machine identity)
+
+Source maps are produced at build time, so a release pipeline uploads them without a human login (ADR 0019). It
+does so with a **machine identity from the same IdP**: an OIDC confidential client that obtains a token with the
+OAuth2 `client_credentials` grant. tamp-observer stores no upload token or secret of its own; the IdP owns the
+credential and can rotate or revoke it.
+
+What a machine identity may do is deliberately tiny and fails closed:
+
+* It is admitted **only** on `PUT /api/projects/{projectId}/versions/{versionId}/symbols?file=...`, and only for
+  the projects its client id is mapped to in `OBSERVER_SYMBOL_UPLOAD_CLIENTS`. Every other `/api` endpoint, every
+  other project, and any client id that is not mapped get **403**.
+* The token must come from the configured authority with the configured audience (`OBSERVER_OIDC_AUTHORITY`,
+  `OBSERVER_OIDC_AUDIENCE`), exactly like a human login; otherwise **401**.
+* A token that carries an `email` claim is always treated as a human and goes through the admission list as
+  before, whatever else it holds. Human Editor uploads are unchanged.
+* The client id is read from the token's `azp` claim, else `client_id`, else `appid`.
+
+The mapping is operator configuration on the API host:
+
+```
+OBSERVER_SYMBOL_UPLOAD_CLIENTS="web-release-ci=web-frontend,admin-ui;docs-ci=docs-site"
+```
+
+Entries are separated by `;`, each is `clientId=projectKey[,projectKey...]`, and matching is exact and
+case-sensitive. Project keys are the same `tamp.project.key` your services report. Unset or empty means no
+machine identity is admitted anywhere. The API refuses to start if the value is malformed, repeats a client,
+lists no projects, uses a `*` wildcard, or maps the SPA's own client id (`OBSERVER_OIDC_CLIENT_ID`), because human
+logins are minted for that client.
+
+#### Against the bundled Dex (dev only)
+
+`deploy/dex/config.yaml` ships a **dev-only** confidential client, `tamp-observer-ci-dev`, with a published dev
+secret, and `docker-compose.yml` maps it to the `demo` project by default. The `audience:server:client_id:...`
+scope asks Dex to put the API's audience in the token (the `tamp-observer` client lists the CI client as a
+trusted peer for exactly this):
+
+```
+TOKEN=$(curl -s -X POST http://id.localhost:5556/dex/token \
+  -u tamp-observer-ci-dev:dev-ci-secret-not-for-production \
+  -d grant_type=client_credentials \
+  --data-urlencode "scope=openid audience:server:client_id:tamp-observer" | jq -r .access_token)
+
+# The project and release ids are in the UI, or: GET /api/projects/{projectId}/versions as a human.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data-binary @dist/assets/app.min.js.map \
+  "http://localhost:8080/api/projects/$PROJECT_ID/versions/$VERSION_ID/symbols?file=app.min.js"
+```
+
+A `200` returns the stored artifact (id, version, normalised file name, size). A `403` means the client is not
+mapped, or not mapped to that project. A `401` usually means the token's audience does not include
+`tamp-observer` (the audience scope was left out).
+
+#### Against your own IdP
+
+1. Register a **confidential** client dedicated to CI (one per pipeline or team if you want separate scopes)
+   that can use only the `client_credentials` grant: no redirect URIs, no interactive login. Never reuse the
+   SPA's public client.
+2. Make its tokens carry your API audience (`OBSERVER_OIDC_AUDIENCE`). Keycloak: an audience mapper on the client
+   (its tokens already carry `azp`). Entra ID: request the API's `.default` scope; `azp` (v2) or `appid` (v1)
+   carries the client id. Other IdPs: whatever yields the API audience plus an `azp` or `client_id` claim.
+3. Make sure the client's tokens carry **no** `email` claim; one that does is treated as a human and refused
+   unless that email is on the admission list.
+4. Add the client id and its project keys to `OBSERVER_SYMBOL_UPLOAD_CLIENTS` on the API and restart it.
+5. Store the client secret in your CI system's secret store, fetch a token from your IdP's token endpoint in the
+   release job, and `PUT` each map as above. Revoke or rotate the secret at the IdP; nothing to change here.
+
+Remove the dev default from `docker-compose.yml` (and the `tamp-observer-ci-dev` client from the Dex config)
+when you point at a real IdP.
