@@ -118,9 +118,13 @@ public sealed record IssueOccurrence(
 
 /// <summary>
 /// The capability-based read interface over the tiered store (ADR 0006). Operations are expressed as
-/// INTENT, not SQL: each provider (Postgres/Marten today, DuckDB/ClickHouse later) translates intent to
-/// its native dialect. The baseline surface is sized to the weakest intended provider; providers may add
+/// INTENT, not SQL: each provider (Postgres/Marten, DuckDB, ClickHouse) translates intent to its native
+/// dialect. The baseline surface is sized to the weakest intended provider; providers may add
 /// provider-specific extensions above it.
+/// <para>No member has a default body (TOBS-135): a provider that lacked a read used to inherit an empty answer,
+/// which the UI showed as "no data" rather than "unsupported". Every provider now answers every read, reading
+/// from whichever tier actually holds the data, and one that forgets a member fails to compile. The nullable
+/// results keep their meaning: null is "cannot be known yet", never a stand-in for a missing implementation.</para>
 /// </summary>
 public interface IObservabilityStore
 {
@@ -149,31 +153,27 @@ public interface IObservabilityStore
     Task<IReadOnlyList<IssueSeries>> GetIssueSeriesAsync(Guid projectId, TimeWindow window, int buckets, CancellationToken ct = default);
 
     /// <summary>Top operations over the window with calls/errors, p95 latency, and a dense call-volume series each
-    /// (TOBS-25). Providers back this from their rollup; the default is empty until a provider implements it.</summary>
-    Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<OperationSeries>>([]);
+    /// (TOBS-25). Providers back this from their rollup.</summary>
+    Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default);
 
     /// <summary>For each operation (span name) with error occurrences in the window, the Issue fingerprint it hit
-    /// most often (TOBS-32). Default empty until a provider implements it.</summary>
-    Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<OperationIssue>>([]);
+    /// most often (TOBS-32).</summary>
+    Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>Latest value per (metric name, service) over the window (TOBS-43). Default empty until a provider
-    /// implements the metric store reads.</summary>
-    Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<MetricLatest>>([]);
+    /// <summary>Latest value per (metric name, service) over the window (TOBS-43).</summary>
+    Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>Dense per-bucket last value of a named gauge over the window (TOBS-43), optionally for one service.
-    /// Default empty until a provider implements it.</summary>
-    Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<MetricBucket>>([]);
+    /// </summary>
+    Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default);
 
     /// <summary>Instance-wide ingest-health history over the window (TOBS-33): per-signal event counts, errors,
     /// bytes and the raw-bucket wait (received to admitted), folded into <paramref name="buckets"/> dense buckets
     /// with <see cref="IngestHealthFolder"/>. Drives the Storage and health throughput, freshness and lag charts.
-    /// Null means this provider has no rollup to serve it from (the default), which callers must tolerate.</summary>
-    Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<IngestHealthBucket>?>(null);
+    /// Null means there is no rollup to serve it from yet (a fresh install before the evaluator's schema ensure, or a
+    /// rollup older than the raw-bucket wait columns), which callers must tolerate: it is "not collected", not "no
+    /// traffic".</summary>
+    Task<IReadOnlyList<IngestHealthBucket>?> GetIngestHealthSeriesAsync(TimeWindow window, int buckets, CancellationToken ct = default);
 
     /// <summary>The exception detail (type/message/stacktrace attributes) of the most recent occurrence carrying
     /// one for the fingerprint, or null (TOBS-27). Drives the stack-trace panel.</summary>
@@ -181,10 +181,9 @@ public interface IObservabilityStore
 
     /// <summary>Occurrences (error spans + error logs) stamped with the Issue fingerprint over the window, counted per
     /// Environment, largest first, unattributed last on a tie (TOBS-26). Drives the issue detail's environment
-    /// breakdown. Default empty until a provider implements it.</summary>
+    /// breakdown.</summary>
     Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
-        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<EnvironmentCount>>([]);
+        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>
     /// The distinct exception stack traces captured on error occurrences (spans and logs) of one release, most
@@ -192,8 +191,7 @@ public interface IObservabilityStore
     /// scripts that have no source map from these. Null when the provider cannot answer (its tier does not keep
     /// the exception attributes), which the page reports as such rather than as "nothing missing".
     /// </summary>
-    Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<string>?>(null);
+    Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default);
 
     /// <summary>The latest error occurrence tied to a session id, or null. Anchors the correlation walk on a
     /// session (the replay page) and resolves back to its Issue via the occurrence fingerprint.</summary>
@@ -201,15 +199,13 @@ public interface IObservabilityStore
 
     /// <summary>Every error occurrence (span or log carrying an Issue fingerprint) tied to a session id, oldest
     /// first, bounded by <paramref name="limit"/> (TOBS-30). Drives the replay timeline's correlated server-error
-    /// marks and the "server error in N s" overlay. Default empty until a provider implements it.</summary>
-    Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<IssueOccurrence>>([]);
+    /// marks and the "server error in N s" overlay.</summary>
+    Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default);
 
     /// <summary>For each of the given sessions, the number of distinct Issues it hit (TOBS-30). Drives the error
     /// column of the session list ("which session is worth replaying?"). Sessions with no error are absent from
     /// the map. Returns null when the provider cannot answer, so the UI can say "unknown" rather than "0".</summary>
-    Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyDictionary<string, int>?>(null);
+    Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default);
 
     /// <summary>The latest error occurrence within a trace, or null. Anchors the correlation walk on a trace
     /// (the trace page) and resolves back to its Issue via the occurrence fingerprint.</summary>

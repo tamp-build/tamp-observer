@@ -90,9 +90,9 @@ public sealed record ParsedResource(
 
 /// <summary>
 /// Parses OTLP payload bytes into resources plus the span/log bodies the admit path stores (ADR 0004).
-/// Uses the trimmed wire-compatible schema; metrics resolve to resources only (data points deferred).
-/// Every string read is passed through <see cref="TextSanitizer"/> (TOBS-133), so nothing downstream sees a character
-/// a store cannot hold; how many were replaced is carried on each record.
+/// Uses the trimmed wire-compatible schema; metrics yield gauge and sum number points (histograms and summaries
+/// deferred). Every string read is passed through <see cref="TextSanitizer"/> (TOBS-133), so nothing downstream sees
+/// a character a store cannot hold; how many were replaced is carried on each record.
 /// </summary>
 public static class OtlpParser
 {
@@ -164,10 +164,16 @@ public static class OtlpParser
             foreach (var sm in rm.ScopeMetrics)
                 foreach (var m in sm.Metrics)
                 {
-                    // Gauge and Sum carry NumberDataPoints; histograms/summaries are deferred (TOBS-43).
-                    IEnumerable<NumberDataPoint> dataPoints = [];
-                    if (m.Gauge is not null) dataPoints = dataPoints.Concat(m.Gauge.DataPoints);
-                    if (m.Sum is not null) dataPoints = dataPoints.Concat(m.Sum.DataPoints);
+                    // Gauge and Sum carry NumberDataPoints; histograms/summaries are deferred (TOBS-43) and parse
+                    // with no data case set, so they are dropped here.
+                    var dataPoints = m.DataCase switch
+                    {
+                        Metric.DataOneofCase.Gauge => m.Gauge.DataPoints,
+                        Metric.DataOneofCase.Sum => m.Sum.DataPoints,
+                        _ => null,
+                    };
+                    if (dataPoints is null)
+                        continue;
                     foreach (var dp in dataPoints)
                     {
                         var value = dp.ValueCase == NumberDataPoint.ValueOneofCase.AsInt ? dp.AsInt : dp.AsDouble;
