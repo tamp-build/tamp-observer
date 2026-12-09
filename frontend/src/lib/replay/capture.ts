@@ -137,8 +137,37 @@ export type ConsoleLevel = (typeof CONSOLE_LEVELS)[number];
 export const MAX_ARG = 200;
 export const MAX_MESSAGE = 500;
 
+// A key whose value is a secret: password, secret, token, api key, authorization, or a session cookie. Any prefix
+// is allowed (accessToken, refresh_token, clientSecret, x-api-key, JSESSIONID, PHPSESSID, connect.sid), but the
+// key must END in one of these, so tokenCount, max_tokens or secretary are left alone.
+const SECRET_KEY = String.raw`[\w.-]*?(?:password|passwd|secret|token|api[_-]?key|authorization|sess(?:ion)?[_-]?id|sid)`;
+// An auth scheme kept in front of a masked credential, so "Basic" vs "Bearer" survives.
+const AUTH_SCHEME = /^(?:Basic|Bearer|Digest|Negotiate|NTLM)\s+/i;
+
+// key = value, key: value, "key":"value" (JSON.stringify output) and 'key': 'value'. The key may be quoted, the
+// value may be double quoted (escapes allowed), single quoted, or bare (an auth scheme plus one credential).
+const SECRET_ASSIGNMENT = new RegExp(
+  String.raw`(?<![\w.-])(["']?)(${SECRET_KEY})\1(\s*[:=]\s*)(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|((?:Basic|Bearer|Digest|Negotiate|NTLM)\s+)?([^\s,;"'&}\]]+))`,
+  "gi",
+);
+
+function maskAssignment(
+  _m: string,
+  q: string,
+  key: string,
+  sep: string,
+  dq: string | undefined,
+  sq: string | undefined,
+  scheme: string | undefined,
+): string {
+  const head = `${q}${key}${q}${sep}`;
+  if (dq !== undefined) return `${head}"${dq.match(AUTH_SCHEME)?.[0] ?? ""}[masked]"`;
+  if (sq !== undefined) return `${head}'${sq.match(AUTH_SCHEME)?.[0] ?? ""}[masked]'`;
+  return `${head}${scheme ?? ""}[masked]`;
+}
+
 // Secret-shaped values masked out of console text, in the same spirit as masked inputs: the shape of the message
-// survives, the value does not.
+// survives, the value does not. These run after the key/value secrets, so they cannot split a value first.
 const SCRUBS: [RegExp, string][] = [
   [/\b(https?:\/\/[^\s?#"']+)\?[^\s#"']*/gi, "$1?[query]"],
   [/\bBearer\s+[^\s"']+/gi, "Bearer [token]"],
@@ -146,11 +175,10 @@ const SCRUBS: [RegExp, string][] = [
   [/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "[email]"],
   [/\b(?:\d[ -]?){12,18}\d\b/g, "[number]"],
   [/[A-Za-z0-9+/_=-]{32,}/g, "[token]"],
-  [/\b(password|passwd|secret|token|api[_-]?key)(\s*[:=]\s*)[^\s,;"']+/gi, "$1$2[masked]"],
 ];
 
 export function scrubText(s: string): string {
-  let out = s;
+  let out = s.replace(SECRET_ASSIGNMENT, maskAssignment);
   for (const [re, rep] of SCRUBS) out = out.replace(re, rep);
   return out;
 }

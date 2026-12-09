@@ -195,6 +195,44 @@ describe("console scrubbing", () => {
     expect(scrubText("units cache stale, refetching 3 items")).toBe("units cache stale, refetching 3 items");
   });
 
+  it("masks JSON-shaped and camelCase secrets", () => {
+    expect(scrubText('{"password":"hunter2","token":"abc123","apiKey":"k-1"}')).toBe(
+      '{"password":"[masked]","token":"[masked]","apiKey":"[masked]"}',
+    );
+    // The same object as the console renders it (JSON.stringify), not just as a string.
+    expect(consoleMessage(["login", { password: "hunter2", token: "abc123", apiKey: "k-1" }])).toBe(
+      'login {"password":"[masked]","token":"[masked]","apiKey":"[masked]"}',
+    );
+    expect(scrubText('{"accessToken":"a-1","refreshToken":"r-1","clientSecret":"s-1","id_token":"i-1"}')).toBe(
+      '{"accessToken":"[masked]","refreshToken":"[masked]","clientSecret":"[masked]","id_token":"[masked]"}',
+    );
+    expect(scrubText('{"secret": "with \\"quote\\" inside", "x-api-key":"k-2"}')).toBe('{"secret": "[masked]", "x-api-key":"[masked]"}');
+    expect(scrubText("{password: 'hunter2', access_token = t-1}")).toBe("{password: '[masked]', access_token = [masked]}");
+  });
+
+  it("masks Basic credentials and session cookies", () => {
+    expect(scrubText("Authorization: Basic dXNlcjpwYXNz")).toBe("Authorization: Basic [masked]");
+    expect(scrubText('{"headers":{"Authorization":"Basic dXNlcjpwYXNz"}}')).toBe('{"headers":{"Authorization":"Basic [masked]"}}');
+    expect(scrubText("Authorization: Bearer abc.def")).toBe("Authorization: Bearer [token]");
+    expect(scrubText("Cookie: sessionid=abc123; theme=dark")).toBe("Cookie: sessionid=[masked]; theme=dark");
+    expect(scrubText("JSESSIONID=1A2B3C; PHPSESSID=xyz; connect.sid=s%3Aabc; session_id=q")).toBe(
+      "JSESSIONID=[masked]; PHPSESSID=[masked]; connect.sid=[masked]; session_id=[masked]",
+    );
+  });
+
+  it("leaves look-alikes that are not secrets alone", () => {
+    for (const s of [
+      '{"tokenCount":3,"max_tokens":256,"secretary":"Bob","sessionCount":4,"passwordPolicy":"strong"}',
+      "tokens: 3, sessions=2",
+      "Basic plan selected",
+      "Authorization header missing",
+      "password reset email sent",
+      "secret santa list ready",
+    ]) {
+      expect(scrubText(s)).toBe(s);
+    }
+  });
+
   it("renders arguments and truncates each and the whole", () => {
     expect(consoleMessage(["save failed", 500, { a: 1 }, new Error("boom"), undefined, null, () => 1])).toBe(
       'save failed 500 {"a":1} boom undefined null [function]',
