@@ -72,9 +72,24 @@ public sealed class ClockSkewParityTests(DuckDbPostgresFixture db) : IClassFixtu
         // The Overview's requests and error-rate tiles total the chart, skewed agents included, the same on both tiers
         // (TOBS-166). Read on the production grid, as the API reads.
         using (var production = new DuckDbObservabilityStore(db.ConnectionString))
+        {
             Assert.Equal(
                 await OverviewTiles.AssertTheyMatchTheChartAsync(floor, project, t0, Minutes, batches, services[0]),
                 await OverviewTiles.AssertTheyMatchTheChartAsync(production, project, t0, Minutes, batches, services[0]));
+            // TOBS-199: Postgres selects the rows that can chart in a window, by event time or received time, widened by
+            // the grid width; the production grid is held to the floor as the exact one is above.
+            foreach (var (window, resolutions) in windows)
+            {
+                foreach (var buckets in resolutions)
+                {
+                    var q = new SpanQuery(project, window);
+                    Assert.Equal(Counts(await floor.GetSpanSeriesAsync(q, buckets)), Counts(await production.GetSpanSeriesAsync(q, buckets)));
+                    Assert.Equal(Flatten(await floor.GetIssueSeriesAsync(project, window, buckets)),
+                        Flatten(await production.GetIssueSeriesAsync(project, window, buckets)));
+                }
+                Assert.Equal(await floor.GetIssueSessionCountAsync(project, window), await production.GetIssueSessionCountAsync(project, window));
+            }
+        }
         foreach (var offset in AgentClockOffsets.Where(o => o != 0))
         {
             var own = new TimeWindow(t0 + offset - Bucket, t0 + offset + (Minutes + 1) * Bucket);

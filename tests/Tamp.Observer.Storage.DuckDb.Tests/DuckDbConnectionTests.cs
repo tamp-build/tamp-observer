@@ -119,8 +119,15 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         Assert.Equal([0L, 0], (await reads.GetSpanSeriesAsync(query, buckets: 2)).Select(b => b.Count));
         Assert.Empty(await reads.GetOperationSeriesAsync(query, buckets: 2));
         Assert.Empty(await reads.GetIssueSeriesAsync(p, Window, buckets: 2));
-        // The metric reads and the tail run inside Postgres (postgres_query, TOBS-174, TOBS-187): a missing table is
-        // Postgres's error there, not the attach's, and still reads as empty.
+        Assert.Equal(0L, await reads.GetIssueSessionCountAsync(p, Window));
+        Assert.Empty(await reads.GetOperationIssuesAsync(query));
+        Assert.Empty(await reads.GetOccurrencesBySessionAsync(p, "sess"));
+        Assert.Empty((await reads.GetSessionIssueCountsAsync(p, ["sess"]))!);
+        Assert.Empty(await reads.GetEnvironmentFingerprintCountsAsync(p, [Guid.NewGuid()]));
+        Assert.Empty(await reads.GetIssueEnvironmentCountsAsync(p, "fp", Window));
+        Assert.Empty((await reads.GetExceptionStacktracesAsync(p, Guid.NewGuid()))!);
+        // Every span and log read, the metric reads and the tail run inside Postgres (postgres_query, TOBS-174, TOBS-187,
+        // TOBS-199): a missing table is Postgres's error there, not the attach's, and still reads as empty.
         Assert.Empty(await reads.GetLatestMetricsAsync(p, Window));
         Assert.Equal([new MetricBucket(0, null), new MetricBucket(500, null)],
             await reads.GetMetricSeriesAsync(p, "queue.depth", Window, buckets: 2));
@@ -209,13 +216,20 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         var svc = Guid.NewGuid();
         using (var store = ObserverStore.For(cold))
         {
-            // Another table exists, so the schema is there and only the metric table is missing.
+            // Another table exists, so the schema is there and only the metric and span tables are missing.
             await using var s = store.LightweightSession();
-            s.Store(Log(project, svc, 200, "hello"));
+            s.Store(Log(project, svc, 200, "hello", trace: "trace", fingerprint: "fp"));
             await s.SaveChangesAsync();
         }
 
         Assert.Single(await reads.GetLogsAsync(new LogQuery(project, Window)));
+        // A read of both signals reads the log table, the span table missing beside it (TOBS-199): each signal is its own
+        // remote read, so one missing table hides nothing of the other.
+        var view = await reads.GetTraceAsync(project, "trace");
+        Assert.Empty(view.Spans);
+        Assert.Equal("hello", Assert.Single(view.Logs).Body);
+        Assert.Equal("log", (await reads.GetLatestOccurrenceAsync(project, "fp"))?.Source);
+        Assert.Equal(1, Assert.Single(await reads.GetIssueEnvironmentCountsAsync(project, "fp", Window)).Count);
         var before = reads.CatalogRefreshCount;
         for (var i = 0; i < 3; i++)
             Assert.Empty(await reads.GetLatestMetricsAsync(project, Window));

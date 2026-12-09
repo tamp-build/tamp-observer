@@ -55,7 +55,11 @@ public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixtur
             L(250, "charging", spanId: "00000000000000b2"),
             L(310, "card declined", spanId: "00000000000000c3", fp: "fp-log"),
             L(310, "rolled back", spanId: "00000000000000c3"),
-            OutsideTheTrace(L(400, "elsewhere")));
+            OutsideTheTrace(L(400, "elsewhere")),
+            // The same trace id in another project, inside the window: in neither project's trace view nor log page
+            // (TOBS-199: the project is compared in Postgres now, as the floor compares it).
+            InAnotherProject(S("00000000000000d4", 150)),
+            InAnotherProject(L(150, "another project")));
 
         using var duck = new DuckDbObservabilityStore(db.ConnectionString);
         var expected = await Postgres.GetTraceAsync(project, "tr-parity");
@@ -85,6 +89,16 @@ public sealed class TierReadParityTests(DuckDbPostgresFixture db) : IClassFixtur
             Assert.NotEmpty(floor);
             Assert.Equal(TelemetryShape.Of(floor), TelemetryShape.Of(await duck.GetLogsAsync(query)));
         }
+    }
+
+    private static T InAnotherProject<T>(T doc)
+    {
+        switch (doc)
+        {
+            case IngestedSpan span: span.ProjectId = Guid.NewGuid(); break;
+            case IngestedLog log: log.ProjectId = Guid.NewGuid(); break;
+        }
+        return doc;
     }
 
     // A log of the same project outside the trace: in the explorer's window, but not in the trace view.

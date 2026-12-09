@@ -34,4 +34,43 @@ public sealed class LogSearchParityTests(DuckDbPostgresFixture db) : IClassFixtu
             Assert.True(expected.SequenceEqual(actual), $"duckdb, search [{c.Search}]: {string.Join(",", actual)}");
         }
     }
+
+    [Fact]
+    public async Task Window_text_filters_are_literal_and_match_the_Postgres_floor()
+    {
+        // TOBS-199: the window read runs in Postgres (postgres_query takes no parameters), so its trace id, category,
+        // session and search are written into the remote query. Quotes, backslashes, LIKE wildcards and non-ASCII must
+        // reach Postgres as plain characters, as the floor binds them: each value selects its own rows only, in the
+        // floor's order, and the same text in another project selects nothing of it.
+        var (project, other) = (Guid.NewGuid(), Guid.NewGuid());
+        var svc = Guid.NewGuid();
+        var rows = new List<object>();
+        foreach (var p in new[] { project, other })
+            rows.AddRange(LogSearchCases.Bodies.Select((b, i) =>
+            {
+                var text = b.Body[4..];
+                return (object)Log(p, svc, 100 + i, b.Body, trace: text,
+                    attrs: new() { ["log.category"] = text, ["tamp.session.id"] = text });
+            }));
+        await db.Save([.. rows]);
+        var floor = new MartenObservabilityStore(db.Store, db.ConnectionString);
+
+        foreach (var (tag, body) in LogSearchCases.Bodies)
+        {
+            var text = body[4..];
+            foreach (var query in new[]
+                     {
+                         new LogQuery(project, Window, TraceId: text),
+                         new LogQuery(project, Window, Category: text),
+                         new LogQuery(project, Window, SessionId: text, Ascending: true),
+                         new LogQuery(project, Window, TraceId: text, Category: text, SessionId: text, Search: text),
+                     })
+            {
+                var expected = (await floor.GetLogsAsync(query)).Select(l => l.Id).ToList();
+                var actual = (await db.Reads.GetLogsAsync(query)).Select(l => l.Id).ToList();
+                Assert.True(expected.SequenceEqual(actual), $"[{text}]: floor {expected.Count}, duckdb {actual.Count}");
+                Assert.Equal(tag, LogSearchCases.Tags((await db.Reads.GetLogsAsync(query)).Select(l => l.Body)).Single());
+            }
+        }
+    }
 }

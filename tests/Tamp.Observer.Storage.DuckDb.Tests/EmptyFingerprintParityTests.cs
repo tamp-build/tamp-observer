@@ -35,7 +35,10 @@ public sealed class EmptyFingerprintParityTests(DuckDbPostgresFixture db) : ICla
             Log(project, svc, 950, "error", trace: "tr-1", fingerprint: "", attrs: Session("sess-1")),
             // A session and a trace that only ever saw empty fingerprints have no occurrence at all.
             Span(project, svc, "checkout", 500, 1, trace: "tr-empty", fingerprint: "", attrs: Session("sess-empty")),
-            Log(project, svc, 600, "error", trace: "tr-empty", fingerprint: "", attrs: Session("sess-empty")));
+            Log(project, svc, 600, "error", trace: "tr-empty", fingerprint: "", attrs: Session("sess-empty")),
+            // Another project's newer real occurrences on the same session and trace ids: never this project's (TOBS-199).
+            Span(Guid.NewGuid(), svc, "checkout", 990, 1, trace: "tr-1", fingerprint: "fp-other", attrs: Session("sess-1")),
+            Log(Guid.NewGuid(), svc, 995, "error", trace: "tr-empty", fingerprint: "fp-other", attrs: Session("sess-empty")));
 
         foreach (var (tier, store) in Tiers())
         {
