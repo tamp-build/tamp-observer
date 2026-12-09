@@ -169,6 +169,37 @@ public sealed class RollupIntegrationTests(PostgresFixture pg) : IClassFixture<P
         Assert.Equal(2, fp1.Sessions);    // sess-1 (deduped) + sess-2
     }
 
+    /// <summary>TOBS-140: the Overview's "sessions hit an error" is the distinct sessions across every Issue, with
+    /// the per-Issue windowing, not the sum of the per-Issue counts.</summary>
+    [Fact]
+    public async Task Issue_session_count_is_distinct_across_issues()
+    {
+        var project = Guid.NewGuid();
+        var (svcA, svcB) = (Guid.NewGuid(), Guid.NewGuid());
+        var b0 = Bucket * 400;
+        var window = new TimeWindow(b0, b0 + Bucket);
+        await WriteRollup(new RollupDelta([], [],
+        [new IssueRollupRow(project, svcA, "fp1", b0, 2), new IssueRollupRow(project, svcA, "fp2", b0, 2)],
+        [
+            new IssueSessionRow(project, svcA, "fp1", "sess-1", b0 + 1),
+            new IssueSessionRow(project, svcA, "fp2", "sess-1", b0 + 2),       // same session, second issue
+            new IssueSessionRow(project, svcB, "fp1", "sess-1", b0 + 3),       // same session, other service
+            new IssueSessionRow(project, svcA, "fp2", "sess-2", b0 + 4),
+            new IssueSessionRow(project, svcA, "fp3", "sess-3", b0 - 5),       // last seen before the window
+            new IssueSessionRow(project, svcA, "fp3", "sess-4", b0 + Bucket),  // at the window end: excluded
+            new IssueSessionRow(Guid.NewGuid(), svcA, "fp1", "sess-9", b0 + 1), // another project
+        ]));
+
+        var perIssue = (await _reads.GetIssueSeriesAsync(project, window, buckets: 1)).Sum(i => i.Sessions);
+        Assert.Equal(3, perIssue); // fp1: sess-1; fp2: sess-1, sess-2
+        Assert.Equal(2, await _reads.GetIssueSessionCountAsync(project, window));
+
+        // A later sighting moves sess-2's only pair out of the window; sess-1 still counts once.
+        await WriteRollup(new RollupDelta([], [], [], [new IssueSessionRow(project, svcA, "fp2", "sess-2", b0 + 2 * Bucket)]));
+        Assert.Equal(1, await _reads.GetIssueSessionCountAsync(project, window));
+        Assert.Equal(0, await _reads.GetIssueSessionCountAsync(Guid.NewGuid(), window));
+    }
+
     private static IngestedMetric Metric(Guid p, Guid s, string name, double v, long t) =>
         new() { ProjectId = p, ServiceId = s, Name = name, Value = v, TimeUnixNano = t, ReceiptId = "r", ReceivedAt = DateTimeOffset.UtcNow };
 

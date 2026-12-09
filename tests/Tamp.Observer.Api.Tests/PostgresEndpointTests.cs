@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -82,6 +83,29 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         var counts = await client.GetFromJsonAsync<IssueCounts>($"/api/projects/{project.Id}/issues/counts");
 
         Assert.Equal(new IssueCounts(2, 1, 1, 1, 5), counts);
+    }
+
+    [Fact]
+    public async Task Issue_list_carries_the_version_strings_not_just_the_sequences()
+    {
+        // TOBS-147: the list showed "1 -> 2" and "since v1" where the release is 1.2.0 and 1.3.0.
+        var project = await fx.NewProjectAsync();
+        var issue = NewIssue(project.Id, IssueStatus.Unresolved);
+        issue.FirstSeenVersionSequence = 1;
+        issue.LastSeenVersionSequence = 2;
+        ServiceVersion Version(long seq, string text) => new()
+        {
+            Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = issue.ServiceId, Sequence = seq, VersionString = text,
+            FirstSeenAtUtc = DateTimeOffset.UtcNow,
+        };
+        await fx.StoreAsync(issue, Version(1, "1.2.0"), Version(2, "1.3.0"));
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        var listed = await viewer.GetFromJsonAsync<List<IssueListItem>>($"/api/projects/{project.Id}/issues");
+
+        var item = Assert.Single(listed!);
+        Assert.Equal((1L, 2L, "1.2.0", "1.3.0"), (item.FirstSeenVersionSequence, item.LastSeenVersionSequence, item.FirstSeenVersion, item.LastSeenVersion));
+        Assert.Null(item.ResolvedInVersion);
     }
 
     [Fact]
@@ -248,6 +272,128 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         Assert.True(hook.Set);
         Assert.Null(hook.Value);
         Assert.DoesNotContain("T000/secret", raw);
+    }
+
+    // ---- TOBS-148: validation on save ----
+
+    private static ChannelSettings Stored() => new()
+    {
+        Smtp = { Enabled = true, Host = "relay.int.test:25", From = "obs@int.test", To = "oncall@int.test" },
+        Slack = { Enabled = true, WebhookUrl = "https://hooks.int.test/T000/stored" },
+        Telegram = { Enabled = false, BotToken = "111:stored", ChatId = "-100111" },
+    };
+
+    private static ChannelConfigUpdate Valid() => new(
+        new SmtpUpdate(true, "relay.int.test:25", "obs@int.test", "oncall@int.test"),
+        new SlackUpdate(true, null),
+        new TelegramUpdate(false, null, "-100111"));
+
+    private async Task<string> StoredJsonAsync()
+    {
+        await using var session = fx.Docs.QuerySession();
+        return JsonSerializer.Serialize(await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId));
+    }
+
+    public static TheoryData<string, string> InvalidChannelWrites => new()
+    {
+        { "smtp-host-not-a-host", "smtp.host" },
+        { "smtp-host-bad-port", "smtp.host" },
+        { "smtp-from", "smtp.from" },
+        { "smtp-from-display-name", "smtp.from" },
+        { "smtp-to", "smtp.to" },
+        { "smtp-enabled-unconfigured", "smtp.enabled" },
+        { "slack-webhook", "slack.webhookUrl" },
+        { "slack-webhook-scheme", "slack.webhookUrl" },
+        { "slack-enabled-unconfigured", "slack.enabled" },
+        { "telegram-token", "telegram.botToken" },
+        { "telegram-chat", "telegram.chatId" },
+        { "telegram-enabled-unconfigured", "telegram.enabled" },
+    };
+
+    private static ChannelConfigUpdate Invalid(string name)
+    {
+        var v = Valid();
+        return name switch
+        {
+            "smtp-host-not-a-host" => v with { Smtp = v.Smtp! with { Host = "not a url" } },
+            "smtp-host-bad-port" => v with { Smtp = v.Smtp! with { Host = "relay.int.test:70000" } },
+            "smtp-from" => v with { Smtp = v.Smtp! with { From = "not-an-email" } },
+            "smtp-from-display-name" => v with { Smtp = v.Smtp! with { From = "Observer <obs@int.test>" } },
+            "smtp-to" => v with { Smtp = v.Smtp! with { To = "oncall@int.test, not-an-email" } },
+            "smtp-enabled-unconfigured" => v with { Smtp = v.Smtp! with { Host = "" } },
+            "slack-webhook" => v with { Slack = new SlackUpdate(true, "not a url") },
+            "slack-webhook-scheme" => v with { Slack = new SlackUpdate(true, "ftp://hooks.int.test/x") },
+            "slack-enabled-unconfigured" => v,  // run against settings with no stored webhook
+            "telegram-token" => v with { Telegram = new TelegramUpdate(false, "not-a-token", "-100111") },
+            "telegram-chat" => v with { Telegram = new TelegramUpdate(false, null, "chat") },
+            "telegram-enabled-unconfigured" => v with { Telegram = new TelegramUpdate(true, null, "") },
+            _ => throw new ArgumentOutOfRangeException(nameof(name)),
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidChannelWrites))]
+    public async Task An_invalid_channel_write_is_a_400_keyed_by_field_and_saves_nothing(string name, string key)
+    {
+        var stored = Stored();
+        if (name == "slack-enabled-unconfigured")
+            stored.Slack.WebhookUrl = null;
+        await ResetChannelsAsync(stored);
+        var before = await StoredJsonAsync();
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var response = await admin.PutAsJsonAsync("/api/channels/config", Invalid(name));
+        var problem = await response.Content.ReadFromJsonAsync<Microsoft.AspNetCore.Http.HttpValidationProblemDetails>();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal([key], problem!.Errors.Keys);
+        Assert.False(string.IsNullOrWhiteSpace(Assert.Single(problem.Errors[key])));
+        Assert.Equal(before, await StoredJsonAsync());
+    }
+
+    [Fact]
+    public async Task The_reported_bug_values_are_refused_together_and_nothing_is_saved()
+    {
+        // The live bug hunt's write: it used to return 200 with configured:true and fail only on Send test.
+        await ResetChannelsAsync(Stored());
+        var before = await StoredJsonAsync();
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var response = await admin.PutAsJsonAsync("/api/channels/config", new ChannelConfigUpdate(
+            new SmtpUpdate(true, "relay.int.test:", "obs@int.test", "not-an-email"),
+            new SlackUpdate(true, "not a url"),
+            null));
+        var problem = await response.Content.ReadFromJsonAsync<Microsoft.AspNetCore.Http.HttpValidationProblemDetails>();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(["slack.webhookUrl", "smtp.host", "smtp.to"], problem!.Errors.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(before, await StoredJsonAsync());
+    }
+
+    [Theory]
+    [InlineData("relay.int.test:587", "relay.int.test:587")]
+    [InlineData("[::1]:2525", "[::1]:2525")]
+    [InlineData(" 10.0.0.5 ", "10.0.0.5")]
+    public async Task A_valid_channel_write_saves(string host, string savedHost)
+    {
+        await ResetChannelsAsync(Stored());
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        var response = await admin.PutAsJsonAsync("/api/channels/config", new ChannelConfigUpdate(
+            new SmtpUpdate(true, host, "obs@int.test", "a@int.test, b@int.test"),
+            new SlackUpdate(true, "https://hooks.int.test/T000/new"),
+            new TelegramUpdate(true, "222:new-Token_x", "@alerts_channel")));
+        var view = await response.Content.ReadFromJsonAsync<ChannelsView>();
+        await using var session = fx.Docs.QuerySession();
+        var saved = await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.All(view!.Channels, c => Assert.True(c.Enabled && c.Configured));
+        Assert.Equal(savedHost, saved!.Smtp.Host);
+        Assert.Equal("https://hooks.int.test/T000/new", saved.Slack.WebhookUrl);
+        Assert.Equal("222:new-Token_x", saved.Telegram.BotToken);
+        Assert.Equal("@alerts_channel", saved.Telegram.ChatId);
     }
 
     [Fact]
@@ -603,6 +749,31 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
+    }
+
+    [Fact]
+    public async Task Health_overview_banner_is_not_healthy_while_a_health_event_is_open()
+    {
+        // TOBS-147: the banner read "All systems healthy" above an open freshness warning in the event log.
+        await HealthEventSchema.EnsureAsync(fx.ConnectionString);
+        var (row, _) = await HealthEventLog.OpenAsync(
+            fx.ConnectionString, "Ingest", HealthRuleKeys.Freshness, "warn", "Freshness p95 is 40 s, over the 10 s target.",
+            DateTimeOffset.UtcNow.AddMinutes(-5));
+        try
+        {
+            using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+            var view = await admin.GetFromJsonAsync<HealthView>("/api/health/overview");
+
+            Assert.Equal("degraded", view!.OverallStatus);
+            Assert.Equal(
+                "Open health event: Ingest, freshness p95 over target. Freshness p95 is 40 s, over the 10 s target.",
+                view.OverallMessage);
+        }
+        finally
+        {
+            await HealthEventLog.CloseAsync(fx.ConnectionString, row.Id, DateTimeOffset.UtcNow);
+        }
     }
 
     private static Issue NewIssue(Guid projectId, IssueStatus status) => new()

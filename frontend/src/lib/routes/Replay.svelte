@@ -14,6 +14,7 @@
   import ErrorState from "../components/ui/ErrorState.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import { int64, timeAgo } from "../format";
+  import { nanos, nanosToMs } from "../nanos";
   import { guard, timeout } from "../net";
   import { loadSessionDetail } from "../replay/detail";
   import { fmtOffset, serverErrorIssuePath, serverErrorOffset, sessionStart, traceLink, type RrEvent, type ServerError } from "../replay/events";
@@ -26,6 +27,7 @@
     issueCountLabel,
     maskingNote,
     maskingPill,
+    sessionDurationMs as sessionDurationMsOf,
     sessionUser,
     spanMs,
     summarizeUserAgent,
@@ -55,24 +57,19 @@
   const start = $derived(sessionStart(rr));
 
   // Optional ?at=<unixNano> deep-link (e.g. from a trace): jump the player to that moment (TOBS-28).
-  const seekAtNano = $derived.by(() => {
-    const raw = new URLSearchParams(window.location.search).get("at");
-    const n = raw ? Number(raw) : NaN;
-    return Number.isFinite(n) && n > 0 ? n : null;
+  // Read exactly (TOBS-139): the link carries the trace's decimal startUnixNano.
+  const seekAtMs = $derived.by(() => {
+    const at = nanos(new URLSearchParams(window.location.search).get("at"));
+    return at > 0n ? nanosToMs(at) : null;
   });
-  const seekToMs = $derived(seekAtNano == null || rr.length === 0 ? undefined : Math.max(0, seekAtNano / 1_000_000 - start));
+  const seekToMs = $derived(seekAtMs == null || rr.length === 0 ? undefined : Math.max(0, seekAtMs - start));
 
   const attrs = $derived((detail?.attributes ?? null) as Record<string, string> | null);
   const serverErrors = $derived((detail?.serverErrors ?? []) as ServerError[]);
   const masking = $derived(maskingPill(attrs));
   const identity = $derived(identityPill(attrs));
   const user = $derived(sessionUser(attrs));
-  const sessionDurationMs = $derived.by(() => {
-    if (rr.length < 2) return spanMs(detail?.startedAtUtc, detail?.lastEventAtUtc);
-    let max = start;
-    for (const e of rr) if (e.timestamp > max) max = e.timestamp;
-    return max - start;
-  });
+  const sessionDurationMs = $derived(sessionDurationMsOf(rr, detail?.startedAtUtc, detail?.lastEventAtUtc));
   const sessionStartUrl = $derived(
     (rr.find((x) => x?.type === 4)?.data?.href as string | undefined) ?? detail?.startUrl ?? "",
   );

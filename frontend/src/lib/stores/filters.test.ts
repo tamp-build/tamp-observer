@@ -86,7 +86,8 @@ describe("rangeNanos", () => {
     const { filters } = await load("/?window=1h");
 
     const { start, end } = filters.rangeNanos;
-    expect(end).toBe(now * 1_000_000);
-    expect(end - start).toBe(60 * 60 * 1000 * 1_000_000);
+    // Exact decimal strings: now * 1e6 is past 2^53, where a Number would round (TOBS-139).
+    expect(end).toBe(`${now}000000`);
+    expect(BigInt(end) - BigInt(start)).toBe(60n * 60n * 1000n * 1_000_000n);
   });
 });

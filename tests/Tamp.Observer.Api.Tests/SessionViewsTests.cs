@@ -180,6 +180,7 @@ public sealed class SessionViewsTests
             return Task.FromResult(Occurrences);
         }
 
+        public Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
         {
             AskedFor = [.. sessionIds];

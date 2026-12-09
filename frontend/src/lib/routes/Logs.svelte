@@ -12,6 +12,7 @@
   import ErrorState from "../components/ui/ErrorState.svelte";
   import { nanosToTime, severityLabel, severityClass } from "../format";
   import { guard, timeout } from "../net";
+  import { olderCursor, prependTail, tailCursor } from "../logs";
   import { services } from "../stores/services.svelte";
 
   interface Props {
@@ -78,10 +79,10 @@
   }
 
   async function loadOlder() {
-    if (loadingOlder || logs.length === 0) return;
+    const before = olderCursor(logs);
+    if (loadingOlder || before === null) return;
     loadingOlder = true;
     const { start, end } = filters.rangeNanos;
-    const before = Number(logs[logs.length - 1].timeUnixNano);
     await guard("load older logs", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/logs", {
         params: { path: { projectId }, query: { start, end, limit: PAGE, before, ...commonQuery() } },
@@ -95,17 +96,14 @@
   }
 
   async function pollTail() {
-    // Cursor = newest row we hold (rows are newest-first), else the window start.
-    const after = Number(logs.length > 0 ? logs[0].timeUnixNano : filters.rangeNanos.start);
+    // Cursor = newest row we hold (rows are newest-first), else the window start. Exact, never a Number (TOBS-139).
+    const after = tailCursor(logs, filters.rangeNanos.start);
     await guard("tail logs", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/logs/tail", {
         params: { path: { projectId }, query: { after, limit: PAGE, ...commonQuery() } },
         ...timeout(),
       });
-      if (data && data.length > 0) {
-        // Tail returns oldest-first; reverse so the newest ends on top of the newest-first list.
-        logs = [...data.reverse(), ...logs];
-      }
+      if (data && data.length > 0) logs = prependTail(logs, data);
       return response;
     });
   }

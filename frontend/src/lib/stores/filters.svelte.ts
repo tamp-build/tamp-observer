@@ -2,6 +2,8 @@
 // 4). These round-trip through the URL query string so a link reproduces exactly what the sender saw. The
 // store reads the query on construction and writes it back (replaceState) whenever a filter changes.
 
+import { msToNanos } from "../nanos";
+
 export type TimeWindow = "1h" | "24h" | "7d" | "30d";
 
 export interface Filters {
@@ -48,11 +50,12 @@ class FilterState {
     this.version = f.version;
   }
 
-  /** The [start,end) range in Unix nanoseconds for the current window, ending now. */
-  get rangeNanos(): { start: number; end: number } {
+  /** The [start,end) range in Unix nanoseconds for the current window, ending now, as exact decimal strings: a
+   *  millisecond clock times 1e6 is past 2^53, so a Number would not hold it exactly (TOBS-139). */
+  get rangeNanos(): { start: string; end: string } {
     const endMs = Date.now();
     const startMs = endMs - windowMs(this.window);
-    return { start: startMs * 1_000_000, end: endMs * 1_000_000 };
+    return { start: msToNanos(startMs), end: msToNanos(endMs) };
   }
 
   setEnv(env: string): void {

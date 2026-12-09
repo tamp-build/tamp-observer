@@ -16,7 +16,7 @@ public sealed record SmtpChannelOptions
     /// </summary>
     /// <remarks>
     /// This used to default to false, which meant an operator who configured a host, port, username and
-    /// password — and nothing else — sent SMTP AUTH credentials in plaintext, with nothing in the code or
+    /// password, and nothing else, sent SMTP AUTH credentials in plaintext, with nothing in the code or
     /// the config surface signalling it, and it appeared to work perfectly (csharpsquid:S5332).
     /// </remarks>
     public bool UseSsl { get; init; } = true;
@@ -24,7 +24,7 @@ public sealed record SmtpChannelOptions
     /// <summary>
     /// Permit SMTP AUTH over an unencrypted connection. Without this, <see cref="SmtpChannel.SendAsync"/>
     /// refuses to send credentials when <see cref="UseSsl"/> is off, rather than quietly putting them on
-    /// the wire. Only set it for a relay you control on a path you trust — a loopback or in-enclave MTA
+    /// the wire. Only set it for a relay you control on a path you trust: a loopback or in-enclave MTA
     /// that terminates TLS elsewhere.
     /// </summary>
     public bool AllowPlaintextCredentials { get; init; }
@@ -44,6 +44,9 @@ public sealed class SmtpChannel(SmtpChannelOptions options) : INotificationChann
 {
     public string Name => "smtp";
     public bool IsReachback => false;
+
+    /// <summary>The settings this channel sends with (relay host, port, TLS), for inspection.</summary>
+    public SmtpChannelOptions Options => options;
 
     public async Task SendAsync(AlertEvent alert, CancellationToken ct = default)
     {

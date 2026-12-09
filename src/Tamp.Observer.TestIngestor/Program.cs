@@ -216,12 +216,80 @@ return;
 static string Env(string key, string fallback) =>
     Environment.GetEnvironmentVariable(key) is { Length: > 0 } v ? v : fallback;
 
-// A minimal but structurally valid rrweb event sequence: Meta, FullSnapshot, then incremental interactions.
+// A minimal, valid rrweb recording (TOBS-147): Meta, a FullSnapshot of a real document (doctype, then html with a
+// head and a body holding a heading and a button), then interactions aimed at nodes that exist. rrweb's player needs
+// the snapshot's document element to rebuild the page; a Document with no children made it throw ("Cannot read
+// properties of null (reading 'insertBefore')"). Node ids: 1 document, 2 doctype, 3 html, 4 head, 5 title, 6 its
+// text, 7 body, 8 h1, 9 its text, 10 button, 11 its text. The mutation carries all four lists rrweb reads.
 static object[] SyntheticRrwebEvents(long t0, string svc) =>
 [
     new { type = 4, data = new { href = $"https://demo.local/{svc}", width = 1280, height = 800 }, timestamp = t0 },
-    new { type = 2, data = new { node = new { type = 0, id = 1, childNodes = Array.Empty<object>() }, initialOffset = new { top = 0, left = 0 } }, timestamp = t0 + 20 },
-    new { type = 3, data = new { source = 1, positions = new[] { new { x = 120, y = 240, id = 1, timeOffset = 0 } } }, timestamp = t0 + 500 },
-    new { type = 3, data = new { source = 2, type = 2, id = 1, x = 130, y = 250 }, timestamp = t0 + 1200 },
-    new { type = 3, data = new { source = 0, adds = Array.Empty<object>(), removes = Array.Empty<object>() }, timestamp = t0 + 2000 },
+    new
+    {
+        type = 2,
+        data = new
+        {
+            node = new
+            {
+                type = 0, id = 1,
+                childNodes = new object[]
+                {
+                    new { type = 1, id = 2, name = "html", publicId = "", systemId = "" },
+                    new
+                    {
+                        type = 2, id = 3, tagName = "html", attributes = new { lang = "en" },
+                        childNodes = new object[]
+                        {
+                            new
+                            {
+                                type = 2, id = 4, tagName = "head", attributes = new { },
+                                childNodes = new object[]
+                                {
+                                    new
+                                    {
+                                        type = 2, id = 5, tagName = "title", attributes = new { },
+                                        childNodes = new object[] { new { type = 3, id = 6, textContent = $"{svc} checkout" } },
+                                    },
+                                },
+                            },
+                            new
+                            {
+                                type = 2, id = 7, tagName = "body", attributes = new { },
+                                childNodes = new object[]
+                                {
+                                    new
+                                    {
+                                        type = 2, id = 8, tagName = "h1", attributes = new { },
+                                        childNodes = new object[] { new { type = 3, id = 9, textContent = "Checkout" } },
+                                    },
+                                    new
+                                    {
+                                        type = 2, id = 10, tagName = "button", attributes = new { type = "button" },
+                                        childNodes = new object[] { new { type = 3, id = 11, textContent = "Place order" } },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            initialOffset = new { top = 0, left = 0 },
+        },
+        timestamp = t0 + 20,
+    },
+    new { type = 3, data = new { source = 1, positions = new[] { new { x = 120, y = 240, id = 10, timeOffset = 0 } } }, timestamp = t0 + 500 },
+    new { type = 3, data = new { source = 2, type = 2, id = 10, x = 130, y = 250 }, timestamp = t0 + 1200 },
+    new
+    {
+        type = 3,
+        data = new
+        {
+            source = 0,
+            texts = new[] { new { id = 9, value = "Order placed" } },
+            attributes = Array.Empty<object>(),
+            removes = Array.Empty<object>(),
+            adds = Array.Empty<object>(),
+        },
+        timestamp = t0 + 2000,
+    },
 ];

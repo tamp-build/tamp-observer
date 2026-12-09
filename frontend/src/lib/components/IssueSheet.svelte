@@ -15,8 +15,9 @@
   import { issuePath } from "../issueKey";
   import IssueKey from "./issue/IssueKey.svelte";
   import { EDITOR_REASON, assignIssue, assigneeLabel, loadAssignees, setIssueStatus, triageGate, type Triage } from "../triage";
+  import { versionRange } from "../issueDetail";
 
-  type Issue = components["schemas"]["Issue"];
+  type Issue = components["schemas"]["IssueListItem"];
 
   interface Props {
     projectId: string;
@@ -105,7 +106,7 @@
     <div><dt>Events</dt><dd class="mono">{int64(issue.count).toLocaleString()}</dd></div>
     <div><dt>Sessions</dt><dd class="mono">{sessions ?? "-"}</dd></div>
     <div><dt>First seen</dt><dd>{timeAgo(issue.firstSeenAtUtc)}</dd></div>
-    <div><dt>Versions</dt><dd class="mono">{int64(issue.firstSeenVersionSequence)} → {int64(issue.lastSeenVersionSequence)}</dd></div>
+    <div><dt>Versions</dt><dd class="mono">{versionRange(issue)}</dd></div>
     <div><dt>Assignee</dt><dd class="mono">{triage ? assigneeLabel(triage.assigneeEmail) : "-"}</dd></div>
   </dl>
 

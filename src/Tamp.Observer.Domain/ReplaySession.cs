@@ -22,9 +22,13 @@ public sealed class ReplaySession
     /// <summary>The URL the session started on.</summary>
     public string? StartUrl { get; set; }
 
+    /// <summary>When the session's earliest event happened (its rrweb timestamp), across every chunk (TOBS-147).
+    /// Event time, not arrival time, so the list and the player agree; a chunk with no usable timestamp counts as
+    /// happening when it arrived.</summary>
     public DateTimeOffset StartedAtUtc { get; set; }
 
-    /// <summary>When the most recent chunk arrived; drives duration and "live vs ended" heuristics.</summary>
+    /// <summary>When the session's latest event happened, across every chunk, never later than its arrival
+    /// (TOBS-147). With <see cref="StartedAtUtc"/> it gives the session's duration.</summary>
     public DateTimeOffset LastEventAtUtc { get; set; }
 
     /// <summary>Number of delivered chunks (ADR 0010 section 2: bursty chunked delivery).</summary>

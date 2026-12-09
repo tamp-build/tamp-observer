@@ -69,7 +69,7 @@
   let versions = $state<Version[]>([]);
   // The latest recorded alert for this Issue (TOBS-99); null until read, or when the read failed.
   let lastAlert = $state<LastAlert | null>(null);
-  let windowNanos = $state({ start: 0, end: 0 });
+  let windowNanos = $state<{ start: string; end: string }>({ start: "0", end: "0" });
 
   const marker = $derived(
     issue?.serviceId ? deployMarker(versions, issue.serviceId, windowNanos.start, windowNanos.end, BUCKETS) : null,
