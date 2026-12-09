@@ -373,12 +373,15 @@ ORDER BY received_us, id";
         var f = query.Filters;
         var where = $"{received} >= {after} AND ({received} > {after} OR id > '{query.After.Id:D}'::uuid)"
                   + $" AND {PgProject} = '{query.ProjectId:D}'::uuid";
+        // The id filters compare as uuid, the way Marten compares a Guid member on the floor and the expression its
+        // ServiceId and VersionId indexes are built over (TOBS-197), so a narrowed poll can use them. Compared as text,
+        // no index matched and the poll walked the project's rows to find the matching ones.
         if (f.ServiceId is Guid serviceId)
-            where += $" AND data ->> 'ServiceId' = '{serviceId:D}'";
+            where += $" AND {PgUuid("ServiceId")} = '{serviceId:D}'::uuid";
         if (f.EnvironmentId is Guid envId)
-            where += $" AND data ->> 'EnvironmentId' = '{envId:D}'";
+            where += $" AND {PgUuid("EnvironmentId")} = '{envId:D}'::uuid";
         if (f.VersionId is Guid verId)
-            where += $" AND data ->> 'VersionId' = '{verId:D}'";
+            where += $" AND {PgUuid("VersionId")} = '{verId:D}'::uuid";
         if (f.MinSeverityNumber is int min)
             where += $" AND CAST(data ->> 'SeverityNumber' as integer) >= {min.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
         if (f.TraceId is { Length: > 0 } traceId)
@@ -404,6 +407,10 @@ ORDER BY received_us, id";
     /// <summary>A telemetry row's project as the floor compares it and as its (project, ...) indexes lead with it
     /// (TelemetryIndexes on the Postgres tier, TOBS-167 and TOBS-188), so a remote predicate on it is an index range.</summary>
     private const string PgProject = "CAST(data ->> 'ProjectId' as uuid)";
+
+    /// <summary>A Guid member of a telemetry row as Marten compares it on the floor and builds its index over it (a
+    /// computed index on <c>CAST(data ->> 'Member' as uuid)</c>), so a remote predicate on it can use that index.</summary>
+    private static string PgUuid(string member) => $"CAST(data ->> '{member}' as uuid)";
 
     /// <summary>A number as a Postgres bigint expression, formatted invariantly. Spelled as a cast, so a negative value
     /// written after a minus sign cannot read as a comment.</summary>
@@ -697,7 +704,7 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
         var start = PgBigint(window.StartUnixNano);
         var bucket = $"CASE WHEN {PgMetricTime} < {start} THEN -1"
                    + $" ELSE LEAST(({PgMetricTime} - {start}) / {PgBigint(width)}, {PgBigint((long)count - 1)}) END";
-        var service = serviceId is Guid svc ? $" AND CAST(data ->> 'ServiceId' as uuid) = '{svc:D}'::uuid" : "";
+        var service = serviceId is Guid svc ? $" AND {PgUuid("ServiceId")} = '{svc:D}'::uuid" : "";
         return $"SELECT data::text AS data FROM ("
              + $"SELECT data, rank() OVER (PARTITION BY {PgMetricSeries}, {bucket} ORDER BY {PgMetricTime} DESC) AS r"
              + $" FROM {PgMetricTable}"
@@ -708,7 +715,9 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
              + ") latest WHERE r = 1";
     }
 
-    // The Environment / Version narrowing of a metric read (TOBS-141), as the floor writes it.
+    // The Environment / Version narrowing of a metric read (TOBS-141), as the floor writes it (MetricScopeSql): text
+    // compared with the stored ids. No index on the metric table is built over either member, so the comparison only has
+    // to select the same rows; the service filter, which the ServiceId index serves, compares as uuid like the floor's.
     private static string PgMetricScope(Guid? environmentId, Guid? versionId) =>
         (environmentId is Guid env ? $" AND data ->> 'EnvironmentId' = '{env:D}'" : "")
         + (versionId is Guid ver ? $" AND data ->> 'VersionId' = '{ver:D}'" : "");
