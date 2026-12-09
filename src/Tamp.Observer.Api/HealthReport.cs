@@ -32,8 +32,9 @@ public sealed record HealthView(
 /// <summary>
 /// The KPI tiles. <see cref="Rejected24h"/> is how many events the evaluator quarantined in the last 24 hours (an
 /// unknown or missing project key, a missing service name, an unparseable payload); <see cref="DeadLetters"/> is
-/// how many quarantined events are held in all, of any age. Every event the evaluator reads is either stored or
-/// quarantined, so rejected events are kept for inspection, not lost; nothing counts events lost before the
+/// how many quarantined events are held in all: those inside the quarantine keep window, which retention never sets
+/// under a day, so the 24-hour count is never cut short (TOBS-154). Every event the evaluator reads is either stored
+/// or quarantined, so rejected events are kept for inspection, not lost; nothing counts events lost before the
 /// evaluator, so no "dropped" figure is reported (TOBS-147). A quarantine record is a whole raw item, or one rejected
 /// resource of an item whose other resources were admitted (TOBS-133); <see cref="RejectedRecords24h"/> counts the
 /// spans, log records and metric points in the records of the last 24 hours.
