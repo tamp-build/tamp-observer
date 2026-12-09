@@ -38,6 +38,10 @@ public sealed partial class IngestEvaluator(
     private readonly ILogger<IngestEvaluator> _log = logger;
     private readonly IAlertDispatcher? _alerts = alerts;
 
+    // The raw-bucket removal fault last written to the store (TOBS-116); written again only when it changes.
+    private bool _faultReported;
+    private RawBucketFault? _reportedFault;
+
     [LoggerMessage(Level = LogLevel.Debug, Message = "admitted receipt {ReceiptId} ({Signal})")]
     private partial void LogAdmitted(string receiptId, string signal);
 
@@ -46,6 +50,9 @@ public sealed partial class IngestEvaluator(
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "receipt {ReceiptId}: an Issue changed after it was read (attempt {Attempt}); re-projecting")]
     private partial void LogIssueWriteConflict(string receiptId, int attempt);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "could not record the raw-bucket status; will retry on the next drain")]
+    private partial void LogFaultReportFailed(Exception ex);
 
     /// <summary>Process every ready event currently in the raw bucket, in arrival order.</summary>
     public async Task<DrainStats> DrainAsync(CancellationToken ct = default)
@@ -73,7 +80,43 @@ public sealed partial class IngestEvaluator(
                 break;
         }
 
+        await ReportBucketFaultAsync(ct);
         return new DrainStats(admitted, quarantined);
+    }
+
+    /// <summary>
+    /// Record the raw bucket's removal fault (TOBS-116) for the Storage and health page: consumed events the reader
+    /// could not remove. Written on the first drain (which also clears a fault a previous process left behind) and
+    /// then only when the fault changes. A failed write is logged and retried on the next drain; it never fails the
+    /// drain, whose events are already admitted.
+    /// </summary>
+    private async Task ReportBucketFaultAsync(CancellationToken ct)
+    {
+        if (_bucket is not IRawBucketFaultSource source)
+            return;
+        var fault = source.CurrentFault;
+        if (_faultReported && fault == _reportedFault)
+            return;
+
+        try
+        {
+            await using var session = _store.LightweightSession();
+            session.Store(new RawBucketStatus
+            {
+                HeldItems = fault?.HeldItems ?? 0,
+                FaultSince = fault?.Since,
+                LastError = fault?.LastError,
+                AdmissionPaused = fault?.AdmissionPaused ?? false,
+                ReportedAt = DateTimeOffset.UtcNow,
+            });
+            await session.SaveChangesAsync(ct);
+            _faultReported = true;
+            _reportedFault = fault;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            LogFaultReportFailed(ex);
+        }
     }
 
     /// <summary>Returns true if the event was admitted, false if quarantined.</summary>

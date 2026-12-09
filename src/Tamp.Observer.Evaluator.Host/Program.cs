@@ -128,10 +128,11 @@ await HealthEventSchema.EnsureAsync(connectionString);
 // health watcher writes it too and ensures it itself before its first write.
 await AlertHistorySchema.EnsureAsync(connectionString);
 
-builder.Services.AddSingleton<IRawBucketReader>(_ => rawBucketTier switch
+builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
     "valkey" => new ValkeyRawBucketReader(valkeyConnection),
-    _ => new FileSpoolRawBucketReader(spoolDirectory),
+    // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116).
+    _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>()),
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
 // admin UI and read by the dispatcher on each dispatch so changes take effect without restarting the evaluator.

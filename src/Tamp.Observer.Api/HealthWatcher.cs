@@ -29,8 +29,9 @@ public interface ISingleWriterLock : IAsyncDisposable
     Task<(bool Held, bool AcquiredNow)> TryHoldAsync(CancellationToken ct);
 }
 
-/// <summary>One observation for the rules: the health report and the retention scheduler's report.</summary>
-public sealed record HealthObservation(HealthView View, RetentionStatus? Retention);
+/// <summary>One observation for the rules: the health report, the retention scheduler's report and the evaluator's
+/// raw-bucket removal fault report (TOBS-116).</summary>
+public sealed record HealthObservation(HealthView View, RetentionStatus? Retention, RawBucketStatus? RawBucket = null);
 
 /// <summary>The Postgres health-event log (<see cref="HealthEventLog"/>).</summary>
 public sealed class PostgresHealthEventStore(string connectionString) : IHealthEventStore
@@ -199,7 +200,8 @@ public sealed class HealthWatcher(
 
         var observation = await observe(ct);
         var now = _time.GetUtcNow();
-        var conditions = HealthRules.Evaluate(observation.View, observation.Retention, settings.Thresholds, _restarts, now);
+        var conditions = HealthRules.Evaluate(
+            observation.View, observation.Retention, settings.Thresholds, _restarts, now, observation.RawBucket);
         var actions = _flap.Step(conditions, now);
         if (actions.Count == 0)
             return true;

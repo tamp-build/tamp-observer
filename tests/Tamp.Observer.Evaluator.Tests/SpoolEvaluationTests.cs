@@ -660,6 +660,57 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(IssueStatus.Resolved, issue.Status);
     }
 
+    /// <summary>TOBS-116: an event the evaluator can read but not delete is admitted exactly once however many drains
+    /// pass over it, the fault is recorded for the Storage and health page, and both clear once the delete is
+    /// permitted.</summary>
+    [Fact]
+    public async Task An_undeletable_spool_event_is_admitted_once_and_reported_until_deleted()
+    {
+        await SeedProjectAsync("acme");
+        var denyDeletes = true;
+        var reader = new FileSpoolRawBucketReader(_spoolDir, NullLogger.Instance, timeProvider: null, path =>
+        {
+            if (denyDeletes)
+                throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            File.Delete(path);
+        })
+        {
+            RetryInterval = TimeSpan.Zero, // retry on every drain
+        };
+        var evaluator = new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        Assert.Equal(new DrainStats(Admitted: 1, Quarantined: 0), await evaluator.DrainAsync());
+        for (var pass = 0; pass < 3; pass++)
+            Assert.Equal(new DrainStats(0, 0), await evaluator.DrainAsync());
+
+        Assert.Equal(2, Directory.GetFiles(_spoolDir).Length); // still on disk, but consumed
+        await using (var q = _store.QuerySession())
+        {
+            Assert.Equal(1, (await q.Query<Issue>().SingleAsync()).Count);
+            Assert.Single(await q.Query<IngestedSpan>().ToListAsync());
+            var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+            Assert.NotNull(status);
+            Assert.Equal(1, status.HeldItems);
+            Assert.NotNull(status.FaultSince);
+            Assert.Contains("denied", status.LastError, StringComparison.Ordinal);
+            Assert.False(status.AdmissionPaused);
+        }
+
+        denyDeletes = false;
+        Assert.Equal(new DrainStats(0, 0), await evaluator.DrainAsync());
+
+        Assert.Empty(Directory.GetFiles(_spoolDir));
+        await using (var q = _store.QuerySession())
+        {
+            Assert.Equal(1, (await q.Query<Issue>().SingleAsync()).Count);
+            var status = await q.LoadAsync<RawBucketStatus>(RawBucketStatus.SingletonId);
+            Assert.NotNull(status);
+            Assert.Equal(0, status.HeldItems);
+            Assert.Null(status.LastError);
+        }
+    }
+
     private async Task<Guid> SingleIssueIdAsync()
     {
         await using var q = _store.QuerySession();

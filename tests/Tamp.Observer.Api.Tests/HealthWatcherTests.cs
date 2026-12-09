@@ -119,6 +119,7 @@ public sealed class HealthWatcherTests
         public FakeTimeProvider Time { get; } = new(T0);
         public string ValkeyStatus { get; set; } = "ok";
         public int? Restarts { get; set; }
+        public RawBucketStatus? RawBucket { get; set; }
         public int Observations { get; private set; }
         public HealthWatcher Watcher { get; }
 
@@ -134,7 +135,7 @@ public sealed class HealthWatcherTests
             _ =>
             {
                 Observations++;
-                return Task.FromResult(new HealthObservation(View(ValkeyStatus, Restarts), null));
+                return Task.FromResult(new HealthObservation(View(ValkeyStatus, Restarts), null, RawBucket));
             },
             _ => Task.FromResult<IEnforcementGate>(new EnforcementGate(EnforcementMode.Advisory)),
             Alerts, NullLogger<HealthWatcher>.Instance, Time);
@@ -189,6 +190,29 @@ public sealed class HealthWatcherTests
         Assert.Empty(rig.Watcher.OpenKeys);
         // Both alerts name the logged event that raised them, so the event log can show their outcomes (TOBS-101).
         Assert.Equal([open.Id, open.Id], rig.Alerts.Sent.Select(a => a.Health!.EventId!.Value));
+    }
+
+    [Fact]
+    public async Task A_raw_bucket_removal_fault_opens_an_event_and_resolves_when_it_clears()
+    {
+        // TOBS-116: the evaluator's report of consumed events it could not remove reaches the health-event log.
+        var rig = new Rig
+        {
+            RawBucket = new RawBucketStatus { HeldItems = 2, FaultSince = T0, LastError = "denied", ReportedAt = T0 },
+        };
+        await rig.Tick();
+        await rig.Tick();
+        await rig.Tick();                // t=60: open
+
+        var open = Assert.Single(rig.Store.Rows);
+        Assert.Equal(("Raw bucket", HealthRuleKeys.RawBucketFault, "warn"), (open.Component, open.Rule, open.Severity));
+        Assert.Contains("could not remove 2 consumed event(s)", open.Message, StringComparison.Ordinal);
+
+        rig.RawBucket = new RawBucketStatus { HeldItems = 0, ReportedAt = T0 };
+        await rig.Tick();
+        await rig.Tick();
+        await rig.Tick();
+        Assert.NotNull(rig.Store.Rows[0].EndedAt);
     }
 
     [Fact]

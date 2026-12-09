@@ -154,7 +154,8 @@ if (healthWatch.Enabled && !generatingOpenApi)
             new PostgresSingleWriterLock(connectionString),
             async ct => new HealthObservation(
                 await HealthReport.BuildAsync(connectionString, valkeyConn, storeTier, clickHouseConfigured, docs, store, "1h", ct),
-                await HealthReport.RetentionStatusAsync(docs, ct)),
+                await HealthReport.RetentionStatusAsync(docs, ct),
+                await HealthReport.RawBucketStatusAsync(docs, ct)),
             async ct =>
             {
                 await using var session = docs.QuerySession();
