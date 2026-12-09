@@ -320,7 +320,7 @@ public sealed class DuckDbTierTests(PostgresFixture pg) : IClassFixture<Postgres
                 StatusCode = status,
                 InstanceId = "host-1",
                 ReceiptId = Guid.NewGuid().ToString("N"),
-                ReceivedAt = DateTimeOffset.UtcNow,
+                ReceivedAt = DuckDbPostgresFixture.ReceivedWith(start), // an honest clock (TOBS-156)
             });
         }
         await s.SaveChangesAsync();

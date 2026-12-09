@@ -1,3 +1,4 @@
+using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
 
@@ -6,6 +7,29 @@ namespace Tamp.Observer.Storage.ClickHouse.Tests;
 /// <summary>Pure helpers of the ClickHouse translator that need no server (they run in the unit lane).</summary>
 public sealed class ClickHouseStoreUnitTests
 {
+    /// <summary>TOBS-156: the received_at bound on a chart-time read covers both ways an event can chart in the window
+    /// and never overflows, whatever the window.</summary>
+    [Fact]
+    public void The_received_bound_of_a_chart_time_window_is_widened_and_saturated()
+    {
+        var skew = new ClockSkewTolerance(TimeSpan.FromHours(1), TimeSpan.FromMinutes(15));
+        const long ms = 1_000_000;
+        var start = 1_800_000_000_000_000_000L;
+        Assert.Equal((start - skew.FutureNano - ms, start + 60_000 * ms + skew.PastNano + ms),
+            ClickHouseSchema.ReceivedBound(start, start + 60_000 * ms, skew));
+        Assert.Equal((0L, long.MaxValue), ClickHouseSchema.ReceivedBound(0, long.MaxValue, skew));
+        Assert.Equal((0L, long.MaxValue), ClickHouseSchema.ReceivedBound(long.MinValue, long.MaxValue - 5, skew));
+    }
+
+    [Fact]
+    public void The_chart_time_expression_carries_the_configured_bounds()
+    {
+        var sql = ClickHouseSchema.ChartTimeSql("start_unix_nano", new ClockSkewTolerance(TimeSpan.FromHours(1), TimeSpan.FromMinutes(15)));
+        Assert.Contains("- 3600000000000", sql);
+        Assert.Contains("+ 900000000000", sql);
+        Assert.Contains("intDiv(toUnixTimestamp64Nano(received_at), 1000000) * 1000000", sql);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]

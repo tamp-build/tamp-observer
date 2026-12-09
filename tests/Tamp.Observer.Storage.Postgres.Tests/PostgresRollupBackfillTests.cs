@@ -188,7 +188,8 @@ public sealed class PostgresRollupBackfillTests(PostgresFixture pg) : IClassFixt
         var result = await Backfill(retentionDays: 30, now: now);
         Assert.Equal(1, result.Spans);
         Assert.Equal(1, result.Logs);
-        Assert.Equal(now - 30 * Day, result.CutoffUnixNano);
+        // The cutoff allows the past clock-skew tolerance on top of the window, as the rollup prune does (TOBS-156).
+        Assert.Equal(now - 30 * Day - ClockSkewTolerance.Default.PastNano, result.CutoffUnixNano);
 
         var all = new TimeWindow(old - Bucket, now + Bucket);
         Assert.Equal(1, (await _reads.GetSpanSeriesAsync(new SpanQuery(project, all), 1))[0].Count);

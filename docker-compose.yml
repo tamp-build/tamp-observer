@@ -113,6 +113,10 @@ services:
       # Keep window of the alert history (TOBS-99): recorded alerts fired longer ago than this many days are pruned
       # by the hourly retention pass, which also prunes telemetry, the rollup and closed health events.
       OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
+      # Agent clocks (TOBS-156): an event whose own time is more than this many minutes before (or after) its receipt
+      # is charted at its receipt instead. The api must have the same values.
+      OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
+      OBSERVER_CLOCK_SKEW_FUTURE_MINUTES: "${OBSERVER_CLOCK_SKEW_FUTURE_MINUTES:-15}"
       # Alert delivery (TOBS-128): alerts go through a transactional outbox and a delivery worker, off the ingest path.
       # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
       # to the cap, for at most the given attempts, then recorded as failed in the alert history.
@@ -175,6 +179,9 @@ services:
       # window; OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off.
       OBSERVER_REPLAY_RETENTION_DAYS: "${OBSERVER_REPLAY_RETENTION_DAYS:-30}"
       OBSERVER_REPLAY_RETENTION_ENABLED: "${OBSERVER_REPLAY_RETENTION_ENABLED:-1}"
+      # Agent clocks (TOBS-156): the evaluator's values, for the reads that chart raw events (DuckDB tier).
+      OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
+      OBSERVER_CLOCK_SKEW_FUTURE_MINUTES: "${OBSERVER_CLOCK_SKEW_FUTURE_MINUTES:-15}"
       # Alert delivery (TOBS-128), for the health watcher's alerts: they go through a transactional outbox and a delivery worker, off the ingest path.
       # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
       # to the cap, for at most the given attempts, then recorded as failed in the alert history.
