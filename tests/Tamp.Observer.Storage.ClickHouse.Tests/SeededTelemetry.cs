@@ -1,0 +1,79 @@
+using Tamp.Observer.Domain;
+using Tamp.Observer.Evaluator;
+using Tamp.Observer.Storage.Abstractions;
+
+namespace Tamp.Observer.Storage.ClickHouse.Tests;
+
+/// <summary>
+/// A deterministic mix of spans and logs for the rollup parity and backfill tests: several services and operations,
+/// latencies from sub-microsecond to seconds, errors, Issue fingerprints and sessions, spread over many 60s buckets
+/// and several batches. Each batch carries the rollup delta the evaluator's <see cref="RollupAccumulator"/> folds
+/// from it, exactly as admit would. The same seed always yields the same input, so a failure is reproducible.
+/// </summary>
+internal static class SeededTelemetry
+{
+    public const long Bucket = RollupAccumulator.DefaultBucketNanos;
+
+    /// <summary>The batches for <paramref name="project"/>. With <paramref name="attributeBytes"/> each batch's
+    /// rollup also carries payload bytes, as live admit does; a backfill has no payload to measure, so tests that
+    /// compare against one turn it off.</summary>
+    public static List<AdmittedBatch> Batches(
+        Guid project, Guid[] services, long t0, int minutes, int batches, bool attributeBytes = true, int seed = 20251208)
+    {
+        var rng = new Random(seed);
+        var ops = new[] { "GET /a", "GET /b", "POST /c", "db.query", "cache.get", "render" };
+        var sessions = new[] { "s-1", "s-2", "s-3", "s-4", "s-5" };
+        var span = minutes * Bucket;
+        var received = DateTimeOffset.FromUnixTimeMilliseconds(t0 / 1_000_000 + minutes * 60_000 + 1500);
+        var result = new List<AdmittedBatch>(batches);
+
+        for (var batch = 0; batch < batches; batch++)
+        {
+            var spans = new List<IngestedSpan>();
+            var logs = new List<IngestedLog>();
+            var accum = new RollupAccumulator();
+            for (var i = 0; i < 90; i++)
+            {
+                var svc = services[rng.Next(services.Length)];
+                var op = ops[rng.Next(ops.Length)];
+                var start = t0 + rng.NextInt64(span);
+                var duration = (long)Math.Pow(10, rng.NextDouble() * 9.8);
+                var isError = rng.NextDouble() < 0.2;
+                var attrs = new Dictionary<string, string>();
+                if (rng.NextDouble() < 0.7) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
+                var s = new IngestedSpan
+                {
+                    ProjectId = project, ServiceId = svc, VersionId = Guid.NewGuid(), TraceId = $"tr-{batch}-{i}",
+                    SpanId = $"sp-{batch}-{i}", Name = op, Kind = 2, StartUnixNano = start, EndUnixNano = start + duration,
+                    DurationNano = duration, StatusCode = isError ? 2 : 0, Attributes = attrs,
+                    Fingerprint = isError ? $"fp-{op}" : null, ReceiptId = $"r-{batch}", ReceivedAt = received,
+                };
+                spans.Add(s);
+                accum.AddStoredSpan(s);
+            }
+            for (var i = 0; i < 40; i++)
+            {
+                var svc = services[rng.Next(services.Length)];
+                var isError = rng.NextDouble() < 0.3;
+                var fp = isError ? $"fp-log-{rng.Next(2)}" : null;
+                var attrs = new Dictionary<string, string>();
+                if (rng.NextDouble() < 0.5) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
+                var l = new IngestedLog
+                {
+                    ProjectId = project, ServiceId = svc, VersionId = Guid.NewGuid(), TimeUnixNano = t0 + rng.NextInt64(span),
+                    SeverityNumber = isError ? 17 : 9, Body = isError ? "failed" : "ok", Attributes = attrs,
+                    Fingerprint = fp, ReceiptId = $"r-{batch}", ReceivedAt = received,
+                };
+                logs.Add(l);
+                accum.AddStoredLog(l);
+            }
+            var bytes = rng.Next(10_000, 200_000);
+            if (attributeBytes) accum.AttributeBytes(bytes);
+            result.Add(new AdmittedBatch([], [], [], spans, logs, [], accum.Build()));
+        }
+        return result;
+    }
+
+    /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
+    public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };
+}

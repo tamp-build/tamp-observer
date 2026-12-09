@@ -27,6 +27,23 @@ public sealed class ClickHouseFixture : IAsyncLifetime
     }
 
     public Task DisposeAsync() => _clickhouse.DisposeAsync().AsTask();
+
+    /// <summary>A fresh, isolated database on the shared server (schema ensured), for tests that rebuild or
+    /// truncate tier-wide tables and so must not share them with the rest of the collection.</summary>
+    public async Task<string> CreateEnsuredDatabaseAsync(string prefix)
+    {
+        var name = $"{prefix}_{Guid.NewGuid():N}";
+        await using (var conn = new global::ClickHouse.Client.ADO.ClickHouseConnection(ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"CREATE DATABASE {name}";
+            await cmd.ExecuteNonQueryAsync();
+        }
+        var db = new global::ClickHouse.Client.ADO.ClickHouseConnectionStringBuilder(ConnectionString) { Database = name }.ConnectionString;
+        await ClickHouseSchema.EnsureAsync(db);
+        return db;
+    }
 }
 
 [CollectionDefinition(Name)]

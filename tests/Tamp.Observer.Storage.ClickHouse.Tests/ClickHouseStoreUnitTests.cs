@@ -56,4 +56,18 @@ public sealed class ClickHouseStoreUnitTests
     [InlineData(500, 1000, 250, 4, 0)]    // before the start clamps to the first
     public void Rollup_bucket_maps_into_the_output_bucket(long t, long start, long width, int buckets, int expected) =>
         Assert.Equal(expected, ClickHouseObservabilityStore.BucketIndex(t, start, width, buckets));
+
+    [Theory]
+    [InlineData(125, 60, 120)]
+    [InlineData(120, 60, 120)]
+    [InlineData(-5, 60, -60)]   // floors toward negative infinity, not toward zero
+    public void Backfill_cutoff_floors_to_a_whole_bucket(long value, long step, long expected) =>
+        Assert.Equal(expected, ClickHouseRollupBackfill.Floor(value, step));
+
+    [Fact]
+    public void Backfill_carries_only_a_present_session_key()
+    {
+        Assert.Empty(ClickHouseRollupBackfill.SessionAttributes(""));
+        Assert.Equal("s-1", ClickHouseRollupBackfill.SessionAttributes("s-1")["tamp.session.id"]);
+    }
 }

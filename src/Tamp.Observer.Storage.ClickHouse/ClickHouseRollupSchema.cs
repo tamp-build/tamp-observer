@@ -19,6 +19,10 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// </list>
 /// Merges are eventual, so every read re-aggregates (<c>sum</c>, <c>sumForEachMerge</c>, <c>max</c>); it never
 /// relies on a merge having happened. Retention is native TTL on the bucket (or last-seen) time.
+/// <para>Each rollup has a <c>_backfill</c> twin (TOBS-66) holding what <see cref="ClickHouseRollupBackfill"/>
+/// folded from telemetry stored before the live rollup existed. The twins are plain MergeTree tables with plain
+/// arrays, rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), and every
+/// rollup read adds the twin's rows to the live table's.</para>
 /// </summary>
 public static class ClickHouseRollupSchema
 {
@@ -28,6 +32,12 @@ public static class ClickHouseRollupSchema
     public const string OperationInput = "observer_rollup_operation_in";
     public const string IssueTable = "observer_rollup_issue";
     public const string SessionTable = "observer_rollup_issue_session";
+
+    /// <summary>The backfill twin of a rollup table (TOBS-66).</summary>
+    public static string Backfill(string table) => table + "_backfill";
+
+    /// <summary>The four rollup tables the reads aggregate (and the backfill mirrors).</summary>
+    public static readonly string[] RollupTables = [SignalTable, OperationTable, IssueTable, SessionTable];
 
     /// <summary>The default rollup retention in days, matching the evaluator's <c>OBSERVER_ROLLUP_RETENTION_DAYS</c>
     /// default: aggregates outlive the raw events (30 days) so long-range series stay drawable.</summary>
@@ -123,11 +133,59 @@ CREATE TABLE IF NOT EXISTS {SessionTable} (
 ) ENGINE = ReplacingMergeTree(last_seen_nano) ORDER BY (project_id, fingerprint, service_id, session_id)
   TTL {Ttl("last_seen_nano", days)}";
 
+        // Backfill twins (TOBS-66): same keys, plain values, written once per backfill run.
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {Backfill(SignalTable)} (
+    project_id UUID,
+    service_id UUID,
+    signal LowCardinality(String),
+    bucket_start Int64,
+    event_count Int64,
+    error_count Int64,
+    bytes Int64,
+    lat_hist Array(Int64),
+    fresh_hist Array(Int64)
+) ENGINE = MergeTree ORDER BY (project_id, signal, service_id, bucket_start)
+  TTL {Ttl("bucket_start", days)}";
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {Backfill(OperationTable)} (
+    project_id UUID,
+    service_id UUID,
+    operation String,
+    bucket_start Int64,
+    count Int64,
+    error_count Int64,
+    lat_hist Array(Int64)
+) ENGINE = MergeTree ORDER BY (project_id, service_id, operation, bucket_start)
+  TTL {Ttl("bucket_start", days)}";
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {Backfill(IssueTable)} (
+    project_id UUID,
+    service_id UUID,
+    fingerprint String,
+    bucket_start Int64,
+    count Int64
+) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, bucket_start)
+  TTL {Ttl("bucket_start", days)}";
+        yield return $@"
+CREATE TABLE IF NOT EXISTS {Backfill(SessionTable)} (
+    project_id UUID,
+    service_id UUID,
+    fingerprint String,
+    session_id String,
+    last_seen_nano Int64
+) ENGINE = MergeTree ORDER BY (project_id, fingerprint, service_id, session_id)
+  TTL {Ttl("last_seen_nano", days)}";
+
         // A changed retention window reaches tables created under the previous one.
         yield return $"ALTER TABLE {SignalTable} MODIFY TTL {Ttl("bucket_start", days)}";
         yield return $"ALTER TABLE {OperationTable} MODIFY TTL {Ttl("bucket_start", days)}";
         yield return $"ALTER TABLE {IssueTable} MODIFY TTL {Ttl("bucket_start", days)}";
         yield return $"ALTER TABLE {SessionTable} MODIFY TTL {Ttl("last_seen_nano", days)}";
+        yield return $"ALTER TABLE {Backfill(SignalTable)} MODIFY TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {Backfill(OperationTable)} MODIFY TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {Backfill(IssueTable)} MODIFY TTL {Ttl("bucket_start", days)}";
+        yield return $"ALTER TABLE {Backfill(SessionTable)} MODIFY TTL {Ttl("last_seen_nano", days)}";
     }
 
     /// <summary>Create the rollup tables and views if they do not exist (idempotent) and apply the rollup

@@ -11,6 +11,8 @@ namespace Tamp.Observer.Storage.ClickHouse;
 /// The Issue fingerprint (ADR 0015, TOBS-35) is a first-class column with a bloom-filter skip index, so the
 /// Issue correlation walk and per-Issue series are query-ready on this tier as they are on Postgres; tables
 /// created before it existed are upgraded in place by an idempotent ADD COLUMN / ADD INDEX.
+/// <c>rolled_up</c> (TOBS-66) is 1 on rows whose contribution the live rollup already holds (the sink sets it when
+/// the batch carried rollup deltas) and 0 on everything older, which is exactly the set the rollup backfill folds.
 /// </summary>
 public static class ClickHouseSchema
 {
@@ -36,6 +38,7 @@ CREATE TABLE IF NOT EXISTS {SpansTable} (
     instance_id String,
     attributes String,
     fingerprint Nullable(String),
+    rolled_up UInt8 DEFAULT 0,
     receipt_id String,
     received_at DateTime64(9, 'UTC'),
     INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
@@ -57,6 +60,7 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
     instance_id String,
     attributes String,
     fingerprint Nullable(String),
+    rolled_up UInt8 DEFAULT 0,
     receipt_id String,
     received_at DateTime64(9, 'UTC'),
     INDEX idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4
@@ -65,6 +69,9 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
 
     private static string AddFingerprint(string table) =>
         $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS fingerprint Nullable(String) AFTER attributes";
+
+    private static string AddRolledUp(string table) =>
+        $"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS rolled_up UInt8 DEFAULT 0 AFTER fingerprint";
 
     private static string AddFingerprintIndex(string table) =>
         $"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_fingerprint fingerprint TYPE bloom_filter GRANULARITY 4";
@@ -92,6 +99,9 @@ CREATE TABLE IF NOT EXISTS {LogsTable} (
             AddFingerprint(LogsTable),
             AddFingerprintIndex(SpansTable),
             AddFingerprintIndex(LogsTable),
+            // TOBS-66: rows from before the live rollup read as 0 (not rolled up), which is what the backfill folds.
+            AddRolledUp(SpansTable),
+            AddRolledUp(LogsTable),
         };
         foreach (var ddl in statements)
         {

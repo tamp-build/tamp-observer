@@ -54,6 +54,25 @@ if (args.Length >= 2 && args[0] == "allow-user")
     return;
 }
 
+// Admin one-shot (TOBS-66): on the ClickHouse telemetry tier the raw spans/logs live in ClickHouse, so the backfill
+// folds them there, into the rollup's backfill twins. Unlike the Postgres one below it is idempotent (each run
+// rebuilds the twins and skips rows the live rollup already counted) and bounded by the rollup retention.
+// Usage: OBSERVER_SINK=clickhouse rollup-backfill
+if (args.Length >= 1 && args[0] == "rollup-backfill" && Environment.GetEnvironmentVariable("OBSERVER_SINK") == "clickhouse")
+{
+    var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
+        ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
+    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays);
+    var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, () =>
+    {
+        var fold = new RollupAccumulator();
+        return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
+    }, rollupRetentionDays);
+    Console.WriteLine($"rollup-backfill (clickhouse): folded {result.Spans} spans + {result.Logs} logs into "
+        + $"{result.RollupRows} rollup rows (events since {DateTimeOffset.FromUnixTimeMilliseconds(result.CutoffUnixNano / 1_000_000):u})");
+    return;
+}
+
 // Admin one-shot: backfill the TOBS-25 rollup from existing spans/logs so historical windows are not blank
 // before the rollup started being maintained on admit. Idempotency note: this increments the rollup, so run it
 // once against a fresh rollup. Usage: rollup-backfill
@@ -67,16 +86,12 @@ if (args.Length >= 1 && args[0] == "rollup-backfill")
     {
         await foreach (var s in q.Query<IngestedSpan>().ToAsyncEnumerable())
         {
-            accum.AddSpan(s.ProjectId, s.ServiceId, s.Name, s.StartUnixNano, s.DurationNano, s.StatusCode == 2,
-                s.Fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId),
-                s.ReceivedAt.ToUnixTimeMilliseconds() * 1_000_000L);
+            accum.AddStoredSpan(s);
             spanCount++;
         }
         await foreach (var l in q.Query<IngestedLog>().ToAsyncEnumerable())
         {
-            accum.AddLog(l.ProjectId, l.ServiceId, l.TimeUnixNano, l.SeverityNumber >= 17,
-                l.Fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId),
-                l.ReceivedAt.ToUnixTimeMilliseconds() * 1_000_000L);
+            accum.AddStoredLog(l);
             logCount++;
         }
     }

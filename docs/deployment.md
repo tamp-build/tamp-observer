@@ -61,7 +61,10 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   a composite sink to fan the one admitted batch across both engines. The time-bucketed rollup behind the
   series charts is kept in both: Postgres holds the canonical copy, and ClickHouse keeps its own materialized
   copy (AggregatingMergeTree / SummingMergeTree, native TTL from `OBSERVER_ROLLUP_RETENTION_DAYS`) so its
-  series reads never fall back to a raw scan.
+  series reads never fall back to a raw scan. Telemetry stored before the rollup existed is folded in by the
+  evaluator one-shot `rollup-backfill` run with `OBSERVER_SINK=clickhouse`: it is idempotent (each run rebuilds
+  the backfilled history and never refolds what the live rollup already counted) and bounded by the rollup
+  retention, so it is safe to re-run after an upgrade.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install
