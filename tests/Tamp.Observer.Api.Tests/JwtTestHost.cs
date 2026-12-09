@@ -125,10 +125,13 @@ public sealed class JwtApiFactory(
     FakeSymbolUploadTargets targets,
     RecordingSymbolArtifactStore artifacts,
     bool humansAllowlisted = true,
-    Role humanRole = Role.Editor) : WebApplicationFactory<Program>
+    Role humanRole = Role.Editor,
+    int? maxUploadMb = null) : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
+        if (maxUploadMb is { } mb)
+            builder.UseSetting(SymbolLimits.MaxUploadKey, mb.ToString(System.Globalization.CultureInfo.InvariantCulture));
         builder.ConfigureTestServices(services =>
         {
             services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, o =>

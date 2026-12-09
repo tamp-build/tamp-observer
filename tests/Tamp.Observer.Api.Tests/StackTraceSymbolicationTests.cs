@@ -169,6 +169,96 @@ public sealed class StackTraceSymbolicationTests
         Assert.All(view.Frames, f => Assert.False(f.Symbolicated));
     }
 
+    // ---- the app's own scripts (TOBS-80) ----
+
+    private const string CdnFrame = "\n    at https://cdn.example.net/lib/widget.min.js:1:200";
+
+    private static SourceMapSymbolicator WithMaps(params (string File, string Content)[] maps)
+    {
+        var store = new Artifacts();
+        foreach (var (file, content) in maps)
+            store.Items.Add(new SymbolArtifact
+            {
+                Id = Guid.NewGuid(), ProjectId = P, ServiceId = S, VersionId = V, Kind = SymbolKind.JavaScriptSourceMap,
+                GeneratedFile = file, Content = content, UploadedAtUtc = DateTimeOffset.UtcNow,
+            });
+        return new SourceMapSymbolicator(store);
+    }
+
+    [Fact]
+    public async Task A_third_party_script_is_not_reported_missing_once_the_release_has_maps()
+    {
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", FixtureStack + CdnFrame, Release, WithFixtureMap());
+
+        // vendor.min.js is served from the same origin as the mapped bundle, so it is the app's and still missing.
+        Assert.Equal(["vendor.min.js"], view.MissingArtifacts);
+        Assert.Equal(5, view.Frames.Count);
+        Assert.False(view.Frames[4].Symbolicated);
+    }
+
+    [Fact]
+    public async Task A_fully_mapped_app_is_symbolicated_whatever_third_party_frames_it_calls_through()
+    {
+        var sut = WithMaps(("app.min.js", FixtureMap), ("vendor.min.js", FixtureMap));
+
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", FixtureStack + CdnFrame, Release, sut);
+
+        Assert.True(view.Symbolicated);
+        Assert.Empty(view.MissingArtifacts);
+    }
+
+    [Fact]
+    public async Task The_app_origin_is_wherever_its_mapped_bundles_are_served_from()
+    {
+        // The app ships from its own CDN host: an unmapped chunk there is missing, the analytics tag is not.
+        const string stack = "TypeError: x\n    at u (https://static.example.com/assets/app.min.js:1:555)"
+            + "\n    at https://STATIC.example.com:443/assets/chunk-3.js:1:9"
+            + "\n    at https://tags.example.net/analytics.js:1:5";
+
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", stack, Release, WithFixtureMap());
+
+        Assert.True(view.Symbolicated);
+        Assert.Equal(["chunk-3.js"], view.MissingArtifacts);
+    }
+
+    [Fact]
+    public async Task A_third_party_file_with_an_uploaded_map_is_still_symbolicated()
+    {
+        const string stack = "TypeError: x\n    at u (https://cdn.example.net/app.min.js:1:555)";
+
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", stack, Release, WithFixtureMap());
+
+        Assert.True(view.Symbolicated);
+        Assert.Empty(view.MissingArtifacts);
+    }
+
+    [Fact]
+    public async Task A_stack_of_only_third_party_frames_is_not_missing_anything_when_the_release_has_maps()
+    {
+        const string stack = "Error: blocked\n    at https://tags.example.net/analytics.js:1:5";
+
+        var view = await StackTraceSymbolication.BuildAsync("Error", "blocked", stack, Release, WithFixtureMap());
+
+        Assert.False(view.Symbolicated);
+        Assert.Empty(view.MissingArtifacts);
+    }
+
+    [Fact]
+    public async Task Every_browser_script_counts_while_the_release_has_no_maps()
+    {
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", FixtureStack + CdnFrame, Release, WithMaps());
+
+        Assert.Equal(["app.min.js", "vendor.min.js", "widget.min.js"], view.MissingArtifacts);
+    }
+
+    [Theory]
+    [InlineData("https://App.Example.com:443/a.js", "https://app.example.com")]
+    [InlineData("http://app.example.com:8080/a.js?v=1", "http://app.example.com:8080")]
+    [InlineData("app.js", null)]
+    [InlineData("file:///srv/a.js", null)]
+    public void Origin_is_the_normalised_scheme_host_and_port(string url, string? expected) =>
+        Assert.Equal(expected, StackTraceParser.Origin(url));
+
     [Fact]
     public async Task Unknown_release_leaves_frames_as_captured()
     {

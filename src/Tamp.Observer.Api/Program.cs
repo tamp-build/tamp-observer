@@ -92,7 +92,12 @@ builder.Services.AddSingleton<ISymbolUploadTargets, MartenSymbolUploadTargets>()
 // Replay payload blob store (ADR 0010): the filesystem floor; object storage slots in behind the interface.
 var replayBlobDir = Environment.GetEnvironmentVariable("OBSERVER_REPLAY_BLOB") ?? "./_replay";
 builder.Services.AddSingleton<IReplayBlobStore>(new FileReplayBlobStore(replayBlobDir));
-// Symbolication (ADR 0017): source maps over the Postgres-backed ISymbolArtifactStore.
+// Symbolication (ADR 0017): source maps over the Postgres-backed ISymbolArtifactStore. TOBS-80: uploads are capped
+// (OBSERVER_SYMBOLS_MAX_UPLOAD_MB) and parsed maps are cached by artifact revision within a size budget
+// (OBSERVER_SYMBOLS_CACHE_MB). Read through the configuration so a test host can set them.
+var symbolLimits = SymbolLimits.From(key => builder.Configuration[key]);
+builder.Services.AddSingleton(symbolLimits);
+builder.Services.AddSingleton(new Tamp.Observer.Symbolication.SourceMapCache(symbolLimits.CacheBytes));
 builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceMapSymbolicator>();
 
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
@@ -946,23 +951,31 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async 
 // the same file again replaces it. Editor+ (EditCapturePolicy is the Editor-tier verb today),
 // or a mapped CI machine identity for its listed projects (ADR 0019).
 api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
-        Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file, [Microsoft.AspNetCore.Mvc.FromBody] JsonElement map,
+        Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file,
         HttpContext http, IAllowedIdentityStore allow, SymbolUploadClients uploadClients, ISymbolUploadTargets targets,
-        ISymbolArtifactStore artifacts, CancellationToken ct) =>
+        ISymbolArtifactStore artifacts, SymbolLimits limits, CancellationToken ct) =>
     {
         // Humans: the Editor capability, unchanged. CI machine identities (ADR 0019): only a mapped client id, and
         // only for a project its mapping lists. SaveAsync then refuses a version outside the route's project.
         var denied = await HttpAuthorization.RequireSymbolUploadAsync(http, allow, uploadClients, targets, projectId, ct);
         if (denied is not null)
             return denied;
+        // The body is read here, after the caller is admitted, against the upload cap (TOBS-80), rather than bound
+        // as a JSON parameter: binding would buffer it before any check and keep a parsed copy besides the text.
+        var (map, error) = await SymbolUpload.ReadBodyAsync(http.Request, limits.MaxUploadBytes, ct);
+        if (error is not null)
+            return error;
         var version = await targets.FindVersionAsync(versionId, ct);
-        return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, SymbolUpload.Uploader(http.User), ct);
+        return await SymbolUpload.SaveAsync(projectId, version, file, map!, artifacts, SymbolUpload.Uploader(http.User), ct);
     })
     // The only endpoint that admits machine identities; every other /api route refuses them at admission.
     .AllowSymbolUploadClients()
     .WithName("UploadSourceMap")
+    .Accepts<JsonElement>("application/json")
     .Produces<SymbolArtifactView>()
     .ProducesProblem(StatusCodes.Status400BadRequest)
+    .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
+    .ProducesProblem(StatusCodes.Status415UnsupportedMediaType)
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
