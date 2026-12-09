@@ -9,6 +9,7 @@
   import LockedReason from "../access/LockedReason.svelte";
   import {
     EDITOR_REASON,
+    areaCreateFailure,
     bulkAssign,
     bulkStatus,
     bulkSummary,
@@ -85,12 +86,13 @@
     e.preventDefault();
     if (!newArea.trim() || gate.disabled) return;
     areaError = null;
-    const { data, response } = await api.POST("/api/projects/{projectId}/areas", {
+    const { data, error: problem, response } = await api.POST("/api/projects/{projectId}/areas", {
       params: { path: { projectId } },
       body: { name: newArea },
     });
     if (!data) {
-      areaError = response.status === 400 ? "Use letters, digits, . _ - or / (no spaces)." : `Could not add the area (${response.status}).`;
+      // A refused name says why (TOBS-160).
+      areaError = areaCreateFailure(response.status, problem);
       return;
     }
     newArea = "";
@@ -151,10 +153,19 @@
           {#if areas.length === 0}<p class="muted note">No areas yet. Add the first one below.</p>{/if}
         {/if}
         <form class="add" onsubmit={createAndTag}>
-          <input class="mono" placeholder="new area, e.g. billing" maxlength="64" bind:value={newArea} aria-label="New area name" />
+          <input
+            class="mono"
+            name="name"
+            placeholder="new area, e.g. billing"
+            maxlength="64"
+            bind:value={newArea}
+            aria-label="New area name"
+            aria-invalid={areaError ? "true" : undefined}
+            aria-describedby={areaError ? "err-bulk-area-name" : undefined}
+          />
           <button class="btn" type="submit" disabled={!newArea.trim()}>Add</button>
         </form>
-        {#if areaError}<p class="err note">{areaError}</p>{/if}
+        {#if areaError}<p class="err note" id="err-bulk-area-name" data-field-error="name">{areaError}</p>{/if}
       </div>
     {/if}
   </div>

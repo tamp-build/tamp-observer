@@ -8,7 +8,11 @@ const { GET, PUT, POST, DELETE } = vi.hoisted(() => ({ GET: vi.fn(), PUT: vi.fn(
 vi.mock("./api/client", () => ({ api: { GET, PUT, POST, DELETE } }));
 
 import {
+  AREA_NAME_FIELD,
+  ASSIGNEE_FIELD,
   EDITOR_REASON,
+  areaCreateFailure,
+  assignFailure,
   assignIssue,
   assigneeLabel,
   bulkAssign,
@@ -16,6 +20,7 @@ import {
   bulkSummary,
   bulkTag,
   failureReason,
+  fieldError,
   loadAssignees,
   runBulk,
   selectionAfter,
@@ -75,12 +80,58 @@ describe("failureReason", () => {
     expect(failureReason(400, { title: "assignee must be an admitted user" })).toBe("assignee must be an admitted user");
   });
 
+  it("prefers a validation problem's field messages over its generic title (TOBS-160)", () => {
+    const refused = {
+      title: "One or more validation errors occurred.",
+      errors: { email: ["the assignee must be an admitted user"] },
+    };
+    expect(failureReason(400, refused)).toBe("the assignee must be an admitted user");
+  });
+
   it("falls back to the status in words", () => {
     expect(failureReason(0)).toBe("network error");
     expect(failureReason(400, "plain")).toBe("rejected");
     expect(failureReason(403)).toBe("not allowed");
     expect(failureReason(404, { title: "  " })).toBe("not found");
     expect(failureReason(502)).toBe("HTTP 502");
+  });
+});
+
+describe("refused assignee and area name (TOBS-160)", () => {
+  const problem = (errors: Record<string, string[]>) => ({ title: "One or more validation errors occurred.", status: 400, errors });
+
+  it("reads the field the API keys each refusal by", () => {
+    expect(ASSIGNEE_FIELD).toBe("email");
+    expect(AREA_NAME_FIELD).toBe("name");
+    expect(fieldError(problem({ name: ["bad name"] }), "name")).toBe("bad name");
+    expect(fieldError(problem({ name: ["bad name"] }), "email")).toBeNull();
+    expect(fieldError({ title: "Not Found" }, "name")).toBeNull();
+    expect(fieldError(undefined, "name")).toBeNull();
+  });
+
+  it("says why an assignee was refused, else the status", () => {
+    expect(assignFailure(400, problem({ email: ["the assignee must be an admitted user"] }))).toBe(
+      "Could not assign: the assignee must be an admitted user.",
+    );
+    expect(assignFailure(404, { title: "issue not found" })).toBe("Could not assign (issue not found).");
+    expect(assignFailure(500)).toBe("Could not assign (HTTP 500).");
+  });
+
+  it("says why an area name was refused, else the naming rule for a 400, else the status", () => {
+    expect(areaCreateFailure(400, problem({ name: ["an area name must be 1-64 characters"] }))).toBe(
+      "an area name must be 1-64 characters",
+    );
+    expect(areaCreateFailure(400, problem({ body: ["body is required"] }))).toBe("Use letters, digits, . _ - or / (no spaces).");
+    expect(areaCreateFailure(403)).toBe("Could not add the area (not allowed).");
+  });
+
+  it("names the refused assignee's reason in the sheet's assign result", async () => {
+    PUT.mockResolvedValue(answer(400, undefined, problem({ email: ["the assignee must be an admitted user"] })));
+
+    expect(await assignIssue(P, ID(1), "stranger@example.com")).toEqual({
+      ok: false,
+      reason: "the assignee must be an admitted user",
+    });
   });
 });
 
