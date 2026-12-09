@@ -71,7 +71,7 @@ public static partial class K8sMetrics
     internal static IReadOnlyList<PodMetrics> Merge(string podsJson, string? metricsJson)
     {
         // CPU (millicores) and memory (bytes) per pod, summed across containers.
-        var cpu = new Dictionary<string, double>(StringComparer.Ordinal);
+        var cpu = new Dictionary<string, long?>(StringComparer.Ordinal);
         var mem = new Dictionary<string, long?>(StringComparer.Ordinal);
         if (metricsJson is not null)
         {
@@ -79,13 +79,14 @@ public static partial class K8sMetrics
             foreach (var item in Items(m))
             {
                 var name = item.GetProperty("metadata").GetProperty("name").GetString() ?? "";
-                double c = 0;
+                long? c = 0; // likewise for CPU: one unparseable container makes the pod's CPU unknown
                 long? b = 0; // one unparseable container makes the pod's memory unknown, not under-counted
                 if (item.TryGetProperty("containers", out var containers))
                     foreach (var container in containers.EnumerateArray())
                         if (container.TryGetProperty("usage", out var usage))
                         {
-                            c += Millicores(usage.TryGetProperty("cpu", out var cv) ? cv.GetString() : null);
+                            var milli = Millicores(usage.TryGetProperty("cpu", out var cv) ? cv.GetString() : null);
+                            c = c is { } cs0 && milli is { } cadd ? cs0 + cadd : null;
                             var bytes = MemoryBytes(usage.TryGetProperty("memory", out var mv) ? mv.GetString() : null);
                             b = b is { } sum && bytes is { } add ? sum + add : null;
                         }
@@ -121,7 +122,7 @@ public static partial class K8sMetrics
 
             result.Add(new PodMetrics(
                 name,
-                cpu.TryGetValue(name, out var cc) ? cc : null,
+                cpu.TryGetValue(name, out var cc) ? cc : null, // long? widens to the record's double?
                 mem.TryGetValue(name, out var bb) ? bb : null,
                 restarts, started, ready, phase == "Running"));
         }
@@ -133,27 +134,27 @@ public static partial class K8sMetrics
             ? items.EnumerateArray()
             : [];
 
-    // Kubernetes CPU quantity -> millicores. e.g. "3m" = 3, "123456n" = 0.123, "1" = 1000.
-    internal static double Millicores(string? q)
-    {
-        if (string.IsNullOrWhiteSpace(q)) return 0;
-        if (q.EndsWith('n')) return Num(q) / 1_000_000.0;
-        if (q.EndsWith('u')) return Num(q) / 1_000.0;
-        if (q.EndsWith('m')) return Num(q);
-        return Num(q) * 1000.0; // whole cores
-    }
-
     // Kubernetes resource.Quantity grammar: <signedNumber><suffix>, where the suffix is a binary SI unit
-    // (Ki Mi Gi Ti Pi Ei), a decimal SI unit (m, none, k M G T P E) or a decimal exponent (e/E <signedNumber>).
+    // (Ki Mi Gi Ti Pi Ei), a decimal SI unit (n u m, none, k M G T P E) or a decimal exponent (e/E <signedNumber>).
     // "1E" is exa while "1E3" is an exponent, so the exponent alternative is tried before the single letters.
     // Uppercase K is not in the grammar but is accepted as kilo, as this parser always has.
-    [GeneratedRegex(@"^(?<num>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?<suffix>Ki|Mi|Gi|Ti|Pi|Ei|[eE][+-]?[0-9]+|[mkKMGTPE])?$")]
+    [GeneratedRegex(@"^(?<num>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?<suffix>Ki|Mi|Gi|Ti|Pi|Ei|[eE][+-]?[0-9]+|[numkKMGTPE])?$")]
     private static partial Regex Quantity();
 
     // Kubernetes memory quantity -> bytes, or null when the quantity is missing or not a valid quantity, so the
     // health page shows an unknown rather than a confident wrong number. Fractional bytes round up, matching
     // Kubernetes' own Quantity.Value() (e.g. "129m" is 0.129 bytes and reads as 1).
-    internal static long? MemoryBytes(string? q)
+    internal static long? MemoryBytes(string? q) => ScaledCeiling(q, 0);
+
+    // Kubernetes CPU quantity -> whole millicores, or null when the quantity is missing, not a valid quantity, or
+    // too large to represent. Every spelling is accepted: plain cores ("2", "0.5"), milli ("250m"), micro ("u"),
+    // nano ("n", which metrics.k8s.io reports usage in), decimal SI ("1k") and exponents ("1e3", "5E-1").
+    // Fractional millicores round up, matching Kubernetes' own Quantity.MilliValue() (e.g. "123456n" is 0.123456
+    // millicores and reads as 1, "1n" reads as 1, "0" reads as 0). Rounding happens once per container.
+    internal static long? Millicores(string? q) => ScaledCeiling(q, 3);
+
+    // Parses a quantity and returns ceil(value * 10^decimalShift) as a long, or null when it is invalid or overflows.
+    private static long? ScaledCeiling(string? q, int decimalShift)
     {
         if (string.IsNullOrWhiteSpace(q)) return null;
         var m = Quantity().Match(q.Trim());
@@ -162,30 +163,34 @@ public static partial class K8sMetrics
         {
             var value = decimal.Parse(m.Groups["num"].Value, NumberStyles.Float, CultureInfo.InvariantCulture);
             var suffix = m.Groups["suffix"].Value;
-            value = suffix switch
+            // Binary suffixes multiply first; every decimal suffix is a power of ten folded into one scaling step.
+            var exponent = decimalShift;
+            switch (suffix)
             {
-                "" => value,
-                "Ki" => value * (1L << 10),
-                "Mi" => value * (1L << 20),
-                "Gi" => value * (1L << 30),
-                "Ti" => value * (1L << 40),
-                "Pi" => value * (1L << 50),
-                "Ei" => value * (1L << 60),
-                "m" => value / 1000m,
-                "k" or "K" => value * 1e3m,
-                "M" => value * 1e6m,
-                "G" => value * 1e9m,
-                "T" => value * 1e12m,
-                "P" => value * 1e15m,
-                "E" => value * 1e18m,
-                _ => ScaleByPowerOfTen(value, int.Parse(suffix[1..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture)),
-            };
-            var bytes = decimal.Ceiling(value);
-            return bytes is >= long.MinValue and <= long.MaxValue ? (long)bytes : null;
+                case "": break;
+                case "Ki": value *= 1L << 10; break;
+                case "Mi": value *= 1L << 20; break;
+                case "Gi": value *= 1L << 30; break;
+                case "Ti": value *= 1L << 40; break;
+                case "Pi": value *= 1L << 50; break;
+                case "Ei": value *= 1L << 60; break;
+                case "n": exponent -= 9; break;
+                case "u": exponent -= 6; break;
+                case "m": exponent -= 3; break;
+                case "k" or "K": exponent += 3; break;
+                case "M": exponent += 6; break;
+                case "G": exponent += 9; break;
+                case "T": exponent += 12; break;
+                case "P": exponent += 15; break;
+                case "E": exponent += 18; break;
+                default: exponent += Math.Clamp(int.Parse(suffix[1..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture), -10_000, 10_000); break;
+            }
+            var scaled = decimal.Ceiling(ScaleByPowerOfTen(value, exponent));
+            return scaled is >= long.MinValue and <= long.MaxValue ? (long)scaled : null;
         }
         catch (OverflowException)
         {
-            return null; // e.g. "1e40": a valid quantity, but not a byte count this can represent.
+            return null; // e.g. "1e40": a valid quantity, but not a count this can represent.
         }
     }
 
@@ -198,18 +203,10 @@ public static partial class K8sMetrics
             for (var i = 0; i < exponent; i++) value *= 10;   // throws OverflowException past decimal's range
             return value;
         }
-        // Below 10^-28 a decimal mantissa can never reach one byte, so the true value is a sliver either side of
-        // zero; return one that rounds up the way that sliver would (1 byte if positive, 0 if negative).
+        // Below 10^-28 a decimal mantissa can never reach one unit, so the true value is a sliver either side of
+        // zero; return one that rounds up the way that sliver would (1 unit if positive, 0 if negative).
         if (exponent < -28) return value > 0 ? 1 : 0;
         for (var i = 0; i < -exponent; i++) value /= 10;
         return value;
-    }
-
-    private static double Num(string q)
-    {
-        var span = q.AsSpan();
-        var end = 0;
-        while (end < span.Length && (char.IsDigit(span[end]) || span[end] == '.' || span[end] == '-' || span[end] == '+')) end++;
-        return double.TryParse(span[..end], System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 0;
     }
 }
