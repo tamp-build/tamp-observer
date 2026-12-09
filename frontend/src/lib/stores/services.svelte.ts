@@ -27,7 +27,7 @@ class ServiceState {
     return this.byProject[projectId]?.[serviceId] ?? "-";
   }
 
-  /** The raw service.namespace values for a project (an Area is a service namespace today, TOBS-32). */
+  /** The raw service.namespace values for a project (area: falls back to them for untagged issues, TOBS-72). */
   namespacesOf(projectId: string): (string | null)[] {
     return this.namespaces[projectId] ?? [];
   }

@@ -809,8 +809,8 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
     .Produces(StatusCodes.Status403Forbidden);
 
 // Issues: the error-grouping surface (ADR 0015). ViewErrors. `q` is the list's query grammar (TOBS-32:
-// is:/service:/version:/area: + free text, see IssueQueryParser), evaluated in the store so it reaches every
-// issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
+// is:/service:/version:/area: + free text, see IssueQueryParser; area: matches triage tags, falling back to the
+// service namespace for untagged issues, TOBS-72), evaluated in the store so it reaches every issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
 api.MapGet("/projects/{projectId:guid}/issues", async (
         Guid projectId, string? status, Guid? service, int? limit, string? q, string? sort,
         HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, IDocumentStore docs, CancellationToken ct) =>
@@ -824,8 +824,9 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
             return Results.BadRequest(string.Join("; ", terms.Errors));
         if (!IssueQueryParser.TryParseSort(sort, out var order))
             return Results.BadRequest("sort must be one of: last, first, events");
-        var (catalogServices, catalogVersions) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
-        var filter = IssueQueryResolver.Resolve(projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100);
+        var (catalogServices, catalogVersions, catalogAreas) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
+        var filter = IssueQueryResolver.Resolve(
+            projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100, catalogAreas);
         return Results.Ok(await issues.QueryAsync(filter, ct));
     })
     .WithName("ListIssues")
