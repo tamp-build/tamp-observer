@@ -657,16 +657,42 @@ api.MapGet("/projects/{projectId:guid}/sessions", async (
         HttpContext http,
         IAllowedIdentityStore allow,
         IReplaySessionStore sessions,
+        IObservabilityStore store,
         CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewReplay, ct);
         if (denied is not null)
             return denied;
 
-        return Results.Ok(await sessions.ListAsync(projectId, limit ?? 50, ct));
+        return Results.Ok(await SessionViews.ListAsync(projectId, limit ?? 50, sessions, store, ct));
     })
     .WithName("ListReplaySessions")
-    .Produces<IReadOnlyList<ReplaySessionSummary>>()
+    .Produces<IReadOnlyList<SessionListItem>>()
+    .Produces(StatusCodes.Status401Unauthorized)
+    .Produces(StatusCodes.Status403Forbidden);
+
+// One session's metadata + its correlated server errors (TOBS-30): header pills, issue/trace links and the
+// timeline's server-error marks. ViewReplay.
+api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}", async (
+        Guid projectId,
+        string sessionId,
+        HttpContext http,
+        IAllowedIdentityStore allow,
+        IReplaySessionStore sessions,
+        IObservabilityStore store,
+        IIssueStore issues,
+        CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewReplay, ct);
+        if (denied is not null)
+            return denied;
+
+        var view = await SessionViews.DetailAsync(projectId, sessionId, sessions, store, issues, ct);
+        return view is null ? Results.NotFound() : Results.Ok(view);
+    })
+    .WithName("ReplaySessionDetail")
+    .Produces<SessionDetailView>()
+    .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status401Unauthorized)
     .Produces(StatusCodes.Status403Forbidden);
 

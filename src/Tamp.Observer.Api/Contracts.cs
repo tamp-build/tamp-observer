@@ -49,6 +49,24 @@ public sealed record LogsOnTrace(int Total, int ErrorCount, int WarnCount, strin
 
 public sealed record ReplayLink(string SessionId, bool Available, int EventCount);
 
+/// <summary>A row of the session list (TOBS-30): the replay metadata plus how many distinct Issues the session
+/// hit. <see cref="IssueCount"/> is null when the read tier cannot answer, so the UI shows "unknown", not 0.
+/// <see cref="Attributes"/> is whatever the capture stamped (environment, version, masking, identity mode).</summary>
+public sealed record SessionListItem(
+    string SessionId, DateTimeOffset StartedAtUtc, DateTimeOffset LastEventAtUtc, int EventCount, long PayloadBytes,
+    string? StartUrl, string? UserAgent, IReadOnlyDictionary<string, string> Attributes, int? IssueCount);
+
+/// <summary>A server-side error occurrence correlated to a session by its id (TOBS-30), resolved to its Issue
+/// when one exists. Drives the replay timeline's error marks, the overlay pill and the header links.</summary>
+public sealed record SessionServerError(
+    long AtUnixNano, string Source, Guid? IssueId, string? ErrorType, string? TraceId, string? SpanId);
+
+/// <summary>One session's metadata and its correlated server errors, oldest first (TOBS-30).</summary>
+public sealed record SessionDetailView(
+    string SessionId, DateTimeOffset StartedAtUtc, DateTimeOffset LastEventAtUtc, int EventCount, int ChunkCount,
+    long PayloadBytes, string? StartUrl, string? UserAgent, IReadOnlyDictionary<string, string> Attributes,
+    IReadOnlyList<SessionServerError> ServerErrors);
+
 /// <summary>The instance enforcement posture (ADR 0002).</summary>
 public sealed record EnforcementView(string Mode, bool Locked);
 

@@ -128,6 +128,18 @@ public interface IObservabilityStore
     /// session (the replay page) and resolves back to its Issue via the occurrence fingerprint.</summary>
     Task<IssueOccurrence?> GetLatestOccurrenceBySessionAsync(Guid projectId, string sessionId, CancellationToken ct = default);
 
+    /// <summary>Every error occurrence (span or log carrying an Issue fingerprint) tied to a session id, oldest
+    /// first, bounded by <paramref name="limit"/> (TOBS-30). Drives the replay timeline's correlated server-error
+    /// marks and the "server error in N s" overlay. Default empty until a provider implements it.</summary>
+    Task<IReadOnlyList<IssueOccurrence>> GetOccurrencesBySessionAsync(Guid projectId, string sessionId, int limit = 100, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<IssueOccurrence>>([]);
+
+    /// <summary>For each of the given sessions, the number of distinct Issues it hit (TOBS-30). Drives the error
+    /// column of the session list ("which session is worth replaying?"). Sessions with no error are absent from
+    /// the map. Returns null when the provider cannot answer, so the UI can say "unknown" rather than "0".</summary>
+    Task<IReadOnlyDictionary<string, int>?> GetSessionIssueCountsAsync(Guid projectId, IReadOnlyCollection<string> sessionIds, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyDictionary<string, int>?>(null);
+
     /// <summary>The latest error occurrence within a trace, or null. Anchors the correlation walk on a trace
     /// (the trace page) and resolves back to its Issue via the occurrence fingerprint.</summary>
     Task<IssueOccurrence?> GetLatestOccurrenceByTraceAsync(Guid projectId, string traceId, CancellationToken ct = default);

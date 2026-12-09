@@ -119,6 +119,49 @@ public sealed class DuckDbTierTests : IAsyncLifetime
         Assert.Equal(25, series[1].Value);
     }
 
+    [Fact]
+    public async Task Session_occurrences_and_issue_counts_via_duckdb()
+    {
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        await using (var s = _store.LightweightSession())
+        {
+            IngestedSpan Span(string session, long at, string? fp) => new()
+            {
+                ProjectId = project, ServiceId = service, VersionId = Guid.NewGuid(), TraceId = $"t-{at}",
+                SpanId = Guid.NewGuid().ToString("N")[..16], Name = "op", StartUnixNano = at, EndUnixNano = at + 1,
+                DurationNano = 1, StatusCode = fp is null ? 0 : 2, Fingerprint = fp,
+                Attributes = new Dictionary<string, string> { ["tamp.session.id"] = session },
+                ReceiptId = "r", ReceivedAt = DateTimeOffset.UtcNow,
+            };
+            s.Store(Span("s1", 3000, "fp-b"));
+            s.Store(Span("s1", 1000, "fp-a"));
+            s.Store(Span("s1", 1500, null));
+            s.Store(Span("s2", 1200, "fp-a"));
+            s.Store(new IngestedLog
+            {
+                ProjectId = project, ServiceId = service, VersionId = Guid.NewGuid(), TimeUnixNano = 2000,
+                SeverityNumber = 17, Body = "boom", Fingerprint = "fp-a",
+                Attributes = new Dictionary<string, string> { ["tamp.session.id"] = "s1" },
+                ReceiptId = "r", ReceivedAt = DateTimeOffset.UtcNow,
+            });
+            await s.SaveChangesAsync();
+        }
+
+        var occ = await _reads.GetOccurrencesBySessionAsync(project, "s1");
+        Assert.Equal([1000L, 2000L, 3000L], occ.Select(o => o.AtUnixNano));
+        Assert.Equal(["span", "log", "span"], occ.Select(o => o.Source));
+        Assert.Equal("t-1000", occ[0].TraceId);
+        Assert.Equal(service, occ[0].ServiceId);
+
+        var counts = await _reads.GetSessionIssueCountsAsync(project, ["s1", "s2", "s-none"]);
+        Assert.NotNull(counts);
+        Assert.Equal(2, counts!["s1"]);
+        Assert.Equal(1, counts["s2"]);
+        Assert.False(counts.ContainsKey("s-none"));
+        Assert.Empty((await _reads.GetSessionIssueCountsAsync(project, []))!);
+    }
+
     private async Task StoreSpans(Guid project, Guid service, Guid version, string trace,
         params (string name, long start, long duration, int status)[] spans)
     {
