@@ -212,10 +212,46 @@ public sealed class HealthLogicTests
     }
 
     [Fact]
-    public void A_raw_bucket_fault_that_paused_admission_gives_the_admission_paused_reason()
+    public void A_raw_bucket_fault_that_paused_admission_makes_the_evaluator_stage_critical_with_the_admission_paused_reason()
     {
+        // Critical, matching the health event the same fault raises (HealthRules: crit once admission has paused).
         var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, RawBucket(50_000, paused: true)).Single(p => p.Name == "Evaluator");
-        Assert.Equal(("warn", StageReasons.AdmissionPaused), (stage.Status, stage.Reason));
+        Assert.Equal(("crit", StageReasons.AdmissionPaused), (stage.Status, stage.Reason));
+    }
+
+    [Fact]
+    public void Raw_bucket_fault_status_is_crit_when_admission_paused_warn_when_held_else_ok()
+    {
+        Assert.Equal("ok", HealthLogic.RawBucketFaultStatus(null));
+        Assert.Equal("ok", HealthLogic.RawBucketFaultStatus(RawBucket(0)));
+        Assert.Equal("ok", HealthLogic.RawBucketFaultStatus(RawBucket(0, paused: true)));
+        Assert.Equal("warn", HealthLogic.RawBucketFaultStatus(RawBucket(3)));
+        Assert.Equal("crit", HealthLogic.RawBucketFaultStatus(RawBucket(3, paused: true)));
+    }
+
+    private static string EvaluatorRow(ValkeyHealth? valkey, RawBucketStatus? report) =>
+        HealthLogic.Components(valkey, valkey is not null, postgresOk: true, [], Now, report).Single(c => c.Name == "Evaluator").Status;
+
+    [Fact]
+    public void The_evaluator_component_row_reflects_the_raw_bucket_fault_not_only_lag()
+    {
+        Assert.Equal("ok", EvaluatorRow(null, null));
+        Assert.Equal("ok", EvaluatorRow(null, RawBucket(0)));
+        Assert.Equal("warn", EvaluatorRow(Valkey(("raw", 9000, "warn")), null));
+        Assert.Equal("warn", EvaluatorRow(null, RawBucket(3)));
+        Assert.Equal("crit", EvaluatorRow(null, RawBucket(3, paused: true)));
+        // The worse of the two wins: a paused fault is critical even while a stream also lags.
+        Assert.Equal("crit", EvaluatorRow(Valkey(("raw", 9000, "warn")), RawBucket(3, paused: true)));
+        Assert.Equal("warn", EvaluatorRow(Valkey(("raw", 9000, "warn")), RawBucket(3)));
+    }
+
+    [Fact]
+    public void The_evaluator_component_row_and_stage_agree_on_a_raw_bucket_fault()
+    {
+        foreach (var report in new[] { RawBucket(0), RawBucket(3), RawBucket(3, paused: true) })
+            Assert.Equal(
+                HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator").Status,
+                EvaluatorRow(null, report));
     }
 
     [Fact]

@@ -16,7 +16,7 @@
   import DeliveryList from "../../components/alerts/DeliveryList.svelte";
   import { healthAlertLabel, healthAlertTitle } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, stageLabel, until, valkeyConfigured } from "../../health";
+  import { age, componentLabel, eventDuration, eventStatus, eventTime, keep, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, until, valkeyConfigured } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
   type HealthEvents = components["schemas"]["HealthEventsView"];
@@ -175,7 +175,7 @@
     <div class="row-between"><h2 class="h">Ingest pipeline · live</h2></div>
     <div class="stages">
       {#each data.pipeline as stage, i (stage.name)}
-        <div class="stage {stage.status === 'warn' ? 'w' : stage.status === 'off' ? 'x' : ''}">
+        <div class="stage {stageClass(stage.status)}">
           <div class="stage-top">
             <strong>{stage.name}</strong>
             {#if stage.tag}<span class="tag">{stage.tag}</span>{/if}
@@ -459,6 +459,7 @@
   .stages { display: flex; flex-wrap: wrap; align-items: stretch; gap: var(--gap-1); }
   .stage { flex: 1 1 130px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-panel); }
   .stage.w { border-color: #5c4a1a; background: #1a160b; }
+  .stage.c { border-color: var(--err-outline); background: var(--err-bg); }
   .stage.x { border-style: dashed; background: transparent; }
   .stage-top { display: flex; align-items: center; gap: 6px; }
   .flow { display: flex; align-items: center; color: var(--muted); }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageLabel, thresholdY, until, valkeyConfigured } from "./health";
+import { age, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, valkeyConfigured } from "./health";
 
 // The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
 // sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
@@ -172,6 +172,7 @@ describe("stageLabel", () => {
     expect(stageLabel("warn", "lagging")).toBe("Lagging");
     expect(stageLabel("warn", "delete-failing")).toBe("Delete failing");
     expect(stageLabel("warn", "admission-paused")).toBe("Admission paused");
+    expect(stageLabel("crit", "admission-paused")).toBe("Admission paused");
     expect(stageLabel("crit", "unreachable")).toBe("Unreachable");
   });
   it("reads ok and off the same whatever the reason", () => {
@@ -191,6 +192,16 @@ describe("stageLabel", () => {
     expect(stageLabel("warn", "spool-orphans")).toBe("Degraded");
     expect(stageLabel("crit", "something-new")).toBe("Down");
     expect(stageLabel("warn", "toString")).toBe("Degraded");
+  });
+});
+
+describe("stageClass", () => {
+  it("gives warn, crit and off stages their own card style and ok none", () => {
+    expect(stageClass("warn")).toBe("w");
+    expect(stageClass("crit")).toBe("c");
+    expect(stageClass("off")).toBe("x");
+    expect(stageClass("ok")).toBe("");
+    expect(stageClass("unknown")).toBe("");
   });
 });
 

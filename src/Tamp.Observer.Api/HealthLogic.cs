@@ -106,9 +106,10 @@ public static class HealthLogic
                         ? ["unreachable"]
                         : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
                 null, ValkeyReason(valkeyStatus)),
-            // A raw-bucket removal fault (TOBS-116) is the evaluator's: it consumed events it could not remove.
+            // A raw-bucket removal fault (TOBS-116) is the evaluator's: it consumed events it could not remove. Once
+            // admission has paused it is critical, matching the health event (TOBS-119).
             rawBucket is { IsFaulted: true } fault
-                ? new("Evaluator", "warn",
+                ? new("Evaluator", RawBucketFaultStatus(fault),
                     [".NET workers", $"{quarantineTotal} quarantined",
                         fault.AdmissionPaused
                             ? $"{fault.HeldItems:N0} consumed not removable · admission paused"
@@ -133,6 +134,16 @@ public static class HealthLogic
         _ => null,
     };
 
+    /// <summary>The status a raw-bucket removal fault gives the Evaluator (TOBS-119): crit once admission has paused
+    /// (nothing new is admitted, as the critical health event says), warn while events are only held, ok with no
+    /// fault. Shared by the pipeline stage and the components row so both read the same.</summary>
+    public static string RawBucketFaultStatus(RawBucketStatus? status) => status switch
+    {
+        not { IsFaulted: true } => "ok",
+        { AdmissionPaused: true } => "crit",
+        _ => "warn",
+    };
+
     /// <summary>The reason code for a raw-bucket removal fault on the Evaluator stage (TOBS-119): admission paused
     /// when the reader has stopped admitting, else delete failing; null when there is no fault.</summary>
     public static string? RawBucketReason(RawBucketStatus? status) => status switch
@@ -145,19 +156,23 @@ public static class HealthLogic
     /// <summary>
     /// The components table. Valkey is optional: with none configured its row reads "off" (not configured), never
     /// critical, so the health watcher never opens an event for it (<see cref="HealthRules"/> only acts on warn and
-    /// crit). Postgres is required, so unreachable is critical.
+    /// crit). Postgres is required, so unreachable is critical. The Evaluator row warns for a lagging stream and for
+    /// a raw-bucket removal fault, and is critical once that fault has paused admission (TOBS-119).
     /// </summary>
     public static IReadOnlyList<ComponentHealth> Components(
-        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, IReadOnlyList<PodMetrics> pods, DateTimeOffset now)
+        ValkeyHealth? valkey, bool valkeyConfigured, bool postgresOk, IReadOnlyList<PodMetrics> pods, DateTimeOffset now,
+        RawBucketStatus? rawBucket = null)
     {
         var lagging = valkey?.LaggingCount ?? 0;
         // A lagging stream shows on the Evaluator row (it is the one falling behind), not on Valkey.
         var valkeyStatus = !valkeyConfigured ? "off" : valkey is null ? "crit" : "ok";
+        var fault = RawBucketFaultStatus(rawBucket);
+        var evaluatorStatus = fault != "ok" ? fault : lagging > 0 ? "warn" : "ok";
         return
         [
             Component("API", "api", "serves UI + DuckDB", "ok", pods, now),
             Component("Collector", "collector", "Go OTel", "ok", pods, now),
-            Component("Evaluator", "evaluator", ".NET workers", lagging > 0 ? "warn" : "ok", pods, now),
+            Component("Evaluator", "evaluator", ".NET workers", evaluatorStatus, pods, now),
             Component("Valkey", "valkey", valkeyConfigured ? "streams" : "not configured", valkeyStatus, pods, now),
             Component("Postgres", "postgres", "write store", postgresOk ? "ok" : "crit", pods, now),
             Component("Dex", "dex", "OIDC broker", "ok", pods, now),

@@ -153,6 +153,12 @@ export function stageLabel(status: string, reason?: string | null): string {
   return status === "warn" ? "Degraded" : "Down";
 }
 
+/** A pipeline stage card's modifier class: w for warn, c for crit (TOBS-119, so a down stage stands out like a
+ *  lagging one), x for off (dashed, not configured), none for ok or anything unknown. */
+export function stageClass(status: string): string {
+  return status === "warn" ? "w" : status === "crit" ? "c" : status === "off" ? "x" : "";
+}
+
 /** Whether the report says Valkey is configured: its component row reads "off" when it is not. */
 export function valkeyConfigured(components: { name: string; status: string }[] | null | undefined): boolean {
   return (components ?? []).find((c) => c.name === "Valkey")?.status !== "off";

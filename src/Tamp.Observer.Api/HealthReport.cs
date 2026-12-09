@@ -58,7 +58,7 @@ public static class StageReasons
     /// <summary>Consumed events the evaluator could not remove from the raw bucket (status warn, TOBS-116).</summary>
     public const string DeleteFailing = "delete-failing";
 
-    /// <summary>Removal is failing and the reader holds as many as it can track, so it admits nothing new (status warn).</summary>
+    /// <summary>Removal is failing and the reader holds as many as it can track, so it admits nothing new (status crit).</summary>
     public const string AdmissionPaused = "admission-paused";
 }
 public sealed record ValkeyHealth(ValkeyServer Server, IReadOnlyList<StreamStat> Streams, int LaggingCount);
@@ -145,7 +145,7 @@ public static class HealthReport
         var pgOk = pg is not null;
         var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal, rawBucket);
         var (overall, overallMsg) = HealthLogic.Overall(valkey, valkeyConfigured, pgOk, rawBucket);
-        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now);
+        var components = HealthLogic.Components(valkey, valkeyConfigured, pgOk, pods, now, rawBucket);
 
         return new HealthView(
             overall, overallMsg, kpis, pipeline, valkey, pg,
