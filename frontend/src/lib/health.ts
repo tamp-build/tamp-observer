@@ -125,3 +125,50 @@ export function keep(days: Num): string {
   if (n == null) return "not reported";
   return n === 1 ? "1 day" : `${n} days`;
 }
+
+// ----- health-event log (TOBS-33) -----
+
+/** How a health event reads in the log: its status pill (an open warning by severity, a closed one as resolved,
+ *  an informational one as info) and its severity label. */
+export function eventStatus(e: { severity: string; ongoing: boolean; endedAt?: string | null }): { label: string; pill: string } {
+  if (e.severity === "info") return { label: "Info", pill: "off" };
+  if (!e.ongoing) return { label: "Resolved", pill: "ok" };
+  return e.severity === "crit" ? { label: "Critical", pill: "crit" } : { label: "Warning", pill: "warn" };
+}
+
+/** The severity column: Critical, Warning or Info (anything unknown reads as itself). */
+export function severityName(severity: string): string {
+  return severity === "crit" ? "Critical" : severity === "warn" ? "Warning" : severity === "info" ? "Info" : severity;
+}
+
+/** An event time: "14:02" when it is on the same UTC day as now, else "Dec 8 14:02". UTC, like the alerts. */
+export function eventTime(iso: string | null | undefined, now: number): string {
+  if (!iso) return "n/a";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "n/a";
+  const hm = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+  const n = new Date(now);
+  const sameDay = d.getUTCFullYear() === n.getUTCFullYear() && d.getUTCMonth() === n.getUTCMonth() && d.getUTCDate() === n.getUTCDate();
+  if (sameDay) return hm;
+  const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()];
+  return `${month} ${d.getUTCDate()} ${hm}`;
+}
+
+/** An event duration in whole units: "45s", "4m 30s", "2h 5m", "3d 4h". Null (an instant) reads as an empty
+ *  string; an ongoing event's duration is so far, which the caller marks. */
+export function eventDuration(v: Num): string {
+  const n = num(v);
+  if (n == null) return "";
+  const s = Math.max(0, Math.round(n));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
+/** The channels a health event can be sent to by hand: enabled, configured and allowed under the current mode. */
+export function sendableChannels(
+  channels: { type: string; label: string; enabled: boolean; configured: boolean; allowedUnderMode: boolean }[] | null | undefined,
+): { type: string; label: string }[] {
+  return (channels ?? []).filter((c) => c.enabled && c.configured && c.allowedUnderMode).map((c) => ({ type: c.type, label: c.label }));
+}

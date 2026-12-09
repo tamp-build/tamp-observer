@@ -62,6 +62,7 @@ public static class ChannelMapper
     [
         new("NewIssue", "New issue", false),
         new("RegressedIssue", "Regressed issue", false),
+        new("Health", "Health warning (opened, resolved)", false),
         new("Spike", "Spike (errors/min over baseline)", true),
         new("Threshold", "Threshold", true),
         new("Heartbeat", "Heartbeat (telemetry stopped)", true),

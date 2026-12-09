@@ -277,4 +277,37 @@ public sealed class HealthLogicTests
         Assert.Equal("off", neverRan.Status);
         Assert.Empty(neverRan.Types);
     }
+
+    [Fact]
+    public void Scheduler_state_is_off_failed_missed_or_ok()
+    {
+        Assert.Equal("off", HealthLogic.SchedulerState(null, Now));
+        Assert.Equal("off", HealthLogic.SchedulerState(Status(lastRun: null), Now));
+        Assert.Equal("failed", HealthLogic.SchedulerState(Status(Now.AddHours(-3), "boom"), Now)); // failed wins
+        Assert.Equal("missed", HealthLogic.SchedulerState(Status(Now.AddHours(-2).AddSeconds(-1)), Now));
+        Assert.Equal("ok", HealthLogic.SchedulerState(Status(Now.AddHours(-2)), Now));
+        var noInterval = Status(Now.AddDays(-9));
+        noInterval.IntervalMinutes = 0;
+        Assert.Equal("ok", HealthLogic.SchedulerState(noInterval, Now));
+    }
+
+    [Fact]
+    public void Retention_shows_the_health_event_log_with_its_own_keep_window()
+    {
+        RetentionInventoryRow[] inventory = [new("health-events", 64, DaysAgo(3))];
+        var status = Status(Now.AddMinutes(-10));
+        status.HealthEventRetentionDays = 14;
+        status.LastHealthEventsRemoved = 5;
+
+        var r = HealthLogic.Retention(inventory, status, Now);
+        var row = Assert.Single(r.Types);
+        Assert.Equal(("Health events", 14, "ok"), (row.Label, row.KeepDays!.Value, row.Status));
+        Assert.Equal(15, r.LastPurgeRemoved); // 7 telemetry + 3 rollup + 5 health events
+
+        // An evaluator that predates the log reports 0: shown as not reported, not "keep 0 days".
+        status.HealthEventRetentionDays = 0;
+        var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Null(old.KeepDays);
+        Assert.Equal("off", old.Status);
+    }
 }

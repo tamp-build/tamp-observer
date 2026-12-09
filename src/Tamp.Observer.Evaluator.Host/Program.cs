@@ -27,6 +27,8 @@ var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? 
 // the Postgres prune service below.
 var telemetryRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_TELEMETRY_RETENTION_DAYS"), out var td) && td > 0 ? td : 30;
 var rollupRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ROLLUP_RETENTION_DAYS"), out var rd) && rd > 0 ? rd : 90;
+// Keep window of the health-event log (TOBS-33): closed events older than this are pruned; open ones never are.
+var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_RETENTION_DAYS"), out var hd) && hd > 0 ? hd : 30;
 
 // Admin one-shot: create the trust-root Project (ADR 0007: a human creates projects; they are never
 // auto-created from telemetry). Usage: create-project <key> [name]
@@ -114,6 +116,9 @@ if (sinkTier == "clickhouse")
 // The evaluator owns the materialized rollup schema (TOBS-25), as it is the writer. Postgres is always the
 // system of record, so ensure the rollup tables exist on every boot, regardless of the telemetry-tier dial.
 await RollupSchema.EnsureAsync(connectionString);
+// The health-event log (TOBS-33) is written by the API's health watcher, but the retention pass here prunes it
+// and records purges in it, so ensure it too (idempotent and serialized against the API's own ensure).
+await HealthEventSchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(_ => rawBucketTier switch
 {
@@ -150,10 +155,12 @@ builder.Services.AddSingleton<IAlertDispatcher>(sp =>
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
-// Retention (TOBS-24 raw telemetry + TOBS-25 rollup), pruned hourly. Windows are configured at the top; raw
-// spans/logs/metrics default to 30 days, the rollup to 90. Issues/entities/auth are never pruned.
+// Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events), pruned hourly. Windows are
+// configured at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health events to 30.
+// Issues/entities/auth are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
-    new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1))));
+    new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
+        TimeSpan.FromDays(healthEventRetentionDays))));
 
 await builder.Build().RunAsync();

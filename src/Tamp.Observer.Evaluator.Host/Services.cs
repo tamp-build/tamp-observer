@@ -42,20 +42,6 @@ sealed class DbChannelAlertDispatcher(
     {
         await using var session = store.QuerySession();
         var settings = await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId, ct);
-
-        IReadOnlyList<INotificationChannel> channels;
-        IReadOnlyDictionary<AlertKind, IReadOnlySet<string>>? routing = null;
-        if (settings is not null && (settings.Smtp.Enabled || settings.Slack.Enabled || settings.Telegram.Enabled))
-        {
-            channels = ChannelFactory.BuildEnabled(settings, http);
-            var map = ChannelFactory.Routing(settings);
-            routing = map.Count > 0 ? map : null; // no saved matrix: deliver every kind to every enabled channel.
-        }
-        else
-        {
-            channels = envFallback;
-        }
-
-        await new AlertDispatcher(channels, routing: routing).DispatchAsync(alerts, gate, ct);
+        await ChannelFactory.Dispatcher(settings, http, envFallback).DispatchAsync(alerts, gate, ct);
     }
 }

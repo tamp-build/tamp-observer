@@ -100,6 +100,15 @@ spec:
             - name: OBSERVER_SELF_ENV
               value: {{ .Release.Namespace | quote }}
             {{- end }}
+            # Health watcher and the persisted health-event log (TOBS-33).
+            - name: OBSERVER_HEALTH_WATCH_ENABLED
+              value: {{ ternary "1" "0" .Values.api.healthEvents.enabled | quote }}
+            - name: OBSERVER_HEALTH_WATCH_INTERVAL_SEC
+              value: {{ .Values.api.healthEvents.intervalSec | toString | quote }}
+            - name: OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC
+              value: {{ .Values.api.healthEvents.openAfterSec | toString | quote }}
+            - name: OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC
+              value: {{ .Values.api.healthEvents.closeAfterSec | toString | quote }}
           ports:
             - name: http
               containerPort: 8080

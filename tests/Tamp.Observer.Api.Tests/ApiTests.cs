@@ -151,4 +151,30 @@ public sealed class ApiTests
         Assert.Equal(FakeObservabilityStore.Latency.Count, latency!.Count);
         Assert.Equal(FakeObservabilityStore.Latency.P99, latency.P99);
     }
+
+    [Theory]
+    [InlineData("GET", "/api/health/events")]
+    [InlineData("POST", "/api/health/events/1/send/smtp")]
+    public async Task Health_event_log_is_admin_only(string method, string url)
+    {
+        using var app = new ApiFactory(role: Domain.Role.Viewer);
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "viewer-1");
+
+        var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod(method), url));
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Sending_a_health_event_to_an_unknown_channel_type_is_not_found()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin-1");
+
+        var response = await client.PostAsync("/api/health/events/1/send/pager", null);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
 }

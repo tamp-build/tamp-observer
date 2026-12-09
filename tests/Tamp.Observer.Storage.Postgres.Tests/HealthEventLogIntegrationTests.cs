@@ -1,0 +1,207 @@
+using Marten;
+using Npgsql;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Postgres;
+using Testcontainers.PostgreSql;
+using Xunit;
+
+namespace Tamp.Observer.Storage.Postgres.Tests;
+
+/// <summary>
+/// The persisted health-event log against a real Postgres (TOBS-33): the table is created idempotently (and
+/// safely when two hosts race at startup), at most one event per (component, rule) is open, open events read back
+/// for a restarted watcher, the advisory lock admits one writer at a time and hands over when the holder goes, and
+/// the retention pass prunes closed events past their keep window (never open ones) and logs its purges.
+/// </summary>
+[Trait("Category", "Integration")]
+public sealed class HealthEventLogIntegrationTests : IAsyncLifetime
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+    private string _conn = null!;
+
+    public async Task InitializeAsync()
+    {
+        await _postgres.StartAsync();
+        _conn = _postgres.GetConnectionString();
+    }
+
+    public async Task DisposeAsync() => await _postgres.DisposeAsync();
+
+    [Fact]
+    public async Task Ensure_is_idempotent_and_safe_to_race()
+    {
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => HealthEventSchema.EnsureAsync(_conn)));
+        await HealthEventSchema.EnsureAsync(_conn);
+
+        await using var conn = new NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = 'observer' AND tablename = 'observer_health_event'", conn);
+        Assert.Equal(3L, await cmd.ExecuteScalarAsync()); // pkey, open (partial unique), started
+    }
+
+    [Fact]
+    public async Task Reads_before_the_table_exists_are_empty_not_errors()
+    {
+        Assert.Empty(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10));
+        Assert.Null(await HealthEventLog.GetAsync(_conn, 1));
+        Assert.Equal(0, await HealthEventSchema.PruneAsync(_conn, T0));
+    }
+
+    [Fact]
+    public async Task One_open_event_per_component_and_rule_that_closes_with_its_end()
+    {
+        await HealthEventSchema.EnsureAsync(_conn);
+        var (first, created) = await HealthEventLog.OpenAsync(_conn, "Valkey", "status", "warn", "Valkey is degraded.", T0);
+        Assert.True(created);
+        var (again, createdAgain) = await HealthEventLog.OpenAsync(_conn, "Valkey", "status", "crit", "other", T0.AddMinutes(1));
+        Assert.False(createdAgain);
+        Assert.Equal(first.Id, again.Id);
+        Assert.Equal(T0, again.StartedAt);
+
+        await HealthEventLog.UpdateAsync(_conn, first.Id, "crit", "Valkey is down.");
+        var open = Assert.Single(await HealthEventLog.OpenEventsAsync(_conn));
+        Assert.Equal(("crit", "Valkey is down.", (DateTimeOffset?)null), (open.Severity, open.Message, open.EndedAt));
+
+        var closed = await HealthEventLog.CloseAsync(_conn, first.Id, T0.AddMinutes(5));
+        Assert.Equal(T0.AddMinutes(5), closed!.EndedAt);
+        Assert.Null(await HealthEventLog.CloseAsync(_conn, first.Id, T0.AddMinutes(6))); // already closed
+        Assert.Empty(await HealthEventLog.OpenEventsAsync(_conn));
+
+        // Closed, the pair can open a new event.
+        var (next, createdNext) = await HealthEventLog.OpenAsync(_conn, "Valkey", "status", "warn", "again", T0.AddMinutes(10));
+        Assert.True(createdNext);
+        Assert.NotEqual(first.Id, next.Id);
+    }
+
+    [Fact]
+    public async Task Open_events_survive_a_reconnect_for_the_restarted_watcher()
+    {
+        await HealthEventSchema.EnsureAsync(_conn);
+        var (row, _) = await HealthEventLog.OpenAsync(_conn, "Ingest", "freshness", "warn", "slow", T0);
+        NpgsqlConnection.ClearAllPools(); // a fresh process: nothing cached
+
+        var reloaded = Assert.Single(await HealthEventLog.OpenEventsAsync(_conn));
+        Assert.Equal(row, reloaded);
+        Assert.Equal(row, await HealthEventLog.GetAsync(_conn, row.Id));
+    }
+
+    [Fact]
+    public async Task Info_events_are_instant_and_idempotent()
+    {
+        await HealthEventSchema.EnsureAsync(_conn);
+        Assert.True(await HealthEventLog.InfoAsync(_conn, "Retention", "purge", "removed 3", T0));
+        Assert.False(await HealthEventLog.InfoAsync(_conn, "Retention", "purge", "removed 3", T0));
+        Assert.True(await HealthEventLog.InfoAsync(_conn, "Retention", "purge", "removed 4", T0.AddHours(1)));
+
+        Assert.Empty(await HealthEventLog.OpenEventsAsync(_conn));
+        var recent = await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10);
+        Assert.Equal(2, recent.Count);
+        Assert.Equal(T0.AddHours(1), recent[0].StartedAt); // newest first
+        Assert.All(recent, r => Assert.Equal((r.StartedAt, "info"), (r.EndedAt!.Value, r.Severity)));
+    }
+
+    [Fact]
+    public async Task Recent_returns_the_window_and_every_open_event()
+    {
+        await HealthEventSchema.EnsureAsync(_conn);
+        var (old, _) = await HealthEventLog.OpenAsync(_conn, "API", "restarts", "warn", "old", T0.AddDays(-3));
+        await HealthEventLog.CloseAsync(_conn, old.Id, T0.AddDays(-3).AddMinutes(5));
+        await HealthEventLog.OpenAsync(_conn, "Postgres", "status", "crit", "still open", T0.AddDays(-2));
+        await HealthEventLog.InfoAsync(_conn, "Retention", "purge", "recent", T0.AddHours(-1));
+
+        var recent = await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 10);
+        Assert.Equal(["recent", "still open"], recent.Select(r => r.Message));
+        Assert.Single(await HealthEventLog.RecentAsync(_conn, T0.AddDays(-1), 1));
+    }
+
+    [Fact]
+    public async Task The_advisory_lock_admits_one_writer_and_hands_over_when_it_goes()
+    {
+        await using var a = new HealthWatcherLock(_conn);
+        await using var b = new HealthWatcherLock(_conn);
+
+        Assert.Equal((true, true), await a.TryHoldAsync());
+        Assert.Equal((false, false), await b.TryHoldAsync());
+        Assert.Equal((true, false), await a.TryHoldAsync()); // still held, not re-acquired
+        Assert.Equal((false, false), await b.TryHoldAsync());
+        Assert.True(a.Held);
+        Assert.False(b.Held);
+
+        await a.DisposeAsync(); // the holder's session ends (replica gone)
+        Assert.Equal((true, true), await b.TryHoldAsync());
+        Assert.Equal((false, false), await a.TryHoldAsync());
+    }
+
+    [Fact]
+    public async Task The_lock_is_lost_with_its_session_and_retaken()
+    {
+        await using var a = new HealthWatcherLock(_conn);
+        await using var b = new HealthWatcherLock(_conn);
+        Assert.True((await a.TryHoldAsync()).Held);
+
+        // Kill every other backend holding the lock: the holder's session is gone, so is the lock.
+        await using (var admin = new NpgsqlConnection(_conn))
+        {
+            await admin.OpenAsync();
+            await using var kill = new NpgsqlCommand(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()", admin);
+            await kill.ExecuteNonQueryAsync();
+        }
+
+        Assert.Equal((false, false), await a.TryHoldAsync()); // notices its session died
+        Assert.Equal((true, true), await b.TryHoldAsync());
+    }
+
+    [Fact]
+    public async Task Retention_prunes_closed_events_past_the_keep_window_and_logs_the_purge()
+    {
+        await RollupSchema.EnsureAsync(_conn);
+        await HealthEventSchema.EnsureAsync(_conn);
+        using var docs = ObserverStore.For(_conn);
+        var now = DateTimeOffset.UtcNow;
+
+        var (oldClosed, _) = await HealthEventLog.OpenAsync(_conn, "API", "status", "warn", "old", now.AddDays(-40));
+        await HealthEventLog.CloseAsync(_conn, oldClosed.Id, now.AddDays(-39));
+        var (oldOpen, _) = await HealthEventLog.OpenAsync(_conn, "Postgres", "status", "crit", "open for weeks", now.AddDays(-40));
+        var (recent, _) = await HealthEventLog.OpenAsync(_conn, "Dex", "status", "warn", "recent", now.AddDays(-2));
+        await HealthEventLog.CloseAsync(_conn, recent.Id, now.AddDays(-2).AddMinutes(3));
+
+        var status = await RetentionRunner.RunOnceAsync(_conn, docs,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1), TimeSpan.FromDays(30)), now);
+
+        Assert.Null(status.LastError);
+        Assert.Equal(1, status.LastHealthEventsRemoved);
+        Assert.Equal(30, status.HealthEventRetentionDays);
+        Assert.Null(await HealthEventLog.GetAsync(_conn, oldClosed.Id));
+        Assert.NotNull(await HealthEventLog.GetAsync(_conn, oldOpen.Id)); // open events are never pruned
+        Assert.NotNull(await HealthEventLog.GetAsync(_conn, recent.Id));
+
+        var purge = Assert.Single(await HealthEventLog.RecentAsync(_conn, now.AddMinutes(-1), 10), r => r.Rule == "purge");
+        Assert.Equal(("Retention", "info", "Retention purge removed 1 health events."), (purge.Component, purge.Severity, purge.Message));
+
+        await using (var s = docs.QuerySession())
+            Assert.Equal(30, (await s.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId))!.HealthEventRetentionDays);
+
+        // Without a keep window the log is left alone and nothing is logged for an empty pass.
+        var none = await RetentionRunner.RunOnceAsync(_conn, docs,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), now.AddHours(1));
+        Assert.Equal((0, 0L), (none.HealthEventRetentionDays, none.LastHealthEventsRemoved));
+        Assert.Single(await HealthEventLog.RecentAsync(_conn, now.AddMinutes(-1), 10), r => r.Rule == "purge");
+    }
+
+    [Fact]
+    public async Task Inventory_reports_the_health_event_log_as_its_own_type()
+    {
+        var before = await RetentionInventory.ReadAsync(_conn);
+        var missing = before.Single(r => r.Type == "health-events");
+        Assert.Equal((null, null), (missing.SizeBytes, missing.OldestUnixNano));
+
+        await HealthEventSchema.EnsureAsync(_conn);
+        await HealthEventLog.InfoAsync(_conn, "Retention", "purge", "x", T0);
+        var row = (await RetentionInventory.ReadAsync(_conn)).Single(r => r.Type == "health-events");
+        Assert.True(row.SizeBytes > 0);
+        Assert.Equal(T0.ToUnixTimeMilliseconds(), row.OldestUnixNano!.Value / 1_000_000L);
+    }
+}

@@ -114,6 +114,40 @@ docker compose -f docker-compose.yml -f deploy/compose.duckdb.yml run --rm api s
 
 It prints the selected engine and a span count (for DuckDB this exercises the postgres-extension path).
 
+## Health-event log
+
+The API runs a health watcher (TOBS-33) that evaluates the Storage & health rules on an interval and keeps a
+persisted log of health warnings and their resolutions in Postgres (`observer.observer_health_event`), whatever the
+telemetry tier. The rules are the ones the Storage & health page shows: a component degraded or down, freshness
+p95 over its target, raw-bucket wait over the lag threshold, a component restart, and a retention pass that
+failed or was missed. One API replica writes at a time (a Postgres advisory lock; the others skip their tick). A
+warning opens only after it has held for the open delay and closes only after it has been clear for the close
+delay, one event per component and rule, and open events survive an API restart. Opening and resolving an event
+sends a "Health warning" alert through the notification channels' routing matrix. Retention purges that removed
+rows are logged as informational events.
+
+| Variable                                | Host      | Values           | Default | Meaning                                                  |
+|-----------------------------------------|-----------|------------------|---------|----------------------------------------------------------|
+| `OBSERVER_HEALTH_WATCH_ENABLED`         | api       | `1` \| `0`       | `1`     | Run the health watcher. Off: nothing new is logged.      |
+| `OBSERVER_HEALTH_WATCH_INTERVAL_SEC`    | api       | seconds (>= 10)  | `30`    | How often the rules are evaluated.                       |
+| `OBSERVER_HEALTH_EVENT_OPEN_AFTER_SEC`  | api       | seconds (>= 0)   | `60`    | How long a condition must hold before an event opens.    |
+| `OBSERVER_HEALTH_EVENT_CLOSE_AFTER_SEC` | api       | seconds (>= 0)   | `60`    | How long it must be clear before the event closes.       |
+| `OBSERVER_HEALTH_EVENT_RETENTION_DAYS`  | evaluator | days (> 0)       | `30`    | Keep window for closed events (open ones are never pruned). |
+
+Like the health thresholds, a missing or invalid value falls back to the default rather than failing startup.
+The freshness target and lag threshold the rules compare against are `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` and
+`OBSERVER_HEALTH_LAG_THRESHOLD_SEC` (defaults 10 and 30). With the Helm chart, set the watcher as
+`api.healthEvents.enabled`, `.intervalSec`, `.openAfterSec` and `.closeAfterSec`, and the keep window as
+`evaluator.retention.healthEventDays`:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer \
+  --set api.healthEvents.intervalSec=60 --set evaluator.retention.healthEventDays=90
+```
+
+Health alerts reach a channel only through the routing matrix: on an installation that already saved a matrix,
+tick the "Health warning" row on the Notification channels page to start receiving them.
+
 ## Authentication
 
 Authentication is **always external** (ADR 0013): tamp-observer never stores passwords. It validates OIDC

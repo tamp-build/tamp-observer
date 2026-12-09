@@ -181,7 +181,21 @@ public static class HealthLogic
         ["logs"] = "Logs",
         ["metrics"] = "Metric points",
         ["rollup"] = "Rollup (charts, sparklines)",
+        ["health-events"] = "Health events",
     };
+
+    /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
+    /// error), missed (no pass for two intervals past the scheduled one) or ok. Shared by the retention section
+    /// and the health watcher's retention rules, so both judge a pass the same way.</summary>
+    public static string SchedulerState(RetentionStatus? status, DateTimeOffset now)
+    {
+        if (status?.LastRunAt is not { } last)
+            return "off";
+        if (status.LastError is not null)
+            return "failed";
+        var interval = status.IntervalMinutes > 0 ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
+        return interval is { } iv && now > last + iv + iv ? "missed" : "ok";
+    }
 
     /// <summary>
     /// The retention section: per type keep window, size, oldest record and the scheduler's last and next purge.
@@ -194,33 +208,38 @@ public static class HealthLogic
     {
         var interval = status is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
         var next = status?.LastRunAt is { } last && interval is { } iv ? last + iv : (DateTimeOffset?)null;
-        var overdue = next is { } n && interval is { } i2 && now > n + i2;
 
         var rows = new List<RetentionRow>();
         foreach (var inv in inventory ?? [])
         {
-            int? keep = status is null ? null : inv.Type == "rollup" ? status.RollupRetentionDays : status.TelemetryRetentionDays;
+            int? keep = status is null ? null : inv.Type switch
+            {
+                "rollup" => status.RollupRetentionDays,
+                // 0 means the reporting evaluator predates the health-event log: not reported, not "keep 0 days".
+                "health-events" => status.HealthEventRetentionDays > 0 ? status.HealthEventRetentionDays : null,
+                _ => status.TelemetryRetentionDays,
+            };
             var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
             var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
             rows.Add(new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note));
         }
 
-        string schedulerStatus;
-        string? schedulerNote;
-        if (status?.LastRunAt is null)
-            (schedulerStatus, schedulerNote) = ("off", "The retention scheduler has not reported a pass yet.");
-        else if (status.LastError is not null)
-            (schedulerStatus, schedulerNote) = ("warn", $"The last pass failed: {status.LastError}");
-        else if (overdue)
-            (schedulerStatus, schedulerNote) = ("warn", "The retention scheduler has missed its last pass. Is the evaluator running?");
-        else
-            (schedulerStatus, schedulerNote) = ("ok", null);
+        var (schedulerStatus, schedulerNote) = SchedulerState(status, now) switch
+        {
+            "off" => ("off", "The retention scheduler has not reported a pass yet."),
+            "failed" => ("warn", $"The last pass failed: {status!.LastError}"),
+            "missed" => ("warn", MissedPassNote),
+            _ => ("ok", (string?)null),
+        };
 
         return new RetentionView(
             schedulerStatus, schedulerNote, status?.IntervalMinutes, status?.LastRunAt, next,
-            status is null ? null : status.LastTelemetryRemoved + status.LastRollupRemoved,
+            status is null ? null : status.LastTelemetryRemoved + status.LastRollupRemoved + status.LastHealthEventsRemoved,
             rows, VolumeNote);
     }
+
+    /// <summary>The note for a scheduler that has missed its passes.</summary>
+    public const string MissedPassNote = "The retention scheduler has missed its last pass. Is the evaluator running?";
 
     private static (string Status, string? Note) RowStatus(int? keepDays, DateTimeOffset? oldest, TimeSpan? interval, DateTimeOffset now)
     {

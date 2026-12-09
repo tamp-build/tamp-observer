@@ -13,8 +13,9 @@ namespace Tamp.Observer.Api;
 // freshness and raw-bucket lag history come from the materialized rollup (TOBS-25, TOBS-33); the retention
 // section from the scheduler's own status report plus Postgres table sizes (TOBS-24, TOBS-33); per-pod
 // CPU/memory/restarts from the k8s metrics API. Anything with no honest source (volume capacity, the replay
-// throughput, a persisted health-event log) comes back null or with a note, which the page renders as "not
-// collected" rather than fabricated numbers. The decisions live in HealthLogic; this file is the I/O.
+// throughput) comes back null or with a note, which the page renders as "not collected" rather than fabricated
+// numbers. The decisions live in HealthLogic; this file is the I/O. The persisted health-event log is kept by
+// HealthWatcher, which evaluates this same report on an interval (TOBS-33).
 
 public sealed record HealthView(
     string OverallStatus, string? OverallMessage,
@@ -172,7 +173,8 @@ public static class HealthReport
         }
     }
 
-    private static async Task<RetentionStatus?> RetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
+    /// <summary>The retention scheduler's last report, or null when absent or unreadable.</summary>
+    public static async Task<RetentionStatus?> RetentionStatusAsync(IDocumentStore docs, CancellationToken ct)
     {
         try
         {
