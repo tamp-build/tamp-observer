@@ -29,12 +29,30 @@ internal static class TestConfig
     public static IConfiguration Empty => From();
 }
 
+/// <summary>The exception-related state of a span as a processor saw it in OnEnd.</summary>
+internal sealed record SpanAtEnd(ActivityStatusCode Status, string? StatusDescription, string? ErrorType, int ExceptionEvents);
+
 /// <summary>Collects finished spans in process.</summary>
 internal sealed class ActivityCapture : BaseProcessor<Activity>
 {
     public ConcurrentQueue<Activity> Ended { get; } = new();
 
-    public override void OnEnd(Activity data) => Ended.Enqueue(data);
+    /// <summary>
+    /// Each span's state at the moment this processor's OnEnd ran. <see cref="Ended"/> holds the live Activity, which
+    /// a processor running later could still change; this is what an adopter's processor (and the exporter after it)
+    /// actually saw.
+    /// </summary>
+    public ConcurrentDictionary<Activity, SpanAtEnd> AtEnd { get; } = new();
+
+    public override void OnEnd(Activity data)
+    {
+        AtEnd[data] = new SpanAtEnd(
+            data.Status,
+            data.StatusDescription,
+            data.GetTagItem("error.type") as string,
+            data.Events.Count(e => e.Name == "exception"));
+        Ended.Enqueue(data);
+    }
 
     public async Task<Activity> WaitForAsync(Func<Activity, bool> match, TimeSpan? timeout = null)
     {
