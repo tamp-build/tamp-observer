@@ -70,6 +70,12 @@ var quarantineRetentionDays =
 // the Postgres prune service below.
 var telemetryRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_TELEMETRY_RETENTION_DAYS"), out var td) && td > 0 ? td : 30;
 var rollupRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ROLLUP_RETENTION_DAYS"), out var rd) && rd > 0 ? rd : 90;
+// How long an admitted receipt is remembered (TOBS-134): an item the raw bucket delivers again within this many days of
+// its admission is acknowledged without being admitted again. Default 7. It has to outlast every way an admitted item
+// can come back (the next drain after a failed acknowledgement, or the next restart for a spool file the evaluator
+// could not delete, TOBS-116), and it costs one small row per raw item admitted in the window.
+var admissionLedgerRetentionDays =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS"), out var ald) && ald > 0 ? ald : 7;
 // Keep window of the health-event log (TOBS-33): closed events older than this are pruned; open ones never are.
 var healthEventRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_HEALTH_EVENT_RETENTION_DAYS"), out var hd) && hd > 0 ? hd : 30;
 // Keep window of the alert history (TOBS-99): alerts fired longer ago than this are pruned.
@@ -160,6 +166,9 @@ if (args.Length >= 1 && args[0] == "rollup-backfill")
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Services.AddTampObserverStore(connectionString);
+// The admission ledger (TOBS-134): the evaluator looks receipts up in it before projecting, and the tiered sink below
+// confirms a receipt's telemetry write in it, so a redelivered item is never projected twice.
+builder.Services.AddSingleton<IAdmissionLedger>(sp => new PostgresAdmissionLedger(sp.GetRequiredService<IDocumentStore>()));
 
 // Storage-tier write dial (ADR 0005/0006, TOBS-19): the floor writes everything to Postgres. Dialing the
 // telemetry tier up to ClickHouse keeps entities/issues in Postgres (the system of record) and fans the
@@ -169,9 +178,12 @@ if (sinkTier == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
+    // A ClickHouse write that fails after the Postgres commit is retried on its own (TOBS-134): the ledger records the
+    // receipt as owing it, and the redelivery writes only the telemetry.
     builder.Services.AddSingleton<IEventSink>(sp => new CompositeTieredEventSink(
         new MartenEventSink(sp.GetRequiredService<IDocumentStore>()),
-        new ClickHouseEventSink(clickHouse)));
+        new ClickHouseEventSink(clickHouse),
+        sp.GetRequiredService<IAdmissionLedger>()));
 
     // The evaluator owns the telemetry-tier schema (it is the writer): create the tables before draining.
     // Retry briefly so a just-started ClickHouse that is healthy but not yet query-ready does not crash boot.
@@ -270,16 +282,18 @@ builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 
 // Retention (TOBS-24 raw telemetry + TOBS-25 rollup + TOBS-33 health events + TOBS-99 alert history + TOBS-133
-// quarantined bytes + TOBS-154 quarantine records), pruned hourly. Windows are configured at the top; raw
-// spans/logs/metrics default to 30 days, the rollup to 90, closed health events, the alert history and quarantined bytes
-// to 30 (the bytes also to 1024 MB in total), the quarantine records to 90. Issues/entities/auth are never pruned.
+// quarantined bytes + TOBS-154 quarantine records + TOBS-134 admitted receipts), pruned hourly. Windows are configured
+// at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health events, the alert history and
+// quarantined bytes to 30 (the bytes also to 1024 MB in total), the quarantine records to 90, admitted receipts to 7.
+// Issues/entities/auth are never pruned.
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
         TimeSpan.FromDays(healthEventRetentionDays), TimeSpan.FromDays(alertRetentionDays), clockSkew,
         QuarantinePayloads: TimeSpan.FromDays(quarantinePayloadRetentionDays),
         QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L,
-        Quarantine: TimeSpan.FromDays(quarantineRetentionDays))));
+        Quarantine: TimeSpan.FromDays(quarantineRetentionDays),
+        AdmissionLedger: TimeSpan.FromDays(admissionLedgerRetentionDays))));
 
 var host = builder.Build();
 

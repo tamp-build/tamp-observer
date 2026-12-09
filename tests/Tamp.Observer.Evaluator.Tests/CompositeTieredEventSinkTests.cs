@@ -139,4 +139,97 @@ public sealed class CompositeTieredEventSinkTests
         Assert.Equal(0, record.Calls);
         Assert.Equal(0, analytical.Calls);
     }
+    private sealed class RecordingLedger : IAdmissionLedger
+    {
+        public List<string> TelemetryWritten { get; } = [];
+
+        public Task<IReadOnlyDictionary<string, AdmissionState>> FindAsync(IReadOnlyCollection<string> receiptIds, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyDictionary<string, AdmissionState>>(new Dictionary<string, AdmissionState>());
+
+        public Task TelemetryWrittenAsync(string receiptId, CancellationToken ct = default)
+        {
+            TelemetryWritten.Add(receiptId);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FailingSink : IEventSink
+    {
+        public int Calls { get; private set; }
+
+        public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
+        {
+            Calls++;
+            throw new TransientStoreException("telemetry tier unavailable", new TimeoutException());
+        }
+    }
+
+    [Fact]
+    public async Task The_record_part_says_telemetry_follows_and_the_ledger_hears_once_it_lands()
+    {
+        // TOBS-134: the system-of-record transaction records the receipt as owing the telemetry write, and the ledger
+        // is told only after that write returned.
+        var record = new CapturingSink();
+        var analytical = new CapturingSink();
+        var ledger = new RecordingLedger();
+        var sut = new CompositeTieredEventSink(record, analytical, ledger);
+
+        await sut.WriteAsync(FullBatch() with { BatchId = "r1" });
+
+        Assert.True(record.Written!.TelemetryFollows);
+        Assert.Equal("r1", record.Written.BatchId);
+        Assert.False(analytical.Written!.TelemetryFollows);
+        Assert.False(analytical.Written.TelemetryOnly);
+        Assert.Equal("r1", analytical.Written.BatchId);
+        Assert.Equal(["r1"], ledger.TelemetryWritten);
+    }
+
+    [Fact]
+    public async Task A_failed_telemetry_write_leaves_the_receipt_owing_it()
+    {
+        var record = new CapturingSink();
+        var ledger = new RecordingLedger();
+        var sut = new CompositeTieredEventSink(record, new FailingSink(), ledger);
+
+        await Assert.ThrowsAsync<TransientStoreException>(() => sut.WriteAsync(FullBatch() with { BatchId = "r1" }));
+
+        Assert.True(record.Written!.TelemetryFollows);
+        Assert.Empty(ledger.TelemetryWritten);
+    }
+
+    [Fact]
+    public async Task A_telemetry_only_redelivery_writes_only_the_telemetry_tier_and_confirms_it()
+    {
+        // TOBS-134: the redelivery of a receipt still owing its telemetry never reaches the system of record, so the
+        // Issues and the Postgres rollup are not projected a second time.
+        var record = new CapturingSink();
+        var analytical = new CapturingSink();
+        var ledger = new RecordingLedger();
+        var sut = new CompositeTieredEventSink(record, analytical, ledger);
+        var rollups = new RollupDelta([], [], [new IssueRollupRow(Guid.NewGuid(), Guid.NewGuid(), "fp", 0, 1)], []);
+
+        await sut.WriteAsync(new AdmittedBatch([], [], [], [Span()], [Log()], [], rollups, BatchId: "r1", TelemetryOnly: true));
+
+        Assert.Equal(0, record.Calls);
+        Assert.Single(analytical.Written!.Spans);
+        Assert.Single(analytical.Written.Logs);
+        Assert.Same(rollups, analytical.Written.Rollups);
+        Assert.False(analytical.Written.TelemetryOnly);
+        Assert.Equal(["r1"], ledger.TelemetryWritten);
+    }
+
+    [Fact]
+    public async Task A_batch_of_telemetry_alone_still_records_its_receipt_in_the_record()
+    {
+        var record = new CapturingSink();
+        var analytical = new CapturingSink();
+        var sut = new CompositeTieredEventSink(record, analytical, new RecordingLedger());
+
+        await sut.WriteAsync(new AdmittedBatch([], [], [], [Span()], [], [], BatchId: "r1"));
+
+        Assert.Equal(1, record.Calls);
+        Assert.True(record.Written!.TelemetryFollows);
+        Assert.Empty(record.Written.Spans);
+        Assert.Equal(1, analytical.Calls);
+    }
 }
