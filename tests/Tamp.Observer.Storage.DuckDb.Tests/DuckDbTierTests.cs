@@ -119,6 +119,30 @@ public sealed class DuckDbTierTests : IAsyncLifetime
         Assert.Equal(25, series[1].Value);
     }
 
+    [Fact]
+    public async Task Top_issue_per_operation_via_duckdb()
+    {
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        await using (var s = _store.LightweightSession())
+        {
+            foreach (var (name, start, fp) in new[] { ("op1", 1000L, "fpA"), ("op1", 1010L, "fpB"), ("op1", 1020L, "fpB"), ("op2", 1030L, "fpC"), ("op2", 1040L, (string?)null) })
+            {
+                s.Store(new IngestedSpan
+                {
+                    ProjectId = project, ServiceId = service, VersionId = Guid.NewGuid(), TraceId = "t", SpanId = Guid.NewGuid().ToString("N")[..16],
+                    Name = name, StartUnixNano = start, EndUnixNano = start + 1, DurationNano = 1, StatusCode = fp is null ? 0 : 2,
+                    Fingerprint = fp, InstanceId = "host-1", ReceiptId = Guid.NewGuid().ToString("N"), ReceivedAt = DateTimeOffset.UtcNow,
+                });
+            }
+            await s.SaveChangesAsync();
+        }
+
+        var top = await _reads.GetOperationIssuesAsync(new SpanQuery(project, new TimeWindow(1000, 2000), service));
+
+        Assert.Equal([new OperationIssue("op1", "fpB", 2), new OperationIssue("op2", "fpC", 1)], top);
+    }
+
     private async Task StoreSpans(Guid project, Guid service, Guid version, string trace,
         params (string name, long start, long duration, int status)[] spans)
     {

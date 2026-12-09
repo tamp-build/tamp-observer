@@ -5,6 +5,7 @@ import { api } from "../api/client";
 
 class ServiceState {
   private byProject = $state<Record<string, Record<string, string>>>({});
+  private namespaces = $state<Record<string, (string | null)[]>>({});
 
   /** Load (and cache) the service map for a project. Pass force to refresh after new services appear. Failures
       are captured by the observability adapter; a miss just leaves names unresolved (shown as a dash). */
@@ -17,12 +18,18 @@ class ServiceState {
     const map: Record<string, string> = {};
     for (const s of data) map[s.id] = s.serviceName;
     this.byProject = { ...this.byProject, [projectId]: map };
+    this.namespaces = { ...this.namespaces, [projectId]: data.map((s) => s.namespace) };
   }
 
   /** The service name for a ServiceId within a project, or a dash when unknown. */
   name(projectId: string, serviceId: string | undefined | null): string {
     if (!serviceId) return "-";
     return this.byProject[projectId]?.[serviceId] ?? "-";
+  }
+
+  /** The raw service.namespace values for a project (an Area is a service namespace today, TOBS-32). */
+  namespacesOf(projectId: string): (string | null)[] {
+    return this.namespaces[projectId] ?? [];
   }
 
   /** The {id, name} pairs for a project, name-sorted, for a filter dropdown. Empty until loadFor resolves. */

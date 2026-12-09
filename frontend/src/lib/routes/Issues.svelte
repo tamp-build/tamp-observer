@@ -1,8 +1,10 @@
 <script lang="ts">
   // Issues list (README 7.1), matched to the design: regression callout, status tabs with counts, query +
-  // Service/Area/Sort controls, bulk actions, and the dense issue table. Wired to GET /issues (+ status filter),
-  // /issues/counts and /services. Per-issue sparkline and session counts need an occurrence histogram we do not
-  // collect yet, so those cells show a flat placeholder / dash rather than fabricated data.
+  // Service/Area/Sort controls, bulk actions, and the dense issue table. The query field speaks the server's
+  // grammar (TOBS-32: is:/service:/version:/area: + free text), so filtering and sorting run in the store over
+  // every issue, not over a loaded page. The Service and Area menus edit that same query string. Bulk Assign and
+  // Tag area stay disabled until per-issue assign/area mutations exist.
+  import { untrack } from "svelte";
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -18,6 +20,7 @@
   import Icon from "../components/ui/Icon.svelte";
   import { filters } from "../stores/filters.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
+  import { areasFrom, nextSort, setTerm, tabFor, termValues, type IssueSortKey, type QueryKey } from "../issueQuery";
 
   interface Props {
     projectId: string;
@@ -33,6 +36,7 @@
     { label: "Resolved", status: "Resolved" },
     { label: "Muted", status: "Ignored" },
   ];
+  const PAGE = 100;
 
   type Series = components["schemas"]["IssueSeries"];
 
@@ -42,52 +46,68 @@
   let seriesMap = $state<Record<string, Series>>({});
   let loading = $state(true);
   let error = $state<string | null>(null);
+  let queryError = $state<string | null>(null);
+  // `query` is the field as typed; `applied` is what the list currently reflects (set on submit / menu pick).
   let query = $state("");
-  let sortBy = $state<"last" | "events" | "first">("last");
+  let applied = $state("");
+  let limit = $state(PAGE);
+  let sortBy = $state<IssueSortKey>("last");
+  let menu = $state<"service" | "area" | null>(null);
   let selected = $state<Set<string>>(new Set());
   let bulkBusy = $state(false);
   const canEdit = $derived(session.can("EditCapturePolicy", { project: projectId }));
   const projectName = $derived(instance.project(projectId)?.name ?? "Project");
+  const serviceOptions = $derived(services.list(projectId));
+  const areaOptions = $derived(areasFrom(services.namespacesOf(projectId)));
+  const activeService = $derived(termValues(applied, "service")[0] ?? null);
+  const activeArea = $derived(termValues(applied, "area")[0] ?? null);
+  const hasMore = $derived(issues.length >= limit);
 
-  const SORT_LABEL: Record<string, string> = { last: "last seen", events: "events", first: "first seen" };
+  const SORT_LABEL: Record<IssueSortKey, string> = { last: "last seen", events: "events", first: "first seen" };
 
-  // Client-side query syntax: is:<status> switches tab, service:<name> filters by service, the rest is free text
-  // over error type / title / id.
-  const shown = $derived.by(() => {
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    let svc: string | null = null;
-    const free: string[] = [];
-    for (const t of terms) {
-      if (t.startsWith("service:")) svc = t.slice(8);
-      else if (t.startsWith("is:")) { /* applied to the tab on submit */ }
-      else free.push(t);
-    }
-    let rows = issues;
-    if (svc && svc !== "any") rows = rows.filter((i) => services.name(projectId, i.serviceId).toLowerCase().includes(svc));
-    if (free.length) rows = rows.filter((i) => {
-      const hay = `${i.errorType ?? ""} ${i.title} ${i.id ?? ""}`.toLowerCase();
-      return free.every((f) => hay.includes(f));
-    });
-    const by = sortBy;
-    return [...rows].sort((a, b) => {
-      if (by === "events") return int64(b.count) - int64(a.count);
-      const key = by === "first" ? "firstSeenAtUtc" : "lastSeenAtUtc";
-      return new Date(b[key] ?? 0).getTime() - new Date(a[key] ?? 0).getTime();
-    });
-  });
+  function urlQuery(): string {
+    return new URLSearchParams(window.location.search).get("q") ?? "";
+  }
+
+  // Keep ?q= in the URL so a filtered list is shareable and the command palette / Search tab can route here.
+  function syncUrl() {
+    const params = new URLSearchParams(window.location.search);
+    if (applied.trim()) params.set("q", applied.trim());
+    else params.delete("q");
+    const search = params.toString();
+    window.history.replaceState({}, "", window.location.pathname + (search ? "?" + search : ""));
+  }
+
+  function apply(next: string) {
+    query = next;
+    applied = next;
+    limit = PAGE;
+    selected = new Set();
+    const tab = tabFor(next);
+    if (tab) activeTab = tab;
+    syncUrl();
+    load();
+  }
 
   function applyQuery(e: Event) {
     e.preventDefault();
-    const m = query.toLowerCase().match(/is:(unresolved|regressed|resolved|muted|ignored)/);
-    if (m) {
-      const map: Record<string, string> = { unresolved: "Unresolved", regressed: "Regressed", resolved: "Resolved", muted: "Muted", ignored: "Muted" };
-      const tab = map[m[1]];
-      if (tab && tab !== activeTab) setTab(tab);
-    }
+    apply(query);
+  }
+
+  function pick(key: QueryKey, value: string | null) {
+    menu = null;
+    apply(setTerm(applied, key, value));
   }
 
   function cycleSort() {
-    sortBy = sortBy === "last" ? "events" : sortBy === "events" ? "first" : "last";
+    sortBy = nextSort(sortBy);
+    limit = PAGE;
+    load();
+  }
+
+  function loadMore() {
+    limit += PAGE;
+    load();
   }
 
   function toggle(id: string | undefined) {
@@ -129,15 +149,21 @@
   async function load() {
     loading = true;
     error = null;
+    queryError = null;
     const status = TABS.find((t) => t.label === activeTab)?.status;
     const { start, end } = filters.rangeNanos;
+    const q = applied.trim() || undefined;
     const [list, c, series] = await Promise.all([
-      api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { status, limit: 100 } } }),
+      api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { status, limit, q, sort: sortBy } } }),
       api.GET("/api/projects/{projectId}/issues/counts", { params: { path: { projectId } } }),
       api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24 } } }),
     ]);
     if (list.data) issues = list.data;
-    else error = `${list.response.status} ${list.response.statusText}`;
+    else if (list.response.status === 400) {
+      // The server names the term it could not use; show it at the field instead of a page error.
+      issues = [];
+      queryError = typeof list.error === "string" && list.error ? list.error : "The query could not be understood.";
+    } else error = `${list.response.status} ${list.response.statusText}`;
     if (c.data) counts = c.data;
     const map: Record<string, Series> = {};
     for (const s of series.data ?? []) map[s.fingerprint] = s;
@@ -147,15 +173,45 @@
 
   function setTab(label: string) {
     activeTab = label;
+    // An is: term would override the tab on the server, so switching tabs drops it from the query.
+    if (termValues(applied, "is").length > 0) {
+      apply(setTerm(applied, "is", null));
+      return;
+    }
+    limit = PAGE;
     load();
   }
 
+  // ?q= belongs to this list, not to the global filters: drop it when leaving, so links that carry the filters
+  // forward do not re-apply an old query later.
+  $effect(() => () => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("q")) return;
+    params.delete("q");
+    const search = params.toString();
+    window.history.replaceState(window.history.state, "", window.location.pathname + (search ? "?" + search : ""));
+  });
+
+  // Re-read ?q= whenever the route changes (the command palette and Search tab navigate here with a query).
   $effect(() => {
     void projectId;
-    services.loadFor(projectId);
-    load();
+    void router.route;
+    untrack(() => {
+      const q = urlQuery();
+      query = q;
+      applied = q;
+      const tab = tabFor(q);
+      if (tab) activeTab = tab;
+      services.loadFor(projectId);
+      load();
+    });
   });
 </script>
+
+<svelte:window
+  onclick={(e) => { if (menu && !(e.target as Element | null)?.closest?.(".menu-wrap")) menu = null; }}
+  onkeydown={(e) => { if (e.key === "Escape") menu = null; }}
+/>
 
 <header class="surface-head">
   <div><p class="h">{projectName}</p><h1>Issues</h1></div>
@@ -180,19 +236,48 @@
     {/each}
   </div>
   <div class="tools">
-    <form class="field q" onsubmit={applyQuery}><Icon name="search" size={14} /><input class="mono" bind:value={query} placeholder="is:{activeTab.toLowerCase()} service:any" aria-label="Filter issues" /></form>
-    <button class="btn" disabled>Service</button>
-    <button class="btn" disabled>Area</button>
+    <form class="field q" class:bad={!!queryError} onsubmit={applyQuery}><Icon name="search" size={14} /><input class="mono" bind:value={query} placeholder="service:api area:billing version:1.8.2 text" aria-label="Filter issues" aria-invalid={!!queryError} /></form>
+    <div class="menu-wrap">
+      <button class="btn" class:set={!!activeService} aria-haspopup="menu" aria-expanded={menu === "service"} onclick={() => (menu = menu === "service" ? null : "service")}>
+        Service{activeService ? `: ${activeService}` : ""}<Icon name="chevron-down" size={12} />
+      </button>
+      {#if menu === "service"}
+        <div class="panel pop" role="menu">
+          <button class="item" role="menuitem" class:on={!activeService} onclick={() => pick("service", null)}>Any service</button>
+          {#each serviceOptions as svc (svc.id)}
+            <button class="item mono" role="menuitem" class:on={activeService === svc.name} onclick={() => pick("service", svc.name)}>{svc.name}</button>
+          {:else}
+            <p class="muted none">No services seen yet.</p>
+          {/each}
+        </div>
+      {/if}
+    </div>
+    <div class="menu-wrap">
+      <button class="btn" class:set={!!activeArea} aria-haspopup="menu" aria-expanded={menu === "area"} onclick={() => (menu = menu === "area" ? null : "area")}>
+        Area{activeArea ? `: ${activeArea}` : ""}<Icon name="chevron-down" size={12} />
+      </button>
+      {#if menu === "area"}
+        <div class="panel pop" role="menu">
+          <button class="item" role="menuitem" class:on={!activeArea} onclick={() => pick("area", null)}>Any area</button>
+          {#each areaOptions as area (area)}
+            <button class="item mono" role="menuitem" class:on={activeArea === area} onclick={() => pick("area", area)}>{area}</button>
+          {:else}
+            <p class="muted none">No areas yet. An area is a service's <span class="mono">service.namespace</span>.</p>
+          {/each}
+        </div>
+      {/if}
+    </div>
     <button class="btn" onclick={cycleSort}>Sort: {SORT_LABEL[sortBy]}</button>
   </div>
 </div>
+{#if queryError}<p class="qerr" role="alert">{queryError}</p>{/if}
 
 {#if canEdit}
   <div class="bulk">
     <span class="muted">{selected.size} selected</span>
     <button class="btn" disabled={selected.size === 0 || bulkBusy} onclick={() => applyBulk("Resolved")}>Resolve</button>
-    <button class="btn" disabled>Assign</button>
-    <button class="btn" disabled>Tag area</button>
+    <button class="btn" disabled title="Assigning issues is not available yet">Assign</button>
+    <button class="btn" disabled title="Tagging issues with an area is not available yet">Tag area</button>
     <button class="btn" disabled={selected.size === 0 || bulkBusy} onclick={() => applyBulk("Ignored")}>Mute</button>
   </div>
 {/if}
@@ -203,14 +288,14 @@
   {:else if error}
     <ErrorState message={`Could not load issues (${error}).`} onretry={load} />
   {:else if issues.length === 0}
-    <EmptyState message={`No ${activeTab.toLowerCase()} issues in this window.`} />
+    <EmptyState message={applied.trim() ? "No issues match this query." : `No ${activeTab.toLowerCase()} issues.`} />
   {:else}
     <div class="scroll-x"><div class="grid-wrap">
       <div class="tr th">
         <span></span><span>Issue</span><span>Last 24h</span><span class="num">Events</span>
         <span class="num">Sessions</span><span>Last / first seen</span><span>Versions</span>
       </div>
-      {#each shown as issue (issue.id)}
+      {#each issues as issue (issue.id)}
         {@const label = issueStatusLabel(issue.status)}
         <a class="tr row" href={router.projectHref(projectId, `/issues/${issue.id}`)} use:link data-keep-filters="true">
           <input type="checkbox" aria-label="Select issue" checked={!!issue.id && selected.has(issue.id)} disabled={!canEdit} onclick={(e) => { e.preventDefault(); e.stopPropagation(); toggle(issue.id); }} />
@@ -229,13 +314,16 @@
           </div>
           <span class="spark mob-hide"><Sparkline values={seriesMap[issue.fingerprint]?.buckets?.map((n) => int64(n)) ?? []} color={sparkColor[label]} /></span>
           <span class="num mono">{int64(issue.count).toLocaleString()}</span>
-          <span class="num mono mob-hide" class:muted={!seriesMap[issue.fingerprint]?.sessions}>{seriesMap[issue.fingerprint]?.sessions ?? "—"}</span>
+          <span class="num mono mob-hide" class:muted={!seriesMap[issue.fingerprint]?.sessions}>{seriesMap[issue.fingerprint]?.sessions ?? "-"}</span>
           <span class="seen mob-hide"><span>{timeAgo(issue.lastSeenAtUtc)}</span><span class="muted tiny">{timeAgo(issue.firstSeenAtUtc)}</span></span>
           <span class="mono vers">{int64(issue.firstSeenVersionSequence)} → {int64(issue.lastSeenVersionSequence)}</span>
         </a>
       {/each}
     </div></div>
-    <p class="muted foot">Showing {shown.length}{counts ? ` of ${counts.total}` : ""} · grouped by fingerprint.</p>
+    <div class="foot">
+      <p class="muted">Showing {issues.length}{applied.trim() ? " matching" : ""}{counts && !applied.trim() ? ` of ${counts.total}` : ""} · grouped by fingerprint.</p>
+      {#if hasMore}<button class="btn" onclick={loadMore}>Load more</button>{/if}
+    </div>
   {/if}
 </section>
 
@@ -268,7 +356,17 @@
   .seen { display: flex; flex-direction: column; }
   .tiny { font-size: 11px; }
   .vers { color: var(--text-2); }
-  .foot { margin: 0; padding: 10px 14px; border-top: 1px solid var(--divider); font-size: 12px; }
+  .foot { display: flex; align-items: center; justify-content: space-between; gap: var(--gap-3); padding: 10px 14px; border-top: 1px solid var(--divider); font-size: 12px; }
+  .foot p { margin: 0; }
+  .q.bad { border-color: var(--err); }
+  .qerr { margin: 0; color: var(--err); font-size: 12px; }
+  .menu-wrap { position: relative; }
+  .btn.set { border-color: var(--accent); color: var(--text); }
+  .pop { position: absolute; left: 0; top: calc(100% + 6px); min-width: 220px; max-height: 320px; overflow-y: auto; padding: var(--gap-1); display: flex; flex-direction: column; gap: 1px; z-index: 20; }
+  .item { display: block; width: 100%; padding: var(--gap-2) var(--gap-3); border: 0; border-radius: var(--r-ctl); background: none; color: var(--text-nav); font: inherit; text-align: left; cursor: pointer; }
+  .item:hover { background: var(--surface-hover); color: var(--text); }
+  .item.on { background: var(--surface-sel); color: var(--text); font-weight: 600; }
+  .none { margin: 0; padding: var(--gap-2) var(--gap-3); font-size: 12px; }
   @media (max-width: 640px) {
     .grid-wrap { min-width: 0; }
     .tr.th { display: none; }

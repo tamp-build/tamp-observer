@@ -116,6 +116,23 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             .ToList();
     }
 
+    public async Task<IReadOnlyList<OperationIssue>> GetOperationIssuesAsync(SpanQuery query, CancellationToken ct = default)
+    {
+        // Error occurrences only: the evaluator stamps a fingerprint on exactly the spans it projected into an Issue.
+        await using var session = _store.QuerySession();
+        var pairs = await WindowedSpans(session, query)
+            .Where(s => s.Fingerprint != null)
+            .Select(s => new OperationFingerprint { Name = s.Name, Fingerprint = s.Fingerprint })
+            .ToListAsync(ct);
+        return OperationIssue.TopPerOperation(pairs.Select(p => (p.Name, p.Fingerprint!, 1L)));
+    }
+
+    private sealed class OperationFingerprint
+    {
+        public string Name { get; set; } = "";
+        public string? Fingerprint { get; set; }
+    }
+
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();

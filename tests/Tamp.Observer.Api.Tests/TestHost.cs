@@ -91,9 +91,18 @@ public sealed class FakeAllowedIdentityStore(bool allow, Role role = Role.Admin)
         Task.FromResult<IReadOnlyList<AllowedIdentity>>([]);
 }
 
-/// <summary>An empty issue store so issue endpoints resolve without a database.</summary>
+/// <summary>An empty issue store so issue endpoints resolve without a database. Records the last query filter so
+/// endpoint tests can assert how the API translated a request.</summary>
 public sealed class FakeIssueStore : IIssueStore
 {
+    public IssueFilter? LastFilter { get; private set; }
+
+    public Task<IReadOnlyList<Issue>> QueryAsync(IssueFilter filter, CancellationToken ct = default)
+    {
+        LastFilter = filter;
+        return Task.FromResult<IReadOnlyList<Issue>>([]);
+    }
+
     public Task<IReadOnlyList<Issue>> ListAsync(Guid projectId, IssueStatus? status = null, Guid? serviceId = null, int limit = 100, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<Issue>>([]);
 
@@ -109,7 +118,7 @@ public sealed class FakeIssueStore : IIssueStore
 
 /// <summary>Boots the real API pipeline with the external IdP and the stores swapped for test doubles. The
 /// caller's <paramref name="role"/> sets their capabilities (when admitted).</summary>
-public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) : WebApplicationFactory<Program>
+public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin, FakeIssueStore? issues = null) : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
@@ -122,7 +131,7 @@ public sealed class ApiFactory(bool allowlisted = true, Role role = Role.Admin) 
 
             services.AddSingleton<IObservabilityStore>(new FakeObservabilityStore());
             services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(allowlisted, role));
-            services.AddSingleton<IIssueStore>(new FakeIssueStore());
+            services.AddSingleton<IIssueStore>(issues ?? new FakeIssueStore());
         });
     }
 }

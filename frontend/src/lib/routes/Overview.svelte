@@ -2,7 +2,9 @@
   // Project overview (README 7.9), matched to the design: change banner, 4 KPI tiles, needs-attention issues,
   // operations table, and a right rail (sessions + alerts). Merges the built reads (latency, operations, issues,
   // alerts, sessions). Per-tile sparklines, the error-rate chart, and per-operation p95 are served from the
-  // materialized rollup (TOBS-25); the releases rail still needs a release feed we do not collect yet.
+  // materialized rollup (TOBS-25). The operations table's top issue and the Releases rail come from TOBS-32: a
+  // release is a discovered service version, deployed when it was first seen, with the span error rate either
+  // side of that moment.
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -16,6 +18,7 @@
   import EmptyState from "../components/ui/EmptyState.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
+  import { ratePct, releaseTrend } from "../issueQuery";
 
   interface Props {
     projectId: string;
@@ -32,6 +35,8 @@
   type Bucket = components["schemas"]["SeriesBucket"];
   type OpSeries = components["schemas"]["OperationSeries"];
   type Metric = components["schemas"]["MetricLatest"];
+  type OpIssue = components["schemas"]["OperationTopIssue"];
+  type Release = components["schemas"]["ReleaseView"];
 
   let latency = $state<Latency | null>(null);
   let ops = $state<Op[]>([]);
@@ -44,6 +49,8 @@
   let metrics = $state<Metric[]>([]);
   let metricSeries = $state<Record<string, number[]>>({});
   let issueSeriesMap = $state<Record<string, Series>>({});
+  let opIssues = $state<Map<string, OpIssue>>(new Map());
+  let releases = $state<Release[] | null>(null);
   let loading = $state(true);
 
   // Distinct metric names present, newest-value first, for the metrics panel.
@@ -63,6 +70,12 @@
   function ms(v: number | string | undefined): string {
     return (int64(v) / 1_000_000).toFixed(0) + " ms";
   }
+  function rateOf(w: Release["before"]): number | null {
+    return w?.rate == null ? null : Number(w.rate);
+  }
+  function versionHref(r: Release): string {
+    return router.projectHref(projectId, `/issues?q=${encodeURIComponent(`version:${r.version} service:${r.serviceName}`)}`);
+  }
   function opErrorRate(o: Op): number {
     const c = int64(o.count);
     return c > 0 ? Math.round((int64(o.errorCount) / c) * 100) : 0;
@@ -71,7 +84,7 @@
   async function load() {
     loading = true;
     const { start, end } = filters.rangeNanos;
-    const [lat, op, iss, c, al, se, sr, isr, opsr, mt] = await Promise.all([
+    const [lat, op, iss, c, al, se, sr, isr, opsr, mt, opi, rel] = await Promise.all([
       api.GET("/api/projects/{projectId}/latency", { params: { path: { projectId }, query: { start, end } } }),
       api.GET("/api/projects/{projectId}/operations", { params: { path: { projectId }, query: { start, end, limit: 10 } } }),
       api.GET("/api/projects/{projectId}/issues", { params: { path: { projectId }, query: { limit: 5 } } }),
@@ -82,6 +95,8 @@
       api.GET("/api/projects/{projectId}/issues/series", { params: { path: { projectId }, query: { start, end, buckets: 24 } } }),
       api.GET("/api/projects/{projectId}/operations/series", { params: { path: { projectId }, query: { start, end, buckets: 24, limit: 10 } } }),
       api.GET("/api/projects/{projectId}/metrics", { params: { path: { projectId }, query: { start, end } } }),
+      api.GET("/api/projects/{projectId}/operations/issues", { params: { path: { projectId }, query: { start, end } } }),
+      api.GET("/api/projects/{projectId}/releases", { params: { path: { projectId }, query: { limit: 5, hours: 6 } } }),
     ]);
     latency = lat.data ?? null;
     ops = op.data ?? [];
@@ -92,6 +107,8 @@
     spanSeries = sr.data ?? [];
     opSeries = opsr.data ?? [];
     metrics = mt.data ?? [];
+    opIssues = new Map((opi.data ?? []).map((o) => [o.operation, o]));
+    releases = rel.data ?? null;
     const map: Record<string, Series> = {};
     for (const s of isr.data ?? []) map[s.fingerprint] = s;
     issueSeriesMap = map;
@@ -131,7 +148,7 @@
     <section class="callout">
       <span class="pill regr"><Icon name="refresh" size={12} />Regressions</span>
       <p class="msg">{counts.regressed} issue{counts.regressed === 1 ? "" : "s"} came back in a later version. Review what changed.</p>
-      <a class="btn" href={router.projectHref(projectId, "/issues")} use:link data-keep-filters="true">See issues</a>
+      <a class="btn" href={router.projectHref(projectId, "/issues?q=is%3Aregressed")} use:link data-keep-filters="true">Review regressions</a>
     </section>
   {/if}
 
@@ -165,7 +182,7 @@
               </span>
               <span class="spark"><Sparkline values={issueSeriesMap[issue.fingerprint]?.buckets?.map((n) => int64(n)) ?? []} color={lbl === "Regressed" ? "var(--regr-fg)" : lbl === "Resolved" ? "var(--res-fg)" : "var(--unres-fg)"} width={90} height={24} /></span>
               <span class="num mono">{int64(issue.count).toLocaleString()}</span>
-              <span class="num mono" class:muted={!issueSeriesMap[issue.fingerprint]?.sessions}>{issueSeriesMap[issue.fingerprint]?.sessions ?? "—"}</span>
+              <span class="num mono" class:muted={!issueSeriesMap[issue.fingerprint]?.sessions}>{issueSeriesMap[issue.fingerprint]?.sessions ?? "-"}</span>
             </a>
           {/each}
         {/if}
@@ -184,18 +201,26 @@
 
       <!-- Operations -->
       <section class="panel">
-        <div class="panel-head"><h2 class="h">Operations</h2><span class="muted small">sorted by calls · click to filter (soon)</span></div>
+        <div class="panel-head"><h2 class="h">Operations</h2><span class="muted small">sorted by calls · top issue from error spans</span></div>
         {#if ops.length === 0}
           <EmptyState message="No operations in this window." />
         {:else}
-          <div class="op th"><span>Operation</span><span class="num">Calls</span><span class="num">Errors</span><span>Error rate</span><span class="num">P95</span></div>
+          <div class="op th"><span>Operation</span><span class="num">Calls</span><span class="num">Errors</span><span>Error rate</span><span class="num">P95</span><span>Top issue</span></div>
           {#each ops as op (op.operation)}
+            {@const top = opIssues.get(op.operation)}
             <div class="op">
               <span class="mono opname">{op.operation}</span>
               <span class="num mono">{int64(op.count).toLocaleString()}</span>
               <span class="num mono" class:err={int64(op.errorCount) > 0}>{int64(op.errorCount).toLocaleString()}</span>
               <span class="rate"><span class="bar"><span style="width:{opErrorRate(op)}%;background:var(--err)"></span></span><span class="mono pctn">{opErrorRate(op)}%</span></span>
-              {#if opP95.get(op.operation)}<span class="num mono">{ms(opP95.get(op.operation))}</span>{:else}<span class="num mono muted">—</span>{/if}
+              {#if opP95.get(op.operation)}<span class="num mono">{ms(opP95.get(op.operation))}</span>{:else}<span class="num mono muted">-</span>{/if}
+              {#if top}
+                <a class="topiss" href={router.projectHref(projectId, `/issues/${top.issueId}`)} use:link data-keep-filters="true" title={top.title}>
+                  <StatusPill status={issueStatusLabel(top.status)} />
+                  <span class="msg">{top.errorType ?? top.title}</span>
+                  <span class="mono muted">{int64(top.count).toLocaleString()}</span>
+                </a>
+              {:else}<span class="muted small">{int64(op.errorCount) > 0 ? "not grouped" : "none"}</span>{/if}
             </div>
           {/each}
         {/if}
@@ -251,9 +276,31 @@
         {/if}
       </section>
 
-      <section class="panel pad">
-        <h2 class="h">Releases</h2>
-        <p class="muted small">Per-release error-rate deltas need a release feed with deploy times (not collected yet).</p>
+      <!-- Releases (TOBS-32): deploy = version first seen; error rate 6h before vs after from the span rollup -->
+      <section class="panel">
+        <div class="panel-head"><h2 class="h">Releases</h2><span class="muted small">error rate 6h before → after</span></div>
+        {#if releases === null}
+          <div class="pad"><p class="muted small">Releases could not be loaded.</p></div>
+        {:else if releases.length === 0}
+          <div class="pad"><p class="muted small">No versions seen yet. Set <span class="mono">service.version</span> on your telemetry and each new value appears here as a release.</p></div>
+        {:else}
+          {#each releases as r, i (r.versionId)}
+            {@const before = rateOf(r.before)}
+            {@const after = rateOf(r.after)}
+            {@const trend = releaseTrend(before, after)}
+            <a class="rel" class:worse={trend === "worse" && i === 0} href={versionHref(r)} use:link data-keep-filters="true">
+              <span class="rel-line"><span class="mono ver">{r.version}</span><span class="mono muted">{r.serviceName}</span><span class="muted small when">{timeAgo(r.deployedAtUtc)}</span></span>
+              <span class="rel-line small">
+                <span class="mono" class:err={trend === "worse"} class:ok={trend === "better"}>{before == null && after == null ? "no traffic either side" : `${ratePct(before)} → ${r.after ? ratePct(after) : "pending"}`}</span>
+                <span class="rel-pills">
+                  {#if int64(r.newIssues) > 0}<span class="pill unres">{r.newIssues} new</span>{/if}
+                  {#if int64(r.regressedIssues) > 0}<span class="pill regr">{r.regressedIssues} regressed</span>{/if}
+                  {#if int64(r.resolvedIssues) > 0}<span class="pill res">{r.resolvedIssues} resolved</span>{/if}
+                </span>
+              </span>
+            </a>
+          {/each}
+        {/if}
       </section>
     </div>
   </div>
@@ -288,7 +335,18 @@
   .att-meta { font-size: 12px; }
   .spark { display: block; }
 
-  .op { display: grid; grid-template-columns: minmax(140px, 1.3fr) 70px 70px minmax(120px, 1fr) 80px; gap: 14px; align-items: center; padding: 9px 16px; border-top: 1px solid var(--divider); }
+  .op { display: grid; grid-template-columns: minmax(140px, 1.3fr) 70px 70px minmax(110px, 1fr) 72px minmax(160px, 1.2fr); gap: 14px; align-items: center; padding: 9px 16px; border-top: 1px solid var(--divider); }
+  .topiss { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text); }
+  .topiss:hover .msg { text-decoration: underline; }
+  .rel { display: flex; flex-direction: column; gap: 4px; padding: 10px 16px; border-top: 1px solid var(--divider); color: var(--text); }
+  .rel:first-of-type { border-top: 0; }
+  .rel:hover { background: var(--surface-hover); }
+  .rel.worse { background: var(--regr-wash); }
+  .rel-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .rel-line .when { margin-left: auto; }
+  .rel-pills { display: flex; gap: 4px; margin-left: auto; }
+  .ver { font-weight: 600; }
+  .ok { color: var(--res-fg); }
   .op.th { border-top: 0; font-size: var(--fs-label); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; padding: 8px 16px; }
   .opname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .err { color: var(--err); }
