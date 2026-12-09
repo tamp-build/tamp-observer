@@ -19,7 +19,13 @@ public sealed record AdmittedBatch(
     // keep compiling; null is treated as empty.
     RollupDelta? Rollups = null,
     // Gauge/sum metric data points admitted on this write (TOBS-43). Optional; null is treated as empty.
-    IReadOnlyList<IngestedMetric>? Metrics = null)
+    IReadOnlyList<IngestedMetric>? Metrics = null,
+    // The stored version each existing Issue in Issues was read at, by Issue id (TOBS-73). The sink writes such an
+    // Issue only if it is still at that version and otherwise fails the whole batch with
+    // IssueWriteConflictException, so a concurrent status change is never overwritten. Issues absent here must be
+    // new: an Issue that already exists is never overwritten blindly, so writing one without its version is refused
+    // the same way. Optional; null means every Issue in the batch is new.
+    IReadOnlyDictionary<Guid, Guid>? IssueVersions = null)
 {
     public bool IsEmpty =>
         NewServices.Count == 0 && NewEnvironments.Count == 0 && NewVersions.Count == 0
@@ -35,6 +41,8 @@ public sealed record AdmittedBatch(
 /// </summary>
 public interface IEventSink
 {
-    /// <summary>Persist an admitted batch atomically.</summary>
+    /// <summary>Persist an admitted batch atomically. Throws <see cref="IssueWriteConflictException"/>, having
+    /// written nothing, when an Issue changed after the version recorded in
+    /// <see cref="AdmittedBatch.IssueVersions"/>.</summary>
     Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default);
 }

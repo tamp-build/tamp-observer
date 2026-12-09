@@ -46,4 +46,32 @@ public class Issue
     public long LastSeenVersionSequence { get; set; }
     public long? ResolvedInVersionSequence { get; set; }
     public List<long> AffectedVersionSequences { get; set; } = [];
+
+    /// <summary>
+    /// Apply a human status change (resolve, reopen, ignore). Resolving records the version it was resolved in:
+    /// <paramref name="resolvedInVersionSequence"/> when given, else the latest version the issue was seen in, so a
+    /// recurrence in any later version regresses it. Reopening clears that version; ignoring keeps it.
+    /// </summary>
+    public void ApplyStatus(IssueStatus status, long? resolvedInVersionSequence = null)
+    {
+        Status = status;
+        if (status == IssueStatus.Resolved)
+            ResolvedInVersionSequence = resolvedInVersionSequence ?? LastSeenVersionSequence;
+        else if (status == IssueStatus.Unresolved)
+            ResolvedInVersionSequence = null;
+    }
+
+    /// <summary>
+    /// The regression rule (ADR 0008): a resolved issue that recurs in a version later than the one it was resolved
+    /// in becomes <see cref="IssueStatus.Regressed"/>. Returns true when this occurrence flipped it.
+    /// </summary>
+    public bool RegressIfRecurredAfterResolve(long versionSequence)
+    {
+        if (Status != IssueStatus.Resolved
+            || ResolvedInVersionSequence is not long resolvedSeq
+            || versionSequence <= resolvedSeq)
+            return false;
+        Status = IssueStatus.Regressed;
+        return true;
+    }
 }

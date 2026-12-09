@@ -7,6 +7,7 @@ using Tamp.Observer.RawBucket.FileSpool;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Tamp.Observer.Evaluator.Otlp;
+using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
 using Testcontainers.PostgreSql;
 using Xunit;
@@ -241,6 +242,137 @@ public sealed class SpoolEvaluationTests : IAsyncLifetime
         var regressed = await q.Query<Issue>().SingleAsync();
         Assert.Equal(IssueStatus.Regressed, regressed.Status);
         Assert.Contains(2L, regressed.AffectedVersionSequences);
+    }
+
+    /// <summary>
+    /// Delegates to the real sink, but the first time it is handed an Issue the projection read from the store, runs
+    /// <paramref name="interleave"/> before writing: a human status change landing between the evaluator's read of
+    /// the Issue and its write, which is exactly the race TOBS-73 is about.
+    /// </summary>
+    private sealed class InterleavingSink(IEventSink inner, Func<Task> interleave) : IEventSink
+    {
+        private bool _interleaved;
+
+        public int Writes { get; private set; }
+
+        public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
+        {
+            Writes++;
+            if (!_interleaved && batch.IssueVersions is { Count: > 0 })
+            {
+                _interleaved = true;
+                await interleave();
+            }
+            await inner.WriteAsync(batch, ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(IssueStatus.Resolved)]
+    [InlineData(IssueStatus.Ignored)]
+    public async Task A_status_change_racing_an_ingest_pass_keeps_both(IssueStatus status)
+    {
+        await SeedProjectAsync("acme");
+        var reader = new FileSpoolRawBucketReader(_spoolDir);
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        await new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance).DrainAsync();
+        var issueId = await SingleIssueIdAsync();
+        var project = await ProjectIdAsync("acme");
+
+        // The next pass reads the Issue, then a human resolves or mutes it, then the pass writes.
+        var issues = new MartenIssueStore(_store);
+        var sink = new InterleavingSink(new MartenEventSink(_store), async () =>
+            Assert.True(await issues.SetStatusAsync(project, issueId, status)));
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        var stats = await new IngestEvaluator(_store, reader, sink, NullLogger<IngestEvaluator>.Instance).DrainAsync();
+
+        Assert.Equal(1, stats.Admitted);
+        // The stale write was refused and the event re-projected on top of the status change.
+        Assert.Equal(2, sink.Writes);
+        await using var q = _store.QuerySession();
+        var issue = await q.LoadAsync<Issue>(issueId);
+        Assert.Equal(status, issue!.Status);
+        Assert.Equal(2, issue.Count);
+        Assert.Equal(status == IssueStatus.Resolved ? 1L : null, issue.ResolvedInVersionSequence);
+        // The refused attempt wrote nothing: one span per event, not one per attempt.
+        Assert.Equal(2, await q.Query<IngestedSpan>().CountAsync());
+        // Every read path agrees, through the same store the API serves.
+        Assert.Equal(issueId, Assert.Single(await issues.ListAsync(project, status)).Id);
+        Assert.Empty(await issues.ListAsync(project, IssueStatus.Unresolved));
+    }
+
+    [Fact]
+    public async Task A_resolve_racing_a_recurrence_in_a_later_version_still_regresses()
+    {
+        await SeedProjectAsync("acme");
+        var dispatcher = new CollectingDispatcher();
+        var reader = new FileSpoolRawBucketReader(_spoolDir);
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        await new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance, dispatcher).DrainAsync();
+        var issueId = await SingleIssueIdAsync();
+        var project = await ProjectIdAsync("acme");
+
+        // The v2 pass reads the still-unresolved Issue, a human resolves it in v1, then the pass writes. Re-projected
+        // on top of the resolve, the v2 recurrence is a regression, and alerts as one.
+        var issues = new MartenIssueStore(_store);
+        var sink = new InterleavingSink(new MartenEventSink(_store), async () =>
+            Assert.True(await issues.SetStatusAsync(project, issueId, IssueStatus.Resolved, resolvedInVersionSequence: 1)));
+        LandErrorTrace("acme", "api", "v2", "Boom");
+        await new IngestEvaluator(_store, reader, sink, NullLogger<IngestEvaluator>.Instance, dispatcher).DrainAsync();
+
+        await using var q = _store.QuerySession();
+        var issue = await q.LoadAsync<Issue>(issueId);
+        Assert.Equal(IssueStatus.Regressed, issue!.Status);
+        Assert.Equal(1L, issue.ResolvedInVersionSequence);
+        Assert.Equal(2, issue.Count);
+        Assert.Equal(
+            [Tamp.Observer.Alerting.AlertKind.NewIssue, Tamp.Observer.Alerting.AlertKind.RegressedIssue],
+            dispatcher.Alerts.Select(a => a.Kind));
+    }
+
+    [Fact]
+    public async Task Status_changes_and_ingest_passes_racing_on_one_issue_all_land()
+    {
+        await SeedProjectAsync("acme");
+        var reader = new FileSpoolRawBucketReader(_spoolDir);
+        LandErrorTrace("acme", "api", "v1", "Boom");
+        var evaluator = new IngestEvaluator(_store, reader, new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        await evaluator.DrainAsync();
+        var issueId = await SingleIssueIdAsync();
+        var project = await ProjectIdAsync("acme");
+
+        const int passes = 40;
+        for (var i = 0; i < passes; i++)
+            LandErrorTrace("acme", "api", "v1", "Boom");
+
+        // A person cycling the status while the evaluator drains passes over the same Issue, ending on Resolved.
+        var issues = new MartenIssueStore(_store);
+        IssueStatus[] cycle = [IssueStatus.Ignored, IssueStatus.Unresolved, IssueStatus.Resolved];
+        var human = Task.Run(async () =>
+        {
+            for (var i = 0; i < 30; i++)
+                Assert.True(await issues.SetStatusAsync(project, issueId, cycle[i % cycle.Length]));
+        });
+        var ingest = Task.Run(() => evaluator.DrainAsync());
+        await Task.WhenAll(human, ingest);
+
+        Assert.Equal(passes, (await ingest).Admitted);
+        await using var q = _store.QuerySession();
+        var issue = await q.LoadAsync<Issue>(issueId);
+        Assert.Equal(passes + 1, issue!.Count);
+        Assert.Equal(IssueStatus.Resolved, issue.Status);
+    }
+
+    private async Task<Guid> SingleIssueIdAsync()
+    {
+        await using var q = _store.QuerySession();
+        return (await q.Query<Issue>().SingleAsync()).Id;
+    }
+
+    private async Task<Guid> ProjectIdAsync(string key)
+    {
+        await using var q = _store.QuerySession();
+        return (await q.Query<Project>().SingleAsync(p => p.Key == key)).Id;
     }
 
     private void LandErrorTrace(string projectKey, string service, string version, string exceptionType)

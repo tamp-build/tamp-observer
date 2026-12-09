@@ -99,6 +99,34 @@ public sealed class CompositeTieredEventSinkTests
         Assert.Equal(1, analytical.Calls);
     }
 
+    private sealed class ConflictingSink : IEventSink
+    {
+        public AdmittedBatch? Seen { get; private set; }
+
+        public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
+        {
+            Seen = batch;
+            throw new IssueWriteConflictException();
+        }
+    }
+
+    [Fact]
+    public async Task An_issue_conflict_in_the_record_writes_nothing_to_the_analytical_tier()
+    {
+        // TOBS-73: the evaluator re-projects the whole event after a conflict, so the telemetry must not have landed
+        // on the refused attempt or the retry would write it twice. The Issue versions travel with the issues.
+        var record = new ConflictingSink();
+        var analytical = new CapturingSink();
+        var sut = new CompositeTieredEventSink(record, analytical);
+        var batch = FullBatch();
+        var versions = new Dictionary<Guid, Guid> { [batch.Issues[0].Id] = Guid.NewGuid() };
+
+        await Assert.ThrowsAsync<IssueWriteConflictException>(() => sut.WriteAsync(batch with { IssueVersions = versions }));
+
+        Assert.Same(versions, record.Seen!.IssueVersions);
+        Assert.Equal(0, analytical.Calls);
+    }
+
     [Fact]
     public async Task Empty_batch_touches_neither_tier()
     {

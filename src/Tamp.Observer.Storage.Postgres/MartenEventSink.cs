@@ -26,8 +26,17 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
         foreach (var log in batch.Logs) session.Store(log);
         if (batch.Metrics is not null)
             foreach (var metric in batch.Metrics) session.Store(metric);
-        // Issues are upserts (new or updated projections); Marten Store() inserts or updates by Id.
-        foreach (var issue in batch.Issues) session.Store(issue);
+        // Issues are upserts (new or updated projections). An Issue the projection read from the store is written
+        // only on top of the version it read (TOBS-73), so a status change saved in between fails this batch
+        // rather than being overwritten with the stale status. One with no known version must be new: under optimistic
+        // concurrency Marten inserts it, and refuses it as a conflict if it already exists.
+        foreach (var issue in batch.Issues)
+        {
+            if (batch.IssueVersions is not null && batch.IssueVersions.TryGetValue(issue.Id, out var version))
+                session.UpdateExpectedVersion(issue, version);
+            else
+                session.Store(issue);
+        }
 
         // Time-bucketed rollup (TOBS-25): fold the per-bucket deltas into the rollup table in the SAME
         // transaction as the documents, so a rollup bucket never drifts from the events that produced it.
@@ -48,6 +57,15 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
                     se.ProjectId, se.ServiceId, se.Fingerprint, se.SessionId, se.LastSeenNano);
         }
 
-        await session.SaveChangesAsync(ct);
+        try
+        {
+            await session.SaveChangesAsync(ct);
+        }
+        catch (Exception ex) when (MartenWriteConflicts.IsWriteConflict(ex))
+        {
+            // One transaction, so nothing in the batch landed: the caller re-projects on top of the newer Issue.
+            throw new IssueWriteConflictException(
+                "An Issue changed after the evaluator read it; the batch was not written.", ex);
+        }
     }
 }
