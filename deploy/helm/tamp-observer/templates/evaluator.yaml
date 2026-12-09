@@ -19,6 +19,9 @@ spec:
       labels:
         {{- include "tamp-observer.selectorLabels" (dict "root" . "component" "evaluator") | nindent 8 }}
     spec:
+      {{- with include "tamp-observer.imagePullSecrets" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.evaluator.podSecurityContext }}
       # Non-root (uid 1654 in the image); the kubelet refuses to run it as root (TOBS-122).
       securityContext:
@@ -39,6 +42,16 @@ spec:
               value: {{ include "tamp-observer.rawBucket" . | quote }}
             - name: OBSERVER_VALKEY
               value: {{ printf "%s:6379" (include "tamp-observer.valkeyHost" .) | quote }}
+            {{- /* Valkey reader (TOBS-132, TOBS-178). The consumer name is a fixed value, never the pod name: a recreated pod
+            must read under its predecessor's name to be handed the entries it left pending at once. */}}
+            {{- with .Values.evaluator.valkey }}
+            - name: OBSERVER_VALKEY_CONSUMER
+              value: {{ .consumer | toString | quote }}
+            - name: OBSERVER_VALKEY_CLAIM_IDLE_SEC
+              value: {{ .claimIdleSec | toString | quote }}
+            - name: OBSERVER_VALKEY_MAX_DELIVERIES
+              value: {{ .maxDeliveries | toString | quote }}
+            {{- end }}
             - name: OBSERVER_SINK
               value: {{ .Values.evaluator.sink | quote }}
             - name: OBSERVER_TELEMETRY_RETENTION_DAYS
@@ -55,6 +68,8 @@ spec:
               value: {{ .Values.evaluator.retention.quarantinePayloadDays | toString | quote }}
             - name: OBSERVER_QUARANTINE_PAYLOAD_MAX_MB
               value: {{ .Values.evaluator.retention.quarantinePayloadMaxMb | toString | quote }}
+            - name: OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS
+              value: {{ .Values.evaluator.retention.admissionLedgerDays | toString | quote }}
             {{- /* Agent clocks (TOBS-156): the same values go to the api. */}}
             - name: OBSERVER_CLOCK_SKEW_PAST_MINUTES
               value: {{ .Values.clockSkew.pastMinutes | toString | quote }}
@@ -79,6 +94,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "tamp-observer.secretName" . }}
                   key: observer-clickhouse
+            {{- end }}
+            {{- with .Values.evaluator.extraEnv }}
+            # evaluator.extraEnv (TOBS-178): anything the chart has no value for (the env alert channels, for one), after the
+            # chart's own variables.
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           resources:
             {{- toYaml .Values.evaluator.resources | nindent 12 }}

@@ -968,7 +968,8 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}", async (
 
 // Session list: the metadata index that answers "which session is worth replaying?" (ADR 0010). ViewReplay. The
 // filter bar's environment and version (TOBS-141) keep the sessions whose capture stamped that environment name and
-// version string (a session carries the labels, not the entities).
+// version string (a session carries the labels, not the entities). A limit above the most one read returns
+// (TOBS-176) is refused, not silently served at the cap.
 api.MapGet("/projects/{projectId:guid}/sessions", async (
         Guid projectId,
         int? limit,
@@ -984,7 +985,7 @@ api.MapGet("/projects/{projectId:guid}/sessions", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewReplay, ct);
         if (denied is not null)
             return denied;
-        var check = ReadQuery.Check().Positive("limit", limit);
+        var check = ReadQuery.Check().Between("limit", limit, 1, IReplaySessionStore.MaxListLimit);
         var scope = await ReadScope.ResolveAsync(catalog, projectId, environment, version, check, ct);
         if (check.Problem is { } invalid)
             return invalid;

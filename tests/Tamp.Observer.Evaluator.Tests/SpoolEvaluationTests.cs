@@ -406,6 +406,43 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         await SdkMetricIngest.AssertInstanceReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
     }
 
+    /// <summary>
+    /// TOBS-175: a log carrying only its observed time was stored at Unix time 0 (the trimmed schema dropped the
+    /// field) and charted at its received time, so a chart bucket counted error logs a search over it never found. Now
+    /// a log is stored at its observed time when it has no time, and a log, span or point with no time at all at its
+    /// received time, where the rollup charts it; the rollup leaves an unknown time out of freshness.
+    /// </summary>
+    [Fact]
+    public async Task Events_without_their_own_time_are_stored_where_they_are_charted()
+    {
+        var admitted = await LogEventTimeIngest.AdmitAsync(_store, new MartenEventSink(_store), "acme-logtime");
+
+        await LogEventTimeIngest.AssertFindableAsync(new MartenObservabilityStore(_store, _conn), admitted);
+
+        await using (var q = _store.QuerySession())
+        {
+            var span = await q.Query<IngestedSpan>().SingleAsync(s => s.ProjectId == admitted.ProjectId);
+            Assert.InRange(span.StartUnixNano, admitted.ReceivedFrom, admitted.ReceivedTo);
+            Assert.Equal((span.StartUnixNano, 0L), (span.EndUnixNano, span.DurationNano));
+            var point = await q.Query<IngestedMetric>().SingleAsync(m => m.ProjectId == admitted.ProjectId);
+            Assert.InRange(point.TimeUnixNano, admitted.ReceivedFrom, admitted.ReceivedTo);
+        }
+
+        // Freshness: only the two logs with a time of their own are measured, the observed-only one five minutes old.
+        await using var conn = new Npgsql.NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new Npgsql.NpgsqlCommand(
+            $"SELECT signal, fresh_hist FROM observer.{RollupSchema.SignalTable} WHERE project_id = @p", conn);
+        cmd.Parameters.AddWithValue("p", admitted.ProjectId);
+        var fresh = new Dictionary<string, long>();
+        await using (var r = await cmd.ExecuteReaderAsync())
+            while (await r.ReadAsync())
+                fresh[r.GetString(0)] = fresh.GetValueOrDefault(r.GetString(0)) + ((long[])r.GetValue(1)).Sum();
+        Assert.Equal(2, fresh["log"]);
+        Assert.Equal(0, fresh["span"]);
+        Assert.Equal(0, fresh["metric"]);
+    }
+
     private static string ValueJson(string? document)
     {
         using var doc = JsonDocument.Parse(document!);

@@ -82,7 +82,7 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
             q = q.Where(i => nums.Contains(i.ShortId));
         }
         if (filter.Versions is { Count: > 0 } versions)
-            q = q.Where(AnyOf(versions.Distinct().Select(VersionMatch)));
+            q = q.Where(PredicateComposition.AnyOf(versions.Distinct().Select(VersionMatch)));
         if (filter.AffectedBy is { } affectedBy)
             q = q.Where(VersionMatch(affectedBy));
         if (filter.Areas is { } areas)
@@ -140,24 +140,6 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         i => i.Title.ToLower().Contains(term)
             || (i.ErrorType != null && i.ErrorType.ToLower().Contains(term))
             || i.Fingerprint.StartsWith(term);
-
-    // OR a set of predicates over one shared parameter, so Marten sees a single boolean expression.
-    private static Expression<Func<Issue, bool>> AnyOf(IEnumerable<Expression<Func<Issue, bool>>> predicates)
-    {
-        var parameter = Expression.Parameter(typeof(Issue), "i");
-        Expression? body = null;
-        foreach (var p in predicates)
-        {
-            var rebound = new Rebind(p.Parameters[0], parameter).Visit(p.Body);
-            body = body is null ? rebound : Expression.OrElse(body, rebound);
-        }
-        return Expression.Lambda<Func<Issue, bool>>(body ?? Expression.Constant(false), parameter);
-    }
-
-    private sealed class Rebind(ParameterExpression from, ParameterExpression to) : ExpressionVisitor
-    {
-        protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : node;
-    }
 
     public async Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default)
     {
