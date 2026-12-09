@@ -25,9 +25,10 @@ namespace Tamp.Observer.Tests.Shared;
 internal static class SdkOtlpExport
 {
     /// <summary>A resource carrying the attributes the admit path keys on.</summary>
-    public static ResourceBuilder Resource(string projectKey, string service, string version, string environment) =>
+    public static ResourceBuilder Resource(
+        string projectKey, string service, string version, string environment, string instance = "instance-1") =>
         ResourceBuilder.CreateEmpty()
-            .AddService(service, serviceVersion: version, serviceInstanceId: "instance-1")
+            .AddService(service, serviceVersion: version, serviceInstanceId: instance)
             .AddAttributes(new Dictionary<string, object>
             {
                 [ResourceKeys.ProjectKey] = projectKey,

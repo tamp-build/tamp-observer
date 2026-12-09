@@ -23,7 +23,14 @@ public sealed class IssueTriageStoreTests(PostgresFixture pg) : IClassFixture<Po
     public async Task InitializeAsync()
     {
         _conn = await pg.CreateDatabaseAsync();
-        _store = ObserverStore.For(_conn);
+        // At most four connections: the concurrent tests' eight writers still race on one Issue's triage (each load
+        // and save is its own round trip), without opening a connection per writer beside the suite's other classes.
+        _store = ObserverStore.For(TestPostgres.WithMaxPoolSize(_conn, 4));
+        // The document tables exist before anything uses them, as in a running process, which applies the schema at
+        // startup (TOBS-152). Left to be created lazily, the concurrent tests' first writers all asked Marten for the
+        // same table at once: Marten creates it under an in-process lock it waits only 5 s for, and on a busy Docker
+        // host the creation outlasted that, so a waiter threw TimeoutException, which no triage retry covers (TOBS-158).
+        await _store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
         _triage = new MartenIssueTriageStore(_store);
         _allow = new MartenAllowedIdentityStore(_store);
     }

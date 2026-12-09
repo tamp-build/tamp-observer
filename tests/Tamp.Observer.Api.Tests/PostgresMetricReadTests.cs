@@ -56,14 +56,15 @@ public sealed class PostgresMetricReadTests(PostgresApiFixture fx)
         }
 
         // One sparkline per name: the reading at the newest instant in each bucket, across services unless one is named.
-        // A bucket with no point is null (TOBS-155), never a 0 that reads like a real one.
+        // A bucket with no point is null (TOBS-155), never a 0 that reads like a real one. Across services every one
+        // live at that instant counts (TOBS-158): the gauge averages worker's 4 with api's latest, 10 and then 25.
         var all = await client.GetFromJsonAsync<List<MetricBucket>>(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=queue.depth&buckets=4");
         var apiOnly = await client.GetFromJsonAsync<List<MetricBucket>>(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=queue.depth&buckets=4&service={api.Id}");
 
         Assert.Equal([T0, T0 + 1_000, T0 + 2_000, T0 + 3_000], all!.Select(b => b.StartUnixNano));
-        Assert.Equal([10.0, null, 4, 25], all!.Select(b => b.Value));
+        Assert.Equal([10.0, null, 7, 14.5], all!.Select(b => b.Value));
         Assert.Equal([10.0, null, null, 25], apiOnly!.Select(b => b.Value));
         using (var raw = JsonDocument.Parse(await client.GetStringAsync(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=queue.depth&buckets=4")))
