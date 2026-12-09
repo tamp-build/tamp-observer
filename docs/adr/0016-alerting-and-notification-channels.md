@@ -3,7 +3,7 @@
 * Status: Proposed
 * Date: 2026-10-02
 * Deciders: scott
-* Tracking: TOBS-17
+* Tracking: TOBS-17 (delivery outbox: TOBS-128)
 
 ## Context and Problem Statement
 
@@ -21,7 +21,7 @@ means we **offer many channels** and let the deployment's enforcement posture de
 * **One alerting core, many sinks.** The rule that decides "this is alert-worthy" is engine logic; the
   delivery is a channel. They must be decoupled so channels are added without touching the core.
 * **Operators enable the channels they want.** Zero, one, or several, from whatever the build supports.
-* **Delivery is best-effort and must never block ingest.** A down Slack webhook cannot stall the pipeline.
+* **Delivery must never block ingest.** A down Slack webhook or a hung SMTP relay cannot stall the pipeline.
 * **Air-gap is a posture, not a fork.** Cloud channels are reachback; in a locked enclave they must be
   genuinely unavailable, using the enforcement gate (ADR 0002), not a separate code path.
 
@@ -39,8 +39,8 @@ projection: it is sent when a health warning opens in the persisted health-event
 (Storage & health, design 7.8). It is instance-wide (no project, service or issue ids), carries the component,
 rule, severity, message and start (and end, on resolve), and goes through the same channels, enforcement gate and
 routing matrix as the issue kinds, with its own "Health warning" row. The watcher reads the saved channel settings
-on each dispatch, like the evaluator. The API has no environment-configured fallback channels, so with no channel
-enabled in the saved settings a health alert is logged but not sent. An admin can also send any logged event to a
+on each delivery attempt, like the evaluator. The API has no environment-configured fallback channels, so with no
+channel enabled in the saved settings a health alert is logged but not sent. An admin can also send any logged event to a
 chosen channel by hand from the Storage & health page.
 
 ### 2. Pluggable channels behind one interface
@@ -53,15 +53,17 @@ by configuration; the core does not know or care which.
 ### 3. A dispatcher fans out to the enabled channels
 
 An `IAlertDispatcher` holds the enabled channels and sends each alert to each. Per-channel failures are
-isolated and swallowed (best-effort; a bad channel never blocks the others or the pipeline). Dispatch runs
-after the admit write succeeds, off the critical path.
+isolated: a bad channel never blocks the others or the pipeline. Delivery runs off the ingest path through a
+transactional outbox (section 6).
 
 **Alert history (TOBS-99).** After the fan-out the dispatcher hands each alert, with what every enabled channel
 did with it (sent, failed with the reason, skipped by the enforcement gate, or not routed), to an `IAlertRecorder`.
 The Postgres recorder appends it to a plain table in the system of record, shared by the evaluator (issue alerts)
 and the API's health watcher (health alerts), read by the Alerts page and issue detail and pruned by the retention
-pass with its own keep window. Recording is as best-effort as delivery: a failed write is logged, never raised, so
-it cannot fail ingest or a health tick. It is a record of what happened, not an outbox: nothing is redelivered.
+pass with its own keep window. Since TOBS-128 the outbox delivery worker writes the history row in the same
+transaction that marks the alert delivered, so each alert is recorded exactly once; a failed write leaves the alert
+to be completed on a later attempt, and it can never fail ingest or a health tick. The history is the record of what
+happened; redelivery is the outbox's job (section 6).
 
 ### 4. Enforcement decides which channels are allowed (air-gap reconciliation)
 
@@ -77,6 +79,40 @@ unavailable precisely when the deployment is locked down. Non-reachback channels
 Each channel is configured by its own settings (endpoint/token/recipients), the same per-component shape
 the OTel collector exporters use. Secrets come from configuration / the environment; nothing is hardcoded.
 
+### 6. A transactional outbox carries every alert (TOBS-128)
+
+Dispatching inline proved wrong on two counts. Delivery ran inside the evaluator's ingest loop, so one unresponsive
+SMTP server (default 100 s client timeout) stalled all ingest for about that long per alert. And it ran after the
+admit commit but before the raw-bucket acknowledgement, so a restart mid-send, or a database blip before the channel
+settings read, processed the item again: its telemetry stored twice, its Issue counted twice, and the NewIssue alert
+never sent (the second pass found the Issue already existing).
+
+* **Written with the change that raised it.** An Issue alert is written to `observer.observer_alert_outbox` in the
+  same Postgres transaction as the Issue write (the admit batch carries it to the sink; on the ClickHouse tier the
+  Issues still commit in Postgres, before the telemetry write, so the guarantee is the same). A Health alert is
+  written in the same transaction as the health-event log row that opens or resolves the event. An alert exists
+  exactly when its cause committed.
+* **Acknowledged straight after the commit.** The admit write is the last step of processing an item; the
+  acknowledgement follows it with nothing slow in between.
+* **Delivered by a separate worker.** Each host runs a delivery worker for the alerts it raised (the evaluator for
+  Issue alerts, with its env fallback channels and Issue links; the API for Health alerts). It claims one due alert at a
+  time with `FOR UPDATE SKIP LOCKED` and a lease, so replicas never share an alert and an alert whose worker died is
+  claimed again once the lease lapses. Channels, routing and the enforcement gate are read fresh on every attempt.
+* **Bounded, retried, recorded once.** Every channel send has a short configurable timeout. A channel that accepts
+  the alert is saved as sent at once and never sent it again; a failed channel is retried with exponential backoff to
+  a cap, up to a maximum number of attempts, after which the alert is recorded with the failure. Completing the alert
+  and appending it to the alert history are one transaction, fenced by the claim token.
+* **Deduplicated by id.** An alert's id is derived from its cause (raw-bucket receipt, kind and Issue fingerprint; or
+  health event id and open/resolve), and the outbox insert ignores an id already present. Delivered rows are kept for
+  the alert history's keep window, so a second write of the same alert is not sent again.
+
+What remains: no channel takes an idempotency key, so a channel that accepted an alert just before its worker died
+(before the success was saved), or one that ignored the timeout and finished anyway, is sent it again. And admission
+itself is still not idempotent by receipt: an evaluator that dies (or fails to acknowledge) between the admit commit
+and the acknowledgement processes the item again, duplicating its telemetry and Issue count; that window is now only
+the acknowledgement itself, and the alert is not affected (it was committed with the first pass, and the second pass
+raises none because the Issue already exists).
+
 ## Consequences
 
 ### Positive
@@ -88,15 +124,15 @@ the OTel collector exporters use. Secrets come from configuration / the environm
 
 ### Negative / accepted costs
 
-* **Best-effort delivery can drop an alert** (channel outage). Accepted for now; a durable outbox with
-  retry is a later hardening, not this iteration.
+* **A long channel outage still ends in a recorded failure, not a delivery.** Retries are capped (TOBS-128); an
+  alert whose channel stays down past the last attempt is recorded as failed in the alert history.
 * **The reachback classification is per-channel and coarse** (e.g. external SMTP is really reachback too).
   Accepted: the common internal-relay case is right, and operators pick channels deliberately.
 
 ### Neutral / future-facing
 
-* Spike/threshold/heartbeat rules, alert routing per Environment/Project, de-duplication and rate limiting,
-  and a durable outbox are future work on the same core.
+* Spike/threshold/heartbeat rules, alert routing per Environment/Project, de-duplication and rate limiting are
+  future work on the same core. The durable outbox landed with TOBS-128 (section 6).
 * Dispatch currently uses the instance-level enforcement gate for the reachback decision (reachback is a
   deployment property); per-project overrides can refine it later.
 

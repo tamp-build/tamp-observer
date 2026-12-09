@@ -28,6 +28,19 @@ var rawBucketTier = TierDials.RawBucket(Environment.GetEnvironmentVariable(TierD
 // Storage-tier write dial (ADR 0005/0006, TOBS-19): "postgres" (floor) or "clickhouse".
 var sinkTier = TierDials.Sink(Environment.GetEnvironmentVariable(TierDials.SinkVariable));
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
+// Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
+// pending are redelivered to its successor at once; set a distinct one per evaluator only when running several. Entries
+// another consumer has left pending longer than the claim idle time are claimed. An entry delivered more than the max
+// deliveries without being consumed is quarantined with its last error instead of blocking the stream.
+var valkeyConsumer = Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CONSUMER");
+var valkeyClaimIdle = TimeSpan.FromSeconds(
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CLAIM_IDLE_SEC"), out var ci) && ci > 0
+        ? ci
+        : (int)ValkeyRawBucketReader.DefaultClaimIdle.TotalSeconds);
+var valkeyMaxDeliveries =
+    int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_MAX_DELIVERIES"), out var md) && md > 0
+        ? md
+        : ValkeyRawBucketReader.DefaultMaxDeliveries;
 // File spool only (TOBS-118): an unpaired spool file (an envelope whose payload is gone, a payload with no envelope, an
 // abandoned .tmp) is removed once its last write is older than this many seconds. Default 600; at least 60, far above
 // the collector's write window, so a pair still being written is never taken for an orphan.
@@ -138,10 +151,18 @@ await HealthEventSchema.EnsureAsync(connectionString);
 // The alert history (TOBS-99): the evaluator records issue alerts in it and its retention pass prunes it. The API's
 // health watcher writes it too and ensures it itself before its first write.
 await AlertHistorySchema.EnsureAsync(connectionString);
+// The alert outbox (TOBS-128): the admit transaction writes new / regressed Issue alerts into it with the Issues, and
+// the delivery worker below sends them.
+await AlertOutboxSchema.EnsureAsync(connectionString);
 
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
-    "valkey" => new ValkeyRawBucketReader(valkeyConnection),
+    "valkey" => new ValkeyRawBucketReader(valkeyConnection, consumerName: valkeyConsumer,
+        logger: sp.GetRequiredService<ILogger<ValkeyRawBucketReader>>())
+    {
+        ClaimIdle = valkeyClaimIdle,
+        MaxDeliveries = valkeyMaxDeliveries,
+    },
     // "file", the only other value TierDials admits. A consumed spool file that cannot be deleted is held, never
     // admitted twice, and logged here (TOBS-116); orphans past the grace period are removed and unreadable files
     // skipped (TOBS-118).
@@ -151,9 +172,10 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
     },
 });
 // Alerting channels (ADR 0016, TOBS-29): configuration is the persisted ChannelSettings document, edited in the
-// admin UI and read by the dispatcher on each dispatch so changes take effect without restarting the evaluator.
-// Env vars remain a fallback for a fresh install with no saved config. Cloud channels are reachback and get gated
-// off under locked/enforcing by the dispatcher's enforcement check.
+// admin UI and read on every delivery attempt so changes take effect without restarting the evaluator. Env vars
+// remain a fallback for a fresh install with no saved config. Cloud channels are reachback and get gated off under
+// locked/enforcing. Delivery runs off the ingest path (TOBS-128): the admit transaction writes each alert to the
+// outbox and the worker below sends it, each channel bounded by OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC.
 var alertHttp = new HttpClient();
 var envChannels = new List<INotificationChannel>();
 if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SLACK_WEBHOOK") is { Length: > 0 } slackUrl)
@@ -179,11 +201,17 @@ if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_HOST") is { Length: 
 var publicUrl = AlertLinks.ParsePublicUrl(Environment.GetEnvironmentVariable("OBSERVER_PUBLIC_URL"));
 
 builder.Services.AddSingleton(alertHttp);
-// Every alert fanned out is recorded with its per-channel outcomes (TOBS-99); a failed recording is logged, never
-// raised into ingest.
-builder.Services.AddSingleton<IAlertDispatcher>(sp =>
-    new DbChannelAlertDispatcher(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels, publicUrl,
-        new PostgresAlertRecorder(connectionString), sp.GetRequiredService<ILogger<DbChannelAlertDispatcher>>()));
+// The outbox delivery worker (TOBS-128): sends the evaluator's alerts with per-channel timeouts, retries a failed
+// channel with a capped backoff, and records each alert once in the alert history (TOBS-99) with every channel's
+// outcome. A hung channel delays only its own alert, never ingest.
+var alertDelivery = AlertDeliveryOptions.From(Environment.GetEnvironmentVariable);
+builder.Services.AddSingleton(sp => new AlertDelivery(
+    new PostgresAlertOutbox(connectionString, AlertSources.Evaluator),
+    AlertChannels.Resolver(sp.GetRequiredService<IDocumentStore>(), alertHttp, envChannels),
+    alertDelivery,
+    sp.GetRequiredService<ILogger<AlertDelivery>>(),
+    publicUrl));
+builder.Services.AddHostedService<AlertDeliveryWorker>();
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 

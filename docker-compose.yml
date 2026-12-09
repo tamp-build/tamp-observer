@@ -113,6 +113,13 @@ services:
       # Keep window of the alert history (TOBS-99): recorded alerts fired longer ago than this many days are pruned
       # by the hourly retention pass, which also prunes telemetry, the rollup and closed health events.
       OBSERVER_ALERT_HISTORY_RETENTION_DAYS: "${OBSERVER_ALERT_HISTORY_RETENTION_DAYS:-30}"
+      # Alert delivery (TOBS-128): alerts go through a transactional outbox and a delivery worker, off the ingest path.
+      # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
+      # to the cap, for at most the given attempts, then recorded as failed in the alert history.
+      OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC: "${OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC:-10}"
+      OBSERVER_ALERT_MAX_ATTEMPTS: "${OBSERVER_ALERT_MAX_ATTEMPTS:-5}"
+      OBSERVER_ALERT_RETRY_BASE_SEC: "${OBSERVER_ALERT_RETRY_BASE_SEC:-10}"
+      OBSERVER_ALERT_RETRY_MAX_SEC: "${OBSERVER_ALERT_RETRY_MAX_SEC:-300}"
     volumes:
       - observer-spool:/spool
     # Reads and deletes in the spool through the spool group (see spool-init).
@@ -158,6 +165,13 @@ services:
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
       # Replay blobs (TOBS-117) on a named volume, so recordings survive the container being recreated.
       OBSERVER_REPLAY_BLOB: /data/replay
+      # Alert delivery (TOBS-128), for the health watcher's alerts: they go through a transactional outbox and a delivery worker, off the ingest path.
+      # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
+      # to the cap, for at most the given attempts, then recorded as failed in the alert history.
+      OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC: "${OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC:-10}"
+      OBSERVER_ALERT_MAX_ATTEMPTS: "${OBSERVER_ALERT_MAX_ATTEMPTS:-5}"
+      OBSERVER_ALERT_RETRY_BASE_SEC: "${OBSERVER_ALERT_RETRY_BASE_SEC:-10}"
+      OBSERVER_ALERT_RETRY_MAX_SEC: "${OBSERVER_ALERT_RETRY_MAX_SEC:-300}"
     volumes:
       - observer-replay:/data/replay
     extra_hosts:

@@ -71,6 +71,16 @@ public static class RetentionRunner
             {
                 errors.Add($"alert history prune failed: {ex.Message}");
             }
+            try
+            {
+                // Delivered alerts leave the outbox (TOBS-128) on the history's window: until then their ids still
+                // deduplicate a second write of the same alert. Bookkeeping, so not counted as removed alerts.
+                await AlertOutboxSchema.PruneAsync(connectionString, now - keepAlerts, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"alert outbox prune failed: {ex.Message}");
+            }
         }
         status.LastRunAt = now;
         status.LastError = errors.Count == 0 ? null : string.Join("; ", errors);
