@@ -48,6 +48,34 @@ public sealed class OtlpParserTests
         Assert.Empty(resources[0].Logs);
     }
 
+    /// <summary>TOBS-189: a span with no end time, or one that ends before it starts, lasted 0, never a negative
+    /// duration; a well-formed span keeps its own.</summary>
+    [Theory]
+    [InlineData(1_000UL, 1_250UL, 250L)]
+    [InlineData(1_000UL, 0UL, 0L)]
+    [InlineData(1_000UL, 900UL, 0L)]
+    [InlineData(1_000UL, 1_000UL, 0L)]
+    public void Span_duration_is_never_negative(ulong start, ulong end, long expected)
+    {
+        var span = new Span
+        {
+            TraceId = ByteString.CopyFrom(new byte[16]),
+            SpanId = ByteString.CopyFrom(new byte[8]),
+            Name = "op",
+            StartTimeUnixNano = start,
+            EndTimeUnixNano = end,
+        };
+        var data = new TracesData
+        {
+            ResourceSpans = { new ResourceSpans { Resource = new Resource(), ScopeSpans = { new ScopeSpans { Spans = { span } } } } },
+        };
+
+        var parsed = OtlpParser.Parse("traces", data.ToByteArray()).Single().Spans.Single();
+
+        Assert.Equal(expected, parsed.DurationNano);
+        Assert.Equal((long)end, parsed.EndUnixNano); // the end time itself is stored as sent
+    }
+
     /// <summary>TOBS-175: a log record's time is <c>time_unix_nano</c> when set, otherwise
     /// <c>observed_time_unix_nano</c> (OTLP), which the trimmed schema used to drop, so a record carrying only its
     /// observed time parsed as Unix time 0. A record with neither has no time (0), for the admit path to fill.</summary>

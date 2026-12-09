@@ -12,6 +12,8 @@ namespace Tamp.Observer.Domain;
 /// looser rules on top later; its home is <see cref="DeploymentEnvironment"/>. The matcher is a case-insensitive
 /// substring test against a small set of universally sensitive tokens, deliberately conservative so correlation
 /// keys (e.g. <c>tamp.session.id</c>) and diagnostic attributes (e.g. <c>exception.*</c>) are never touched.
+/// "token" is the exception (TOBS-180): it is also the unit of model usage counters such as
+/// <c>gen_ai.usage.input_tokens</c>, so it is matched only as a whole name segment (see <see cref="IsSensitive"/>).
 /// </remarks>
 public static class AttributeRedaction
 {
@@ -23,17 +25,70 @@ public static class AttributeRedaction
     private static readonly string[] SensitiveTokens =
     [
         "authorization", "proxy-authorization", "cookie", "set-cookie",
-        "password", "passwd", "secret", "token", "api-key", "apikey", "api_key",
+        "password", "passwd", "secret", "api-key", "apikey", "api_key",
         "x-api-key", "credential", "private-key", "privatekey", "access-key", "access_key",
     ];
 
+    // Single-segment spellings of a token with its kind run together (no separator, no case change).
+    private static readonly HashSet<string> CompoundTokenSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "accesstoken", "authtoken", "idtoken", "refreshtoken", "apitoken", "bearertoken", "sessiontoken",
+        "securitytoken", "csrftoken", "xsrftoken",
+    };
+
     /// <summary>True when an attribute key names a credential-bearing value that must be gated.</summary>
+    /// <remarks>"token" counts only as a whole name segment (TOBS-180). Segments are split on every character that
+    /// is not a letter or digit and on a lower-to-upper case change, so <c>auth.token</c>, <c>access_token</c>,
+    /// <c>x-csrf-token</c> and <c>refreshToken</c> are gated, as are the run-together spellings such as
+    /// <c>apitoken</c>. Counters are not: the plural <c>input_tokens</c> is no "token" segment, and a "token" segment
+    /// followed by "count" (<c>llm.token_count.prompt</c>, <c>tokenCount</c>) names a number, not a credential.</remarks>
     public static bool IsSensitive(string key)
     {
         foreach (var t in SensitiveTokens)
             if (key.Contains(t, StringComparison.OrdinalIgnoreCase))
                 return true;
+        return key.Contains("token", StringComparison.OrdinalIgnoreCase) && HasTokenSegment(key);
+    }
+
+    private static bool HasTokenSegment(string key)
+    {
+        var segments = Segments(key);
+        for (var i = 0; i < segments.Count; i++)
+        {
+            var segment = segments[i];
+            if (CompoundTokenSegments.Contains(segment))
+                return true;
+            if (!segment.Equals("token", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var countedBy = i + 1 < segments.Count
+                && (segments[i + 1].Equals("count", StringComparison.OrdinalIgnoreCase)
+                    || segments[i + 1].Equals("counts", StringComparison.OrdinalIgnoreCase));
+            if (!countedBy)
+                return true;
+        }
         return false;
+    }
+
+    // The name segments of an attribute key: runs of letters and digits, also split where a lower-case letter or a
+    // digit is followed by an upper-case one.
+    private static List<string> Segments(string key)
+    {
+        var segments = new List<string>();
+        var start = -1;
+        for (var i = 0; i <= key.Length; i++)
+        {
+            var c = i < key.Length ? key[i] : '\0';
+            var inSegment = i < key.Length && char.IsLetterOrDigit(c);
+            var caseBreak = inSegment && start >= 0 && char.IsUpper(c) && !char.IsUpper(key[i - 1]);
+            if (start >= 0 && (!inSegment || caseBreak))
+            {
+                segments.Add(key[start..i]);
+                start = -1;
+            }
+            if (inSegment && start < 0)
+                start = i;
+        }
+        return segments;
     }
 
     /// <summary>Replace the value of every sensitive-keyed attribute with <see cref="NotCaptured"/>, in place.

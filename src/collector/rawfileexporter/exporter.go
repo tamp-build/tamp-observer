@@ -2,8 +2,6 @@ package rawfileexporter
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +9,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -31,6 +30,8 @@ type rawExporter struct {
 	tracesM  ptrace.Marshaler
 	metricsM pmetric.Marshaler
 	logsM    plog.Marshaler
+	// write lands one file; writeFileSync outside tests.
+	write func(path string, data []byte) error
 }
 
 func newRawExporter(cfg *Config, set exporter.Settings) *rawExporter {
@@ -40,6 +41,7 @@ func newRawExporter(cfg *Config, set exporter.Settings) *rawExporter {
 		tracesM:  &ptrace.ProtoMarshaler{},
 		metricsM: &pmetric.ProtoMarshaler{},
 		logsM:    &plog.ProtoMarshaler{},
+		write:    writeFileSync,
 	}
 }
 
@@ -51,28 +53,31 @@ func (e *rawExporter) start(_ context.Context, _ component.Host) error {
 	return nil
 }
 
-func (e *rawExporter) pushTraces(_ context.Context, td ptrace.Traces) error {
+func (e *rawExporter) pushTraces(ctx context.Context, td ptrace.Traces) error {
 	payload, err := e.tracesM.MarshalTraces(td)
 	if err != nil {
-		return fmt.Errorf("rawfile: marshal traces: %w", err)
+		// Permanent: serializing the same batch again fails the same way, so it is not retried.
+		return consumererror.NewPermanent(fmt.Errorf("rawfile: marshal traces: %w", err))
 	}
-	return e.land("traces", payload)
+	return e.land(ctx, "traces", payload)
 }
 
-func (e *rawExporter) pushMetrics(_ context.Context, md pmetric.Metrics) error {
+func (e *rawExporter) pushMetrics(ctx context.Context, md pmetric.Metrics) error {
 	payload, err := e.metricsM.MarshalMetrics(md)
 	if err != nil {
-		return fmt.Errorf("rawfile: marshal metrics: %w", err)
+		// Permanent: serializing the same batch again fails the same way, so it is not retried.
+		return consumererror.NewPermanent(fmt.Errorf("rawfile: marshal metrics: %w", err))
 	}
-	return e.land("metrics", payload)
+	return e.land(ctx, "metrics", payload)
 }
 
-func (e *rawExporter) pushLogs(_ context.Context, ld plog.Logs) error {
+func (e *rawExporter) pushLogs(ctx context.Context, ld plog.Logs) error {
 	payload, err := e.logsM.MarshalLogs(ld)
 	if err != nil {
-		return fmt.Errorf("rawfile: marshal logs: %w", err)
+		// Permanent: serializing the same batch again fails the same way, so it is not retried.
+		return consumererror.NewPermanent(fmt.Errorf("rawfile: marshal logs: %w", err))
 	}
-	return e.land("logs", payload)
+	return e.land(ctx, "logs", payload)
 }
 
 // envelope is the minimal metadata written alongside each raw payload (ADR 0003):
@@ -88,16 +93,20 @@ type envelope struct {
 }
 
 // land writes the payload then the envelope, each atomically (temp file, fsync, rename), and
-// returns nil only once both are durable. Returning nil is the ack back to the pipeline; any
-// error is surfaced so the collector's queue/retry can resend.
-func (e *rawExporter) land(signal string, payload []byte) error {
-	id, err := receiptID()
+// returns nil only once both are durable. Returning nil is the ack back to the pipeline; an error
+// goes to the exporterhelper retry stage, which lands the batch again (retry_on_failure, TOBS-190).
+//
+// Every attempt at one batch uses the batch's receipt id from ctx (receipt.go), so a retry writes the
+// same two file names: it overwrites what an earlier attempt left behind instead of adding a second
+// copy, and a payload whose envelope failed is not orphaned.
+func (e *rawExporter) land(ctx context.Context, signal string, payload []byte) error {
+	id, err := receiptFrom(ctx)
 	if err != nil {
 		return fmt.Errorf("rawfile: receipt id: %w", err)
 	}
 
 	payloadName := fmt.Sprintf("%s.%s.otlp", id, signal)
-	if err := writeFileSync(filepath.Join(e.cfg.Directory, payloadName), payload); err != nil {
+	if err := e.write(filepath.Join(e.cfg.Directory, payloadName), payload); err != nil {
 		return fmt.Errorf("rawfile: land payload: %w", err)
 	}
 
@@ -117,18 +126,10 @@ func (e *rawExporter) land(signal string, payload []byte) error {
 
 	// Envelope written last: its presence marks the event complete for the consumer.
 	envName := fmt.Sprintf("%s.%s.json", id, signal)
-	if err := writeFileSync(filepath.Join(e.cfg.Directory, envName), envBytes); err != nil {
+	if err := e.write(filepath.Join(e.cfg.Directory, envName), envBytes); err != nil {
 		return fmt.Errorf("rawfile: land envelope: %w", err)
 	}
 	return nil
-}
-
-func receiptID() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
 }
 
 // writeFileSync writes atomically: write to a temp file, fsync, then rename into place.

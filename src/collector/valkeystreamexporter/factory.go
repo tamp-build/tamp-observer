@@ -8,6 +8,7 @@ import (
 	"context"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 )
@@ -28,19 +29,54 @@ func NewFactory() exporter.Factory {
 }
 
 func createTraces(ctx context.Context, set exporter.Settings, cfg component.Config) (exporter.Traces, error) {
-	e := newExporter(cfg.(*Config), set)
-	return exporterhelper.NewTraces(ctx, set, cfg, e.pushTraces,
-		exporterhelper.WithStart(e.start), exporterhelper.WithShutdown(e.shutdown))
+	c := cfg.(*Config)
+	return newTraces(ctx, set, c, newExporter(c, set))
 }
 
 func createMetrics(ctx context.Context, set exporter.Settings, cfg component.Config) (exporter.Metrics, error) {
-	e := newExporter(cfg.(*Config), set)
-	return exporterhelper.NewMetrics(ctx, set, cfg, e.pushMetrics,
-		exporterhelper.WithStart(e.start), exporterhelper.WithShutdown(e.shutdown))
+	c := cfg.(*Config)
+	return newMetrics(ctx, set, c, newExporter(c, set))
 }
 
 func createLogs(ctx context.Context, set exporter.Settings, cfg component.Config) (exporter.Logs, error) {
-	e := newExporter(cfg.(*Config), set)
-	return exporterhelper.NewLogs(ctx, set, cfg, e.pushLogs,
-		exporterhelper.WithStart(e.start), exporterhelper.WithShutdown(e.shutdown))
+	c := cfg.(*Config)
+	return newLogs(ctx, set, c, newExporter(c, set))
+}
+
+// newTraces, newMetrics and newLogs build the exporterhelper chain (queue -> retry -> timeout -> push)
+// around e and put the receipt wrapper in front of it, so the receipt id is minted once per batch,
+// ahead of the queue and the retry stage (receipt.go).
+func newTraces(ctx context.Context, set exporter.Settings, c *Config, e *valkeyExporter) (exporter.Traces, error) {
+	exp, err := exporterhelper.NewTraces(ctx, set, c, e.pushTraces, helperOptions(c, e)...)
+	if err != nil {
+		return nil, err
+	}
+	return receiptTraces{exp}, nil
+}
+
+func newMetrics(ctx context.Context, set exporter.Settings, c *Config, e *valkeyExporter) (exporter.Metrics, error) {
+	exp, err := exporterhelper.NewMetrics(ctx, set, c, e.pushMetrics, helperOptions(c, e)...)
+	if err != nil {
+		return nil, err
+	}
+	return receiptMetrics{exp}, nil
+}
+
+func newLogs(ctx context.Context, set exporter.Settings, c *Config, e *valkeyExporter) (exporter.Logs, error) {
+	exp, err := exporterhelper.NewLogs(ctx, set, c, e.pushLogs, helperOptions(c, e)...)
+	if err != nil {
+		return nil, err
+	}
+	return receiptLogs{exp}, nil
+}
+
+func helperOptions(c *Config, e *valkeyExporter) []exporterhelper.Option {
+	return []exporterhelper.Option{
+		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: false}),
+		exporterhelper.WithTimeout(c.TimeoutConfig),
+		exporterhelper.WithRetry(c.RetryConfig),
+		exporterhelper.WithQueue(c.QueueConfig),
+		exporterhelper.WithStart(e.start),
+		exporterhelper.WithShutdown(e.shutdown),
+	}
 }

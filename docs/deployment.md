@@ -381,13 +381,16 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
 * **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
   from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
   own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`; an empty or blank
-  `service.name` counts as missing), so a valid project's data is never quarantined because another sender's
+  `service.name` or `tamp.project.key` counts as missing), so a valid project's data is never quarantined because another sender's
   resource shared its item. A whole item is quarantined only when it does not parse, holds no resource, or keeps
   failing (below). The Storage & health page counts each quarantined resource or item once under **rejected**,
   with the spans, logs and metric points in them beside it.
 * **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
   (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
-  as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
+  as the sender sent it; a quarantined whole item keeps the item. Credential-bearing attributes are gated in the
+  kept bytes as in admitted telemetry (TOBS-181): the key stays and the value becomes `[tamp:not-captured]`, in
+  resource, span, span event, log record and number data point attributes. Scope and link attributes, histogram and
+  summary points, and an item that does not parse are kept as sent. They live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
   than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one
@@ -456,6 +459,26 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   evaluator cannot delete, which the Storage & health page reports as a raw-bucket fault; fix the permissions within
   the window, or raise it. The table holds one small row per raw item admitted in the window (a raw item is one
   collector batch, not one span).
+
+### Landing retries in the collector
+
+The collector's raw-bucket exporters (`rawfile` for the spool, `valkeystream` for Valkey) retry a landing that fails,
+instead of dropping the batch on the first error (TOBS-190). They take the collector's standard exporter settings,
+with these defaults:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `timeout` | `5s` | Limit on one landing attempt. |
+| `retry_on_failure` | on, `initial_interval: 1s`, `max_interval: 10s`, `max_elapsed_time: 60s` | Backoff between attempts, and when to give up on a batch. |
+| `sending_queue` | on, in memory, `queue_size: 100` batches, `num_consumers: 1` | Holds batches while one is being retried, so the batch processor is not blocked. One consumer keeps batches landing one at a time and in order. |
+
+Every attempt at one batch carries the same receipt id, so a batch landed twice (a Valkey write that timed out after
+it took effect, then its retry) is admitted once by the ledger above. A timed-out Valkey write is logged as
+`XADD outcome unknown`, not as a failure, for that reason. `sending_queue.storage` (a persistent queue) and
+`sending_queue.batch` are refused at startup: both would lose the receipt id. A batch that still fails after
+`max_elapsed_time` is dropped and logged (`Exporting failed. Dropping data.`), and one that arrives while the queue
+is full is dropped by the batch processor (`Sender failed` with `sending queue is full`).
+Raise `max_elapsed_time` or `queue_size` to ride out a longer raw-bucket outage, at the cost of memory in the collector.
 
 ## One evaluator at a time
 
@@ -584,8 +607,8 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_PUBLIC_URL` | evaluator | absolute http(s) URL         | (unset)    | Where people open the UI; Issue alerts then link to `/p/<project>/issues/ISS-n`. Helm: `evaluator.publicUrl`. |
 | `OBSERVER_SELF_OTLP` | api      | OTLP/gRPC URL                   | (unset)    | The API's own telemetry (ADR 0018) goes here; unset turns it off. Helm: `api.selfTelemetry.enabled` and `.otlp` (empty: this release's collector). |
 | `OBSERVER_SELF_OTLP_HTTP` | api | OTLP/HTTP URL                   | `OBSERVER_SELF_OTLP` with `:4317` made `:4318` | Where the browser-telemetry relay (`/ingest/client`) sends. Set but empty turns the relay off. Helm: `api.selfTelemetry.otlpHttp` (empty: this release's collector on `collector.service.httpPort`, while `.otlp` is empty too). |
-| `OBSERVER_SELF_PROJECT` | api   | a project key                   | `tamp-observer` | The project the API's own telemetry and recorded UI sessions are filed under. Helm: `api.selfTelemetry.project`. |
-| `OBSERVER_SELF_ENV` | api       | an environment name             | `dev`      | The `deployment.environment` of the API's own telemetry, and of browser events that state none. Helm: `api.selfTelemetry.environment` (empty: the release namespace). |
+| `OBSERVER_SELF_PROJECT` | api   | a project key                   | `tamp-observer` | The project the API's own telemetry and recorded UI sessions are filed under. Empty counts as unset. Helm: `api.selfTelemetry.project`. |
+| `OBSERVER_SELF_ENV` | api       | an environment name             | `dev`      | The `deployment.environment` of the API's own telemetry, and of browser events that state none. Empty counts as unset. Helm: `api.selfTelemetry.environment` (empty: the release namespace). |
 | `OBSERVER_POD_NAMESPACE` | api  | a namespace                     | (unset)    | Kubernetes only: the namespace whose pods the Storage & health page reads CPU, memory and restarts for. Helm sets it from the downward API while `api.healthMetrics.enabled`. |
 | `OBSERVER_GATEWAY_OTLP` | log agent | `host:port`                 | (none)     | Where the edge log agent ships OTLP/gRPC. Helm: `logAgent.gatewayOtlp` (empty: this release's collector Service). |
 
