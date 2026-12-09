@@ -1,6 +1,7 @@
 // What the replay recorder captures besides the DOM (TOBS-64), and how it keeps that masked.
 //
-// - Network: method, status, path, duration and the trace id. Never bodies, headers or query strings.
+// - Network: method, status, path, duration and the trace id. Never bodies, headers or query strings. Under strict
+//   masking every path segment is masked too (TOBS-108).
 // - Console: level plus the arguments, rendered to text, scrubbed of secret-shaped values and truncated.
 //
 // The hooks take their target (the fetch holder, the console) and an emit callback as parameters, so the
@@ -14,7 +15,8 @@ export const NETWORK_TAG = "tamp.network";
 
 export interface NetworkRecord {
   method: string;
-  /** Same-origin: the path only. Cross-origin: origin + path. Never a query string or fragment. */
+  /** Same-origin: the path only. Cross-origin: origin + path. Never a query string or fragment. Under strict, each
+   *  path segment masked. */
   url: string;
   /** HTTP status; 0 when the request never got a response. */
   status: number;
@@ -22,11 +24,19 @@ export interface NetworkRecord {
   traceId?: string;
 }
 
-/** Strip a URL to what is safe to keep: no query, no fragment, no credentials, and no origin when same-origin. */
-export function scrubUrl(url: string, origin: string): string {
+/** Every character of a path masked except the `/` separators. The shape of the route survives (how deep, how long
+ *  each segment is), the names and ids in it do not. */
+export function maskPath(path: string): string {
+  return path.replace(/[^/]/g, "*");
+}
+
+/** Strip a URL to what is safe to keep: no query, no fragment, no credentials, and no origin when same-origin.
+ *  `maskSegments` (strict masking): the path's segments masked too. */
+export function scrubUrl(url: string, origin: string, maskSegments = false): string {
   try {
     const u = new URL(url, origin);
-    return u.origin === origin ? u.pathname : `${u.origin}${u.pathname}`;
+    const path = maskSegments ? maskPath(u.pathname) : u.pathname;
+    return u.origin === origin ? path : `${u.origin}${path}`;
   } catch {
     return "(invalid url)";
   }
@@ -97,6 +107,8 @@ export interface FetchHookOptions {
   mint?: () => { header: string; traceId: string };
   /** URLs never recorded (see shouldRecord), e.g. the recorder's own cross-origin ingest endpoints. */
   unrecorded?: readonly string[];
+  /** Mask each path segment of the recorded URL (strict masking). */
+  maskPaths?: boolean;
 }
 
 /** Wrap holder.fetch so each request is recorded once it settles. Returns the unhook function. */
@@ -116,7 +128,7 @@ export function hookFetch(holder: FetchHolder, emit: (r: NetworkRecord) => void,
       req.headers.set("traceparent", tp.header);
       traceId = tp.traceId;
     }
-    const base = { method: req.method.toUpperCase(), url: scrubUrl(req.url, opts.origin), traceId };
+    const base = { method: req.method.toUpperCase(), url: scrubUrl(req.url, opts.origin, opts.maskPaths), traceId };
     const started = now();
     try {
       const res = await original(req);

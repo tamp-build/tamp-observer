@@ -1,10 +1,13 @@
-// Replay masking levels (ADR 0010 section 5, TOBS-107): what rrweb is told to mask, applied in the browser at record
-// time so nothing unmasked ever leaves the page. Kept free of rrweb itself so each level's options are unit tested
-// without a DOM recorder.
+// Replay masking levels (ADR 0010 section 5, TOBS-107, TOBS-108): what rrweb is told to mask, applied in the browser
+// at record time so nothing unmasked ever leaves the page. Kept free of rrweb itself so each level's options are unit
+// tested without a DOM recorder.
 //
-//   strict   all page text masked character by character, images/video/audio/canvas/SVG/iframes replaced by
-//            placeholders, text-bearing attributes (title, alt, placeholder, aria labels, value) masked, all inputs
-//            masked, console breadcrumb text masked. The only hard guarantee.
+//   strict   all page text and comments masked character by character, images/video/audio/canvas/SVG/iframes
+//            replaced by placeholders, all inputs masked, console breadcrumb text masked. Attributes are an
+//            allowlist: only those replay needs for layout are kept (and only in their expected shape), every other
+//            value is masked or, for URL-valued attributes, removed; a link's href keeps its origin only. Every URL in
+//            recorded CSS becomes an empty data URI, so the replay viewer fetches nothing the page named. Page and
+//            network paths are recorded with each segment masked. The only hard guarantee.
 //   default  all inputs masked; page text and text-bearing attributes scrubbed of pattern-matched PII with the same
 //            rules as console breadcrumbs (scrubText in capture.ts). Best effort: patterns miss names and anything
 //            that is not text.
@@ -16,6 +19,7 @@
 
 import type { components } from "../api/schema";
 import { scrubText } from "./capture";
+import { neutralizeCssUrls } from "./css-urls";
 
 export type MaskingLevel = "strict" | "default" | "inputs";
 
@@ -107,8 +111,8 @@ export function maskingOptions(level: MaskingLevel): MaskingOptions {
 
 // ----- attributes -----
 //
-// rrweb masks text nodes and input values, but records every other attribute verbatim. These carry page text, so
-// strict masks them and default scrubs them.
+// rrweb masks text nodes and input values, but records every other attribute verbatim. Default scrubs the ones that
+// carry page text (a blocklist: best effort, like the rest of default). Strict keeps an allowlist instead, below.
 
 const TEXT_ATTRIBUTES = new Set([
   "title",
@@ -121,21 +125,28 @@ const TEXT_ATTRIBUTES = new Set([
   "aria-roledescription",
   "aria-valuetext",
 ]);
-// Under strict, value too: a button's label, an option's value. Input values are masked by rrweb already, and
-// masking a masked value changes nothing.
-const STRICT_ATTRIBUTES = new Set([...TEXT_ATTRIBUTES, "value"]);
 
 const FULL_SNAPSHOT = 2;
 const INCREMENTAL_SNAPSHOT = 3;
 const MUTATION = 0;
+const STYLE_SHEET_RULE = 8;
+const FONT = 10;
+const STYLE_DECLARATION = 13;
+const ADOPTED_STYLE_SHEET = 15;
 const ELEMENT_NODE = 2;
+const TEXT_NODE = 3;
+const COMMENT_NODE = 5;
 
 type Attributes = Record<string, unknown>;
 interface SerializedNode {
   type?: number;
+  id?: number;
+  tagName?: string;
+  textContent?: unknown;
   attributes?: Attributes;
   childNodes?: SerializedNode[];
 }
+type EventShape = { type?: number; data?: Record<string, unknown> };
 
 function maskAttributes(attrs: Attributes, names: Set<string>, fn: (s: string) => string): Attributes {
   let out: Attributes | null = null;
@@ -156,18 +167,10 @@ function maskNode(node: SerializedNode, names: Set<string>, fn: (s: string) => s
   return { ...node, attributes, childNodes } as SerializedNode;
 }
 
-/**
- * The event with its text-bearing attributes masked for `level` (strict: every character; default: PII patterns;
- * inputs: untouched). Covers the full snapshot and the mutations that add nodes or change attributes. Returns a copy
- * where something changed, never mutating rrweb's own objects.
- */
-export function maskEventAttributes(event: unknown, level: MaskingLevel): unknown {
-  if (level === "inputs") return event;
-  const names = level === "strict" ? STRICT_ATTRIBUTES : TEXT_ATTRIBUTES;
-  const fn = level === "strict" ? maskAll : scrubText;
-  const e = event as { type?: number; data?: Record<string, unknown> };
-  if (!e || typeof e !== "object" || !e.data) return event;
-
+/** Default: text-bearing attributes scrubbed of PII patterns in the full snapshot and in mutations. */
+function scrubEventAttributes(e: EventShape & { data: Record<string, unknown> }): unknown {
+  const names = TEXT_ATTRIBUTES;
+  const fn = scrubText;
   if (e.type === FULL_SNAPSHOT && e.data.node) {
     return { ...e, data: { ...e.data, node: maskNode(e.data.node as SerializedNode, names, fn) } };
   }
@@ -183,7 +186,235 @@ export function maskEventAttributes(event: unknown, level: MaskingLevel): unknow
     }
     return { ...e, data };
   }
-  return event;
+  return e;
+}
+
+// ----- strict: the attribute allowlist (TOBS-108) -----
+//
+// Under strict an attribute survives only when replay needs it to lay the page out, and only in the shape that need
+// implies: a width is a number, a dir is ltr/rtl/auto. A value of any other shape is masked, because a page can put
+// anything in any attribute. Every attribute not listed is masked with the same function as page text, except those
+// whose value is a URL, which are removed: a masked URL is still a URL the replay viewer would resolve and fetch.
+
+type Rule = (value: unknown) => unknown;
+
+/** Numbers and booleans carry no page text; anything else that is not a string is dropped. */
+const scalar = (v: unknown): unknown => (typeof v === "number" || typeof v === "boolean" ? v : undefined);
+/** Kept as recorded: the page's own selectors must match them. */
+const verbatim: Rule = (v) => (typeof v === "string" ? v : scalar(v));
+/** A value of a known shape: kept when it has the shape, masked when it does not. */
+const shaped = (shape: RegExp): Rule => (v) => (typeof v === "string" ? (shape.test(v) ? v : maskAll(v)) : scalar(v));
+/** Presence only: a boolean attribute's value means nothing to replay. */
+const flag: Rule = (v) => (typeof v === "string" ? "" : scalar(v));
+/** CSS, with every URL neutralized. A style mutation may carry a diff instead of a string:
+ *  { property: value | [value, priority] | false }. */
+const css: Rule = (v) => {
+  if (typeof v === "string") return neutralizeCssUrls(v);
+  if (!v || typeof v !== "object" || Array.isArray(v)) return scalar(v);
+  return Object.fromEntries(
+    Object.entries(v).map(([property, x]) => [
+      property,
+      typeof x === "string" ? neutralizeCssUrls(x) : Array.isArray(x) ? [neutralizeCssUrls(String(x[0] ?? "")), x[1]] : x,
+    ]),
+  );
+};
+
+const NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|%|\*)?$/i;
+const KEYWORDS = /^[a-z][\w+./ -]{0,127}$/i;
+const ARIA_STATE = /^(?:true|false|mixed|undefined|page|step|location|date|time|grammar|spelling)$/i;
+
+const ALLOWLIST: [string, Rule][] = [
+  // The page's selectors match on these, so its stylesheets lay the replay out as they laid out the page.
+  ["class", verbatim],
+  ["id", verbatim],
+  // Inline style and recorded stylesheet text, URLs neutralized.
+  ["style", css],
+  ["_cssText", css],
+  // Keywords that change how an element renders: input and list types, link relations, ARIA roles (selectors).
+  ["rel", shaped(KEYWORDS)],
+  ["type", shaped(KEYWORDS)],
+  ["role", shaped(KEYWORDS)],
+  // Sizes and table structure.
+  ...["width", "height", "colspan", "rowspan", "span", "cols", "rows", "size", "tabindex"].map((name): [string, Rule] => [name, shaped(NUMBER)]),
+  // Text direction and language change layout (bidi, hyphenation, :lang() selectors).
+  ["dir", shaped(/^(?:ltr|rtl|auto)$/i)],
+  ["lang", shaped(/^[a-z]{1,8}(?:-[a-z\d]{1,8})*$/i)],
+  // Boolean state: what is shown, open, checked or disabled.
+  ...["hidden", "disabled", "checked", "selected", "open", "multiple", "readonly"].map((name): [string, Rule] => [name, flag]),
+  // ARIA state from a closed vocabulary: menus and tabs are commonly shown and hidden by selectors on these.
+  ...["expanded", "hidden", "selected", "checked", "pressed", "current", "disabled", "invalid", "busy", "modal", "readonly", "required"].map(
+    (state): [string, Rule] => [`aria-${state}`, shaped(ARIA_STATE)],
+  ),
+  // rrweb's replay internals: a blocked element's placeholder size, scroll positions, a dialog's modality.
+  ...["rr_width", "rr_height", "rr_scrollLeft", "rr_scrollTop"].map((name): [string, Rule] => [name, shaped(NUMBER)]),
+  ["rr_open_mode", shaped(/^(?:modal|non-modal)$/)],
+];
+
+/** The strict allowlist, by lowercase attribute name. Why each is there is in the Blazor connector README. */
+export const STRICT_ATTRIBUTE_RULES: ReadonlyMap<string, Rule> = new Map(ALLOWLIST.map(([name, rule]) => [name.toLowerCase(), rule]));
+
+/** Attributes whose value is a URL: removed under strict. rrweb's own rr_src (an iframe's) and rr_dataURL (an
+ *  inlined image or canvas) and every other rr_ name not allowlisted go too, and so do event handler attributes. */
+const URL_ATTRIBUTES = new Set([
+  "src",
+  "srcset",
+  "imagesrcset",
+  "action",
+  "formaction",
+  "poster",
+  "background",
+  "data",
+  "cite",
+  "ping",
+  "longdesc",
+  "manifest",
+  "codebase",
+  "archive",
+  "classid",
+  "profile",
+  "usemap",
+  "lowsrc",
+  "dynsrc",
+  "xlink:href",
+  "srcdoc",
+  "itemid",
+]);
+
+/** A link target reduced to where it points, not what: the origin for a URL with one, the scheme otherwise
+ *  (mailto:, tel:). A fragment, path, query and credentials never survive. Unparseable: removed. */
+export function hrefOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const v = value.trim();
+  if (v === "") return "";
+  try {
+    const u = new URL(v);
+    return u.origin === "null" ? u.protocol : `${u.origin}/`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** One element's attributes under strict. `isLink`: a <link>, whose href the replay viewer would fetch, so it is
+ *  removed rather than reduced. A null value is an attribute being removed (in a mutation) and stays. */
+export function strictAttributes(attrs: Attributes, isLink = false): Attributes {
+  const out: Attributes = {};
+  for (const [name, value] of Object.entries(attrs)) {
+    const key = name.toLowerCase();
+    let kept: unknown;
+    if (value === null) kept = null;
+    else if (STRICT_ATTRIBUTE_RULES.has(key)) kept = STRICT_ATTRIBUTE_RULES.get(key)!(value);
+    else if (key === "href") kept = isLink ? undefined : hrefOrigin(value);
+    else if (URL_ATTRIBUTES.has(key) || key.startsWith("rr_") || key.startsWith("on")) kept = undefined;
+    else kept = typeof value === "string" ? maskAll(value) : scalar(value);
+    if (kept !== undefined) out[name] = kept;
+  }
+  return out;
+}
+
+/** What strict remembers across one recording: the ids of <link> elements, so a later mutation of a link's href is
+ *  removed like the snapshot's was. */
+interface StrictState {
+  links: Set<number>;
+}
+
+function strictNode(node: SerializedNode, state: StrictState): SerializedNode {
+  if (!node || typeof node !== "object") return node;
+  const out: SerializedNode = { ...node };
+  if (node.type === ELEMENT_NODE && node.attributes) {
+    const isLink = String(node.tagName ?? "").toLowerCase() === "link";
+    if (isLink && typeof node.id === "number") state.links.add(node.id);
+    out.attributes = strictAttributes(node.attributes, isLink);
+  } else if (node.type === TEXT_NODE && typeof node.textContent === "string") {
+    // Page text is masked by rrweb already; a style element's text is CSS, recorded unmasked.
+    out.textContent = neutralizeCssUrls(node.textContent);
+  } else if (node.type === COMMENT_NODE && typeof node.textContent === "string") {
+    out.textContent = maskAll(node.textContent);
+  }
+  if (Array.isArray(node.childNodes)) out.childNodes = node.childNodes.map((c) => strictNode(c, state));
+  return out;
+}
+
+const cssOf = (value: unknown): unknown => (typeof value === "string" ? neutralizeCssUrls(value) : value);
+type CssRule = { rule?: unknown };
+const ruleCss = (r: CssRule): CssRule => (r && typeof r === "object" ? { ...r, rule: cssOf(r.rule) } : r);
+
+/** Map `data[key]` in place when it is an array (data is already a copy). */
+function mapIn<T>(data: Record<string, unknown>, key: string, fn: (item: T) => T): void {
+  if (Array.isArray(data[key])) data[key] = (data[key] as T[]).map(fn);
+}
+
+function strictEvent(e: EventShape & { data: Record<string, unknown> }, state: StrictState): unknown {
+  if (e.type === FULL_SNAPSHOT && e.data.node) {
+    return { ...e, data: { ...e.data, node: strictNode(e.data.node as SerializedNode, state) } };
+  }
+  if (e.type !== INCREMENTAL_SNAPSHOT) return e;
+  const data = { ...e.data };
+  switch (data.source) {
+    case MUTATION:
+      mapIn<{ node: SerializedNode }>(data, "adds", (a) => ({ ...a, node: strictNode(a.node, state) }));
+      mapIn<{ id?: number; attributes?: Attributes }>(data, "attributes", (a) =>
+        a.attributes ? { ...a, attributes: strictAttributes(a.attributes, state.links.has(a.id as number)) } : a,
+      );
+      mapIn<{ value?: unknown }>(data, "texts", (t) => ({ ...t, value: cssOf(t.value) }));
+      break;
+    case STYLE_SHEET_RULE:
+      mapIn(data, "adds", ruleCss);
+      if ("replace" in data) data.replace = cssOf(data.replace);
+      if ("replaceSync" in data) data.replaceSync = cssOf(data.replaceSync);
+      break;
+    case STYLE_DECLARATION:
+      if (data.set && typeof data.set === "object") {
+        const set = data.set as { value?: unknown };
+        data.set = { ...set, value: cssOf(set.value) };
+      }
+      break;
+    case ADOPTED_STYLE_SHEET:
+      mapIn<Record<string, unknown>>(data, "styles", (sheet) => {
+        const copy = { ...sheet };
+        mapIn(copy, "rules", ruleCss);
+        return copy;
+      });
+      break;
+    case FONT:
+      // Off at every level (collectFonts: false); neutralized anyway should that ever change.
+      if ("fontSource" in data) data.fontSource = cssOf(data.fontSource);
+      break;
+    default:
+      return e;
+  }
+  return { ...e, data };
+}
+
+function withData(event: unknown): (EventShape & { data: Record<string, unknown> }) | null {
+  const e = event as EventShape;
+  return e && typeof e === "object" && e.data ? (e as EventShape & { data: Record<string, unknown> }) : null;
+}
+
+/**
+ * The event masked for `level` beyond what rrweb's options already did. Strict: the attribute allowlist, comments
+ * masked and CSS URLs neutralized, across the full snapshot and every incremental event that carries DOM or CSS.
+ * Default: text-bearing attributes scrubbed of PII patterns. Inputs: untouched. Returns a copy where something
+ * changed, never mutating rrweb's own objects. One-off: for a recording use createEventMasker, which remembers which
+ * nodes are links across events.
+ */
+export function maskEventAttributes(event: unknown, level: MaskingLevel): unknown {
+  return createEventMasker(level)(event);
+}
+
+/** A masker for one recording at `level` (see maskEventAttributes). */
+export function createEventMasker(level: MaskingLevel): (event: unknown) => unknown {
+  if (level === "inputs") return (event) => event;
+  if (level === "default") {
+    return (event) => {
+      const e = withData(event);
+      return e ? scrubEventAttributes(e) : event;
+    };
+  }
+  const state: StrictState = { links: new Set() };
+  return (event) => {
+    const e = withData(event);
+    return e ? strictEvent(e, state) : event;
+  };
 }
 
 /** Console breadcrumb text at a level: strict masks it outright (it is page data like any other text); the other
