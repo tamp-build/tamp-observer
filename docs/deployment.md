@@ -217,7 +217,7 @@ up now, not in the future. Traces, logs and the percentile read still show each 
 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
-uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
+uses. The DuckDB tier charts the span and issue series from raw events itself, so the API must be given the same
 two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
 events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
