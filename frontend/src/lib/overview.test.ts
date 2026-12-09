@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "./overview";
+import { finiteSeries, metricReading, requestFailed, requestTotals, sessionsHitLabel, topIssueCell } from "./overview";
 
 describe("topIssueCell", () => {
   it("reads not grouped / none on a successful load", () => {
@@ -50,5 +50,31 @@ describe("sessionsHitLabel", () => {
     expect(sessionsHitLabel(null)).toBeNull();
     expect(sessionsHitLabel(undefined)).toBeNull();
     expect(sessionsHitLabel("x")).toBeNull();
+  });
+});
+
+// TOBS-149: an SDK exports NaN from a gauge with no defined value; the API names non-finite values as strings.
+describe("metricReading", () => {
+  it("prints a finite value, whether it arrives as a number or a string", () => {
+    expect(metricReading(42.5)).toEqual({ text: "42.5", finite: true });
+    expect(metricReading("7")).toEqual({ text: "7", finite: true });
+    expect(metricReading(0)).toEqual({ text: "0", finite: true });
+  });
+  it("names NaN and the infinities instead of printing a number", () => {
+    expect(metricReading("NaN")).toMatchObject({ text: "NaN", finite: false });
+    expect(metricReading("Infinity")).toMatchObject({ text: "+Inf", finite: false });
+    expect(metricReading("-Infinity")).toMatchObject({ text: "-Inf", finite: false });
+    expect(metricReading(Number.NaN).title).toContain("no defined value");
+    expect(metricReading(null)).toMatchObject({ text: "NaN", finite: false });
+  });
+});
+
+describe("finiteSeries", () => {
+  it("reads each bucket's value as a number", () => {
+    expect(finiteSeries([{ value: 1 }, { value: "2.5" }, { value: 0 }])).toEqual([1, 2.5, 0]);
+  });
+  it("reads anything non-finite as an empty bucket, so the sparkline never gets NaN", () => {
+    expect(finiteSeries([{ value: "NaN" }, { value: "Infinity" }, { value: 3 }])).toEqual([0, 0, 3]);
+    expect(finiteSeries(undefined)).toEqual([]);
   });
 });

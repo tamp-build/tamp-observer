@@ -13,21 +13,10 @@
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="coverlet.collector" />
     <PackageReference Include="Testcontainers.PostgreSql" />
-    <PackageReference Include="Google.Protobuf" />
-    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
-    <!-- The real OpenTelemetry .NET SDK and its OTLP exporter: the round-trip tests parse the bytes it actually
-         sends rather than a payload built with our own trimmed schema (TOBS-138). -->
-    <PackageReference Include="OpenTelemetry" />
-    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
   </ItemGroup>
 
-  <ItemGroup>
-    <!-- The official opentelemetry-proto definitions, vendored verbatim at v1.11.1: the version the collector's
-         pdata (go.opentelemetry.io/proto/slim/otlp v1.11.1, collector v0.166.0) is generated from. Test payloads
-         are built with these types, and OtlpSchemaConformanceTests checks the evaluator's trimmed schema against
-         them field by field (TOBS-138). -->
-    <Protobuf Include="Protos\opentelemetry\proto\**\*.proto" ProtoRoot="Protos" GrpcServices="None" />
-  </ItemGroup>
+  <!-- The official OTLP types and the real OpenTelemetry .NET SDK exporter, shared with the tier suites. -->
+  <Import Project="..\Shared\OtlpTestPayloads.props" />
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Tamp.Observer.Alerting\Tamp.Observer.Alerting.csproj" />
@@ -41,6 +30,8 @@
   <ItemGroup>
     <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
     <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
+    <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
+    <Compile Include="..\Shared\SdkMetricIngest.cs" Link="Shared\SdkMetricIngest.cs" />
   </ItemGroup>
 
 </Project>

@@ -252,6 +252,47 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Contains(series, b => b.Value == 42.5);
     }
 
+    /// <summary>
+    /// TOBS-149: an SDK can export NaN or +/-Infinity (an observable gauge with no defined value reports NaN). JSON has
+    /// no number for them, so before the fix the document serializer threw on the admitted batch: the whole payload,
+    /// finite points included, failed on every delivery and held the raw bucket behind it. Now each point is stored
+    /// exactly as sent, and the reads report a non-finite latest value but keep it out of a series.
+    /// </summary>
+    [Fact]
+    public async Task Sdk_exported_non_finite_points_are_stored_as_sent_and_kept_out_of_series()
+    {
+        var admitted = await SdkMetricIngest.AdmitAsync(_store, new MartenEventSink(_store), "acme");
+
+        await using (var q = _store.QuerySession())
+        {
+            var rows = await q.Query<IngestedMetric>().Where(m => m.ProjectId == admitted.ProjectId).ToListAsync();
+            Assert.Equal(
+                [
+                    (SdkMetricIngest.Ratio, double.NaN),
+                    (SdkMetricIngest.Ratio, 0.75),
+                    ("queue.depth", 42.5),
+                    ("rate.max", double.PositiveInfinity),
+                    ("rate.min", double.NegativeInfinity),
+                    ("requests", 7.0),
+                ],
+                rows.Select(m => (m.Name, m.Value)).OrderBy(m => m.Name, StringComparer.Ordinal).ThenBy(m => m.Value));
+
+            // The stored document keeps a finite value a JSON number and names a non-finite one as a string.
+            var nan = rows.Single(m => double.IsNaN(m.Value));
+            var finite = rows.Single(m => m.Value == 42.5);
+            Assert.Equal("\"NaN\"", ValueJson(await q.Json.FindByIdAsync<IngestedMetric>(nan.Id)));
+            Assert.Equal("42.5", ValueJson(await q.Json.FindByIdAsync<IngestedMetric>(finite.Id)));
+        }
+
+        await SdkMetricIngest.AssertReadsAsync(new MartenObservabilityStore(_store, _conn), admitted);
+    }
+
+    private static string ValueJson(string? document)
+    {
+        using var doc = JsonDocument.Parse(document!);
+        return doc.RootElement.GetProperty("Value").GetRawText();
+    }
+
     /// <summary>The alerts the admit passes wrote to the outbox (TOBS-128), oldest first.</summary>
     private async Task<List<Tamp.Observer.Alerting.AlertEvent>> OutboxAlertsAsync() =>
         [.. (await AlertOutbox.ListAsync(_conn, Tamp.Observer.Alerting.AlertSources.Evaluator)).Select(r => r.Alert)];

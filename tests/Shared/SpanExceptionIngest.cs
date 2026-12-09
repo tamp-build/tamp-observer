@@ -1,10 +1,11 @@
 using Google.Protobuf;
 using Marten;
 using Microsoft.Extensions.Logging.Abstractions;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Resource.V1;
+using OpenTelemetry.Proto.Trace.V1;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
-using Tamp.Observer.Evaluator.Otlp;
-using Tamp.Observer.RawBucket.Abstractions;
 using Tamp.Observer.Storage.Abstractions;
 
 namespace Tamp.Observer.Tests.Shared;
@@ -12,7 +13,8 @@ namespace Tamp.Observer.Tests.Shared;
 /// <summary>
 /// Drives the real evaluator over an exception recorded the OTel way, as a span event and with no
 /// <c>exception.*</c> attributes on the span (TOBS-91), so the tier suites can read what the admit path actually
-/// stored rather than a hand-built row. Linked into the suites that compare tiers.
+/// stored rather than a hand-built row. Linked into the suites that compare tiers. The payload is built with the
+/// official OTLP types (vendored opentelemetry-proto, TOBS-149), never the evaluator's own trimmed schema.
 /// </summary>
 public static class SpanExceptionIngest
 {
@@ -43,10 +45,10 @@ public static class SpanExceptionIngest
             TraceId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray()),
             SpanId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray()[..8]),
             Name = "POST /checkout",
-            Kind = 2,
+            Kind = Span.Types.SpanKind.Server,
             StartTimeUnixNano = (ulong)startUnixNano,
             EndTimeUnixNano = (ulong)(startUnixNano + 5_000_000),
-            Status = new Status { Code = 2, Message = Message },
+            Status = new Status { Code = Status.Types.StatusCode.Error, Message = Message },
         };
         span.Attributes.Add(Attr("http.route", "/checkout"));
         span.Events.Add(Event(startUnixNano + 1_000_000,
@@ -65,7 +67,7 @@ public static class SpanExceptionIngest
             ResourceSpans = { new ResourceSpans { Resource = resource, ScopeSpans = { new ScopeSpans { Spans = { span } } } } },
         };
 
-        var bucket = new OneShotBucket("traces", data.ToByteArray());
+        var bucket = new LandedPayloadBucket(("traces", data.ToByteArray()));
         var stats = await new IngestEvaluator(store, bucket, sink, NullLogger<IngestEvaluator>.Instance).DrainAsync();
         if (stats != new DrainStats(Admitted: 1, Quarantined: 0))
             throw new InvalidOperationException($"expected one admitted event, got {stats}");
@@ -87,30 +89,4 @@ public static class SpanExceptionIngest
 
     private static KeyValue Attr(string key, string value) =>
         new() { Key = key, Value = new AnyValue { StringValue = value } };
-
-    /// <summary>A raw bucket holding one landed payload until it is acknowledged.</summary>
-    private sealed class OneShotBucket(string signal, byte[] payload) : IRawBucketReader
-    {
-        private readonly List<RawBucketItem> _items =
-        [
-            new(new RawEnvelope
-            {
-                ReceiptId = Guid.NewGuid().ToString("N"),
-                ReceivedAt = DateTimeOffset.UtcNow,
-                Source = "otlp",
-                Signal = signal,
-                Format = "otlp-proto",
-                PayloadBytes = payload.Length,
-            }, payload, new object()),
-        ];
-
-        public Task<IReadOnlyList<RawBucketItem>> ReadReadyAsync(int maxItems, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<RawBucketItem>>(_items.Take(maxItems).ToList());
-
-        public Task AcknowledgeAsync(RawBucketItem item, CancellationToken ct = default)
-        {
-            _items.Remove(item);
-            return Task.CompletedTask;
-        }
-    }
 }
