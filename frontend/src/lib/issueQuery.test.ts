@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { areasFrom, nextSort, ratePct, releaseTrend, setTerm, tabFor, termValues, tokenize } from "./issueQuery";
+import { areasFrom, nextSort, queryTerm, ratePct, releaseQuery, releaseTrend, setTerm, tabFor, termValues, tokenize } from "./issueQuery";
 
 describe("tokenize", () => {
   it("splits on whitespace and keeps quoted runs together", () => {
@@ -89,5 +89,28 @@ describe("ratePct", () => {
     expect(ratePct(0)).toBe("0%");
     expect(ratePct(0.054)).toBe("5.4%");
     expect(ratePct(0.3)).toBe("30%");
+  });
+});
+
+describe("queryTerm / releaseQuery", () => {
+  it("leaves plain values bare", () => {
+    expect(queryTerm("version", "1.2.3")).toBe("version:1.2.3");
+  });
+  it("quotes values with whitespace or a comma", () => {
+    expect(queryTerm("service", "order api")).toBe('service:"order api"');
+    expect(queryTerm("version", "1.0,beta")).toBe('version:"1.0,beta"');
+  });
+  it("drops embedded quotes the grammar cannot escape", () => {
+    expect(queryTerm("service", 'a "b" c')).toBe('service:"a b c"');
+  });
+  it("builds a release query that tokenizes into exactly two terms and reads back", () => {
+    const q = releaseQuery("1.0 rc 1", "order api");
+    expect(q).toBe('version:"1.0 rc 1" service:"order api"');
+    expect(tokenize(q)).toHaveLength(2);
+    expect(termValues(q, "version")).toEqual(["1.0 rc 1"]);
+    expect(termValues(q, "service")).toEqual(["order api"]);
+  });
+  it("setTerm quotes through the same rule", () => {
+    expect(setTerm("", "service", "a,b")).toBe('service:"a,b"');
   });
 });

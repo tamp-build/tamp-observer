@@ -10,6 +10,8 @@ import {
   fmtOffset,
   matchesFilter,
   pathOf,
+  traceLink,
+  validTraceId,
   serverErrorOffset,
   sessionStart,
   traceIdFrom,
@@ -299,5 +301,20 @@ describe("trace link validation (TOBS-82)", () => {
   it("applies to server error rows too", () => {
     const rows = buildRows([{ type: 4, timestamp: T0, data: {} }], [{ atUnixNano: T0 * 1_000_000, traceId: "../evil" }], T0);
     expect(rows.find((r) => r.kind === "server")?.traceId).toBeUndefined();
+  });
+});
+
+describe("traceLink", () => {
+  const id = "0af7651916cd43dd8448eb211c80319c";
+  it("builds the /traces path for a valid id, normalized to lower case", () => {
+    expect(traceLink(id.toUpperCase())).toEqual({ id, path: `/traces/${id}` });
+  });
+  it("renders no link for anything that is not a 32-hex trace id", () => {
+    for (const bad of ["../admin", `${id}/../x`, "abc", `${id}0`, "", null, undefined, 42, { a: 1 }]) {
+      expect(traceLink(bad)).toBeUndefined();
+    }
+  });
+  it("drops an invalid server-error trace id from the replay rows' link", () => {
+    expect(validTraceId("javascript:alert(1)")).toBeUndefined();
   });
 });
