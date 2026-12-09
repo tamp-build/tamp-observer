@@ -52,7 +52,7 @@ builder.AddTampObserver(o =>
 builder.AddTampObserverBlazor(o =>
 {
     o.ProjectKey = "my-project";
-    o.IngestEndpoint = "https://observer.example.com";   // the tamp-observer API, see "Ingest endpoint" below
+    o.IngestEndpoint = "/observer";                      // same-origin path proxied to the tamp-observer API, see "Ingest endpoint" below
     o.ServiceName = "shop-web";                          // optional; must already exist, see "Where browser errors land"
     o.ServiceVersion = "1.4.2";
     o.DeploymentEnvironment = "production";
@@ -91,7 +91,7 @@ builder.RootComponents.Add<App>("#app");
 builder.Services.AddTampObserverBlazor(builder.Configuration, o =>
 {
     o.ProjectKey = "my-project";
-    o.IngestEndpoint = "https://observer.example.com";
+    o.IngestEndpoint = "/observer";
 });
 
 // Send the session id on calls to your API (see "How the session id travels").
@@ -196,12 +196,16 @@ is safe to leave the component in place and switch the connector on by configura
 
 ### Ingest endpoint
 
-`IngestEndpoint` is either an absolute `http(s)` URL of the tamp-observer API, or a path on your app's own origin
-(e.g. `/observer`) that a reverse proxy forwards to it. The browser posts to `{IngestEndpoint}/ingest/replay` and
-`{IngestEndpoint}/ingest/client` with an `X-Tamp-Project-Key` header and a JSON body (and reads
-`{IngestEndpoint}/ingest/replay/policy` the same way before recording), so a cross-origin endpoint needs
-the tamp-observer API to allow your app's origin in CORS. A same-origin path behind your reverse proxy avoids that
-entirely and is the simplest setup.
+`IngestEndpoint` must be on your app's own origin: a path (e.g. `/observer`) that your reverse proxy forwards to the
+tamp-observer API, or an absolute URL with the same scheme, host and port as the app. The browser posts to
+`{IngestEndpoint}/ingest/replay` and `{IngestEndpoint}/ingest/client` with an `X-Tamp-Project-Key` header and a JSON
+body, and reads `{IngestEndpoint}/ingest/replay/policy` the same way before recording.
+
+**A cross-origin endpoint does not work today.** Those requests carry a custom header, so the browser sends a CORS
+preflight first, and the tamp-observer API does not answer CORS: the browser blocks every request and nothing is
+recorded. Cross-origin browser ingest is a proposed design (ADR 0025), not yet built. Keep the endpoint same-origin.
+That is also the better setup when it is supported: your own origin keeps the project key and the observer's address
+out of third-party request logs, and your proxy can rate-limit and size-cap what reaches the observer.
 
 ## Privacy and masking levels
 

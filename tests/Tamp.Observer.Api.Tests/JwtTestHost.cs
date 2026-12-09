@@ -130,6 +130,8 @@ public sealed class JwtApiFactory(
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
+        // No background database work (TOBS-131): the fast lane must never reach a real Postgres.
+        builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
         if (maxUploadMb is { } mb)
             builder.UseSetting(SymbolLimits.MaxUploadKey, mb.ToString(System.Globalization.CultureInfo.InvariantCulture));
         builder.ConfigureTestServices(services =>
@@ -156,6 +158,7 @@ public sealed class JwtApiFactory(
             services.AddSingleton<IObservabilityStore>(new FakeObservabilityStore());
             services.AddSingleton<IAllowedIdentityStore>(new FakeAllowedIdentityStore(humansAllowlisted, humanRole));
             services.AddSingleton<IIssueStore>(new FakeIssueStore());
+            services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
         });
     }
 }
