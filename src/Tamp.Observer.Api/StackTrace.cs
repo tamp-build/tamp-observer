@@ -1,17 +1,40 @@
 using System.Text.RegularExpressions;
+using Marten;
+using Tamp.Observer.Domain;
+using Tamp.Observer.Storage.Abstractions;
 
 namespace Tamp.Observer.Api;
 
-// Stack-trace parsing for the issue-detail panel (TOBS-27). Turns a raw exception.stacktrace string (as captured
-// on the occurrence: a .NET ToString() or a browser Error.stack) into structured frames for display. True
-// symbolication (source maps / portable PDB -> source context) is a follow-up; frames here are as-captured, so
-// Symbolicated is reported false and the UI links to the Symbols settings.
+// Stack traces for the issue-detail panel (TOBS-27). StackTraceParser turns a raw exception.stacktrace string (as
+// captured on the occurrence: a .NET ToString(), a V8 Error.stack, or a Gecko/WebKit "fn@url:line:col" stack)
+// into structured frames. StackTraceSymbolication then de-minifies the browser frames against the source maps
+// uploaded for the release the occurrence came from (ADR 0017), adding source context where the map embeds it.
 
+/// <summary>
+/// A parsed (and, where an artifact exists, symbolicated) stack trace. <see cref="Symbolicated"/> is true when
+/// at least one frame was resolved through an uploaded artifact; <see cref="Source"/> then names those
+/// artifacts. <see cref="MissingArtifacts"/> lists the generated files with no artifact for the release
+/// (<see cref="VersionId"/>), which is what the "not symbolicated" warning reports.
+/// </summary>
 public sealed record StackTraceView(
     string? ErrorType, string? Message, bool Symbolicated, string? Source,
-    IReadOnlyList<StackFrameView> Frames, string? Raw);
+    IReadOnlyList<StackFrameView> Frames, string? Raw,
+    Guid? VersionId, string? Version, IReadOnlyList<string> MissingArtifacts);
 
-public sealed record StackFrameView(string Function, string? File, int? Line, bool InApp);
+/// <summary>
+/// One frame. For a symbolicated frame, File/Line/Column are the original source position and
+/// <see cref="Generated"/> keeps the minified "file:line:column" it came from. <see cref="Context"/> is the
+/// original source around the line when the source map embeds it.
+/// </summary>
+public sealed record StackFrameView(
+    string Function, string? File, int? Line, bool InApp,
+    int? Column, bool Symbolicated, string? Generated, SourceContextView? Context);
+
+/// <summary>Original source lines around a frame; <see cref="StartLine"/> is the 1-based number of Lines[0].</summary>
+public sealed record SourceContextView(int StartLine, IReadOnlyList<string> Lines);
+
+/// <summary>The release an occurrence belongs to: the scope symbol artifacts are looked up in (ADR 0017).</summary>
+public sealed record ReleaseScope(Guid ProjectId, Guid ServiceId, Guid VersionId, string? Version);
 
 public static partial class StackTraceParser
 {
@@ -19,58 +42,191 @@ public static partial class StackTraceParser
     [GeneratedRegex(@"^\s*at\s+(?<fn>.+?)(?:\s+in\s+(?<file>.+):line\s+(?<line>\d+))?\s*$")]
     private static partial Regex DotNet();
 
-    // JS:  "    at fn (https://host/app.js:12:34)"  or  "    at https://host/app.js:12:34"
-    [GeneratedRegex(@"^\s*at\s+(?:(?<fn>.+?)\s+\()?(?<file>[^\s()]+?):(?<line>\d+):\d+\)?\s*$")]
+    // V8:  "    at fn (https://host/app.js:12:34)"  or  "    at https://host/app.js:12:34"
+    [GeneratedRegex(@"^\s*at\s+(?:(?<fn>.+?)\s+\()?(?<file>[^\s()]+?):(?<line>\d+):(?<col>\d+)\)?\s*$")]
     private static partial Regex Js();
+
+    // Gecko / WebKit:  "fn@https://host/app.js:12:34"  or  "@https://host/app.js:12:34"
+    [GeneratedRegex(@"^\s*(?<fn>[^@]*)@(?<file>\S+?):(?<line>\d+):(?<col>\d+)\s*$")]
+    private static partial Regex Gecko();
 
     private static readonly string[] Framework =
         ["System.", "Microsoft.", "Npgsql.", "node:", "node_modules", "internal/", "anonymous"];
 
-    public static IReadOnlyList<StackFrameView> Parse(string? raw)
+    /// <summary>A parsed frame plus whether it is a browser-loaded script frame a source map could apply to.</summary>
+    internal sealed record ParsedFrame(StackFrameView View, bool Minifiable);
+
+    public static IReadOnlyList<StackFrameView> Parse(string? raw) => ParseFrames(raw).Select(p => p.View).ToList();
+
+    internal static IReadOnlyList<ParsedFrame> ParseFrames(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
             return [];
-        var frames = new List<StackFrameView>();
+        var frames = new List<ParsedFrame>();
         foreach (var line in raw.Split('\n'))
         {
             var text = line.TrimEnd('\r');
-            if (string.IsNullOrWhiteSpace(text) || !text.TrimStart().StartsWith("at ", StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(text))
                 continue;
-
-            var js = Js().Match(text);
-            var net = DotNet().Match(text);
-            string fn;
-            string? file;
-            int? ln = null;
-
-            if (js.Success && js.Groups["file"].Value.Contains(':'))
-            {
-                fn = js.Groups["fn"].Success ? js.Groups["fn"].Value : "(anonymous)";
-                file = Shorten(js.Groups["file"].Value);
-                if (int.TryParse(js.Groups["line"].Value, out var l)) ln = l;
-            }
-            else if (net.Success)
-            {
-                fn = net.Groups["fn"].Value.Trim();
-                file = net.Groups["file"].Success ? Shorten(net.Groups["file"].Value) : null;
-                if (net.Groups["line"].Success && int.TryParse(net.Groups["line"].Value, out var l)) ln = l;
-            }
-            else
-            {
-                continue;
-            }
-
-            var inApp = !Framework.Any(p => fn.StartsWith(p, StringComparison.OrdinalIgnoreCase)
-                                            || (file?.Contains(p, StringComparison.OrdinalIgnoreCase) ?? false));
-            frames.Add(new StackFrameView(fn, file, ln, inApp));
+            if (ParseLine(text) is { } frame)
+                frames.Add(frame);
         }
         return frames;
     }
 
-    private static string Shorten(string file)
+    private static ParsedFrame? ParseLine(string text)
     {
-        // Keep the last path/URL segment for readability.
+        if (!text.TrimStart().StartsWith("at ", StringComparison.Ordinal))
+        {
+            var gecko = Gecko().Match(text);
+            if (!gecko.Success)
+                return null;
+            var name = gecko.Groups["fn"].Value.Trim();
+            return Script(name.Length > 0 ? name : "(anonymous)", gecko);
+        }
+
+        // A V8 frame ends in ":line:column", which a .NET frame never does, so a scheme-less script path
+        // ("at foo (app.js:12:34)") is still a script frame.
+        var js = Js().Match(text);
+        if (js.Success)
+            return Script(js.Groups["fn"].Success ? js.Groups["fn"].Value : "(anonymous)", js);
+
+        var net = DotNet().Match(text);
+        if (!net.Success)
+            return null;
+        var fn = net.Groups["fn"].Value.Trim();
+        var path = net.Groups["file"].Success ? net.Groups["file"].Value : null;
+        int? ln = net.Groups["line"].Success && int.TryParse(net.Groups["line"].Value, out var l) ? l : null;
+        // Classify on the full path, before it is shortened for display.
+        return new ParsedFrame(new StackFrameView(fn, path is null ? null : FileKey(path), ln, IsInApp(fn, path), null, false, null, null), false);
+    }
+
+    private static ParsedFrame Script(string fn, Match m)
+    {
+        var raw = m.Groups["file"].Value;
+        var file = FileKey(raw);
+        int? ln = int.TryParse(m.Groups["line"].Value, out var l) ? l : null;
+        int? col = int.TryParse(m.Groups["col"].Value, out var c) ? c : null;
+        // In-app classification uses the full path (raw), before it is shortened for display. Only scripts a
+        // browser loaded over http(s) are candidates for a source map: node: internals and local file paths
+        // are not minified bundles, and reporting them as "missing a map" would be noise.
+        var minifiable = ln is not null && col is not null
+            && (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+        return new ParsedFrame(new StackFrameView(fn, file, ln, IsInApp(fn, raw), col, false, null, null), minifiable);
+    }
+
+    /// <summary>True unless the function or file looks like runtime/framework/vendor code.</summary>
+    public static bool IsInApp(string function, string? file) =>
+        !Framework.Any(p => function.StartsWith(p, StringComparison.OrdinalIgnoreCase)
+                            || (file?.Contains(p, StringComparison.OrdinalIgnoreCase) ?? false));
+
+    /// <summary>
+    /// The generated-file key a frame and a symbol artifact are matched on: the last path/URL segment with any
+    /// query string or fragment dropped ("https://host/assets/app.min.js?v=3" -> "app.min.js").
+    /// </summary>
+    public static string FileKey(string file)
+    {
+        var cut = file.IndexOfAny(['?', '#']);
+        if (cut > 0)
+            file = file[..cut];
         var slash = file.LastIndexOfAny(['/', '\\']);
         return slash >= 0 && slash < file.Length - 1 ? file[(slash + 1)..] : file;
+    }
+}
+
+public static class StackTraceSymbolication
+{
+    /// <summary>
+    /// The release an Issue's latest occurrence came from: the occurrence's own version when the store reports
+    /// it, else the Issue's last-seen version. Null when neither resolves inside <paramref name="projectId"/>.
+    /// </summary>
+    public static async Task<ReleaseScope?> ResolveReleaseAsync(
+        Guid projectId, Issue issue, ExceptionDetail? exception,
+        Func<Guid, CancellationToken, Task<ServiceVersion?>> versionById,
+        Func<Guid, long, CancellationToken, Task<ServiceVersion?>> versionBySequence,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(issue);
+        ServiceVersion? version = null;
+        if (exception?.VersionId is { } id && id != Guid.Empty)
+            version = await versionById(id, ct);
+        version ??= await versionBySequence(issue.ServiceId, issue.LastSeenVersionSequence, ct);
+        if (version is null || version.ProjectId != projectId)
+            return null;
+        return new ReleaseScope(projectId, version.ServiceId, version.Id, version.VersionString);
+    }
+
+    /// <summary><see cref="ResolveReleaseAsync(Guid, Issue, ExceptionDetail?, Func{Guid, CancellationToken, Task{ServiceVersion?}}, Func{Guid, long, CancellationToken, Task{ServiceVersion?}}, CancellationToken)"/> over Marten.</summary>
+    public static Task<ReleaseScope?> ResolveReleaseAsync(
+        Guid projectId, Issue issue, ExceptionDetail? exception, IQuerySession session, CancellationToken ct = default) =>
+        ResolveReleaseAsync(projectId, issue, exception,
+            (id, c) => session.LoadAsync<ServiceVersion>(id, c),
+            (service, sequence, c) => session.Query<ServiceVersion>()
+                .FirstOrDefaultAsync(v => v.ProjectId == projectId && v.ServiceId == service && v.Sequence == sequence, c),
+            ct);
+
+    /// <summary>Parses <paramref name="raw"/> and de-minifies its browser frames against <paramref name="release"/>.</summary>
+    public static async Task<StackTraceView> BuildAsync(
+        string? errorType, string? message, string? raw, ReleaseScope? release, ISymbolicator symbolicator,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(symbolicator);
+        var parsed = StackTraceParser.ParseFrames(raw);
+        var frames = parsed.Select(p => p.View).ToList();
+        var rawSource = string.IsNullOrEmpty(raw) ? null : "raw";
+        var candidates = Enumerable.Range(0, parsed.Count).Where(i => parsed[i].Minifiable).ToList();
+        if (release is null || candidates.Count == 0)
+            return new StackTraceView(errorType, message, false, rawSource, frames, raw, release?.VersionId, release?.Version, []);
+
+        var minified = candidates
+            .Select(i => new MinifiedFrame(frames[i].File!, frames[i].Line!.Value, frames[i].Column!.Value))
+            .ToList();
+        var result = await symbolicator.SymbolicateStackAsync(release.ProjectId, release.ServiceId, release.VersionId, minified, ct);
+
+        var originals = new OriginalFrame?[frames.Count];
+        for (var k = 0; k < candidates.Count; k++)
+            originals[candidates[k]] = result.Frames[k];
+
+        for (var i = 0; i < frames.Count; i++)
+        {
+            if (originals[i] is not { } original)
+                continue;
+            frames[i] = Symbolicated(frames[i], original, i + 1 < frames.Count ? originals[i + 1] : null);
+        }
+
+        var symbolicated = Array.Exists(originals, o => o is not null);
+        var source = symbolicated ? "source map " + string.Join(", ", result.ArtifactFiles) : rawSource;
+        return new StackTraceView(errorType, message, symbolicated, source, frames, raw, release.VersionId, release.Version, result.MissingFiles);
+    }
+
+    private static StackFrameView Symbolicated(StackFrameView minified, OriginalFrame original, OriginalFrame? caller)
+    {
+        // A source map names the identifier at a generated position, which at a call site is the callee. So this
+        // frame's own function is the name recorded at its caller's position (the next frame out); without one,
+        // the minified name is the best we have.
+        var function = caller?.Name is { Length: > 0 } name ? name : minified.Function;
+        var context = original.Context is { } c ? new SourceContextView(c.StartLine, c.Lines) : null;
+        return new StackFrameView(
+            function, CleanSource(original.Source), original.Line, StackTraceParser.IsInApp(function, original.Source),
+            original.Column, true, $"{minified.File}:{minified.Line}:{minified.Column}", context);
+    }
+
+    /// <summary>
+    /// A readable original path: bundler scheme prefixes ("webpack://app/") and leading "./" or "../" segments
+    /// are dropped, so "webpack://app/./src/cart.ts" reads "src/cart.ts".
+    /// </summary>
+    public static string CleanSource(string source)
+    {
+        var s = source;
+        var scheme = s.IndexOf("://", StringComparison.Ordinal);
+        if (scheme > 0)
+        {
+            var slash = s.IndexOf('/', scheme + 3);
+            s = slash >= 0 ? s[(slash + 1)..] : s[(scheme + 3)..];
+        }
+        while (s.StartsWith("./", StringComparison.Ordinal) || s.StartsWith("../", StringComparison.Ordinal))
+            s = s[(s.IndexOf('/') + 1)..];
+        s = s.TrimStart('/');
+        return s.Length > 0 ? s : source;
     }
 }

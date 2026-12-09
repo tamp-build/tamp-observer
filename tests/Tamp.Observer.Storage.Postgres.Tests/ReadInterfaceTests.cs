@@ -35,6 +35,49 @@ public sealed class ReadInterfaceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Latest_exception_carries_the_release_it_came_from()
+    {
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        var oldVersion = Guid.NewGuid();
+        var newVersion = Guid.NewGuid();
+        await using (var s = _store.LightweightSession())
+        {
+            foreach (var (version, at, message) in new[] { (oldVersion, 1000L, "old"), (newVersion, 2000L, "new") })
+            {
+                s.Store(new IngestedLog
+                {
+                    ProjectId = project,
+                    ServiceId = service,
+                    VersionId = version,
+                    TimeUnixNano = at,
+                    SeverityNumber = 17,
+                    SeverityText = "ERROR",
+                    Body = message,
+                    Fingerprint = "fp-release",
+                    Attributes = new()
+                    {
+                        ["exception.type"] = "TypeError",
+                        ["exception.message"] = message,
+                        ["exception.stacktrace"] = "    at u (https://h/app.min.js:1:2)",
+                    },
+                    InstanceId = "host-1",
+                    ReceiptId = Guid.NewGuid().ToString("N"),
+                    ReceivedAt = DateTimeOffset.UtcNow,
+                });
+            }
+            await s.SaveChangesAsync();
+        }
+
+        var ex = await _reads.GetLatestExceptionAsync(project, "fp-release");
+
+        Assert.NotNull(ex);
+        Assert.Equal("new", ex!.Message);
+        Assert.Equal(service, ex.ServiceId);
+        Assert.Equal(newVersion, ex.VersionId);
+    }
+
+    [Fact]
     public async Task Latency_percentiles_over_the_window()
     {
         var project = Guid.NewGuid();

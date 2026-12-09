@@ -85,6 +85,8 @@ builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
 // Replay payload blob store (ADR 0010): the filesystem floor; object storage slots in behind the interface.
 var replayBlobDir = Environment.GetEnvironmentVariable("OBSERVER_REPLAY_BLOB") ?? "./_replay";
 builder.Services.AddSingleton<IReplayBlobStore>(new FileReplayBlobStore(replayBlobDir));
+// Symbolication (ADR 0017): source maps over the Postgres-backed ISymbolArtifactStore.
+builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceMapSymbolicator>();
 
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
 // connector. Off unless a collector endpoint is configured, so the floor is unaffected.
@@ -915,10 +917,11 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/correlation", async
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Stack trace of an Issue's latest occurrence (TOBS-27). Parses the captured exception.stacktrace into frames.
+// Stack trace of an Issue's latest occurrence (TOBS-27). Parses the captured exception.stacktrace into frames and
+// de-minifies browser frames against the source maps uploaded for that occurrence's release (ADR 0017).
 api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async (
         Guid projectId, Guid issueId, HttpContext http, IAllowedIdentityStore allow,
-        IIssueStore issues, IObservabilityStore store, CancellationToken ct) =>
+        IIssueStore issues, IObservabilityStore store, IDocumentStore docs, ISymbolicator symbolicator, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
@@ -927,14 +930,37 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async 
         if (issue is null)
             return Results.NotFound();
         var ex = await store.GetLatestExceptionAsync(projectId, issue.Fingerprint, ct);
-        var frames = StackTraceParser.Parse(ex?.Stacktrace);
-        // Symbolication (source maps / portable PDB) is not wired yet; frames are as-captured.
-        return Results.Ok(new StackTraceView(
-            ex?.Type ?? issue.ErrorType, ex?.Message ?? issue.Title, false,
-            string.IsNullOrEmpty(ex?.Stacktrace) ? null : "raw", frames, ex?.Stacktrace));
+        ReleaseScope? release = null;
+        if (!string.IsNullOrEmpty(ex?.Stacktrace))
+        {
+            await using var session = docs.QuerySession();
+            release = await StackTraceSymbolication.ResolveReleaseAsync(projectId, issue, ex, session, ct);
+        }
+        return Results.Ok(await StackTraceSymbolication.BuildAsync(
+            ex?.Type ?? issue.ErrorType, ex?.Message ?? issue.Title, ex?.Stacktrace, release, symbolicator, ct));
     })
     .WithName("IssueStackTrace")
     .Produces<StackTraceView>()
+    .Produces(StatusCodes.Status404NotFound)
+    .Produces(StatusCodes.Status403Forbidden);
+
+// Source-map upload for one generated file of a release (ADR 0017). The body is the map JSON itself; uploading
+// the same file again replaces it. Editor+ (EditCapturePolicy is the Editor-tier verb today).
+api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
+        Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file, [Microsoft.AspNetCore.Mvc.FromBody] JsonElement map,
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+    {
+        var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.EditCapturePolicy, ct);
+        if (denied is not null)
+            return denied;
+        ServiceVersion? version;
+        await using (var session = docs.QuerySession())
+            version = await session.LoadAsync<ServiceVersion>(versionId, ct);
+        return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, ct);
+    })
+    .WithName("UploadSourceMap")
+    .Produces<SymbolArtifactView>()
+    .ProducesProblem(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 

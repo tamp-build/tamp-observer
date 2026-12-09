@@ -364,12 +364,15 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
 
         var spanAt = span?.StartUnixNano ?? -1;
         var logAt = log?.TimeUnixNano ?? -1;
-        var attrs = spanAt >= logAt ? span?.Attributes : log?.Attributes;
+        var fromSpan = spanAt >= logAt;
+        var attrs = fromSpan ? span?.Attributes : log?.Attributes;
         if (attrs is null) return null;
         return new ExceptionDetail(
             attrs.GetValueOrDefault("exception.type"),
             attrs.GetValueOrDefault("exception.message"),
-            attrs.GetValueOrDefault("exception.stacktrace"));
+            attrs.GetValueOrDefault("exception.stacktrace"),
+            fromSpan ? span!.ServiceId : log!.ServiceId,
+            fromSpan ? span!.VersionId : log!.VersionId);
     }
 
     public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(

@@ -11,16 +11,20 @@ internal sealed class SourceMap
     private const string Base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     private readonly string[] _sources;
+    private readonly string?[] _sourcesContent;
     private readonly string[] _names;
     private readonly List<Segment>[] _lines;
+    private readonly string[]?[] _contentLines;
 
     private readonly record struct Segment(int GenCol, int SrcIdx, int OrigLine, int OrigCol, int NameIdx, bool HasSource, bool HasName);
 
-    private SourceMap(string[] sources, string[] names, List<Segment>[] lines)
+    private SourceMap(string[] sources, string?[] sourcesContent, string[] names, List<Segment>[] lines)
     {
         _sources = sources;
+        _sourcesContent = sourcesContent;
         _names = names;
         _lines = lines;
+        _contentLines = new string[]?[sources.Length];
     }
 
     public static SourceMap Parse(string json)
@@ -28,11 +32,33 @@ internal sealed class SourceMap
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new FormatException("a source map must be a JSON object");
+        if (!root.TryGetProperty("version", out var ver) || ver.ValueKind != JsonValueKind.Number || ver.GetInt32() != 3)
+            throw new FormatException("only Source Map v3 is supported");
+
+        var sourceRoot = root.TryGetProperty("sourceRoot", out var sr) && sr.ValueKind == JsonValueKind.String
+            ? sr.GetString() ?? "" : "";
         var sources = root.TryGetProperty("sources", out var s) && s.ValueKind == JsonValueKind.Array
-            ? s.EnumerateArray().Select(x => x.GetString() ?? "").ToArray() : [];
+            ? s.EnumerateArray().Select(x => WithRoot(sourceRoot, x.ValueKind == JsonValueKind.String ? x.GetString() ?? "" : "")).ToArray()
+            : [];
+        // sourcesContent is optional and index-aligned with sources; entries may be null.
+        var sourcesContent = new string?[sources.Length];
+        if (root.TryGetProperty("sourcesContent", out var sc) && sc.ValueKind == JsonValueKind.Array)
+        {
+            var i = 0;
+            foreach (var x in sc.EnumerateArray())
+            {
+                if (i >= sources.Length)
+                    break;
+                sourcesContent[i++] = x.ValueKind == JsonValueKind.String ? x.GetString() : null;
+            }
+        }
         var names = root.TryGetProperty("names", out var n) && n.ValueKind == JsonValueKind.Array
             ? n.EnumerateArray().Select(x => x.GetString() ?? "").ToArray() : [];
-        var mappings = root.TryGetProperty("mappings", out var m) ? m.GetString() ?? "" : "";
+        if (!root.TryGetProperty("mappings", out var m) || m.ValueKind != JsonValueKind.String)
+            throw new FormatException("a source map needs a string 'mappings' field");
+        var mappings = m.GetString() ?? "";
 
         var lineStrings = mappings.Split(';');
         var lines = new List<Segment>[lineStrings.Length];
@@ -72,12 +98,43 @@ internal sealed class SourceMap
             lines[l] = segments;
         }
 
-        return new SourceMap(sources, names, lines);
+        return new SourceMap(sources, sourcesContent, names, lines);
     }
 
-    public bool TryResolve(int generatedLine, int generatedColumn, out (string Source, int Line, int Column, string? Name) result)
+    private static string WithRoot(string sourceRoot, string source)
+    {
+        if (sourceRoot.Length == 0 || source.Contains("://", StringComparison.Ordinal) || source.StartsWith('/'))
+            return source;
+        return sourceRoot.EndsWith('/') ? sourceRoot + source : sourceRoot + "/" + source;
+    }
+
+    /// <summary>
+    /// The original source lines around a zero-based line: <paramref name="radius"/> above and below, clamped
+    /// to the file. Null when the map does not embed that source's content.
+    /// </summary>
+    public (int StartLine, IReadOnlyList<string> Lines)? ContextAround(int sourceIndex, int line, int radius)
+    {
+        if (sourceIndex < 0 || sourceIndex >= _sources.Length || _sourcesContent[sourceIndex] is not { } content)
+            return null;
+        var all = _contentLines[sourceIndex] ??= content.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
+        if (line < 0 || line >= all.Length)
+            return null;
+        var start = Math.Max(0, line - radius);
+        var end = Math.Min(all.Length - 1, line + radius);
+        var window = new List<string>(end - start + 1);
+        for (var i = start; i <= end; i++)
+            window.Add(all[i]);
+        return (start, window);
+    }
+
+    public bool TryResolve(int generatedLine, int generatedColumn, out (string Source, int Line, int Column, string? Name) result) =>
+        TryResolve(generatedLine, generatedColumn, out result, out _);
+
+    public bool TryResolve(
+        int generatedLine, int generatedColumn, out (string Source, int Line, int Column, string? Name) result, out int sourceIndex)
     {
         result = default;
+        sourceIndex = -1;
         if (generatedLine < 0 || generatedLine >= _lines.Length)
             return false;
 
@@ -95,6 +152,7 @@ internal sealed class SourceMap
 
         string? name = match.HasName && match.NameIdx >= 0 && match.NameIdx < _names.Length ? _names[match.NameIdx] : null;
         result = (_sources[match.SrcIdx], match.OrigLine, match.OrigCol, name);
+        sourceIndex = match.SrcIdx;
         return true;
     }
 
@@ -108,6 +166,8 @@ internal sealed class SourceMap
             bool continuation;
             do
             {
+                if (i >= segment.Length)
+                    throw new FormatException("truncated base64-VLQ value");
                 var digit = Base64.IndexOf(segment[i++]);
                 if (digit < 0)
                     throw new FormatException($"invalid base64-VLQ character '{segment[i - 1]}'");

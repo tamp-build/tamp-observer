@@ -580,6 +580,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{projectId}/versions/{versionId}/symbols": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["UploadSourceMap"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{projectId}/traces/{traceId}/correlation": {
         parameters: {
             query?: never;
@@ -1059,6 +1075,14 @@ export interface components {
             facts: string[];
             tag: null | string;
         };
+        ProblemDetails: {
+            type?: null | string;
+            title?: null | string;
+            /** Format: int32 */
+            status?: null | number | string;
+            detail?: null | string;
+            instance?: null | string;
+        };
         ProjectSummary: {
             /** Format: uuid */
             id: string;
@@ -1163,12 +1187,22 @@ export interface components {
             from: null | string;
             to: null | string;
         };
+        SourceContextView: {
+            /** Format: int32 */
+            startLine: number | string;
+            lines: string[];
+        };
         StackFrameView: {
             function: string;
             file: null | string;
             /** Format: int32 */
             line: null | number | string;
             inApp: boolean;
+            /** Format: int32 */
+            column: null | number | string;
+            symbolicated: boolean;
+            generated: null | string;
+            context: null | components["schemas"]["SourceContextView"];
         };
         StackTraceView: {
             errorType: null | string;
@@ -1177,6 +1211,10 @@ export interface components {
             source: null | string;
             frames: components["schemas"]["StackFrameView"][];
             raw: null | string;
+            /** Format: uuid */
+            versionId: null | string;
+            version: null | string;
+            missingArtifacts: string[];
         };
         StorageHealth: {
             writeStore: string;
@@ -1196,6 +1234,17 @@ export interface components {
             /** Format: int32 */
             consumersExpected: number | string;
             status: string;
+        };
+        SymbolArtifactView: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            versionId: string;
+            generatedFile: string;
+            /** Format: int32 */
+            bytes: number | string;
+            /** Format: date-time */
+            uploadedAtUtc: string;
         };
         TableSize: {
             name: string;
@@ -2317,6 +2366,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StackTraceView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    UploadSourceMap: {
+        parameters: {
+            query: {
+                file: string;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+                versionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["JsonElement"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SymbolArtifactView"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
             /** @description Forbidden */

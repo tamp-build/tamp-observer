@@ -1540,6 +1540,80 @@
         }
       }
     },
+    "/api/projects/{projectId}/versions/{versionId}/symbols": {
+      "put": {
+        "tags": [
+          "Tamp.Observer.Api"
+        ],
+        "operationId": "UploadSourceMap",
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "versionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonElement"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SymbolArtifactView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
+    },
     "/api/projects/{projectId}/traces/{traceId}/correlation": {
       "get": {
         "tags": [
@@ -3630,6 +3704,44 @@
           }
         }
       },
+      "ProblemDetails": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "title": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "detail": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "instance": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
       "ProjectSummary": {
         "required": [
           "id",
@@ -4069,12 +4181,39 @@
           }
         }
       },
+      "SourceContextView": {
+        "required": [
+          "startLine",
+          "lines"
+        ],
+        "type": "object",
+        "properties": {
+          "startLine": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "StackFrameView": {
         "required": [
           "function",
           "file",
           "line",
-          "inApp"
+          "inApp",
+          "column",
+          "symbolicated",
+          "generated",
+          "context"
         ],
         "type": "object",
         "properties": {
@@ -4098,6 +4237,34 @@
           },
           "inApp": {
             "type": "boolean"
+          },
+          "column": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "symbolicated": {
+            "type": "boolean"
+          },
+          "generated": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceContextView"
+              }
+            ]
           }
         }
       },
@@ -4108,7 +4275,10 @@
           "symbolicated",
           "source",
           "frames",
-          "raw"
+          "raw",
+          "versionId",
+          "version",
+          "missingArtifacts"
         ],
         "type": "object",
         "properties": {
@@ -4144,6 +4314,25 @@
               "null",
               "string"
             ]
+          },
+          "versionId": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "uuid"
+          },
+          "version": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "missingArtifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -4224,6 +4413,41 @@
           },
           "status": {
             "type": "string"
+          }
+        }
+      },
+      "SymbolArtifactView": {
+        "required": [
+          "id",
+          "versionId",
+          "generatedFile",
+          "bytes",
+          "uploadedAtUtc"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "versionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "generatedFile": {
+            "type": "string"
+          },
+          "bytes": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "uploadedAtUtc": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

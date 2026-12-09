@@ -23,4 +23,9 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Abstractions\Tamp.Observer.Storage.Abstractions.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The real esbuild source-map fixture is shared with the symbolication tests. -->
+    <None Include="..\Tamp.Observer.Symbolication.Tests\Fixtures\**\*" LinkBase="Fixtures" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
