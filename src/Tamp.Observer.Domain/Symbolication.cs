@@ -60,10 +60,13 @@ public sealed record OriginalFrame(string Source, int Line, int Column, string? 
 /// The outcome of symbolicating a whole stack against one release (ADR 0017). <see cref="Frames"/> is
 /// index-aligned with the input (null where a frame could not be resolved). <see cref="ArtifactFiles"/> are
 /// the generated files that had a usable artifact; <see cref="MissingFiles"/> those with none uploaded for
-/// the version, which is what the "not symbolicated" warning reports.
+/// the version, which is what the "not symbolicated" warning reports. <see cref="ReleaseHasArtifacts"/> is true
+/// when the release has any artifact at all, whether or not this stack touches it (TOBS-80: it decides whether a
+/// stack's frames can be told apart as the app's own or third-party).
 /// </summary>
 public sealed record StackSymbolication(
-    IReadOnlyList<OriginalFrame?> Frames, IReadOnlyList<string> ArtifactFiles, IReadOnlyList<string> MissingFiles);
+    IReadOnlyList<OriginalFrame?> Frames, IReadOnlyList<string> ArtifactFiles, IReadOnlyList<string> MissingFiles,
+    bool ReleaseHasArtifacts = false);
 
 /// <summary>Loads and stores symbol artifacts (ADR 0017).</summary>
 public interface ISymbolArtifactStore

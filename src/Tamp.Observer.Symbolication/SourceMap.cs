@@ -25,6 +25,34 @@ internal sealed class SourceMap
         _names = names;
         _lines = lines;
         _contentLines = new string[]?[sources.Length];
+        ApproximateBytes = Estimate(sources, sourcesContent, names, lines);
+    }
+
+    /// <summary>
+    /// A rough estimate of the memory this parsed map holds, used to bound the parsed-map cache. Strings count
+    /// two bytes a character plus object overhead; embedded source is counted twice because
+    /// <see cref="ContextAround"/> also keeps it split into lines once a frame lands in it; each decoded mapping
+    /// segment and each generated line's segment list count their in-memory size.
+    /// </summary>
+    public long ApproximateBytes { get; }
+
+    private const int StringOverhead = 24;
+    private const int SegmentBytes = 24;
+    private const int ListOverhead = 56;
+
+    private static long Estimate(string[] sources, string?[] sourcesContent, string[] names, List<Segment>[] lines)
+    {
+        static long Chars(string? s) => s is null ? 0 : StringOverhead + 2L * s.Length;
+        long bytes = 0;
+        foreach (var s in sources)
+            bytes += Chars(s);
+        foreach (var s in sourcesContent)
+            bytes += 2 * Chars(s);
+        foreach (var s in names)
+            bytes += Chars(s);
+        foreach (var line in lines)
+            bytes += ListOverhead + (long)SegmentBytes * line.Capacity;
+        return bytes;
     }
 
     public static SourceMap Parse(string json)

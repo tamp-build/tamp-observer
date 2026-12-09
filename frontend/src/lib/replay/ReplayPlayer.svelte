@@ -10,7 +10,7 @@
   import { errors } from "../stores/errors.svelte";
   import { router, link } from "../router.svelte";
   import EventList from "./EventList.svelte";
-  import { buildRows, fmtOffset, sessionStart, upcomingLabel, upcomingServerError, type RrEvent, type ServerError } from "./events";
+  import { buildRows, fmtOffset, serverErrorIssuePath, sessionStart, upcomingServerError, upcomingText, type RrEvent, type ServerError } from "./events";
   import { activityHistogram, idleStretches, markersFromRows, nextErrorOffset, IDLE_THRESHOLD_MS } from "./timeline";
 
   interface Props {
@@ -181,12 +181,11 @@
         <div class="stage" bind:this={stage}></div>
         <span class="note mono">reconstructed DOM, not video{#if maskingNote} · {maskingNote}{/if}</span>
         {#if upcoming}
-          {#if upcoming.error.issueId}
-            <a class="pill regr soon" href={router.projectHref(projectId, `/issues/${upcoming.error.issueId}`)} use:link data-keep-filters="true">
-              {upcomingLabel(upcoming)}{#if upcoming.error.errorType} · {upcoming.error.errorType}{/if}
-            </a>
+          {@const issueHref = serverErrorIssuePath(upcoming.error)}
+          {#if issueHref}
+            <a class="pill regr soon" href={router.projectHref(projectId, issueHref)} use:link data-keep-filters="true">{upcomingText(upcoming)}</a>
           {:else}
-            <span class="pill regr soon">{upcomingLabel(upcoming)}{#if upcoming.error.errorType} · {upcoming.error.errorType}{/if}</span>
+            <span class="pill regr soon">{upcomingText(upcoming)}</span>
           {/if}
         {/if}
       </div>

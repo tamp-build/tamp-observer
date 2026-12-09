@@ -34,7 +34,8 @@ public sealed record IssueAreaFilter(IReadOnlyList<Guid> AreaIds, IReadOnlyList<
 /// A resolved issue-list query (TOBS-32): the user's terms already mapped from names to entity ids by the API.
 /// Constraints AND together; values inside one list OR together. A null list means "no constraint"; an EMPTY
 /// list means the term matched nothing (e.g. <c>service:nope</c>), so the query honestly returns no rows rather
-/// than silently dropping the term.
+/// than silently dropping the term. <see cref="ShortIds"/> narrows to Issues by their per-project number
+/// (TOBS-65, an <c>ISS-1042</c> or <c>id:1042</c> term).
 /// </summary>
 public sealed record IssueFilter(
     Guid ProjectId,
@@ -45,10 +46,11 @@ public sealed record IssueFilter(
     IReadOnlyList<string>? Fingerprints = null,
     IssueAreaFilter? Areas = null,
     IssueSort Sort = IssueSort.LastSeen,
-    int Limit = 100)
+    int Limit = 100,
+    IReadOnlyList<long>? ShortIds = null)
 {
     /// <summary>True when some constraint resolved to an empty set, so no issue can match.</summary>
     public bool MatchesNothing =>
         Statuses is { Count: 0 } || ServiceIds is { Count: 0 } || Versions is { Count: 0 } || Fingerprints is { Count: 0 }
-        || Areas is { MatchesNothing: true };
+        || Areas is { MatchesNothing: true } || ShortIds is { Count: 0 };
 }

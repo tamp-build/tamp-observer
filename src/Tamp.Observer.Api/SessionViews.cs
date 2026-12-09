@@ -52,7 +52,7 @@ public static class SessionViews
             }
             errors.Add(new SessionServerError(
                 occ.AtUnixNano, occ.Source, issue?.Id, issue is null ? null : issue.ErrorType ?? issue.Title,
-                occ.TraceId, occ.SpanId));
+                occ.TraceId, occ.SpanId, issue?.ShortId));
         }
 
         return new SessionDetailView(

@@ -45,7 +45,33 @@ public sealed class SymbolsSettingsTests
 
         var missing = SymbolsSettings.MissingScripts(stacks, ["app.min.js"]);
 
-        Assert.Equal([new MissingScriptView("vendor.js", 2), new MissingScriptView("chunk-7.js", 1)], missing);
+        // chunk-7.js is served from an origin no mapped script comes from, so it is third-party (TOBS-80).
+        Assert.Equal([new MissingScriptView("vendor.js", 2)], missing);
+    }
+
+    [Fact]
+    public void Missing_scripts_learn_the_app_origins_across_every_scanned_stack()
+    {
+        string[] stacks =
+        [
+            "TypeError: x\n    at a (https://static.example.com/app.min.js:1:10)",
+            // No mapped frame in this stack, but its chunk comes from the origin the mapped bundle is served from.
+            "Error\n    at b (https://static.example.com/chunk-9.js:1:1)\n    at c (https://tags.example.net/analytics.js:1:5)",
+        ];
+
+        var missing = SymbolsSettings.MissingScripts(stacks, ["app.min.js"]);
+
+        Assert.Equal([new MissingScriptView("chunk-9.js", 1)], missing);
+    }
+
+    [Fact]
+    public void Missing_scripts_list_every_browser_script_while_the_release_has_no_maps()
+    {
+        string[] stacks = ["Error\n    at a (https://app.example.com/app.min.js:1:1)\n    at b (https://tags.example.net/analytics.js:1:5)"];
+
+        var missing = SymbolsSettings.MissingScripts(stacks, []);
+
+        Assert.Equal([new MissingScriptView("analytics.js", 1), new MissingScriptView("app.min.js", 1)], missing);
     }
 
     [Fact]

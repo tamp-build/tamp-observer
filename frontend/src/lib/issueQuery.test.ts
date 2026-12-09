@@ -22,6 +22,10 @@ describe("termValues", () => {
   it("ignores quoted keys and unknown keys", () => {
     expect(termValues('"service:api" foo:bar', "service")).toEqual([]);
   });
+  it("knows the id: key for issue short ids (TOBS-65)", () => {
+    expect(termValues("id:1042,7 ISS-9 timeout", "id")).toEqual(["1042", "7"]);
+    expect(setTerm("id:1 timeout", "id", "1042")).toBe("timeout id:1042");
+  });
 });
 
 describe("setTerm", () => {

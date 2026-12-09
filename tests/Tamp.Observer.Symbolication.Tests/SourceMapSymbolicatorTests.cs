@@ -21,7 +21,9 @@ public sealed class SourceMapSymbolicatorTests
             Task.FromResult(Artifact is not null && Artifact.GeneratedFile == file ? Artifact : null);
         public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default) => Task.CompletedTask;
         public Task<IReadOnlyList<SymbolArtifactInfo>> ListAsync(Guid p, Guid? v = null, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>([]);
+            Task.FromResult<IReadOnlyList<SymbolArtifactInfo>>(Artifact is { } a && a.ProjectId == p && (v is null || a.VersionId == v)
+                ? [new SymbolArtifactInfo(a.Id, a.ServiceId, a.VersionId, a.GeneratedFile, a.Bytes, a.UploadedAtUtc, a.UploadedBy)]
+                : []);
         public Task<bool> DeleteAsync(Guid p, Guid s, Guid v, string file, CancellationToken ct = default) => Task.FromResult(false);
     }
 

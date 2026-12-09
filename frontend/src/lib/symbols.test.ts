@@ -5,6 +5,7 @@ import {
   hasMap,
   missingSummary,
   pickVersion,
+  requestFailure,
   sourceMapProblem,
   versionLabel,
   versionParam,
@@ -128,5 +129,38 @@ describe("ciUploadCommand", () => {
 
   it("defaults the file", () => {
     expect(ciUploadCommand("", "p", "v")).toContain("file=app.min.js");
+  });
+});
+
+describe("requestFailure", () => {
+  it("shows the server's problem detail for a 413, which states the size limit", () => {
+    const problem = {
+      type: "https://tools.ietf.org/html/rfc9110#section-15.5.14",
+      title: "Source map too large",
+      status: 413,
+      detail: "this server accepts source maps up to 20 MB (20971520 bytes)",
+    };
+    expect(requestFailure("Upload", 413, "Payload Too Large", problem)).toBe(
+      "Upload failed: this server accepts source maps up to 20 MB (20971520 bytes).",
+    );
+  });
+
+  it("does not double a full stop the detail already ends with", () => {
+    expect(requestFailure("Upload", 415, "Unsupported Media Type", { detail: "send application/json." })).toBe(
+      "Upload failed: send application/json.",
+    );
+  });
+
+  it("falls back to the status line when the body has no detail (a proxy's own error page)", () => {
+    expect(requestFailure("Upload", 413, "Payload Too Large", "<html>413 Request Entity Too Large</html>")).toBe(
+      "Upload failed (413 Payload Too Large).",
+    );
+    expect(requestFailure("Upload", 413, "Payload Too Large", { title: "Source map too large" })).toBe(
+      "Upload failed (413 Payload Too Large).",
+    );
+    expect(requestFailure("Upload", 413, "Payload Too Large", { detail: "   " })).toBe(
+      "Upload failed (413 Payload Too Large).",
+    );
+    expect(requestFailure("Upload", 500, "", undefined)).toBe("Upload failed (500).");
   });
 });

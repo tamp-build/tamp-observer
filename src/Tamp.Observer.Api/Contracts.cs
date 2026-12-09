@@ -59,9 +59,11 @@ public sealed record SessionListItem(
     string? StartUrl, string? UserAgent, IReadOnlyDictionary<string, string> Attributes, int? IssueCount);
 
 /// <summary>A server-side error occurrence correlated to a session by its id (TOBS-30), resolved to its Issue
-/// when one exists. Drives the replay timeline's error marks, the overlay pill and the header links.</summary>
+/// when one exists. Drives the replay timeline's error marks, the overlay pill and the header links.
+/// <see cref="IssueShortId"/> is that Issue's per-project number (TOBS-65), null until it has one.</summary>
 public sealed record SessionServerError(
-    long AtUnixNano, string Source, Guid? IssueId, string? ErrorType, string? TraceId, string? SpanId);
+    long AtUnixNano, string Source, Guid? IssueId, string? ErrorType, string? TraceId, string? SpanId,
+    long? IssueShortId = null);
 
 /// <summary>One session's metadata and its correlated server errors, oldest first (TOBS-30).</summary>
 public sealed record SessionDetailView(

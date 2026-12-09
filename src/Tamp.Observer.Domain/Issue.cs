@@ -26,6 +26,16 @@ public class Issue
     public Guid ProjectId { get; set; }
     public Guid ServiceId { get; set; }
 
+    /// <summary>
+    /// The human-readable number of this Issue within its Project (TOBS-65), shown as <c>ISS-{n}</c> (see
+    /// <see cref="IssueShortId"/>). Server-assigned from a per-project counter in the same transaction that first
+    /// writes the Issue, so it is unique within the Project and never reused. The authoritative mapping lives in a
+    /// ledger beside the documents, keyed by the Issue id, and every write that finds this field empty restores it
+    /// from there, so the evaluator's whole-document rewrite can neither lose nor change it. Null only for an Issue
+    /// written before numbering existed, until the evaluator's startup backfill numbers it.
+    /// </summary>
+    public long? ShortId { get; set; }
+
     /// <summary>Stable grouping key (hash) within the Service.</summary>
     public required string Fingerprint { get; set; }
 

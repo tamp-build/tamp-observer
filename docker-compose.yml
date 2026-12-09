@@ -106,6 +106,10 @@ services:
       # separated by ';'. DEV ONLY default: lets the bundled Dex's dev CI client (deploy/dex/config.yaml) upload
       # maps to the "demo" project and nothing else. Set your own (or "") when you point at a real IdP.
       OBSERVER_SYMBOL_UPLOAD_CLIENTS: "${OBSERVER_SYMBOL_UPLOAD_CLIENTS-tamp-observer-ci-dev=demo}"
+      # Source maps (TOBS-80): the largest map accepted on upload, in MB (larger gets 413), and the memory budget
+      # for parsed maps cached between stack-trace views, in MB (0 turns the cache off).
+      OBSERVER_SYMBOLS_MAX_UPLOAD_MB: "${OBSERVER_SYMBOLS_MAX_UPLOAD_MB:-20}"
+      OBSERVER_SYMBOLS_CACHE_MB: "${OBSERVER_SYMBOLS_CACHE_MB:-128}"
       # OTLP ingest auth (ADR 0020): the same token the collector requires. The API sends it as a bearer header on
       # its own self-telemetry and its browser-telemetry relay; empty sends nothing, matching an auth-off collector.
       OBSERVER_OTLP_TOKEN: "${OBSERVER_OTLP_TOKEN:-}"
