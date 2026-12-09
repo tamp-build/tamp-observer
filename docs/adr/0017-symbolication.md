@@ -49,7 +49,13 @@ backs it in production.
 
 Symbolication is evaluator/store processing (ADR 0009). It integrates into the exception path to produce
 readable frames and to refine the Issue fingerprint (ADR 0015) once exception stack traces are parsed from
-OTLP attributes. This ADR delivers the core (store + resolve); that integration is the follow-on.
+OTLP attributes. This ADR delivers the core (store + resolve).
+
+Status of the integration (2026-12-09 audit): readable frames are built. The issue stack-trace view resolves
+minified browser frames against uploaded maps at read time, with source context, and CI uploads arrive through
+the machine identity of ADR 0019; the 2026-12-09 spike symbolicated a real minified stack end to end. Refining
+the Issue fingerprint from symbolicated frames is not built: grouping keys on the exception type (or the
+span or log identity, ADR 0015), not on frames, so minification does not split Issues today.
 
 ## Consequences
 

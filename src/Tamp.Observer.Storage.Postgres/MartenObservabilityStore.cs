@@ -185,7 +185,9 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             q = q.Where(l => l.Attributes["tamp.session.id"] == sessionId);
         if (query.Search is { Length: > 0 } search)
         {
-            // Case-insensitive substring over the body (Marten -> lower(body) LIKE '%search%').
+            // Case-insensitive substring over the body (Marten -> lower(body) LIKE '%search%'). The text is literal
+            // (TOBS-124): Marten escapes '\', '%' and '_' in the pattern with a backslash, Postgres's default LIKE
+            // escape, so it matches what DuckDB's contains() and ClickHouse's position functions match.
             var lowered = search.ToLowerInvariant();
             q = q.Where(l => l.Body != null && l.Body.ToLower().Contains(lowered));
         }

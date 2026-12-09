@@ -235,9 +235,11 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId AND json_extract_stri
         }
         if (query.Search is { Length: > 0 } search)
         {
-            // Case-insensitive substring over the body.
-            where += " AND lower(json_extract_string(data,'$.Body')) LIKE $search";
-            bind.Add(("search", $"%{search.ToLowerInvariant()}%"));
+            // Case-insensitive substring over the body. The text is literal (TOBS-124): contains() has no wildcards,
+            // so a '%', '_' or '\' in it matches only itself, as on the Postgres floor (Marten escapes its LIKE
+            // pattern) and on ClickHouse (positionCaseInsensitiveUTF8).
+            where += " AND contains(lower(json_extract_string(data,'$.Body')), lower($search))";
+            bind.Add(("search", search));
         }
         if (query.BeforeUnixNano is long before)
         {
