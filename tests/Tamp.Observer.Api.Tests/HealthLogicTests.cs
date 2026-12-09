@@ -208,6 +208,64 @@ public sealed class HealthLogicTests
             view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report)).Severity);
     }
 
+    [Fact]
+    public void Malformed_and_rejected_envelopes_are_a_fault_on_the_banner_the_evaluator_stage_and_a_warning()
+    {
+        var report = new RawBucketStatus
+        {
+            MalformedItems = 2, UnsafePayloadPaths = 1, FaultSince = new DateTimeOffset(2026, 12, 9, 11, 30, 0, TimeSpan.Zero),
+            LastError = "spool envelope x.traces.json names a payload outside the spool directory", ReportedAt = Now,
+        };
+        Assert.True(report.IsFaulted);
+
+        var (status, msg) = HealthLogic.Overall(null, false, true, report);
+        Assert.Equal("degraded", status);
+        Assert.Equal(
+            "The evaluator found 2 malformed spool envelope(s) since 2026-12-09 11:30 UTC; they are never admitted, and are "
+            + "removed with their payload once past the orphan grace period. "
+            + "The evaluator rejected 1 spool envelope(s) naming a payload outside the spool directory; the payload is "
+            + "never read or removed. Inspect and remove the envelope(s). "
+            + "Last error: spool envelope x.traces.json names a payload outside the spool directory", msg);
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal("warn", stage.Status);
+        Assert.Equal(
+            [".NET workers", "0 quarantined", "2 malformed spool envelope(s)",
+                "1 spool envelope(s) with a payload outside the spool"],
+            stage.Facts);
+        var view = new HealthView(
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        Assert.Equal((HealthRuleKeys.RawBucketFault, "warn", msg), (condition.Rule, condition.Severity, condition.Message));
+    }
+
+    [Fact]
+    public void A_spool_directory_that_cannot_be_listed_is_critical()
+    {
+        var report = new RawBucketStatus
+        {
+            SpoolUnreadable = true, FaultSince = new DateTimeOffset(2026, 12, 9, 11, 30, 0, TimeSpan.Zero),
+            LastError = "Access to the path is denied.", ReportedAt = Now,
+        };
+        Assert.True(report.IsFaulted);
+
+        var (status, msg) = HealthLogic.Overall(null, false, true, report);
+        Assert.Equal("degraded", status);
+        Assert.Equal(
+            "The evaluator cannot list the spool directory since 2026-12-09 11:30 UTC, so nothing is admitted; check the "
+            + "evaluator's read access to the spool directory. Last error: Access to the path is denied.", msg);
+        var stage = HealthLogic.Pipeline(null, false, true, "postgres", false, 0, report).Single(p => p.Name == "Evaluator");
+        Assert.Equal("warn", stage.Status);
+        Assert.Contains("spool directory cannot be listed", stage.Facts);
+        var view = new HealthView(
+            "degraded", msg, new HealthKpis(null, null, 0, null, 0, 0, 0), [], null, null, new DuckTier(false, "postgres"),
+            false, [], null, new RetentionView("ok", null, null, null, null, null, [], "note"));
+        var condition = Assert.Single(HealthRules.Evaluate(
+            view, null, HealthThresholds.Default, new RestartTracker(RestartTracker.DefaultWindow), Now, report));
+        Assert.Equal((HealthRuleKeys.RawBucketFault, "crit", msg), (condition.Rule, condition.Severity, condition.Message));
+    }
+
     // ----- components -----
 
     [Fact]

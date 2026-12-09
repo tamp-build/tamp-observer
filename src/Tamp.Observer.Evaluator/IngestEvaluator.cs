@@ -87,7 +87,7 @@ public sealed partial class IngestEvaluator(
     /// <summary>
     /// Record the raw bucket's fault for the Storage and health page: consumed events the reader could not remove
     /// (TOBS-116), files it could not read and orphans it could not remove, with a count of orphans it did remove
-    /// (TOBS-118). Written on the first drain (which also clears a fault a previous process left behind) and
+    /// (TOBS-118), and malformed envelopes, rejected payload paths and a spool it could not list (TOBS-123). Written on the first drain (which also clears a fault a previous process left behind) and
     /// then only when the fault changes. A failed write is logged and retried on the next drain; it never fails the
     /// drain, whose events are already admitted.
     /// </summary>
@@ -112,6 +112,9 @@ public sealed partial class IngestEvaluator(
                 UndeletableOrphans = fault?.UndeletableOrphans ?? 0,
                 OrphansRemoved = fault?.OrphansRemoved ?? 0,
                 LastOrphanRemovedAt = fault?.LastOrphanRemovedAt,
+                MalformedItems = fault?.MalformedItems ?? 0,
+                UnsafePayloadPaths = fault?.UnsafePayloadPaths ?? 0,
+                SpoolUnreadable = fault?.BucketUnreadable ?? false,
                 ReportedAt = DateTimeOffset.UtcNow,
             });
             await session.SaveChangesAsync(ct);

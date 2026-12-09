@@ -185,11 +185,13 @@ public static class HealthRules
                     $"Raw-bucket wait reached {Sec(wait)}, over the {Sec(thresholds.LagThresholdSec)} lag threshold."));
         }
 
-        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116), or spool files it could not
-        // read or orphans it could not remove (TOBS-118): critical once admission has paused, otherwise a warning.
+        // Consumed events the evaluator could not remove from the raw bucket (TOBS-116), spool files it could not read
+        // or orphans it could not remove (TOBS-118), malformed or rejected envelopes, or a spool directory it cannot
+        // list (TOBS-123): critical once nothing is admitted (admission paused, or the spool cannot be listed),
+        // otherwise a warning.
         if (HealthLogic.RawBucketFaultMessage(rawBucket) is { } fault)
             conditions.Add(new HealthCondition("Raw bucket", HealthRuleKeys.RawBucketFault,
-                rawBucket!.AdmissionPaused ? "crit" : "warn", fault));
+                rawBucket!.AdmissionPaused || rawBucket.SpoolUnreadable ? "crit" : "warn", fault));
 
         switch (HealthLogic.SchedulerState(retention, now))
         {

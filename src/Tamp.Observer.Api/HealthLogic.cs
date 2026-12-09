@@ -68,8 +68,9 @@ public static class HealthLogic
     /// The raw-bucket fault in a sentence or two, or null when there is none. Consumed events the evaluator could not
     /// remove from the raw bucket (a spool file it can read but not delete, TOBS-116) are held and never admitted
     /// twice, so nothing is duplicated, but the bucket does not drain; at the reader's cap, admission pauses. Orphaned
-    /// spool files it could not remove and spool files it could not read are faults too (TOBS-118). Orphans it did
-    /// remove are not a fault and are not mentioned here.
+    /// spool files it could not remove and spool files it could not read are faults too (TOBS-118), as are a spool
+    /// directory it cannot list, malformed envelopes and envelopes naming a payload outside the spool (TOBS-123).
+    /// Orphans it did remove are not a fault and are not mentioned here.
     /// </summary>
     public static string? RawBucketFaultMessage(RawBucketStatus? status)
     {
@@ -85,6 +86,9 @@ public static class HealthLogic
             return s;
         }
 
+        if (status.SpoolUnreadable)
+            parts.Add($"The evaluator cannot list the spool directory{Since()}, so nothing is admitted; "
+                + "check the evaluator's read access to the spool directory.");
         if (status.HeldItems > 0)
         {
             var effect = status.AdmissionPaused
@@ -98,16 +102,24 @@ public static class HealthLogic
         if (status.UnreadableItems > 0)
             parts.Add($"The evaluator could not read {status.UnreadableItems:N0} spool file(s){Since()}; "
                 + "their events are skipped until they can be read.");
+        if (status.MalformedItems > 0)
+            parts.Add($"The evaluator found {status.MalformedItems:N0} malformed spool envelope(s){Since()}; "
+                + "they are never admitted, and are removed with their payload once past the orphan grace period.");
+        if (status.UnsafePayloadPaths > 0)
+            parts.Add($"The evaluator rejected {status.UnsafePayloadPaths:N0} spool envelope(s) naming a payload outside "
+                + $"the spool directory{Since()}; the payload is never read or removed. Inspect and remove the envelope(s).");
 
         var error = string.IsNullOrWhiteSpace(status.LastError) ? "" : $" Last error: {status.LastError}";
         return string.Join(" ", parts) + error;
     }
 
-    // The Evaluator stage's raw-bucket facts (TOBS-116, TOBS-118).
+    // The Evaluator stage's raw-bucket facts (TOBS-116, TOBS-118, TOBS-123).
     private static IEnumerable<string> RawBucketFacts(RawBucketStatus? rawBucket)
     {
         if (rawBucket is null)
             yield break;
+        if (rawBucket.SpoolUnreadable)
+            yield return "spool directory cannot be listed";
         if (rawBucket.HeldItems > 0)
             yield return rawBucket.AdmissionPaused
                 ? $"{rawBucket.HeldItems:N0} consumed not removable · admission paused"
@@ -116,6 +128,10 @@ public static class HealthLogic
             yield return $"{rawBucket.UndeletableOrphans:N0} orphaned spool file(s) not removable";
         if (rawBucket.UnreadableItems > 0)
             yield return $"{rawBucket.UnreadableItems:N0} spool file(s) unreadable";
+        if (rawBucket.MalformedItems > 0)
+            yield return $"{rawBucket.MalformedItems:N0} malformed spool envelope(s)";
+        if (rawBucket.UnsafePayloadPaths > 0)
+            yield return $"{rawBucket.UnsafePayloadPaths:N0} spool envelope(s) with a payload outside the spool";
         if (rawBucket.OrphansRemoved > 0)
             yield return $"{rawBucket.OrphansRemoved:N0} orphaned spool file(s) removed";
     }
@@ -143,8 +159,9 @@ public static class HealthLogic
                         ? ["unreachable"]
                         : [$"{valkey.Streams.Count} stream(s) · {buffered:N0} pending", lagging > 0 ? $"{lagging} lagging" : "draining cleanly"],
                 null),
-            // A raw-bucket fault (TOBS-116, TOBS-118) is the evaluator's: it consumed events it could not remove, or
-            // found spool files it could not read or orphans it could not remove. Removed orphans are only counted.
+            // A raw-bucket fault (TOBS-116, TOBS-118, TOBS-123) is the evaluator's: it consumed events it could not
+            // remove, found spool files it could not read or use or orphans it could not remove, or could not list the
+            // spool at all. Removed orphans are only counted.
             new("Evaluator", rawBucket is { IsFaulted: true } ? "warn" : "ok",
                 [".NET workers", $"{quarantineTotal} quarantined", .. RawBucketFacts(rawBucket)], null),
             new("Postgres", postgresOk ? "ok" : "crit", postgresOk ? ["write store"] : ["unreachable"], "write"),

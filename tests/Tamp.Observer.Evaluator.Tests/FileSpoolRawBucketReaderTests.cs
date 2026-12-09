@@ -12,7 +12,9 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// (half a pair, or an abandoned temporary file) are removed once past the grace period and reported. Deletes and
 /// reads that fail are simulated through the reader's seams, so each failure is the same on Windows and Linux (a
 /// read-only attribute, a lock or an unwritable directory behave differently on each). File ages are set on the
-/// files themselves, relative to the test clock.
+/// files themselves, relative to the test clock. TOBS-123: malformed envelopes are reported and then removed as
+/// orphans, a spool directory that cannot be listed is reported without failing the read, a full hold still runs
+/// the pass, and a payload path outside the spool is never read or deleted.
 /// </summary>
 public sealed class FileSpoolRawBucketReaderTests : IDisposable
 {
@@ -24,12 +26,23 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
     private readonly ListLogger _log = new();
     private readonly HashSet<string> _denied = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Func<string, Exception>> _readFailures = new(StringComparer.Ordinal);
+    private readonly List<string> _reads = [];
+    private readonly List<string> _deletes = [];
+    private Func<Exception>? _listFailure;
 
-    public FileSpoolRawBucketReaderTests() => Directory.CreateDirectory(_dir);
+    // A directory beside the spool, for payload paths that point outside it.
+    private readonly string _outside = Path.Combine(Path.GetTempPath(), "tobs-spool-outside-" + Guid.NewGuid().ToString("N"));
+
+    public FileSpoolRawBucketReaderTests()
+    {
+        Directory.CreateDirectory(_dir);
+        Directory.CreateDirectory(_outside);
+    }
 
     public void Dispose()
     {
         try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
+        try { Directory.Delete(_outside, recursive: true); } catch { /* best effort */ }
     }
 
     [Fact]
@@ -323,8 +336,6 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
     public async Task Paired_files_and_files_that_are_not_spool_files_are_never_removed_however_old()
     {
         var (envelope, payload) = Land("r1", 1);
-        var malformed = Write("m1.traces.json", Grace * 2, "{ not json");
-        var malformedPayload = Write("m1.traces.otlp", Grace * 2); // claimed by its malformed envelope's name
         var other = Write("notes.txt", Grace * 2);
         _denied.Add(envelope); // keep r1 on disk after it is consumed
         _denied.Add(payload);
@@ -336,8 +347,6 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
 
         Assert.True(File.Exists(envelope));
         Assert.True(File.Exists(payload));
-        Assert.True(File.Exists(malformed));
-        Assert.True(File.Exists(malformedPayload));
         Assert.True(File.Exists(other));
         var fault = Assert.IsType<RawBucketFault>(reader.CurrentFault);
         Assert.Equal((1, 0, 0L), (fault.HeldItems, fault.UndeletableOrphans, fault.OrphansRemoved));
@@ -398,6 +407,231 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
         Assert.Equal(1, restarted.CurrentFault?.OrphansRemoved);
     }
 
+    // ----- TOBS-123: malformed envelopes -----
+
+    [Theory]
+    [InlineData("{ not json")]
+    [InlineData("null")]
+    [InlineData("[1, 2]")]
+    [InlineData("{\"receipt_id\":\"m1\",\"signal\":\"traces\"}")] // names no payload
+    [InlineData("{\"receipt_id\":\"m1\",\"payload_file\":\"\"}")]
+    public async Task A_malformed_envelope_is_reported_until_past_the_grace_period_then_removed_with_its_payload(string content)
+    {
+        var malformed = Write("m1.traces.json", TimeSpan.Zero, content);
+        var payload = Write("m1.traces.otlp", TimeSpan.Zero);
+        Land("r1", 1);
+        var reader = Reader();
+
+        // Inside the grace period: skipped, reported, logged once, and the rest of the spool drains.
+        Assert.Equal(["r1"], await DrainPassAsync(reader));
+        for (var pass = 0; pass < 3; pass++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(2));
+            Assert.Empty(await DrainPassAsync(reader));
+        }
+        Assert.True(File.Exists(malformed));
+        Assert.True(File.Exists(payload));
+        var fault = Assert.IsType<RawBucketFault>(reader.CurrentFault);
+        Assert.True(fault.IsFaulted);
+        Assert.Equal((1, 0, 0, 0L), (fault.MalformedItems, fault.UnreadableItems, fault.UndeletableOrphans, fault.OrphansRemoved));
+        Assert.Equal(new DateTimeOffset(2026, 12, 9, 12, 0, 0, TimeSpan.Zero), fault.Since);
+        Assert.Contains("m1.traces.json", fault.LastError, StringComparison.Ordinal);
+        var logged = Assert.Single(_log.Entries, e => e.Level >= LogLevel.Warning);
+        Assert.Contains("is malformed", logged.Message, StringComparison.Ordinal);
+
+        // Past the grace period: an orphan, removed with the payload that shares its name, and the fault clears.
+        _time.Advance(Grace);
+        Assert.Empty(await DrainPassAsync(reader));
+        Assert.Empty(Directory.GetFiles(_dir));
+        var report = Assert.IsType<RawBucketFault>(reader.CurrentFault);
+        Assert.False(report.IsFaulted);
+        Assert.Equal((0, 2L, ""), (report.MalformedItems, report.OrphansRemoved, report.LastError));
+    }
+
+    [Fact]
+    public async Task A_malformed_envelope_that_names_its_payload_is_removed_with_that_payload()
+    {
+        // Valid JSON that is not a valid envelope (received_at is not a time), naming a payload by another name.
+        var malformed = Write("m1.traces.json", Grace + TimeSpan.FromSeconds(1),
+            """{"receipt_id":"m1","received_at":"not a time","signal":"traces","payload_file":"m1-body.traces.otlp"}""");
+        var named = Write("m1-body.traces.otlp", TimeSpan.Zero); // young itself: it goes because its envelope does
+        var reader = Reader();
+
+        Assert.Empty(await DrainPassAsync(reader));
+        Assert.False(File.Exists(malformed));
+        Assert.False(File.Exists(named));
+        Assert.Equal(2, reader.CurrentFault?.OrphansRemoved);
+    }
+
+    [Fact]
+    public async Task A_malformed_envelope_never_takes_a_file_another_envelope_claims_or_one_outside_the_spool()
+    {
+        var (r1Envelope, r1Payload) = Land("r1", 1);
+        var (r2Envelope, _) = Land("r2", 2);
+        var outsideFile = Path.Combine(_outside, "kept.otlp");
+        File.WriteAllBytes(outsideFile, [9]);
+        var old = Grace + TimeSpan.FromSeconds(1);
+        var claimsPayload = Write("m1.traces.json", old, Malformed(Path.GetFileName(r1Payload)));
+        var claimsEnvelope = Write("m2.traces.json", old, Malformed(Path.GetFileName(r2Envelope)));
+        var claimsOutside = Write("m3.traces.json", old, Malformed($"../{Path.GetFileName(_outside)}/kept.otlp"));
+        var reader = Reader();
+
+        Assert.Equal(["r1", "r2"], await DrainPassAsync(reader));
+        Assert.False(File.Exists(claimsPayload));
+        Assert.False(File.Exists(claimsEnvelope));
+        Assert.False(File.Exists(claimsOutside));
+        Assert.True(File.Exists(outsideFile));
+        Assert.DoesNotContain(outsideFile, _deletes);
+        Assert.Equal(3, reader.CurrentFault?.OrphansRemoved); // the three envelopes; r1 and r2 went by acknowledgement
+        Assert.False(File.Exists(r1Envelope));
+    }
+
+    // ----- TOBS-123: a spool directory that cannot be listed -----
+
+    [Theory]
+    [InlineData("access")]
+    [InlineData("io")]
+    public async Task A_spool_directory_that_cannot_be_listed_is_reported_without_failing_and_clears_once_listed(string error)
+    {
+        Land("r1", 1);
+        _listFailure = () => error == "access"
+            ? new UnauthorizedAccessException($"Access to the path '{_dir}' is denied.")
+            : new IOException("The network path was not found.");
+        var reader = Reader();
+
+        for (var pass = 0; pass < 3; pass++)
+        {
+            Assert.Empty(await DrainPassAsync(reader));
+            _time.Advance(TimeSpan.FromSeconds(2));
+        }
+        var fault = Assert.IsType<RawBucketFault>(reader.CurrentFault);
+        Assert.True(fault.IsFaulted);
+        Assert.True(fault.BucketUnreadable);
+        Assert.Equal(new DateTimeOffset(2026, 12, 9, 12, 0, 0, TimeSpan.Zero), fault.Since);
+        Assert.False(string.IsNullOrEmpty(fault.LastError));
+        var logged = Assert.Single(_log.Entries, e => e.Level == LogLevel.Error);
+        Assert.Contains("could not list the spool directory", logged.Message, StringComparison.Ordinal);
+
+        _listFailure = null;
+        Assert.Equal(["r1"], await DrainPassAsync(reader));
+        Assert.Null(reader.CurrentFault);
+        Assert.Contains(_log.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("can be listed again", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Held_deletes_are_retried_while_the_spool_directory_cannot_be_listed()
+    {
+        var (envelope, payload) = Land("r1", 1);
+        Deny(envelope, payload);
+        var reader = Reader();
+        Assert.Equal(["r1"], await DrainPassAsync(reader));
+
+        _listFailure = () => new UnauthorizedAccessException("denied");
+        _denied.Clear();
+        _time.Advance(Retry);
+        Assert.Empty(await DrainPassAsync(reader));
+        Assert.False(File.Exists(envelope));
+        Assert.False(File.Exists(payload));
+        var fault = Assert.IsType<RawBucketFault>(reader.CurrentFault);
+        Assert.Equal((0, true), (fault.HeldItems, fault.BucketUnreadable));
+    }
+
+    // ----- TOBS-123: a full hold still runs the pass -----
+
+    [Fact]
+    public async Task While_admission_is_paused_orphans_are_removed_and_read_errors_and_malformed_envelopes_tracked()
+    {
+        var (e1, p1) = Land("r1", 1);
+        Deny(e1, p1);
+        var reader = Reader(maxHeld: 1);
+        Assert.Equal(["r1"], await DrainPassAsync(reader));
+        Assert.True(reader.CurrentFault?.AdmissionPaused);
+
+        var orphan = Write("o1.traces.otlp", Grace + TimeSpan.FromSeconds(1));
+        _readFailures[Land("r2", 2).Envelope] = path => new IOException("locked");
+        var malformed = Write("m1.traces.json", TimeSpan.Zero, "{ not json");
+        var (e3, _) = Land("r3", 3);
+
+        Assert.Empty(await DrainPassAsync(reader)); // nothing new is handed out
+        Assert.False(File.Exists(orphan));
+        Assert.True(File.Exists(malformed));
+        Assert.True(File.Exists(e3));
+        var fault = Assert.IsType<RawBucketFault>(reader.CurrentFault);
+        Assert.True(fault.AdmissionPaused);
+        Assert.Equal((1, 1, 1, 1L), (fault.HeldItems, fault.UnreadableItems, fault.MalformedItems, fault.OrphansRemoved));
+        Assert.Contains(_log.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("admission paused", StringComparison.Ordinal));
+
+        // Once the hold drains, admission resumes, one event at a time as the hold has room for.
+        _denied.Clear();
+        _readFailures.Clear();
+        _time.Advance(Retry);
+        Assert.Equal(["r2"], await DrainPassAsync(reader));
+        Assert.Equal(["r3"], await DrainPassAsync(reader));
+    }
+
+    // ----- TOBS-123: payload paths outside the spool -----
+
+    [Theory]
+    [InlineData("parent")]
+    [InlineData("nested-parent")]
+    [InlineData("absolute")]
+    [InlineData("invalid")]
+    public async Task A_payload_path_outside_the_spool_is_rejected_never_read_or_deleted_and_reported(string kind)
+    {
+        var outsideFile = Path.Combine(_outside, "secret.otlp");
+        File.WriteAllBytes(outsideFile, [4, 2]);
+        var outsideName = Path.GetFileName(_outside);
+        var payloadFile = kind switch
+        {
+            "parent" => $"../{outsideName}/secret.otlp",
+            "nested-parent" => $"sub/../../{outsideName}/secret.otlp",
+            "absolute" => outsideFile,
+            _ => "bad\0name.otlp",
+        };
+        var envelope = Write("u1.traces.json", Grace * 2, JsonSerializer.Serialize(new RawEnvelope
+        {
+            ReceiptId = "u1",
+            ReceivedAt = _time.GetUtcNow(),
+            Signal = "traces",
+            PayloadFile = payloadFile,
+        }));
+        Land("r1", 1);
+        var reader = Reader();
+
+        Assert.Equal(["r1"], await DrainPassAsync(reader));
+        for (var pass = 0; pass < 3; pass++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(2));
+            Assert.Empty(await DrainPassAsync(reader));
+        }
+
+        Assert.True(File.Exists(outsideFile));
+        Assert.True(File.Exists(envelope)); // left for an operator, though far past the orphan grace period
+        Assert.DoesNotContain(_reads, p => p.StartsWith(_outside, StringComparison.Ordinal) || p.Contains('\0'));
+        Assert.DoesNotContain(_deletes, p => p == envelope || p.StartsWith(_outside, StringComparison.Ordinal));
+        var fault = Assert.IsType<RawBucketFault>(reader.CurrentFault);
+        Assert.True(fault.IsFaulted);
+        Assert.Equal((1, 0, 0L), (fault.UnsafePayloadPaths, fault.MalformedItems, fault.OrphansRemoved));
+        Assert.Contains("outside the spool directory", fault.LastError, StringComparison.Ordinal);
+        var logged = Assert.Single(_log.Entries, e => e.Level == LogLevel.Error);
+        Assert.Contains("outside the spool directory", logged.Message, StringComparison.Ordinal);
+
+        // Removed by an operator: the fault clears.
+        File.Delete(envelope);
+        Assert.Empty(await DrainPassAsync(reader));
+        Assert.Null(reader.CurrentFault);
+    }
+
+    // A malformed envelope (received_at is not a time) that still names a payload.
+    private static string Malformed(string payloadFile) =>
+        JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["receipt_id"] = "m",
+            ["received_at"] = "not a time",
+            ["signal"] = "traces",
+            ["payload_file"] = payloadFile,
+        });
+
     // One drain pass as the evaluator runs it: read the ready events, then acknowledge each.
     private static async Task<List<string>> DrainPassAsync(IRawBucketReader reader)
     {
@@ -411,11 +645,17 @@ public sealed class FileSpoolRawBucketReaderTests : IDisposable
         new(_dir, _log, _time,
             path =>
             {
+                _deletes.Add(path);
                 if (_denied.Contains(path))
                     throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
                 File.Delete(path);
             },
-            path => _readFailures.TryGetValue(path, out var fail) ? throw fail(path) : File.ReadAllBytes(path))
+            path =>
+            {
+                _reads.Add(path);
+                return _readFailures.TryGetValue(path, out var fail) ? throw fail(path) : File.ReadAllBytes(path);
+            },
+            path => _listFailure is { } fail ? throw fail() : new DirectoryInfo(path).EnumerateFiles().ToList())
         {
             MaxHeldItems = maxHeld,
             RetryInterval = Retry,
