@@ -218,10 +218,21 @@ builds Issues from, using the OpenTelemetry exception semantic conventions:
 Where they appear:
 
 - **Request exceptions**: a middleware installed automatically as the outermost layer adds an `exception` event
-  carrying those three attributes to the request span, sets `error.type`, and sets the span status to Error. It
-  only observes: an exception that escapes the pipeline is rethrown untouched, and one the application handles
-  itself (`UseExceptionHandler` / `IExceptionHandler`) is read back after the application has written its
-  response. The application's error response is never changed.
+  carrying those three attributes to the request span, sets `error.type`, and sets the span status to Error with the
+  exception message as its description. It only observes: an exception that escapes the pipeline is rethrown
+  untouched, and one a handler inside the pipeline turned into a response is read back after that response has been
+  written. The application's error response is never changed. Two handlers are read back:
+  - **`UseExceptionHandler` / `IExceptionHandler`** (the usual Production setup), through
+    `IExceptionHandlerFeature`.
+  - **The developer exception page** (Development). `WebApplication` adds the page to the pipeline itself, inside
+    the connector's middleware, and the page sets no `IExceptionHandlerFeature`. The connector registers an
+    `IDeveloperPageExceptionFilter` that notes the exception and always passes it on, so the page renders exactly as
+    it would without the connector, and the span is recorded the same way it is in Production.
+
+  Each exception is recorded once per span: an `exception` event that is already there for the same exception (for
+  example from the ASP.NET Core instrumentation with `RecordException` on) is not added again. The connector writes
+  no log record of its own for a request exception; the one the framework writes (`DeveloperExceptionPageMiddleware`,
+  `ExceptionHandlerMiddleware` or the server) is exported as it is.
 - **`AppDomain.UnhandledException`**: one Critical log record (Error if the runtime is not terminating) with the
   three attributes plus `exception.source`, followed by a flush of buffered telemetry when the process is about to
   exit.

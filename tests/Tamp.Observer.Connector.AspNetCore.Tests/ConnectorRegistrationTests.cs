@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,6 +40,7 @@ public sealed class ConnectorRegistrationTests
         Assert.NotNull(provider.GetRequiredService<MeterProvider>());
         Assert.NotNull(provider.GetRequiredService<LoggerProvider>());
         Assert.Contains(provider.GetServices<IStartupFilter>(), f => f is ExceptionCaptureStartupFilter);
+        Assert.Contains(provider.GetServices<IDeveloperPageExceptionFilter>(), f => f is DeveloperPageExceptionCapture);
         Assert.Contains(provider.GetServices<IHostedService>(), h => h is UnhandledExceptionHooks);
     }
 
@@ -100,6 +102,7 @@ public sealed class ConnectorRegistrationTests
         using var provider = services.BuildServiceProvider();
         Assert.NotNull(provider.GetRequiredService<TracerProvider>());
         Assert.DoesNotContain(provider.GetServices<IStartupFilter>(), f => f is ExceptionCaptureStartupFilter);
+        Assert.DoesNotContain(provider.GetServices<IDeveloperPageExceptionFilter>(), f => f is DeveloperPageExceptionCapture);
         Assert.DoesNotContain(provider.GetServices<IHostedService>(), h => h is UnhandledExceptionHooks);
     }
 
@@ -220,6 +223,7 @@ public sealed class ConnectorRegistrationTests
         Assert.Null(provider.GetService<MeterProvider>());
         Assert.Null(provider.GetService<LoggerProvider>());
         Assert.DoesNotContain(provider.GetServices<IStartupFilter>(), f => f is ExceptionCaptureStartupFilter);
+        Assert.DoesNotContain(provider.GetServices<IDeveloperPageExceptionFilter>(), f => f is DeveloperPageExceptionCapture);
         Assert.DoesNotContain(provider.GetServices<IHostedService>(), h => h is UnhandledExceptionHooks);
         Assert.Contains(provider.GetServices<IHostedService>(), h => h is ConnectorDisabledNotice);
     }

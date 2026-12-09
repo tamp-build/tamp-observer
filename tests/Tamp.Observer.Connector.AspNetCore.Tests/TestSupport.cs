@@ -52,7 +52,7 @@ internal sealed class ActivityCapture : BaseProcessor<Activity>
 }
 
 /// <summary>A copy of a log record taken at emit time (the SDK pools and reuses LogRecord instances).</summary>
-internal sealed record CapturedLog(string? Category, LogLevel Level, string? Body, IReadOnlyDictionary<string, object?> Attributes);
+internal sealed record CapturedLog(string? Category, LogLevel Level, string? Body, IReadOnlyDictionary<string, object?> Attributes, Exception? Exception = null);
 
 /// <summary>Collects emitted log records in process.</summary>
 internal sealed class LogCapture : BaseProcessor<LogRecord>
@@ -65,7 +65,7 @@ internal sealed class LogCapture : BaseProcessor<LogRecord>
         foreach (var kv in data.Attributes ?? [])
             attributes[kv.Key] = kv.Value;
 #pragma warning disable CS0618 // LogLevel is the simplest severity view for assertions.
-        Records.Enqueue(new CapturedLog(data.CategoryName, data.LogLevel, data.FormattedMessage ?? data.Body, attributes));
+        Records.Enqueue(new CapturedLog(data.CategoryName, data.LogLevel, data.FormattedMessage ?? data.Body, attributes, data.Exception));
 #pragma warning restore CS0618
     }
 }
@@ -184,9 +184,11 @@ internal sealed class TestApp : IAsyncDisposable
         Client = new HttpClient { BaseAddress = baseAddress };
     }
 
-    public static async Task<TestApp> StartAsync(Action<WebApplicationBuilder> configureServices, Action<WebApplication> configureApp)
+    /// <param name="environment">The host environment. In Development, <c>WebApplication</c> adds the developer
+    /// exception page to the pipeline itself, exactly as it does in a real app.</param>
+    public static async Task<TestApp> StartAsync(Action<WebApplicationBuilder> configureServices, Action<WebApplication> configureApp, string environment = "Production")
     {
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = environment });
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
         configureServices(builder);
