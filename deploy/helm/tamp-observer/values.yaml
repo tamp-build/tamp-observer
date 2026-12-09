@@ -200,6 +200,9 @@ evaluator:
     # oldest first, while they hold more than quarantinePayloadMaxMb.
     quarantinePayloadDays: 30
     quarantinePayloadMaxMb: 1024
+    # The admission ledger (TOBS-134): an admitted raw item's receipt is remembered this long, so a redelivery of it
+    # (an entry acknowledged too late, a spool file that could not be deleted) is not admitted twice.
+    admissionLedgerDays: 7
   # The URL people open the UI at (e.g. https://observer.example.com). Set it and new / regressed Issue alerts link
   # straight to the Issue (/p/<project>/issues/ISS-n); empty, they name the Issue by its short id without a link.
   publicUrl: ""

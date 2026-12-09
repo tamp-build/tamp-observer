@@ -129,6 +129,9 @@ services:
       # first, while they hold more than this many MB.
       OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS: "${OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS:-30}"
       OBSERVER_QUARANTINE_PAYLOAD_MAX_MB: "${OBSERVER_QUARANTINE_PAYLOAD_MAX_MB:-1024}"
+      # The admission ledger (TOBS-134): an admitted raw item's receipt is remembered this many days, so a redelivery of
+      # it is not admitted twice.
+      OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS: "${OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS:-7}"
       # Agent clocks (TOBS-156): an event whose own time is more than this many minutes before (or after) its receipt
       # is charted at its receipt instead. The api must have the same values.
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"

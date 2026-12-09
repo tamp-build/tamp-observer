@@ -504,7 +504,7 @@ partial class Build : TampBuild
                 HelmCheckValkeyPersistence(mode.Name, mode.Values.GetValueOrDefault("valkey.persistence.enabled") != "false");
                 HelmCheckWritableVolumes(mode.Name);
                 HelmCheckPodSecurity(mode.Name);
-                HelmCheckEvaluatorValkey(mode.Name, mode.Values);
+                HelmCheckEvaluatorSettings(mode.Name, mode.Values);
                 HelmCheckSelfTelemetryRelay(mode.Name, mode.Values);
                 HelmCheckPullSecretsAndExtraEnv(mode.Name, mode.Values);
 
@@ -813,8 +813,9 @@ partial class Build : TampBuild
 
     // TOBS-HELM: the evaluator's Valkey reader settings reach it as values, the consumer name as a fixed literal. A consumer
     // named after the pod (a downward-API fieldRef) would change on every recreate, and the entries the old pod left
-    // pending would wait out the claim idle time instead of being redelivered at once (TOBS-132).
-    void HelmCheckEvaluatorValkey(string mode, Dictionary<string, string> values)
+    // pending would wait out the claim idle time instead of being redelivered at once (TOBS-132). The admission ledger's
+    // keep window (TOBS-134) is held to its value the same way.
+    void HelmCheckEvaluatorSettings(string mode, Dictionary<string, string> values)
     {
         var evaluator = ReadRendered((Artifacts / "helm" / mode / "tamp-observer" / "templates" / "evaluator.yaml").Value);
         // The chart's defaults are the evaluator's own (ValkeyStream.DefaultConsumerName,
@@ -824,6 +825,7 @@ partial class Build : TampBuild
             ["OBSERVER_VALKEY_CONSUMER"] = values.GetValueOrDefault("evaluator.valkey.consumer", "evaluator"),
             ["OBSERVER_VALKEY_CLAIM_IDLE_SEC"] = values.GetValueOrDefault("evaluator.valkey.claimIdleSec", "300"),
             ["OBSERVER_VALKEY_MAX_DELIVERIES"] = values.GetValueOrDefault("evaluator.valkey.maxDeliveries", "10"),
+            ["OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS"] = values.GetValueOrDefault("evaluator.retention.admissionLedgerDays", "7"),
         };
         var problems = new List<string>();
         foreach (var (name, value) in expected)
@@ -833,9 +835,10 @@ partial class Build : TampBuild
                 problems.Add($"{name} is {(actual is null ? "not set as a literal value" : $"'{actual}'")}, expected '{value}'");
         }
         if (problems.Count > 0)
-            throw new InvalidOperationException($"HelmLint: {mode}: evaluator Valkey settings: {string.Join("; ", problems)}.");
+            throw new InvalidOperationException($"HelmLint: {mode}: evaluator settings: {string.Join("; ", problems)}.");
         Console.WriteLine($"  {mode}: evaluator Valkey consumer '{expected["OBSERVER_VALKEY_CONSUMER"]}' (fixed), claim idle "
-            + $"{expected["OBSERVER_VALKEY_CLAIM_IDLE_SEC"]} s, max deliveries {expected["OBSERVER_VALKEY_MAX_DELIVERIES"]}");
+            + $"{expected["OBSERVER_VALKEY_CLAIM_IDLE_SEC"]} s, max deliveries {expected["OBSERVER_VALKEY_MAX_DELIVERIES"]}, "
+            + $"admission ledger {expected["OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS"]} d");
     }
 
     // TOBS-HELM: with self-telemetry on and no explicit endpoints, the browser-telemetry relay is pointed at this release's
@@ -984,7 +987,7 @@ partial class Build : TampBuild
         }),
         // TOBS-HELM: image pull secrets in both accepted shapes reach every pod (the log agent and the provision Job too), every
         // workload's extraEnv reaches its container (a secretKeyRef on the evaluator, which the provision Job shares),
-        // the evaluator's Valkey settings follow their values, and the browser-telemetry relay follows the collector's
+        // the evaluator's Valkey settings and admission ledger window follow their values, and the browser-telemetry relay follows the collector's
         // HTTP port.
         ("extra-env-pull-secrets", false, null, new()
         {
@@ -1009,6 +1012,7 @@ partial class Build : TampBuild
             ["evaluator.valkey.consumer"] = "lint-consumer",
             ["evaluator.valkey.claimIdleSec"] = "600",
             ["evaluator.valkey.maxDeliveries"] = "3",
+            ["evaluator.retention.admissionLedgerDays"] = "14",
             ["api.selfTelemetry.enabled"] = "true",
             ["collector.service.httpPort"] = "14318",
         }),
