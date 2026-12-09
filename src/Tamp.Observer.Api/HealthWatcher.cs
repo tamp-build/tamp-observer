@@ -30,7 +30,7 @@ public interface ISingleWriterLock : IAsyncDisposable
 }
 
 /// <summary>One observation for the rules: the health report, the retention scheduler's report and the evaluator's
-/// raw-bucket removal fault report (TOBS-116).</summary>
+/// raw-bucket fault report (TOBS-116, TOBS-118).</summary>
 public sealed record HealthObservation(HealthView View, RetentionStatus? Retention, RawBucketStatus? RawBucket = null);
 
 /// <summary>The Postgres health-event log (<see cref="HealthEventLog"/>).</summary>

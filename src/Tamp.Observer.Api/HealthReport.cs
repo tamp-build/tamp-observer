@@ -166,7 +166,7 @@ public static class HealthReport
         }
     }
 
-    /// <summary>The evaluator's raw-bucket removal fault report (TOBS-116), or null when absent or unreadable.</summary>
+    /// <summary>The evaluator's raw-bucket fault report (TOBS-116, TOBS-118), or null when absent or unreadable.</summary>
     public static async Task<RawBucketStatus?> RawBucketStatusAsync(IDocumentStore docs, CancellationToken ct)
     {
         try
