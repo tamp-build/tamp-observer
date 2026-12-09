@@ -38,7 +38,7 @@ public sealed class SymbolsSettingsTests
         [
             // vendor.js appears twice in one stack but counts once for it.
             "TypeError: x\n    at a (https://h/assets/app.min.js?v=3:1:10)\n    at b (https://h/vendor.js:2:5)\n    at c (https://h/vendor.js:9:1)",
-            "Error\n    at d (https://h/vendor.js:4:4)\n    at e (https://cdn.example.test/chunk-7.js:1:99)",
+            "Error\n    at d (https://h/vendor.js:4:4)\n    at e (https://h/chunk-7.js:1:99)",
             // Not browser scripts: node internals, a local path, and a .NET frame.
             "Error\n    at f (node:internal/process:1:1)\n    at g (/srv/app/server.js:3:3)\n   at Ns.Type.M() in C:\\src\\T.cs:line 4",
         ];
@@ -46,6 +46,66 @@ public sealed class SymbolsSettingsTests
         var missing = SymbolsSettings.MissingScripts(stacks, ["app.min.js"]);
 
         Assert.Equal([new MissingScriptView("vendor.js", 2), new MissingScriptView("chunk-7.js", 1)], missing);
+    }
+
+    [Fact]
+    public void Missing_scripts_skip_third_party_origins_once_the_apps_origin_is_known()
+    {
+        string[] stacks =
+        [
+            "Error\n    at a (https://app.example.test/app.min.js:1:10)\n    at b (https://cdn.example.test/lib.js:2:5)\n    at c (https://app.example.test/vendor.js:3:3)",
+        ];
+
+        // app.min.js has a map, so https://app.example.test is the app's origin; the CDN script is not the app's.
+        var missing = SymbolsSettings.MissingScripts(stacks, ["app.min.js"]);
+
+        Assert.Equal([new MissingScriptView("vendor.js", 1)], missing);
+    }
+
+    [Fact]
+    public void Missing_scripts_keep_every_http_frame_when_no_origin_is_known()
+    {
+        string[] stacks = ["Error\n    at b (https://cdn.example.test/lib.js:2:5)\n    at c (https://app.example.test/vendor.js:3:3)"];
+
+        var missing = SymbolsSettings.MissingScripts(stacks, []);
+
+        Assert.Equal([new MissingScriptView("lib.js", 1), new MissingScriptView("vendor.js", 1)], missing);
+    }
+
+    [Fact]
+    public void Missing_scripts_use_the_configured_origins()
+    {
+        string[] stacks = ["Error\n    at b (https://cdn.example.test/lib.js:2:5)\n    at c (https://app.example.test/vendor.js:3:3)"];
+
+        var missing = SymbolsSettings.MissingScripts(stacks, [], AppOrigins.Parse("https://App.example.test/"));
+
+        Assert.Equal([new MissingScriptView("vendor.js", 1)], missing);
+    }
+
+    [Fact]
+    public void Missing_scripts_count_a_third_party_file_that_has_an_uploaded_map()
+    {
+        string[] stacks = ["Error\n    at a (https://app.example.test/app.min.js:1:10)\n    at b (https://cdn.example.test/lib.js:2:5)"];
+
+        // lib.js matches an uploaded artifact, so it is expected, not missing; nothing is reported.
+        Assert.Empty(SymbolsSettings.MissingScripts(stacks, ["app.min.js", "lib.js"]));
+    }
+
+    [Theory]
+    [InlineData("https://app.example.test/path")]
+    [InlineData("app.example.test")]
+    [InlineData("ftp://app.example.test")]
+    [InlineData("https://app.example.test/?q=1")]
+    public void App_origins_reject_anything_but_an_http_origin(string spec) =>
+        Assert.Throws<FormatException>(() => AppOrigins.Parse(spec));
+
+    [Fact]
+    public void App_origins_normalise_case_default_ports_and_blanks()
+    {
+        var origins = AppOrigins.Parse(" https://App.example.test:443/ , http://x.example.test:8080,, ");
+
+        Assert.Equal(["https://app.example.test", "http://x.example.test:8080"], origins.Configured.Order(StringComparer.Ordinal));
+        Assert.Empty(AppOrigins.Parse(null).Configured);
     }
 
     [Fact]
@@ -148,6 +208,48 @@ public sealed class SymbolsSettingsTests
         var saved = Assert.Single(artifacts.Items);
         Assert.Equal(("ci-bot", Encoding.UTF8.GetByteCount(Map)), (saved.UploadedBy, saved.Bytes));
     }
+
+    // ---- upload size cap (TOBS-80) ----
+
+    [Fact]
+    public async Task Upload_over_the_cap_is_413_and_stores_nothing()
+    {
+        var artifacts = new InMemorySymbolArtifactStore();
+
+        var result = await SymbolUpload.SaveAsync(P, Version(P, 3), "app.min.js", Map, artifacts, null, default, maxBytes: Map.Length - 1);
+
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, Status(result));
+        Assert.Empty(artifacts.Items);
+    }
+
+    [Fact]
+    public async Task Upload_at_the_cap_is_accepted()
+    {
+        var artifacts = new InMemorySymbolArtifactStore();
+
+        var result = await SymbolUpload.SaveAsync(P, Version(P, 3), "app.min.js", Map, artifacts, null, default, maxBytes: Map.Length);
+
+        Assert.Equal(StatusCodes.Status200OK, Status(result));
+        Assert.Single(artifacts.Items);
+    }
+
+    [Fact]
+    public void Symbol_limits_default_and_parse_the_environment()
+    {
+        Assert.Equal((20L * 1024 * 1024, 64L * 1024 * 1024), (SymbolLimits.Default.MaxUploadBytes, SymbolLimits.Default.CacheBytes));
+        var parsed = SymbolLimits.Parse(n => n == SymbolLimits.MaxUploadEnvVar ? "5" : n == SymbolLimits.CacheEnvVar ? "0" : null);
+        Assert.Equal((5L * 1024 * 1024, 0L), (parsed.MaxUploadBytes, parsed.CacheBytes));
+        Assert.Equal(SymbolLimits.Default, SymbolLimits.Parse(_ => null));
+    }
+
+    [Theory]
+    [InlineData(SymbolLimits.MaxUploadEnvVar, "0")]
+    [InlineData(SymbolLimits.MaxUploadEnvVar, "lots")]
+    [InlineData(SymbolLimits.MaxUploadEnvVar, "-3")]
+    [InlineData(SymbolLimits.CacheEnvVar, "-1")]
+    [InlineData(SymbolLimits.CacheEnvVar, "1.5")]
+    public void Symbol_limits_reject_malformed_values(string name, string value) =>
+        Assert.Throws<FormatException>(() => SymbolLimits.Parse(n => n == name ? value : null));
 
     [Fact]
     public async Task Re_upload_replaces_the_map_for_the_file()

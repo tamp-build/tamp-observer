@@ -138,6 +138,9 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
+| `OBSERVER_SYMBOL_MAX_UPLOAD_MB` | api | whole MiB, 1 to 1024 | `20` | Largest source map one upload may carry. Larger uploads get `413` with a message naming this setting. Helm: `api.symbols.maxUploadMb`. |
+| `OBSERVER_SYMBOL_CACHE_MB` | api | whole MiB, 0 to 4096 | `64` | Budget of the in-memory cache of parsed source maps, counted in stored map size (a parsed map takes a few times that in memory). `0` turns the cache off. Entries are keyed by artifact id and upload time, so replacing a map drops the old parse. Helm: `api.symbols.cacheMb`. |
+| `OBSERVER_SYMBOL_APP_ORIGINS` | api | `origin[,origin...]` | (unset) | The app's own script origins (`https://app.example.com`, no path). Frames from other origins, such as third-party CDN scripts, are not reported as missing source maps. Helm: `api.symbols.appOrigins` (a list). |
 | `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
@@ -307,6 +310,20 @@ case-sensitive. Project keys are the same `tamp.project.key` your services repor
 machine identity is admitted anywhere. The API refuses to start if the value is malformed, repeats a client,
 lists no projects, uses a `*` wildcard, or maps the SPA's own client id (`OBSERVER_OIDC_CLIENT_ID`), because human
 logins are minted for that client.
+
+### Source-map limits, cache and third-party scripts
+
+* **Upload cap.** A map larger than `OBSERVER_SYMBOL_MAX_UPLOAD_MB` (default 20 MiB) is refused with `413`
+  before it is stored; a declared `Content-Length` over the cap is refused before the body is read.
+* **Parsed-map cache.** Issue stack traces reuse parsed maps from a bounded in-memory cache
+  (`OBSERVER_SYMBOL_CACHE_MB`, default 64 MiB) instead of re-parsing on every view. Replacing a map invalidates it.
+  Each API replica has its own cache.
+* **Which scripts count as the app's.** A stack frame is reported as "missing a source map" only when it is the
+  app's own: its file has an uploaded map, or its origin is listed in `OBSERVER_SYMBOL_APP_ORIGINS`, or its origin
+  is the origin of a frame whose file has an uploaded map. A release with no maps and no configured origin keeps
+  reporting every http(s) script, so the first upload is still prompted. Set `OBSERVER_SYMBOL_APP_ORIGINS` when
+  the app serves scripts from more than one origin, or to get the hint before any map exists.
+
 
 #### Against the bundled Dex (dev only)
 

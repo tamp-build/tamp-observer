@@ -62,7 +62,7 @@ public static class SymbolsSettings
     /// </summary>
     public static async Task<MissingScriptsView?> MissingAsync(
         Guid projectId, ServiceVersion? version, IObservabilityStore store, ISymbolArtifactStore artifacts,
-        CancellationToken ct = default)
+        CancellationToken ct = default, AppOrigins? appOrigins = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(artifacts);
@@ -74,24 +74,29 @@ public static class SymbolsSettings
         var mapped = (await artifacts.ListAsync(projectId, version.Id, ct))
             .Where(a => a.ServiceId == version.ServiceId)
             .Select(a => a.GeneratedFile);
-        return new MissingScriptsView(version.Id, true, stacks.Count, MissingScripts(stacks, mapped));
+        return new MissingScriptsView(version.Id, true, stacks.Count, MissingScripts(stacks, mapped, appOrigins));
     }
 
     /// <summary>
     /// The browser scripts (http(s) frames with a line and column, the ones a source map applies to) referenced by
     /// <paramref name="stacks"/> that are not in <paramref name="mappedFiles"/>, keyed the way frames and maps are
-    /// matched (<see cref="StackTraceParser.FileKey"/>). Most-referenced first, then by name.
+    /// matched (<see cref="StackTraceParser.FileKey"/>). Third-party scripts are left out (<see cref="AppOrigins"/>).
+    /// Most-referenced first, then by name.
     /// </summary>
-    public static IReadOnlyList<MissingScriptView> MissingScripts(IEnumerable<string> stacks, IEnumerable<string> mappedFiles)
+    public static IReadOnlyList<MissingScriptView> MissingScripts(
+        IEnumerable<string> stacks, IEnumerable<string> mappedFiles, AppOrigins? appOrigins = null)
     {
         ArgumentNullException.ThrowIfNull(stacks);
         ArgumentNullException.ThrowIfNull(mappedFiles);
         var mapped = new HashSet<string>(mappedFiles, StringComparer.Ordinal);
+        var parsedStacks = stacks.Select(StackTraceParser.ParseFrames).ToList();
+        // Own origins are learned across every scanned stack, so a third-party script is judged the same way in each.
+        var own = (appOrigins ?? AppOrigins.None).OwnOrigins(parsedStacks.SelectMany(p => p), mapped);
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var stack in stacks)
+        foreach (var parsed in parsedStacks)
         {
-            var files = StackTraceParser.ParseFrames(stack)
-                .Where(f => f.Minifiable && f.View.File is { Length: > 0 })
+            var files = parsed
+                .Where(f => f.Minifiable && f.View.File is { Length: > 0 } && AppOrigins.IsOwn(f, own, mapped))
                 .Select(f => f.View.File!)
                 .Where(f => !mapped.Contains(f))
                 .Distinct(StringComparer.Ordinal);

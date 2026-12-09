@@ -21,11 +21,16 @@ public static class SymbolUpload
 {
     public static async Task<IResult> SaveAsync(
         Guid projectId, ServiceVersion? version, string? file, string content, ISymbolArtifactStore artifacts,
-        string? uploadedBy = null, CancellationToken ct = default)
+        string? uploadedBy = null, CancellationToken ct = default, long? maxBytes = null)
     {
         ArgumentNullException.ThrowIfNull(artifacts);
+        ArgumentNullException.ThrowIfNull(content);
         if (version is null || version.ProjectId != projectId)
             return Results.NotFound();
+
+        var bytes = System.Text.Encoding.UTF8.GetByteCount(content);
+        if (bytes > (maxBytes ?? SymbolLimits.Default.MaxUploadBytes))
+            return TooLarge(maxBytes ?? SymbolLimits.Default.MaxUploadBytes);
 
         var key = Key(file);
         if (key is null)
@@ -43,7 +48,7 @@ public static class SymbolUpload
             GeneratedFile = key,
             Content = content,
             UploadedAtUtc = DateTimeOffset.UtcNow,
-            Bytes = System.Text.Encoding.UTF8.GetByteCount(content),
+            Bytes = bytes,
             UploadedBy = string.IsNullOrWhiteSpace(uploadedBy) ? null : uploadedBy.Trim(),
         };
         await artifacts.SaveAsync(artifact, ct);
@@ -68,6 +73,16 @@ public static class SymbolUpload
             ? Results.NoContent()
             : Results.NotFound();
     }
+
+    /// <summary>
+    /// 413 for an upload over the cap (TOBS-80), as a problem document naming the limit and the setting that
+    /// raises it. Also what the request filter returns when Content-Length already exceeds the cap, before the
+    /// body is read into memory.
+    /// </summary>
+    public static IResult TooLarge(long maxBytes) =>
+        Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Payload too large",
+            detail: $"the source map exceeds the upload limit of {maxBytes / (1024 * 1024)} MiB; "
+                + $"minify without embedded sources or raise {SymbolLimits.MaxUploadEnvVar} on the API");
 
     /// <summary>The caller recorded as an artifact's uploader: the email, else the subject (a machine identity).</summary>
     public static string? Uploader(System.Security.Claims.ClaimsPrincipal user) =>

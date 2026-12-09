@@ -8,6 +8,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Tamp.Observer.Symbolication.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
   </ItemGroup>
 

@@ -6,8 +6,10 @@ namespace Tamp.Observer.Symbolication;
 /// Symbolicates JavaScript frames via stored Source Map v3 artifacts (ADR 0017). Storage-agnostic: it
 /// depends only on <see cref="ISymbolArtifactStore"/>, so it is unit-testable with an in-memory store.
 /// </summary>
-public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts) : ISymbolicator
+public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts, ParsedMapCache? cache = null) : ISymbolicator
 {
+    private readonly ParsedMapCache _cache = cache ?? new ParsedMapCache();
+
     /// <summary>Lines of original source shown above and below the failing line (five lines in all).</summary>
     public const int ContextRadius = 2;
 
@@ -23,12 +25,24 @@ public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts) : ISym
     {
         ArgumentNullException.ThrowIfNull(frames);
 
-        // One store lookup and one decode per generated file, however many frames point into it.
+        // One decode per generated file, however many frames point into it, and none at all while the parsed map
+        // is cached (TOBS-80). The listing carries no content, so a cache hit loads no map from the store either;
+        // a stale or missing listing entry only costs the full load.
+        var listed = (await artifacts.ListAsync(projectId, versionId, ct))
+            .Where(a => a.ServiceId == serviceId)
+            .GroupBy(a => a.GeneratedFile, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         var maps = new Dictionary<string, SourceMap?>(StringComparer.Ordinal);
         var present = new SortedSet<string>(StringComparer.Ordinal);
         var missing = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var file in frames.Select(f => f.File).Distinct(StringComparer.Ordinal))
         {
+            if (listed.TryGetValue(file, out var info) && _cache.TryGet(info.Id, info.UploadedAtUtc, out var cached))
+            {
+                maps[file] = cached;
+                present.Add(file);
+                continue;
+            }
             var artifact = await artifacts.FindAsync(projectId, serviceId, versionId, file, ct);
             if (artifact is null || artifact.Kind != SymbolKind.JavaScriptSourceMap)
             {
@@ -37,9 +51,12 @@ public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts) : ISym
                 continue;
             }
             // A corrupt map yields no symbolication, never a crash. It is uploaded, so it is not "missing".
-            maps[file] = TryParse(artifact.Content);
-            if (maps[file] is not null)
-                present.Add(file);
+            var parsed = TryParse(artifact.Content);
+            maps[file] = parsed;
+            if (parsed is null)
+                continue;
+            present.Add(file);
+            _cache.Put(artifact.Id, artifact.UploadedAtUtc, artifact.Bytes > 0 ? artifact.Bytes : artifact.Content.Length, parsed);
         }
 
         var resolved = frames.Select(f => maps[f.File] is { } map ? Resolve(map, f) : null).ToList();

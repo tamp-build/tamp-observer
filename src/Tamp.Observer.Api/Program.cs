@@ -93,6 +93,11 @@ builder.Services.AddSingleton<ISymbolUploadTargets, MartenSymbolUploadTargets>()
 var replayBlobDir = Environment.GetEnvironmentVariable("OBSERVER_REPLAY_BLOB") ?? "./_replay";
 builder.Services.AddSingleton<IReplayBlobStore>(new FileReplayBlobStore(replayBlobDir));
 // Symbolication (ADR 0017): source maps over the Postgres-backed ISymbolArtifactStore.
+// Limits (TOBS-80): the upload size cap and the parsed-map cache budget, plus the app's own script origins.
+var symbolLimits = SymbolLimits.Parse(Environment.GetEnvironmentVariable);
+builder.Services.AddSingleton(symbolLimits);
+builder.Services.AddSingleton(AppOrigins.Parse(Environment.GetEnvironmentVariable(AppOrigins.EnvVar)));
+builder.Services.AddSingleton(new Tamp.Observer.Symbolication.ParsedMapCache(symbolLimits.CacheBytes));
 builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceMapSymbolicator>();
 
 // Self-telemetry (ADR 0018, TOBS-21): dogfood the API's own runtime telemetry into tamp-observer via the .NET
@@ -919,7 +924,8 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/correlation", async
 // de-minifies browser frames against the source maps uploaded for that occurrence's release (ADR 0017).
 api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async (
         Guid projectId, Guid issueId, HttpContext http, IAllowedIdentityStore allow,
-        IIssueStore issues, IObservabilityStore store, IDocumentStore docs, ISymbolicator symbolicator, CancellationToken ct) =>
+        IIssueStore issues, IObservabilityStore store, IDocumentStore docs, ISymbolicator symbolicator, AppOrigins appOrigins,
+        CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
@@ -935,7 +941,7 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async 
             release = await StackTraceSymbolication.ResolveReleaseAsync(projectId, issue, ex, session, ct);
         }
         return Results.Ok(await StackTraceSymbolication.BuildAsync(
-            ex?.Type ?? issue.ErrorType, ex?.Message ?? issue.Title, ex?.Stacktrace, release, symbolicator, ct));
+            ex?.Type ?? issue.ErrorType, ex?.Message ?? issue.Title, ex?.Stacktrace, release, symbolicator, ct, appOrigins));
     })
     .WithName("IssueStackTrace")
     .Produces<StackTraceView>()
@@ -948,7 +954,7 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async 
 api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
         Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file, [Microsoft.AspNetCore.Mvc.FromBody] JsonElement map,
         HttpContext http, IAllowedIdentityStore allow, SymbolUploadClients uploadClients, ISymbolUploadTargets targets,
-        ISymbolArtifactStore artifacts, CancellationToken ct) =>
+        ISymbolArtifactStore artifacts, SymbolLimits limits, CancellationToken ct) =>
     {
         // Humans: the Editor capability, unchanged. CI machine identities (ADR 0019): only a mapped client id, and
         // only for a project its mapping lists. SaveAsync then refuses a version outside the route's project.
@@ -956,10 +962,18 @@ api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async
         if (denied is not null)
             return denied;
         var version = await targets.FindVersionAsync(versionId, ct);
-        return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, SymbolUpload.Uploader(http.User), ct);
+        return await SymbolUpload.SaveAsync(projectId, version, file, map.GetRawText(), artifacts, SymbolUpload.Uploader(http.User), ct, limits.MaxUploadBytes);
     })
     // The only endpoint that admits machine identities; every other /api route refuses them at admission.
     .AllowSymbolUploadClients()
+    // Size cap (TOBS-80): a declared Content-Length over the cap is refused with a clear 413 before the body is read;
+    // the transport limit below bounds a chunked body, and SaveAsync checks the decoded size.
+    .AddEndpointFilter(async (ctx, next) =>
+    {
+        var cap = ctx.HttpContext.RequestServices.GetRequiredService<SymbolLimits>().MaxUploadBytes;
+        return ctx.HttpContext.Request.ContentLength > cap ? SymbolUpload.TooLarge(cap) : await next(ctx);
+    })
+    .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(symbolLimits.MaxUploadBytes))
     .WithName("UploadSourceMap")
     .Produces<SymbolArtifactView>()
     .ProducesProblem(StatusCodes.Status400BadRequest)
@@ -1010,7 +1024,7 @@ api.MapGet("/projects/{projectId:guid}/symbols", async (
 // abstraction; Known=false when the configured tier cannot answer.
 api.MapGet("/projects/{projectId:guid}/versions/{versionId:guid}/symbols/missing", async (
         Guid projectId, Guid versionId, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs,
-        IObservabilityStore store, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+        IObservabilityStore store, ISymbolArtifactStore artifacts, AppOrigins appOrigins, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
@@ -1018,7 +1032,7 @@ api.MapGet("/projects/{projectId:guid}/versions/{versionId:guid}/symbols/missing
         ServiceVersion? version;
         await using (var session = docs.QuerySession())
             version = await session.LoadAsync<ServiceVersion>(versionId, ct);
-        var view = await SymbolsSettings.MissingAsync(projectId, version, store, artifacts, ct);
+        var view = await SymbolsSettings.MissingAsync(projectId, version, store, artifacts, ct, appOrigins);
         return view is null ? Results.NotFound() : Results.Ok(view);
     })
     .WithName("MissingSymbols")

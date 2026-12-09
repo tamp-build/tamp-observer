@@ -54,7 +54,7 @@ public static partial class StackTraceParser
         ["System.", "Microsoft.", "Npgsql.", "node:", "node_modules", "internal/", "anonymous"];
 
     /// <summary>A parsed frame plus whether it is a browser-loaded script frame a source map could apply to.</summary>
-    internal sealed record ParsedFrame(StackFrameView View, bool Minifiable);
+    internal sealed record ParsedFrame(StackFrameView View, bool Minifiable, string? Origin = null);
 
     public static IReadOnlyList<StackFrameView> Parse(string? raw) => ParseFrames(raw).Select(p => p.View).ToList();
 
@@ -112,7 +112,7 @@ public static partial class StackTraceParser
         // are not minified bundles, and reporting them as "missing a map" would be noise.
         var minifiable = ln is not null && col is not null
             && (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
-        return new ParsedFrame(new StackFrameView(fn, file, ln, IsInApp(fn, raw), col, false, null, null), minifiable);
+        return new ParsedFrame(new StackFrameView(fn, file, ln, IsInApp(fn, raw), col, false, null, null), minifiable, minifiable ? AppOrigins.OriginOf(raw) : null);
     }
 
     /// <summary>True unless the function or file looks like runtime/framework/vendor code.</summary>
@@ -168,7 +168,7 @@ public static class StackTraceSymbolication
     /// <summary>Parses <paramref name="raw"/> and de-minifies its browser frames against <paramref name="release"/>.</summary>
     public static async Task<StackTraceView> BuildAsync(
         string? errorType, string? message, string? raw, ReleaseScope? release, ISymbolicator symbolicator,
-        CancellationToken ct = default)
+        CancellationToken ct = default, AppOrigins? appOrigins = null)
     {
         ArgumentNullException.ThrowIfNull(symbolicator);
         var parsed = StackTraceParser.ParseFrames(raw);
@@ -183,6 +183,17 @@ public static class StackTraceSymbolication
             .ToList();
         var result = await symbolicator.SymbolicateStackAsync(release.ProjectId, release.ServiceId, release.VersionId, minified, ct);
 
+        // Third-party scripts (a CDN library, an analytics tag) are not the app's to symbolicate: leave them out of
+        // the missing list so they do not read as "Partly symbolicated" forever (TOBS-80).
+        var mapped = new HashSet<string>(result.ArtifactFiles, StringComparer.Ordinal);
+        var origins = appOrigins ?? AppOrigins.None;
+        var own = origins.OwnOrigins(candidates.Select(i => parsed[i]), mapped);
+        var ownFiles = candidates
+            .Where(i => AppOrigins.IsOwn(parsed[i], own, mapped))
+            .Select(i => frames[i].File!)
+            .ToHashSet(StringComparer.Ordinal);
+        var missingFiles = result.MissingFiles.Where(ownFiles.Contains).ToList();
+
         var originals = new OriginalFrame?[frames.Count];
         for (var k = 0; k < candidates.Count; k++)
             originals[candidates[k]] = result.Frames[k];
@@ -196,7 +207,7 @@ public static class StackTraceSymbolication
 
         var symbolicated = Array.Exists(originals, o => o is not null);
         var source = symbolicated ? "source map " + string.Join(", ", result.ArtifactFiles) : rawSource;
-        return new StackTraceView(errorType, message, symbolicated, source, frames, raw, release.VersionId, release.Version, result.MissingFiles);
+        return new StackTraceView(errorType, message, symbolicated, source, frames, raw, release.VersionId, release.Version, missingFiles);
     }
 
     private static StackFrameView Symbolicated(StackFrameView minified, OriginalFrame original, OriginalFrame? caller)

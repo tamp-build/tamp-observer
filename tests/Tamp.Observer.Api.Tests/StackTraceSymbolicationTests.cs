@@ -159,6 +159,41 @@ public sealed class StackTraceSymbolicationTests
     }
 
     [Fact]
+    public async Task Third_party_script_frames_are_not_reported_as_missing_artifacts()
+    {
+        var stack = FixtureStack + "\n    at https://cdn.example.test/lib/jquery.min.js:2:9999";
+
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", stack, Release, WithFixtureMap());
+
+        // app.min.js is mapped, so https://app.example.test is the app's origin: vendor.min.js (same origin) is still
+        // missing, the CDN script is not the app's to map.
+        Assert.Equal(["vendor.min.js"], view.MissingArtifacts);
+        Assert.Equal(5, view.Frames.Count);
+    }
+
+    [Fact]
+    public async Task Configured_origins_decide_which_scripts_are_the_apps_even_with_no_map_uploaded()
+    {
+        var stack = FixtureStack + "\n    at https://cdn.example.test/lib/jquery.min.js:2:9999";
+
+        var view = await StackTraceSymbolication.BuildAsync(
+            "TypeError", "x", stack, Release, new SourceMapSymbolicator(new Artifacts()),
+            appOrigins: AppOrigins.Parse("https://app.example.test"));
+
+        Assert.Equal(["app.min.js", "vendor.min.js"], view.MissingArtifacts);
+    }
+
+    [Fact]
+    public async Task Release_without_any_artifact_and_no_configuration_still_reports_every_script()
+    {
+        var stack = FixtureStack + "\n    at https://cdn.example.test/lib/jquery.min.js:2:9999";
+
+        var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", stack, Release, new SourceMapSymbolicator(new Artifacts()));
+
+        Assert.Equal(["app.min.js", "jquery.min.js", "vendor.min.js"], view.MissingArtifacts);
+    }
+
+    [Fact]
     public async Task Release_without_any_artifact_reports_every_bundle_missing()
     {
         var view = await StackTraceSymbolication.BuildAsync("TypeError", "x", FixtureStack, Release, new SourceMapSymbolicator(new Artifacts()));

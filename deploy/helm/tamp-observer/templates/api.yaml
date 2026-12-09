@@ -101,6 +101,15 @@ spec:
             {{- end }}
             - name: OBSERVER_REPLAY_BLOB
               value: /data/replay
+            # Source-map handling (TOBS-80): upload size cap, parsed-map cache budget, the app's own script origins.
+            - name: OBSERVER_SYMBOL_MAX_UPLOAD_MB
+              value: {{ .Values.api.symbols.maxUploadMb | toString | quote }}
+            - name: OBSERVER_SYMBOL_CACHE_MB
+              value: {{ .Values.api.symbols.cacheMb | toString | quote }}
+            {{- if .Values.api.symbols.appOrigins }}
+            - name: OBSERVER_SYMBOL_APP_ORIGINS
+              value: {{ join "," .Values.api.symbols.appOrigins | quote }}
+            {{- end }}
             # Storage & health chart thresholds in seconds (TOBS-33): freshness target and raw-bucket lag threshold.
             - name: OBSERVER_HEALTH_FRESHNESS_TARGET_SEC
               value: {{ .Values.api.health.freshnessTargetSec | toString | quote }}

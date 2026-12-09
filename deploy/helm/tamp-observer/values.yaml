@@ -132,6 +132,10 @@ api:
   # wildcard, and the SPA's own client id (api.oidc.clientId) is refused at startup. Empty (the default) admits no
   # machine identity, so CI uploads stay closed. A malformed value fails API startup. See docs/deployment.md.
   symbolUploadClients: ""
+  symbols:                # source-map handling (TOBS-80)
+    maxUploadMb: 20       # largest source map one upload may carry (413 above it)
+    cacheMb: 64           # parsed-map cache budget in MiB of stored map size; 0 turns the cache off
+    appOrigins: []        # the app's own script origins, e.g. ["https://app.example.com"]; empty = learn from uploaded maps
   selfTelemetry:
     enabled: false
     otlp: ""              # e.g. http://<release>-collector:4317

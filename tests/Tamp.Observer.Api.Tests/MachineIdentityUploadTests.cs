@@ -42,6 +42,26 @@ public sealed partial class MachineIdentityUploadTests
         return client.PutAsync($"/api/projects/{project}/versions/{version}/symbols?file=app.min.js", body);
     }
 
+    [Fact]
+    public async Task Upload_over_the_size_cap_is_a_clear_413_and_nothing_is_stored()
+    {
+        var version = _targets.AddVersion(_allowed);
+        using var app = Factory();
+        using var client = app.CreateClient();
+        client.Bearer(TestTokens.Machine(CiClient, "azp"));
+        // A little over the 20 MiB default; a valid-looking map document so only the size can refuse it.
+        var big = "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\",\"pad\":\""
+            + new string('x', SymbolLimits.DefaultMaxUploadMb * 1024 * 1024) + "\"}";
+
+        var response = await client.PutAsync(
+            $"/api/projects/{_allowed}/versions/{version.Id}/symbols?file=app.min.js",
+            new StringContent(big, Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Contains(SymbolLimits.MaxUploadEnvVar, await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Empty(_artifacts.Saved);
+    }
+
     [Theory]
     [InlineData("azp")]
     [InlineData("client_id")]
