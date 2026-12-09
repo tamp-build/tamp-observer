@@ -22,7 +22,8 @@ public static class SessionViews
         Guid projectId, int limit, IReplaySessionStore sessions, IObservabilityStore store, ReplaySessionFilter? filter,
         CancellationToken ct)
     {
-        var rows = await sessions.ListAsync(projectId, limit, filter, ct);
+        // Bounded here as well as in the store (TOBS-176): the issue counts below are read for every row's id.
+        var rows = await sessions.ListAsync(projectId, Math.Min(limit, IReplaySessionStore.MaxListLimit), filter, ct);
         if (rows.Count == 0)
             return [];
 

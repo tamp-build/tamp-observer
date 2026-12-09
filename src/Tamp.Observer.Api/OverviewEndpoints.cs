@@ -35,7 +35,8 @@ public static class OverviewEndpoints
             .Produces(StatusCodes.Status403Forbidden);
 
         // Recent releases with deploy time (version first seen), issue deltas and the error rate in `hours` either
-        // side of the deploy, from the span rollup. ViewErrors.
+        // side of the deploy, from the span rollup. Reads only the versions, Services and Issues the rail shows
+        // (TOBS-176). ViewErrors.
         api.MapGet("/projects/{projectId:guid}/releases", async (
                 Guid projectId, int? limit, int? hours,
                 HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, IObservabilityStore store, CancellationToken ct) =>
@@ -46,12 +47,8 @@ public static class OverviewEndpoints
                 if (ReadQuery.Check().Positive("limit", limit).Positive("hours", hours).Problem is { } invalid)
                     return invalid;
                 await using var s = docs.QuerySession();
-                var versions = await s.Query<ServiceVersion>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
-                var services = await s.Query<Service>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
-                var projectIssues = await s.Query<Issue>().Where(i => i.ProjectId == projectId).ToListAsync(ct);
-                var rail = await OverviewReads.ReleasesAsync(
-                    projectId, versions, services, projectIssues, store, DateTimeOffset.UtcNow,
-                    TimeSpan.FromHours(Math.Clamp(hours ?? 6, 1, 168)), limit ?? 5, ct);
+                var rail = await OverviewReads.LoadReleasesAsync(
+                    projectId, s, store, DateTimeOffset.UtcNow, TimeSpan.FromHours(Math.Clamp(hours ?? 6, 1, 168)), limit ?? 5, ct);
                 return Results.Ok(rail);
             })
             .WithName("ListReleases")

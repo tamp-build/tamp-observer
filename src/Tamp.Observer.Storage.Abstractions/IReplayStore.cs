@@ -64,8 +64,12 @@ public interface IReplaySessionStore
     /// <summary>Fetch one session's metadata, or null.</summary>
     Task<ReplaySession?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default);
 
+    /// <summary>The most sessions one list read returns (TOBS-176): a larger limit is served at this.</summary>
+    const int MaxListLimit = 1000;
+
     /// <summary>List a project's sessions, most recent first, optionally only those stamped with the filter's
-    /// Environment and Version labels (TOBS-141).</summary>
+    /// Environment and Version labels (TOBS-141). At most <see cref="MaxListLimit"/>; 50 when the limit is not
+    /// positive.</summary>
     Task<IReadOnlyList<ReplaySessionSummary>> ListAsync(
         Guid projectId, int limit = 50, ReplaySessionFilter? filter = null, CancellationToken ct = default);
 }

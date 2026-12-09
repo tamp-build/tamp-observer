@@ -10,7 +10,7 @@ namespace Tamp.Observer.Api;
 ///
 /// - A time window must not end before it starts.
 /// - A count (limit, hours) must be at least 1. A page size or look-back above the endpoint's documented maximum is
-///   served at that maximum, as before.
+///   served at that maximum, as before, except the session list's, which is refused above its maximum (TOBS-176).
 /// - A bucket count must be within 1..<see cref="MaxBuckets"/>: it sets the shape of the response, so a count the
 ///   store would silently clamp is refused instead.
 /// - A named value (an issue status, a sort, a chart window) must be one the endpoint knows.
