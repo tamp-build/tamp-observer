@@ -129,12 +129,12 @@ public sealed class ClickHouseIssueReadTests(ClickHouseFixture fx)
             [Log(project, service, version, "t", "boom", 2000, 17, "fp-e", newer)], []));
 
         var detail = await _reads.GetLatestExceptionAsync(project, "fp-e");
-        Assert.Equal(new ExceptionDetail("System.InvalidOperationException", "new", "at C.D()\n   at E.F()"), detail);
+        Assert.Equal(new ExceptionDetail("System.InvalidOperationException", "new", "at C.D()\n   at E.F()", service, version), detail);
 
         // An occurrence that carries no exception attributes yields a detail of nulls, not null.
         await _sink.WriteAsync(new AdmittedBatch([], [], [],
             [Span(project, service, version, "t2", "op", 3000, 5, 2, "fp-e")], [], []));
-        Assert.Equal(new ExceptionDetail(null, null, null), await _reads.GetLatestExceptionAsync(project, "fp-e"));
+        Assert.Equal(new ExceptionDetail(null, null, null, service, version), await _reads.GetLatestExceptionAsync(project, "fp-e"));
 
         Assert.Null(await _reads.GetLatestExceptionAsync(project, "fp-unknown"));
     }
