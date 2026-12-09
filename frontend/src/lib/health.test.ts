@@ -245,6 +245,8 @@ describe("storage tiers (TOBS-147)", () => {
     expect(onFloor.find((t) => t.key === "rejected")?.note).toMatch(/ · 7 records$/);
     expect(kpiTiles({ ...kpis, rejectedRecords24h: undefined }, floor, 10).find((t) => t.key === "rejected")?.note).toMatch(/ · 0 records$/);
     expect(onFloor.find((t) => t.key === "quarantined")).toMatchObject({ label: "Quarantined · held", value: "5" });
+    // Quarantine records have a keep window (TOBS-154): the held count is what that window still holds.
+    expect(onFloor.find((t) => t.key === "quarantined")?.note).toMatch(/inside the quarantine keep window/);
     expect(onFloor.find((t) => t.key === "freshness")?.note).toBe("received → queryable · target under 10s");
 
     const withValkey = kpiTiles(kpis, duck, 10);

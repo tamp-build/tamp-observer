@@ -442,6 +442,7 @@ public static class HealthLogic
         ["health-events"] = "Health events",
         ["alerts"] = "Alert history",
         [RetentionInventory.Replay] = "Session replay (metadata + blobs)",
+        [RetentionInventory.Quarantine] = "Quarantine (records + kept bytes)",
     };
 
     /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
@@ -487,6 +488,8 @@ public static class HealthLogic
                 "health-events" => status.HealthEventRetentionDays > 0 ? status.HealthEventRetentionDays : null,
                 // Likewise for an evaluator that predates the alert history (TOBS-99).
                 "alerts" => status.AlertRetentionDays > 0 ? status.AlertRetentionDays : null,
+                // And for one that kept quarantine records forever (TOBS-154).
+                RetentionInventory.Quarantine => status.QuarantineRetentionDays > 0 ? status.QuarantineRetentionDays : null,
                 _ => status.TelemetryRetentionDays,
             };
             var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
