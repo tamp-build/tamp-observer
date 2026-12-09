@@ -589,6 +589,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         var lastAt = new long[buckets];
         foreach (var m in points)
         {
+            // A non-finite point (NaN, +/-Infinity) has no place on a chart: it is skipped, never the bucket's value
+            // (TOBS-149). The latest read still reports it as the newest value.
+            if (!double.IsFinite(m.Value))
+                continue;
             var b = BucketIndex(m.TimeUnixNano, window.StartUnixNano, width, buckets);
             if (last[b] is null || m.TimeUnixNano >= lastAt[b]) { last[b] = m.Value; lastAt[b] = m.TimeUnixNano; }
         }

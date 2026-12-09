@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Storage.Abstractions;
@@ -88,11 +89,24 @@ public sealed record OperationIssue(string Operation, string Fingerprint, long C
     }
 }
 
-/// <summary>The latest value of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the
-/// current gauge value and per-service up/down tiles.</summary>
-public sealed record MetricLatest(string Name, Guid ServiceId, double Value, long TimeUnixNano);
+/// <summary>
+/// The latest value of a gauge/sum metric for a (name, service) over the window (TOBS-43). Drives the current gauge
+/// value and per-service up/down tiles. <paramref name="Value"/> is the newest point exactly as reported, so it can be
+/// NaN or +/-Infinity (TOBS-149): on the wire those are the JSON strings <c>"NaN"</c>, <c>"Infinity"</c> and
+/// <c>"-Infinity"</c>, the same representation the stored point uses, and a finite value stays a JSON number.
+/// </summary>
+public sealed record MetricLatest(
+    string Name,
+    Guid ServiceId,
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.AllowNamedFloatingPointLiterals)]
+    double Value,
+    long TimeUnixNano);
 
-/// <summary>One bucket of a metric series: the bucket start (Unix nanos) and the gauge's last value in it (TOBS-43).</summary>
+/// <summary>
+/// One bucket of a metric series: the bucket start (Unix nanos) and the gauge's last finite value in it (TOBS-43).
+/// Non-finite points (NaN, +/-Infinity) are skipped rather than allowed to become the bucket's value (TOBS-149), so a
+/// series value is always finite; a bucket with no finite point reads 0, like an empty one.
+/// </summary>
 public sealed record MetricBucket(long StartUnixNano, double Value);
 
 /// <summary>The exception detail of an Issue's latest occurrence: the OTLP exception.* attributes, when present

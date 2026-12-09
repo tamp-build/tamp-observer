@@ -8,7 +8,8 @@ public sealed record RetentionInventoryRow(string Type, long? SizeBytes, long? O
 
 /// <summary>
 /// What Postgres can honestly report about each data type the retention scheduler prunes (TOBS-33): size and
-/// oldest record. The oldest-row reads use the time indexes the retention deletes already rely on, so they stay
+/// oldest record. Replay's size includes the blob payload its sessions recorded (TOBS-126), not a reading of the blob
+/// volume. The oldest-row reads use the time indexes the retention deletes already rely on, so they stay
 /// cheap on a large table. Volume capacity is NOT here: Postgres does not expose the filesystem it sits on.
 /// </summary>
 public static class RetentionInventory
@@ -29,7 +30,13 @@ public static class RetentionInventory
         ("health-events", [HealthEventSchema.Table], "(extract(epoch from COALESCE(ended_at, now())) * 1000000000)::bigint"),
         // The alert history (TOBS-99), pruned by when each alert fired.
         ("alerts", [AlertHistorySchema.Table], "(extract(epoch from fired_at) * 1000000000)::bigint"),
+        // Session replay (TOBS-126), pruned by when each session's last chunk arrived. Its size adds the payload the
+        // sessions record in the blob store to the metadata table, since the blobs are most of it.
+        (Replay, ["mt_doc_replaysession"], ReplayRetention.LastEventUnixNanoExpr),
     ];
+
+    /// <summary>The replay row's type.</summary>
+    public const string Replay = "replay";
 
     public static async Task<IReadOnlyList<RetentionInventoryRow>> ReadAsync(string connectionString, CancellationToken ct = default)
     {
@@ -50,6 +57,13 @@ public static class RetentionInventory
                     continue;
                 size = (size ?? 0) + bytes;
                 timeTableExists |= t == tables[0];
+            }
+            if (type == Replay && timeTableExists)
+            {
+                await using var cmd = new NpgsqlCommand(
+                    $"SELECT COALESCE(sum((data ->> 'PayloadBytes')::bigint), 0)::bigint FROM {Schema}.{tables[0]}", conn);
+                if (await cmd.ExecuteScalarAsync(ct) is long payload)
+                    size = (size ?? 0) + payload;
             }
 
             long? oldest = null;

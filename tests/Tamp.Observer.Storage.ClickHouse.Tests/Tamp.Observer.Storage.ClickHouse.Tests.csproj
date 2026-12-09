@@ -17,6 +17,10 @@
     <PackageReference Include="Testcontainers.PostgreSql" />
   </ItemGroup>
 
+  <!-- The official OTLP types and the real OpenTelemetry .NET SDK exporter: the evaluator-driven parity tests admit
+       payloads built the way real senders build them (TOBS-149). -->
+  <Import Project="..\Shared\OtlpTestPayloads.props" />
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Abstractions\Tamp.Observer.Storage.Abstractions.csproj" />
@@ -29,6 +33,8 @@
     <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
     <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
     <Compile Include="..\Shared\SpanExceptionIngest.cs" Link="Shared\SpanExceptionIngest.cs" />
+    <Compile Include="..\Shared\SdkMetricIngest.cs" Link="Shared\SdkMetricIngest.cs" />
+    <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
     <Compile Include="..\Shared\LogSearchCases.cs" Link="Shared\LogSearchCases.cs" />
     <Compile Include="..\Shared\SeededTelemetry.cs" Link="Shared\SeededTelemetry.cs" />
     <Compile Include="..\Shared\TelemetryShape.cs" Link="Shared\TelemetryShape.cs" />

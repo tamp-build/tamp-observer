@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Tamp.Observer.Domain;
 
 /// <summary>
@@ -18,7 +20,14 @@ public class IngestedMetric
     /// <summary>The metric name (e.g. "sample.active_count", "up").</summary>
     public required string Name { get; set; }
 
-    /// <summary>The numeric value at <see cref="TimeUnixNano"/> (int points are widened to double).</summary>
+    /// <summary>
+    /// The numeric value at <see cref="TimeUnixNano"/> (int points are widened to double), kept exactly as the sender
+    /// reported it, including NaN and +/-Infinity (TOBS-149: the .NET SDK exports NaN from an observable gauge with no
+    /// defined value). JSON has no number for those, so the stored document carries them as the strings
+    /// <c>"NaN"</c>, <c>"Infinity"</c> and <c>"-Infinity"</c>; a finite value stays a JSON number. Without this the
+    /// document serializer refused the whole admitted batch, and the payload blocked the raw bucket behind it.
+    /// </summary>
+    [JsonNumberHandling(JsonNumberHandling.AllowNamedFloatingPointLiterals)]
     public double Value { get; set; }
     public long TimeUnixNano { get; set; }
 

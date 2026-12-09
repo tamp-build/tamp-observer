@@ -406,7 +406,7 @@ INSERT INTO observer.observer_rollup_signal VALUES
         Assert.Equal(now.ToUnixTimeMilliseconds(), stored!.LastRunAt!.Value.ToUnixTimeMilliseconds());
 
         var inventory = await RetentionInventory.ReadAsync(_conn);
-        Assert.Equal(new[] { "spans", "logs", "metrics", "rollup", "health-events", "alerts" }, inventory.Select(r => r.Type));
+        Assert.Equal(new[] { "spans", "logs", "metrics", "rollup", "health-events", "alerts", "replay" }, inventory.Select(r => r.Type));
         Assert.True(inventory.Single(r => r.Type == "rollup").SizeBytes > 0);
     }
 

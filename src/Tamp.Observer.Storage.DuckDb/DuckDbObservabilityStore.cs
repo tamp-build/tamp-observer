@@ -494,7 +494,8 @@ FROM {_spans} WHERE {where} GROUP BY op, b";
 
     // Metric reads fetch rows and reduce in C# (like the issue series): the gauge count is low-volume, and it
     // avoids DuckDB window/arg_max and DOUBLE-cast quirks over the Postgres json scanner. Value is read as text
-    // and parsed invariantly.
+    // and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point is
+    // stored as (TOBS-149) back to the same doubles the Marten reads return.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
     {
         var sql = $@"
@@ -552,9 +553,13 @@ FROM {_metrics} WHERE {where}";
         {
             await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
             {
+                // A non-finite point is skipped, never the bucket's value, as on the Marten floor (TOBS-149).
+                var value = ParseDouble(r["val"]);
+                if (!double.IsFinite(value))
+                    return;
                 var t = Convert.ToInt64(r["t"]);
                 var b = (int)Math.Clamp((t - window.StartUnixNano) / width, 0, buckets - 1);
-                if (!seen[b] || t >= lastAt[b]) { last[b] = ParseDouble(r["val"]); lastAt[b] = t; seen[b] = true; }
+                if (!seen[b] || t >= lastAt[b]) { last[b] = value; lastAt[b] = t; seen[b] = true; }
             }, ct);
         }
         var series = new List<MetricBucket>(buckets);
