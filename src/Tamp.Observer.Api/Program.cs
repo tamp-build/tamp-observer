@@ -266,6 +266,8 @@ app.Use(async (ctx, next) =>
 
 // A request under an API prefix that no endpoint matched is a JSON 404 problem (TOBS-146), whatever its method.
 app.Use(UnmatchedPaths.Middleware);
+// The router's own 405 (method) and 415 (content type) under an API prefix carry a problem body (TOBS-160).
+app.Use(UnmatchedPaths.RejectionMiddleware);
 // A request the framework could not bind is a 400 validation problem naming the parameter (TOBS-153).
 app.Use(BindingFailures.Middleware);
 

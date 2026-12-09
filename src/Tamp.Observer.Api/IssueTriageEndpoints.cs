@@ -66,7 +66,8 @@ public static class IssueTriageEndpoints
             .Produces(StatusCodes.Status404NotFound)
             .Produces(StatusCodes.Status403Forbidden);
 
-        // Assign (email) or unassign (null). The email must belong to an admitted identity: 400 otherwise.
+        // Assign (email) or unassign (null). The email must belong to an admitted identity: otherwise a 400 validation
+        // problem keyed by the request's field, `email` (TOBS-160), so the picker can say what was refused.
         api.MapPut("/projects/{projectId:guid}/issues/{issueId:guid}/assignee", async (
                 Guid projectId, Guid issueId, AssignIssueRequest body,
                 HttpContext http, IAllowedIdentityStore allow, IIssueTriageStore triage, CancellationToken ct) =>
@@ -80,7 +81,7 @@ public static class IssueTriageEndpoints
             })
             .WithName("AssignIssue")
             .Produces<IssueTriageView>()
-            .Produces(StatusCodes.Status400BadRequest)
+            .ProducesValidationProblem()
             .Produces(StatusCodes.Status404NotFound)
             .Produces(StatusCodes.Status403Forbidden);
 
@@ -128,7 +129,8 @@ public static class IssueTriageEndpoints
             .Produces<IReadOnlyList<AreaView>>()
             .Produces(StatusCodes.Status403Forbidden);
 
-        // Add to the vocabulary (Editor+). Idempotent by normalized name: an existing name returns its Area.
+        // Add to the vocabulary (Editor+). Idempotent by normalized name: an existing name returns its Area. A name that
+        // is not a valid Area name is a 400 validation problem keyed `name` (TOBS-160).
         api.MapPost("/projects/{projectId:guid}/areas", async (
                 Guid projectId, CreateAreaRequest body,
                 HttpContext http, IAllowedIdentityStore allow, IIssueTriageStore triage, CancellationToken ct) =>
@@ -138,14 +140,13 @@ public static class IssueTriageEndpoints
                     return denied;
                 var name = Area.NormalizeName(body.Name);
                 if (name is null)
-                    return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title:
-                        $"area name must be 1-{Area.MaxNameLength} characters of letters, digits, '.', '_', '-' or '/'");
+                    return ReadQuery.Check().Error("name", AreaNameRule).Problem!;
                 var area = await triage.EnsureAreaAsync(projectId, name, ct);
                 return Results.Ok(new AreaView(area.Id, area.Name));
             })
             .WithName("CreateArea")
             .Produces<AreaView>()
-            .Produces(StatusCodes.Status400BadRequest)
+            .ProducesValidationProblem()
             .Produces(StatusCodes.Status403Forbidden);
 
         // Who an Issue can be assigned to: the admitted identities (ADR 0013). Editor+, the same people who can
@@ -212,8 +213,19 @@ public static class IssueTriageEndpoints
             TriageOutcome.IssueNotFound => Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "issue not found"),
             TriageOutcome.UnknownArea => Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "area not found"),
             // TriageOutcome.UnknownAssignee, the only outcome left.
-            _ => Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "assignee must be an admitted user"),
+            _ => ReadQuery.Check().Error(AssigneeField, UnknownAssignee).Problem!,
         };
+
+    /// <summary>The request field an assignee is named by (<see cref="AssignIssueRequest.Email"/>), and so the key a
+    /// refused one is reported under.</summary>
+    public const string AssigneeField = "email";
+
+    /// <summary>What a refused assignee is told.</summary>
+    public const string UnknownAssignee = "the assignee must be an admitted user";
+
+    /// <summary>What a refused Area name is told.</summary>
+    public static readonly string AreaNameRule =
+        $"an area name must be 1-{Area.MaxNameLength} characters of letters, digits, '.', '_', '-' or '/'";
 
     private static async Task<IReadOnlyDictionary<Guid, string>> AreaNames(
         IIssueTriageStore triage, Guid projectId, CancellationToken ct) =>

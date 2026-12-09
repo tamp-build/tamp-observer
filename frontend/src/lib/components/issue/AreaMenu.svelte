@@ -3,6 +3,7 @@
   // a new name to it. Editor+ only.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
+  import { areaCreateFailure } from "../../triage";
   import Icon from "../ui/Icon.svelte";
 
   type Triage = components["schemas"]["IssueTriageView"];
@@ -20,6 +21,8 @@
   let open = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
+  // Why the API refused the name being added, shown beside the input.
+  let nameError = $state<string | null>(null);
   let areas = $state<Area[] | null>(null);
   let newName = $state("");
   let wrap: HTMLDivElement | undefined = $state();
@@ -34,6 +37,7 @@
   async function toggle() {
     open = !open;
     error = null;
+    nameError = null;
     if (open && areas === null) await loadAreas();
   }
 
@@ -54,13 +58,15 @@
     if (!newName.trim()) return;
     busy = true;
     error = null;
-    const { data, response } = await api.POST("/api/projects/{projectId}/areas", {
+    nameError = null;
+    const { data, error: problem, response } = await api.POST("/api/projects/{projectId}/areas", {
       params: { path: { projectId } },
       body: { name: newName },
     });
     busy = false;
     if (!data) {
-      error = response.status === 400 ? "Use letters, digits, . _ - or / (no spaces)." : `Could not add the area (${response.status}).`;
+      // A refused name is a validation problem keyed `name` (TOBS-160); its message is shown beside the input.
+      nameError = areaCreateFailure(response.status, problem);
       return;
     }
     newName = "";
@@ -93,9 +99,20 @@
         {#if areas.length === 0}<p class="muted note">No areas yet. Add the first one below.</p>{/if}
       {/if}
       <form class="add" onsubmit={create}>
-        <input class="mono" placeholder="new area, e.g. billing" maxlength="64" bind:value={newName} disabled={busy} aria-label="New area name" />
+        <input
+          class="mono"
+          name="name"
+          placeholder="new area, e.g. billing"
+          maxlength="64"
+          bind:value={newName}
+          disabled={busy}
+          aria-label="New area name"
+          aria-invalid={nameError ? "true" : undefined}
+          aria-describedby={nameError ? "err-area-name" : undefined}
+        />
         <button class="btn" type="submit" disabled={busy || !newName.trim()}>Add</button>
       </form>
+      {#if nameError}<p class="err note" id="err-area-name" data-field-error="name">{nameError}</p>{/if}
       {#if error}<p class="err note">{error}</p>{/if}
     </div>
   {/if}
@@ -107,6 +124,7 @@
   .item { display: flex; align-items: center; gap: var(--gap-2); padding: var(--gap-2) var(--gap-3); border-radius: var(--r-ctl); color: var(--text-nav); cursor: pointer; }
   .item:hover { background: var(--surface-hover); color: var(--text); }
   .add { display: flex; gap: var(--gap-2); padding: var(--gap-2); border-top: 1px solid var(--divider); margin-top: var(--gap-1); }
+  .add input[aria-invalid="true"] { border-color: var(--err); }
   .add input { flex: 1; min-width: 0; height: var(--ctl-h); padding: 0 var(--gap-2); background: var(--bg-sunken); border: 1px solid var(--border-ctl); border-radius: var(--r-ctl); color: var(--text); }
   .note { margin: 0; padding: var(--gap-2) var(--gap-3); font-size: 12px; }
   .err { color: var(--err); }
