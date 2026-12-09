@@ -1,6 +1,7 @@
 using Tamp.Observer.Api;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.ClickHouse;
 using Tamp.Observer.Storage.Postgres;
 using Xunit;
 
@@ -703,6 +704,41 @@ public sealed class HealthLogicTests
     }
 
     [Fact]
+    public void Retention_judges_the_rollup_against_its_window_plus_the_clock_skew_allowance()
+    {
+        // TOBS-173: the prune keeps rollup rows for the window plus the past clock-skew bound (TOBS-156), so on an
+        // install older than the window the oldest row sits up to a day past 90 days on every pass. Judged against the
+        // plain 90 days it warned forever; judged against what the prune keeps, it warns only past that plus the slack.
+        var status = Status(Now.AddMinutes(-20));
+        status.RollupClockSkewPastMinutes = 24 * 60;
+        RetentionView At(double daysOld) =>
+            HealthLogic.Retention([new("rollup", 300, DaysAgo(daysOld))], status, Now);
+
+        var kept = Assert.Single(At(91).Types); // exactly what the prune keeps: 90 days + 24 h
+        Assert.Equal((90, "ok"), (kept.KeepDays!.Value, kept.Status));
+        Assert.Equal("ok", Assert.Single(At(91 + 2 / 24.0).Types).Status); // + two intervals of slack, on the edge
+        Assert.Equal("warn", Assert.Single(At(91 + 2 / 24.0 + 1 / 86_400.0).Types).Status); // a second past it
+
+        // Every other type is still judged on its own window, with no skew allowance.
+        Assert.Equal("warn", Assert.Single(HealthLogic.Retention([new("spans", 1, DaysAgo(31))], status, Now).Types).Status);
+    }
+
+    [Fact]
+    public void Retention_takes_the_default_skew_allowance_from_an_evaluator_that_does_not_report_one()
+    {
+        // An evaluator from before TOBS-173 already keeps the default day on top of the window but does not say so.
+        var status = Status(Now.AddMinutes(-20));
+        Assert.Null(status.RollupClockSkewPastMinutes);
+        Assert.Equal("ok", Assert.Single(HealthLogic.Retention([new("rollup", 300, DaysAgo(91))], status, Now).Types).Status);
+        Assert.Equal("warn", Assert.Single(HealthLogic.Retention([new("rollup", 300, DaysAgo(91.2))], status, Now).Types).Status);
+
+        // A reported allowance of zero is honoured, not taken for "not reported".
+        status.RollupClockSkewPastMinutes = 0;
+        Assert.Equal("ok", Assert.Single(HealthLogic.Retention([new("rollup", 300, DaysAgo(90.05))], status, Now).Types).Status);
+        Assert.Equal("warn", Assert.Single(HealthLogic.Retention([new("rollup", 300, DaysAgo(90.1))], status, Now).Types).Status);
+    }
+
+    [Fact]
     public void Retention_flags_a_missed_pass_and_a_failed_pass()
     {
         var overdue = HealthLogic.Retention(Inventory, Status(Now.AddHours(-3)), Now);
@@ -781,7 +817,7 @@ public sealed class HealthLogicTests
 
         var r = HealthLogic.Retention(inventory, status, Now);
         var row = Assert.Single(r.Types);
-        Assert.Equal(("Quarantine (records + kept bytes)", 90, 8192L, "ok"), (row.Label, row.KeepDays!.Value, row.SizeBytes!.Value, row.Status));
+        Assert.Equal(("Quarantine records", 90, 8192L, "ok"), (row.Label, row.KeepDays!.Value, row.SizeBytes!.Value, row.Status));
         Assert.Equal(15, r.LastPurgeRemoved); // 7 telemetry + 3 rollup + 5 quarantine records
 
         status.QuarantineRetentionDays = 30;
@@ -791,6 +827,110 @@ public sealed class HealthLogicTests
         status.QuarantineRetentionDays = 0;
         var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
         Assert.Equal(((int?)null, "off"), (old.KeepDays, old.Status));
+    }
+
+    [Fact]
+    public void Retention_shows_the_kept_quarantine_bytes_with_their_window_and_size_cap()
+    {
+        // TOBS-173: the bytes kept with quarantine records have their own window and a total size cap.
+        RetentionInventoryRow[] inventory = [new(RetentionInventory.QuarantinePayloads, 4096, DaysAgo(20))];
+        var status = Status(Now.AddMinutes(-10));
+        status.QuarantinePayloadRetentionDays = 30;
+        status.QuarantinePayloadMaxBytes = 1024L * 1024 * 1024;
+
+        var row = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Equal(("Quarantine kept bytes", 30, 4096L, "ok"), (row.Label, row.KeepDays!.Value, row.SizeBytes!.Value, row.Status));
+        Assert.Equal((1024L * 1024 * 1024, HealthLogic.QuarantinePayloadCapNote), (row.CapBytes!.Value, row.Note));
+
+        status.QuarantinePayloadRetentionDays = 14;
+        var overdue = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Equal("warn", overdue.Status); // 20 days old > 14; the overdue note wins over the cap note
+        Assert.NotEqual(HealthLogic.QuarantinePayloadCapNote, overdue.Note);
+
+        // An evaluator that left the bytes unpruned, or predates reporting them, reports 0: not reported, no cap.
+        status.QuarantinePayloadRetentionDays = 0;
+        var old = Assert.Single(HealthLogic.Retention(inventory, status, Now).Types);
+        Assert.Equal(((int?)null, (long?)null, "off"), (old.KeepDays, old.CapBytes, old.Status));
+    }
+
+    // ----- the ClickHouse tier (TOBS-173) -----
+
+    private static readonly RetentionInventoryRow[] PostgresOnClickHouseTier =
+    [
+        new("spans", 8192, null),          // an empty table the evaluator no longer writes on this tier
+        new("logs", 16384, DaysAgo(29)),   // rows from before the tier was dialed up, still ageing out
+        new("metrics", 500, DaysAgo(2)),
+        new("rollup", 300, DaysAgo(80)),
+        new("health-events", 64, DaysAgo(3)),
+    ];
+
+    private static ClickHouseInventory ClickHouseTier(params ClickHouseTableUsage[] rows) => new(rows, TimeSpan.FromHours(4));
+
+    [Fact]
+    public void On_the_clickhouse_tier_spans_logs_and_the_rollup_copy_are_read_from_clickhouse()
+    {
+        var clickHouse = ClickHouseTier(
+            new("spans", 5_000_000, 900, DaysAgo(30.2)),  // 30 d window + 2 x 4 h TTL merge slack: still ok
+            new("logs", 2_000_000, 300, DaysAgo(31)),     // past it: the TTL is not keeping up
+            new("rollup", 40_000, 50, DaysAgo(85)));
+        var r = HealthLogic.Retention(PostgresOnClickHouseTier, Status(Now.AddMinutes(-10)), Now, clickHouseTier: true, clickHouse: clickHouse);
+
+        Assert.Equal(
+            new[]
+            {
+                ("spans", "clickhouse"), ("logs", "clickhouse"), ("logs", "postgres"), ("metrics", "postgres"),
+                ("rollup", "clickhouse"), ("rollup", "postgres"), ("health-events", "postgres"),
+            },
+            r.Types.Select(t => (t.Type, t.Store)));
+
+        var spans = r.Types.Single(t => t is { Type: "spans", Store: "clickhouse" });
+        Assert.Equal((30, 5_000_000L, "ok"), (spans.KeepDays!.Value, spans.SizeBytes!.Value, spans.Status));
+        Assert.Equal(Now.AddDays(-30.2).ToUnixTimeMilliseconds(), spans.Oldest!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal("warn", r.Types.Single(t => t is { Type: "logs", Store: "clickhouse" }).Status);
+        // What Postgres still holds of logs is shown on its own row, judged on its own.
+        var pgLogs = r.Types.Single(t => t is { Type: "logs", Store: "postgres" });
+        Assert.Equal((16384L, "ok"), (pgLogs.SizeBytes!.Value, pgLogs.Status));
+        var copy = r.Types.Single(t => t is { Type: "rollup", Store: "clickhouse" });
+        Assert.Equal((90, 40_000L, "ok"), (copy.KeepDays!.Value, copy.SizeBytes!.Value, copy.Status));
+    }
+
+    [Fact]
+    public void The_clickhouse_rollup_copy_is_judged_against_the_window_plus_the_skew_allowance()
+    {
+        // Its TTL keeps the same day on top of the window as the Postgres prune (TOBS-156), and the TTL merge
+        // interval is its cadence.
+        var status = Status(Now.AddMinutes(-10));
+        RetentionRow Copy(double daysOld) => HealthLogic.Retention(
+            [], status, Now, clickHouseTier: true, clickHouse: ClickHouseTier(new ClickHouseTableUsage("rollup", 1, 1, DaysAgo(daysOld))))
+            .Types.Single();
+
+        Assert.Equal("ok", Copy(91 + 8 / 24.0).Status);
+        Assert.Equal("warn", Copy(91 + 8 / 24.0 + 1 / 86_400.0).Status);
+    }
+
+    [Fact]
+    public void Postgres_telemetry_rows_stay_when_clickhouse_does_not_hold_the_type()
+    {
+        // ClickHouse configured, but its tables were never created: the evaluator is still writing Postgres.
+        var r = HealthLogic.Retention(PostgresOnClickHouseTier, Status(Now.AddMinutes(-10)), Now, clickHouseTier: true, clickHouse: ClickHouseTier());
+        Assert.Equal(PostgresOnClickHouseTier.Select(i => (i.Type, "postgres")), r.Types.Select(t => (t.Type, t.Store)));
+    }
+
+    [Fact]
+    public void An_unreadable_clickhouse_tier_says_so_instead_of_reporting_no_records()
+    {
+        var r = HealthLogic.Retention(PostgresOnClickHouseTier, Status(Now.AddMinutes(-10)), Now, clickHouseTier: true, clickHouse: null);
+
+        var tierRows = r.Types.Where(t => t.Store == "clickhouse").ToList();
+        Assert.Equal(new[] { "spans", "logs", "rollup" }, tierRows.Select(t => t.Type));
+        Assert.All(tierRows, t => Assert.Equal(("off", HealthLogic.ClickHouseUnreadableNote, (long?)null), (t.Status, t.Note, t.SizeBytes)));
+        Assert.Equal(30, tierRows[0].KeepDays);
+        // The empty Postgres spans table is still not presented as where spans are kept.
+        Assert.DoesNotContain(r.Types, t => t is { Type: "spans", Store: "postgres" });
+
+        // Off the ClickHouse tier nothing changes: every row is Postgres's, empty or not.
+        var floor = HealthLogic.Retention(PostgresOnClickHouseTier, Status(Now.AddMinutes(-10)), Now);
+        Assert.Equal(PostgresOnClickHouseTier.Select(i => (i.Type, "postgres")), floor.Types.Select(t => (t.Type, t.Store)));
     }
 
     // ----- replay retention (TOBS-126) -----
