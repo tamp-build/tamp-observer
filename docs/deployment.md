@@ -218,7 +218,9 @@ up now, not in the future. Traces, logs and the percentile read still show each 
 Rollup retention allows the past bound on top of `OBSERVER_ROLLUP_RETENTION_DAYS` (Postgres prune and ClickHouse TTL
 alike), so a rollup row is kept at least that long after its events were received, the same clock raw retention
 uses. The DuckDB tier and ClickHouse's top operations chart raw events themselves, so the API must be given the same
-two values as the evaluator; Helm sets both from `clockSkew`. A value that is not a whole number of minutes from 0 to
+two values as the evaluator; Helm sets both from `clockSkew`. The Storage & health page judges the rollup row against
+the same allowance (the evaluator reports it with each retention pass), so a rollup a day older than its keep window is
+on schedule, not overdue. A value that is not a whole number of minutes from 0 to
 5256000 (ten years) fails startup rather than charting differently from what was meant. Changing them applies to
 events admitted afterwards, and to earlier ones the next time the rollup is backfilled.
 
@@ -284,6 +286,13 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   schema ensure step. An API upgraded before the evaluator has created the ClickHouse twins reads the live
   ClickHouse rollup alone (charts keep drawing, minus any not-yet-backfilled history), and a tier with no rollup
   tables at all reads as empty, so the roll order of the two does not matter.
+  With `OBSERVER_CLICKHOUSE` set on the API, the Storage & health retention section reads spans, logs and the
+  rollup copy from ClickHouse itself: size and rows from its active parts (`system.parts`), the oldest row by the
+  column each TTL keys on. Their keep windows are the evaluator's, applied there as TTL, which ClickHouse enforces
+  in a background merge at most every `merge_with_ttl_timeout` (4 hours by default), so the page allows two of
+  those before calling a row overdue. Postgres's own spans and logs rows are listed beside them only while
+  Postgres still holds rows from before the tier was dialed up; the Postgres rollup, metrics and everything else
+  Postgres keeps are listed as Postgres's. Each row then names the store it is held in.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install
@@ -388,11 +397,42 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   so the **rejected** count of the last 24 hours is never cut short; **quarantined** counts the records held,
   so it falls as old ones are removed. The delete runs in batches of at most 5,000 records per statement, off
   the index on the quarantine time, so a first pass over a large backlog holds no long lock. The Storage &
-  health retention inventory lists it as "Quarantine (records + kept bytes)": the records' keep window, the
-  size of both tables, and the oldest record. With the Helm chart, set it as
+  health retention inventory lists the records as "Quarantine records" (their keep window, size and oldest
+  record) and the bytes kept for them as a row of their own, "Quarantine kept bytes" (their keep window, the
+  size cap from `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB`, their size and oldest kept payload). With the Helm chart, set it as
   `evaluator.retention.quarantineDays`, and the bytes' window and cap as
   `evaluator.retention.quarantinePayloadDays` and `evaluator.retention.quarantinePayloadMaxMb`. The bytes' age
   delete is batched the same way, off the index on their quarantine time.
+
+### Redelivery and the admission ledger
+
+Both raw-bucket tiers deliver at least once: an item leaves the spool or the stream only when the evaluator
+acknowledges it, after its admission committed. If the evaluator dies, loses its connection or fails to acknowledge in
+between, the item comes back: on the next drain, or, for a spool file the evaluator could not delete (it is held in
+memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134 that delivery admits nothing twice
+(ADR 0004 section 8):
+
+* Each admitted raw item's receipt id is written to `observer.observer_admitted_receipt` in the same Postgres
+  transaction as the item's entities, Issues, rollup rows and alerts. The evaluator looks each batch up before
+  projecting it; an item already there is acknowledged and nothing else. Its spans and logs are not stored again, and
+  no Issue count, rollup count or alert grows. The evaluator logs `receipt ... was delivered again after it was
+  admitted` at Information when that happens, and the drain line counts them as `already admitted`.
+* With the ClickHouse telemetry tier (`OBSERVER_SINK=clickhouse`), the Postgres commit records the receipt as owing
+  its ClickHouse write, and the mark is cleared once ClickHouse has taken it. If ClickHouse refuses the write (an
+  outage or an overload, retried for as long as it lasts) or the evaluator dies in between, the next delivery writes
+  only the ClickHouse part again (`its telemetry tier write was not confirmed; writing only the telemetry`), and
+  ClickHouse drops any part of the first write that did land. An item whose ClickHouse write keeps failing with an
+  error that is not transient is retried up to the attempt limit, each time on ClickHouse alone, so its Issues and
+  Postgres rollup stay counted once. At the limit it is not quarantined whole: each resource that was admitted gets
+  one quarantine record, with its bytes, whose reason starts with `admitted to the system of record, but its telemetry
+  never reached the telemetry tier` (a resource rejected on the first attempt keeps the record it got then). Those
+  bytes are for putting the telemetry into ClickHouse; resending them to the collector would count their Issues and
+  rollup a second time.
+* The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted.
+  An item delivered again after that is admitted again. The only path that can take that long is a spool file the
+  evaluator cannot delete, which the Storage & health page reports as a raw-bucket fault; fix the permissions within
+  the window, or raise it. The table holds one small row per raw item admitted in the window (a raw item is one
+  collector batch, not one span).
 
 ## One evaluator at a time
 
@@ -472,6 +512,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay longer (`OBSERVER_QUARANTINE_RETENTION_DAYS`). |
 | `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
 | `OBSERVER_QUARANTINE_RETENTION_DAYS` | evaluator | days (> 0)    | `90`       | How long quarantine records are kept, with any bytes still kept for them. |
+| `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` | evaluator | days (> 0) | `7`      | How long an admitted receipt is remembered, so a redelivery of it is not admitted twice. See "Redelivery and the admission ledger". |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |

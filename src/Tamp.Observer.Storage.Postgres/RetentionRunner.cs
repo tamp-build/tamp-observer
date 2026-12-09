@@ -10,11 +10,12 @@ namespace Tamp.Observer.Storage.Postgres;
 /// keep window of the bytes kept with quarantined items and resources, and <paramref name="QuarantinePayloadMaxBytes"/>
 /// the most they may hold (TOBS-133); null window leaves them unpruned. <paramref name="Quarantine"/> is the keep window
 /// of the quarantine records themselves (TOBS-154), never under <see cref="MinQuarantine"/>; null keeps them
-/// forever.</summary>
+/// forever. <paramref name="AdmissionLedger"/> is how long an admitted receipt is remembered (TOBS-134), by admission
+/// time; null leaves the ledger unpruned.</summary>
 public sealed record RetentionPolicy(
     TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null,
     ClockSkewTolerance? ClockSkew = null, TimeSpan? QuarantinePayloads = null,
-    long QuarantinePayloadMaxBytes = long.MaxValue, TimeSpan? Quarantine = null)
+    long QuarantinePayloadMaxBytes = long.MaxValue, TimeSpan? Quarantine = null, TimeSpan? AdmissionLedger = null)
 {
     /// <summary>The shortest quarantine record window: the Storage and health page counts the last 24 hours'
     /// quarantine records as Rejected, so none of them may be pruned.</summary>
@@ -50,10 +51,14 @@ public static class RetentionRunner
         {
             TelemetryRetentionDays = (int)policy.Telemetry.TotalDays,
             RollupRetentionDays = (int)policy.Rollup.TotalDays,
+            RollupClockSkewPastMinutes = (int)Math.Ceiling((policy.ClockSkew ?? ClockSkewTolerance.Default).Past.TotalMinutes),
             IntervalMinutes = (int)policy.Interval.TotalMinutes,
             HealthEventRetentionDays = policy.HealthEvents is { } he ? (int)he.TotalDays : 0,
             AlertRetentionDays = policy.Alerts is { } al ? (int)al.TotalDays : 0,
             QuarantineRetentionDays = policy.QuarantineWindow is { } qr ? (int)qr.TotalDays : 0,
+            QuarantinePayloadRetentionDays = policy.QuarantinePayloads is { } qp ? (int)qp.TotalDays : 0,
+            QuarantinePayloadMaxBytes = policy.QuarantinePayloads is not null && policy.QuarantinePayloadMaxBytes < long.MaxValue
+                ? policy.QuarantinePayloadMaxBytes : 0,
         };
         var previous = await PreviousAsync(store, ct);
         var errors = new List<string>();
@@ -132,6 +137,19 @@ public static class RetentionRunner
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 errors.Add($"quarantine prune failed: {ex.Message}");
+            }
+        }
+        if (policy.AdmissionLedger is { } keepReceipts)
+        {
+            try
+            {
+                // Admitted receipts (TOBS-134), once the raw bucket can no longer deliver them again. Bookkeeping, so
+                // not counted as removed rows.
+                await AdmissionLedgerSchema.PruneAsync(connectionString, now - keepReceipts, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"admission ledger prune failed: {ex.Message}");
             }
         }
         try

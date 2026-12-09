@@ -1,6 +1,7 @@
 using System.Globalization;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Storage.ClickHouse;
 using Tamp.Observer.Storage.Postgres;
 
 namespace Tamp.Observer.Api;
@@ -442,8 +443,28 @@ public static class HealthLogic
         ["health-events"] = "Health events",
         ["alerts"] = "Alert history",
         [RetentionInventory.Replay] = "Session replay (metadata + blobs)",
-        [RetentionInventory.Quarantine] = "Quarantine (records + kept bytes)",
+        [RetentionInventory.Quarantine] = "Quarantine records",
+        [RetentionInventory.QuarantinePayloads] = "Quarantine kept bytes",
     };
+
+    /// <summary>The store a retention row's data is held in (TOBS-173).</summary>
+    public const string PostgresStore = RetentionInventory.PostgresStore;
+
+    /// <summary>The ClickHouse telemetry tier's store name.</summary>
+    public const string ClickHouseStore = "clickhouse";
+
+    /// <summary>The types the ClickHouse telemetry tier holds in Postgres's place: on that tier the evaluator writes
+    /// them to ClickHouse only, so Postgres's own rows for them are shown only while it still holds some (data from
+    /// before the tier was dialed up, until retention removes it). The rollup is not one: Postgres keeps the canonical
+    /// rollup on every tier and ClickHouse a derived copy, so both are listed.</summary>
+    private static readonly HashSet<string> ClickHouseTierTypes = new(StringComparer.Ordinal) { "spans", "logs" };
+
+    /// <summary>The note on a ClickHouse row when the tier could not be read.</summary>
+    public const string ClickHouseUnreadableNote = "ClickHouse could not be read.";
+
+    /// <summary>The note on the kept quarantine bytes when a size cap is reported.</summary>
+    public const string QuarantinePayloadCapNote =
+        "Also capped in total size (OBSERVER_QUARANTINE_PAYLOAD_MAX_MB): past the cap the oldest go first.";
 
     /// <summary>The retention scheduler's state: off (no pass reported yet), failed (the last pass reported an
     /// error), missed (no pass for two intervals past the scheduled one) or ok. Shared by the retention section
@@ -462,40 +483,43 @@ public static class HealthLogic
     /// The retention section: per type keep window, size, oldest record and the scheduler's last and next purge.
     /// Keep windows come only from what the scheduler reported (<paramref name="status"/>); with no report they stay
     /// null and the section says so. A type whose oldest record is older than its keep window plus two scheduler
-    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed. Replay is pruned by
-    /// the API, not the evaluator (TOBS-126), so its row takes its keep window, cadence and failures from
-    /// <paramref name="replay"/>, the replay pass's own report.
+    /// intervals is flagged, as is a scheduler that has missed two passes or whose last pass failed. The rollup's
+    /// keep window is the one its prune applies: the reported days plus the past clock-skew bound (TOBS-156, TOBS-173).
+    /// Replay is pruned by the API, not the evaluator (TOBS-126), so its row takes its keep window, cadence and failures
+    /// from <paramref name="replay"/>, the replay pass's own report.
+    /// <para>
+    /// With <paramref name="clickHouseTier"/> (TOBS-173) the rows also describe what the ClickHouse telemetry tier holds,
+    /// from <paramref name="clickHouse"/> (null: it could not be read). Its rows are judged against the same windows,
+    /// which the evaluator applies there as TTL, with the server's TTL merge interval as the cadence. Postgres's spans
+    /// and logs rows are then shown only while Postgres still holds rows of them.
+    /// </para>
     /// </summary>
     public static RetentionView Retention(
         IReadOnlyList<RetentionInventoryRow>? inventory, RetentionStatus? status, DateTimeOffset now,
-        ReplayRetentionStatus? replay = null)
+        ReplayRetentionStatus? replay = null, bool clickHouseTier = false, ClickHouseInventory? clickHouse = null)
     {
         var interval = status is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(status.IntervalMinutes) : (TimeSpan?)null;
         var next = status?.LastRunAt is { } last && interval is { } iv ? last + iv : (DateTimeOffset?)null;
 
+        var tierRows = clickHouseTier ? ClickHouseRows(clickHouse, status, now) : [];
+        var placed = new HashSet<string>(StringComparer.Ordinal);
         var rows = new List<RetentionRow>();
         foreach (var inv in inventory ?? [])
         {
+            // The tier's row for a type goes just before Postgres's.
+            foreach (var tierRow in tierRows.Where(r => r.Type == inv.Type && placed.Add(r.Type)))
+                rows.Add(tierRow);
+            if (clickHouseTier && ClickHouseTierTypes.Contains(inv.Type) && inv.OldestUnixNano is null
+                && (clickHouse is null || clickHouse.Types.Any(t => t.Type == inv.Type)))
+                continue;
             if (inv.Type == RetentionInventory.Replay)
             {
                 rows.Add(ReplayRow(inv, replay, now));
                 continue;
             }
-            int? keep = status is null ? null : inv.Type switch
-            {
-                "rollup" => status.RollupRetentionDays,
-                // 0 means the reporting evaluator predates the health-event log: not reported, not "keep 0 days".
-                "health-events" => status.HealthEventRetentionDays > 0 ? status.HealthEventRetentionDays : null,
-                // Likewise for an evaluator that predates the alert history (TOBS-99).
-                "alerts" => status.AlertRetentionDays > 0 ? status.AlertRetentionDays : null,
-                // And for one that kept quarantine records forever (TOBS-154).
-                RetentionInventory.Quarantine => status.QuarantineRetentionDays > 0 ? status.QuarantineRetentionDays : null,
-                _ => status.TelemetryRetentionDays,
-            };
-            var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
-            var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
-            rows.Add(new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note));
+            rows.Add(Row(inv, status, interval, now));
         }
+        rows.InsertRange(0, tierRows.Where(r => !placed.Contains(r.Type)));
 
         var (schedulerStatus, schedulerNote) = SchedulerState(status, now) switch
         {
@@ -511,6 +535,83 @@ public static class HealthLogic
             rows, VolumeNote);
     }
 
+    /// <summary>The keep window the evaluator applies to <paramref name="type"/>, as reported in
+    /// <paramref name="status"/>: the days shown, and the window rows are judged against. Null when not reported.</summary>
+    private static (int? Days, TimeSpan? Window) Keep(string type, RetentionStatus? status)
+    {
+        if (status is null)
+            return (null, null);
+        int? days = type switch
+        {
+            "rollup" => status.RollupRetentionDays,
+            // 0 means the reporting evaluator predates the health-event log: not reported, not "keep 0 days".
+            "health-events" => status.HealthEventRetentionDays > 0 ? status.HealthEventRetentionDays : null,
+            // Likewise for an evaluator that predates the alert history (TOBS-99).
+            "alerts" => status.AlertRetentionDays > 0 ? status.AlertRetentionDays : null,
+            // And for one that kept quarantine records forever (TOBS-154).
+            RetentionInventory.Quarantine => status.QuarantineRetentionDays > 0 ? status.QuarantineRetentionDays : null,
+            // And for one that left the kept bytes unpruned, or predates reporting their window (TOBS-173).
+            RetentionInventory.QuarantinePayloads =>
+                status.QuarantinePayloadRetentionDays > 0 ? status.QuarantinePayloadRetentionDays : null,
+            _ => status.TelemetryRetentionDays,
+        };
+        if (days is not { } d)
+            return (null, null);
+        var window = TimeSpan.FromDays(d);
+        // The rollup is bucketed by chart time, up to the past clock-skew bound before receipt, and its prune (and the
+        // ClickHouse TTL) keeps that much on top of the window (TOBS-156); judging it against the bare window flagged
+        // every install older than the window, forever (TOBS-173). An evaluator that does not report the bound applies
+        // the default one.
+        if (type == "rollup")
+            window += status.RollupClockSkewPastMinutes is { } skew ? TimeSpan.FromMinutes(skew) : ClockSkewTolerance.DefaultPast;
+        return (days, window);
+    }
+
+    private static DateTimeOffset? Oldest(long? unixNano) =>
+        unixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : null;
+
+    // A row Postgres holds, pruned by the evaluator's scheduler.
+    private static RetentionRow Row(RetentionInventoryRow inv, RetentionStatus? status, TimeSpan? interval, DateTimeOffset now)
+    {
+        var (days, window) = Keep(inv.Type, status);
+        var oldest = Oldest(inv.OldestUnixNano);
+        var (rowStatus, note) = RowStatus(window, oldest, interval, now);
+        long? cap = null;
+        if (inv.Type == RetentionInventory.QuarantinePayloads && days is not null && status!.QuarantinePayloadMaxBytes > 0)
+        {
+            cap = status.QuarantinePayloadMaxBytes;
+            note ??= QuarantinePayloadCapNote;
+        }
+        return new RetentionRow(
+            inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), days, inv.SizeBytes, oldest, rowStatus, note,
+            inv.Store, cap);
+    }
+
+    // The ClickHouse tier's rows (TOBS-173): what it reported, or every type it holds marked unreadable.
+    private static List<RetentionRow> ClickHouseRows(ClickHouseInventory? clickHouse, RetentionStatus? status, DateTimeOffset now)
+    {
+        if (clickHouse is null)
+        {
+            return ClickHouseRetentionInventory.Types
+                .Select(t => new RetentionRow(
+                    t.Type, RetentionLabels.GetValueOrDefault(t.Type, t.Type), Keep(t.Type, status).Days, null, null, "off",
+                    ClickHouseUnreadableNote, ClickHouseStore))
+                .ToList();
+        }
+        return clickHouse.Types
+            .Select(t =>
+            {
+                var (days, window) = Keep(t.Type, status);
+                var oldest = Oldest(t.OldestUnixNano);
+                // TTL is applied by a background merge, so the server's TTL merge interval is this tier's cadence.
+                var (rowStatus, note) = RowStatus(window, oldest, clickHouse.TtlMergeInterval, now);
+                return new RetentionRow(
+                    t.Type, RetentionLabels.GetValueOrDefault(t.Type, t.Type), days, t.SizeBytes, oldest, rowStatus, note,
+                    ClickHouseStore);
+            })
+            .ToList();
+    }
+
     // The replay row (TOBS-126): keep window and cadence from the API's replay pass, which reports apart from the
     // evaluator's scheduler; a failed or missed replay pass flags the row, since the scheduler status above does not
     // cover it.
@@ -518,13 +619,14 @@ public static class HealthLogic
     {
         int? keep = replay is { RetentionDays: > 0 } ? replay.RetentionDays : null;
         var interval = replay is { IntervalMinutes: > 0 } ? TimeSpan.FromMinutes(replay.IntervalMinutes) : (TimeSpan?)null;
-        var oldest = inv.OldestUnixNano is { } o ? DateTimeOffset.FromUnixTimeMilliseconds(o / 1_000_000L) : (DateTimeOffset?)null;
-        var (rowStatus, note) = RowStatus(keep, oldest, interval, now);
+        var oldest = Oldest(inv.OldestUnixNano);
+        var (rowStatus, note) = RowStatus(keep is { } k ? TimeSpan.FromDays(k) : null, oldest, interval, now);
         if (keep is not null && replay!.LastError is { } error)
             (rowStatus, note) = ("warn", $"The last replay pass failed: {error}");
         else if (keep is not null && replay!.LastRunAt is { } last && interval is { } iv && now > last + iv + iv)
             (rowStatus, note) = ("warn", ReplayMissedPassNote);
-        return new RetentionRow(inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note);
+        return new RetentionRow(
+            inv.Type, RetentionLabels.GetValueOrDefault(inv.Type, inv.Type), keep, inv.SizeBytes, oldest, rowStatus, note, inv.Store);
     }
 
     /// <summary>The replay row's note when the API's replay pass has missed its passes.</summary>
@@ -534,14 +636,14 @@ public static class HealthLogic
     /// <summary>The note for a scheduler that has missed its passes.</summary>
     public const string MissedPassNote = "The retention scheduler has missed its last pass. Is the evaluator running?";
 
-    private static (string Status, string? Note) RowStatus(int? keepDays, DateTimeOffset? oldest, TimeSpan? interval, DateTimeOffset now)
+    private static (string Status, string? Note) RowStatus(TimeSpan? keep, DateTimeOffset? oldest, TimeSpan? interval, DateTimeOffset now)
     {
-        if (keepDays is null)
+        if (keep is null)
             return ("off", "Keep window not reported yet.");
         if (oldest is null)
             return ("ok", "No records.");
         var slack = 2 * (interval ?? TimeSpan.FromHours(1));
-        return now - oldest.Value > TimeSpan.FromDays(keepDays.Value) + slack
+        return now - oldest.Value > keep.Value + slack
             ? ("warn", "Holds records older than its keep window; purges may not be running.")
             : ("ok", null);
     }
