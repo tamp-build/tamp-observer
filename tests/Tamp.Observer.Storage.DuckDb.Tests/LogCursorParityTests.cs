@@ -91,12 +91,12 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
         var (service, version, staging) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var start = LogCursorCases.Received.AddHours(-8);
         var rows = new List<IngestedLog>();
-        for (var i = 0; i < 240; i++)
+        for (var i = 0; i < 300; i++)
         {
             var log = LogCursorCases.Seed(project, service, version)[0];
             log.Body = $"row {i}";
             log.ReceivedAt = start.AddMinutes(2 * i);
-            if (i % 10 == 0)
+            if (i % 5 == 0)
                 log.EnvironmentId = staging;
             rows.Add(log);
             var other = LogCursorCases.Seed(Guid.NewGuid(), service, version)[0];
@@ -110,7 +110,7 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
         foreach (var (query, matching) in new[]
                  {
                      (new LogTailQuery(project, ancient, Limit: 25), mine.Count),
-                     (new LogTailQuery(project, ancient, Limit: 25, EnvironmentId: staging), mine.Count / 10),
+                     (new LogTailQuery(project, ancient, Limit: 25, EnvironmentId: staging), mine.Count / 5),
                      (new LogTailQuery(project, ancient, Limit: 25, Search: "ROW 1"), mine.Count(l => l.Body!.StartsWith("row 1", StringComparison.Ordinal))),
                  })
         {
@@ -127,7 +127,7 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
         {
             var expected = await WalkAsync(floor, project, env);
             var actual = await WalkAsync(db.Reads, project, env);
-            Assert.Equal(env is null ? mine.Count : mine.Count / 10, expected.Count);
+            Assert.Equal(env is null ? mine.Count : mine.Count / 5, expected.Count);
             Assert.Equal(expected, actual);
         }
     }
