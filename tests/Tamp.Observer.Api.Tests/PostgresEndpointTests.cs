@@ -1,9 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.Extensions.Logging;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Xunit;
@@ -116,6 +113,49 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         Assert.Equal(IssueStatus.Unresolved, afterReopen!.Status);
         Assert.Null(afterReopen.ResolvedInVersionSequence);
         Assert.Equal(HttpStatusCode.NotFound, wrongProject.StatusCode);
+    }
+
+    [Fact]
+    public async Task Area_query_matches_triage_tags_and_falls_back_to_the_service_namespace()
+    {
+        var project = await fx.NewProjectAsync();
+        var billingSvc = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "ledger", Namespace = "billing" };
+        var otherSvc = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "gateway", Namespace = "edge" };
+        var taggedElsewhere = OnService(NewIssue(project.Id, IssueStatus.Unresolved), otherSvc.Id);
+        var untaggedInNamespace = OnService(NewIssue(project.Id, IssueStatus.Unresolved), billingSvc.Id);
+        var retaggedOutOfNamespace = OnService(NewIssue(project.Id, IssueStatus.Unresolved), billingSvc.Id);
+        var unrelated = OnService(NewIssue(project.Id, IssueStatus.Unresolved), otherSvc.Id);
+        await fx.StoreAsync(billingSvc, otherSvc, taggedElsewhere, untaggedInNamespace, retaggedOutOfNamespace, unrelated);
+        using var editor = fx.As(PostgresApiFixture.EditorEmail);
+        var areas = $"/api/projects/{project.Id}/areas";
+        var billing = await (await editor.PostAsJsonAsync(areas, new CreateAreaRequest("billing"))).Content.ReadFromJsonAsync<AreaView>();
+        var payments = await (await editor.PostAsJsonAsync(areas, new CreateAreaRequest("payments"))).Content.ReadFromJsonAsync<AreaView>();
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsync(
+            $"/api/projects/{project.Id}/issues/{taggedElsewhere.Id}/areas/{billing!.Id}", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsync(
+            $"/api/projects/{project.Id}/issues/{retaggedOutOfNamespace.Id}/areas/{payments!.Id}", null)).StatusCode);
+        using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
+
+        async Task<List<Guid>> Ids(string q) =>
+            (await viewer.GetFromJsonAsync<List<Issue>>($"/api/projects/{project.Id}/issues?q={Uri.EscapeDataString(q)}"))!
+                .Select(i => i.Id).Order().ToList();
+        static List<Guid> Expect(params Issue[] issues) => issues.Select(i => i.Id).Order().ToList();
+
+        // Tagged billing on a service in another namespace: in. Untagged on a billing-namespace service: in through the
+        // fallback. Tagged payments on a billing-namespace service: out, its tag speaks for it.
+        Assert.Equal(Expect(taggedElsewhere, untaggedInNamespace), await Ids("area:billing"));
+        Assert.Equal(Expect(retaggedOutOfNamespace), await Ids("area:payments"));
+        // Values OR together: the edge namespace contributes only its untagged issue.
+        Assert.Equal(Expect(retaggedOutOfNamespace, unrelated), await Ids("area:edge,payments"));
+        // Other constraints still AND with it, and names are case-insensitive.
+        Assert.Equal(Expect(untaggedInNamespace), await Ids("area:BILLING service:ledger"));
+        Assert.Empty(await Ids("area:nowhere"));
+    }
+
+    private static Issue OnService(Issue issue, Guid serviceId)
+    {
+        issue.ServiceId = serviceId;
+        return issue;
     }
 
     [Fact]
@@ -391,47 +431,4 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     };
 
     private Task ResetChannelsAsync(ChannelSettings? settings = null) => fx.StoreAsync(settings ?? new ChannelSettings());
-
-    /// <summary>
-    /// A loopback Kestrel host that answers every request with a fixed status, standing in for a webhook
-    /// receiver so a channel send can be observed without leaving the machine.
-    /// </summary>
-    private sealed class StubHttpEndpoint : IAsyncDisposable
-    {
-        private readonly WebApplication _app;
-        private int _requests;
-
-        private StubHttpEndpoint(int status)
-        {
-            var builder = WebApplication.CreateSlimBuilder();
-            builder.WebHost.UseUrls("http://127.0.0.1:0");
-            builder.Logging.ClearProviders();
-            _app = builder.Build();
-            _app.Run(async ctx =>
-            {
-                // Drain the body so the reply never races the request.
-                await ctx.Request.Body.CopyToAsync(Stream.Null);
-                LastPath = ctx.Request.Path;
-                Interlocked.Increment(ref _requests);
-                ctx.Response.StatusCode = status;
-            });
-        }
-
-        public static async Task<StubHttpEndpoint> StartAsync(int status)
-        {
-            var stub = new StubHttpEndpoint(status);
-            await stub._app.StartAsync();
-            return stub;
-        }
-
-        public string BaseUrl => _app.Urls.First().TrimEnd('/');
-
-        public string Url => BaseUrl + "/hook";
-
-        public string? LastPath { get; private set; }
-
-        public int Requests => Volatile.Read(ref _requests);
-
-        public async ValueTask DisposeAsync() => await _app.DisposeAsync();
-    }
 }

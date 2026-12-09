@@ -61,6 +61,8 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         }
         if (filter.Versions is { Count: > 0 } versions)
             q = q.Where(AnyOf(versions.Distinct().Select(VersionMatch)));
+        if (filter.Areas is { } areas)
+            q = q.Where(await AreaMatchAsync(s, projectId, areas, ct));
         foreach (var term in filter.Text ?? [])
         {
             if (!string.IsNullOrWhiteSpace(term))
@@ -84,6 +86,39 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         var svc = v.ServiceId;
         var seq = v.Sequence;
         return i => i.ServiceId == svc && i.AffectedVersionSequences.Contains(seq);
+    }
+
+    // area: (TOBS-72). The tags live on the triage documents, apart from the Issue (see IssueTriage), so they are read
+    // first and the match goes into the Issue query as id sets: issues tagged with a wanted Area, plus, for issues with
+    // no tag at all, those on a Service in a wanted namespace. A tag whose Area has left the vocabulary does not count
+    // as a tag, the same rule the triage view applies when it drops such ids.
+    private static async Task<Expression<Func<Issue, bool>>> AreaMatchAsync(
+        IQuerySession s, Guid projectId, IssueAreaFilter areas, CancellationToken ct)
+    {
+        var wanted = areas.AreaIds.ToHashSet();
+        var known = (await s.Query<Area>().Where(a => a.ProjectId == projectId).Select(a => a.Id).ToListAsync(ct)).ToHashSet();
+        var triaged = await s.Query<IssueTriage>().Where(t => t.ProjectId == projectId).ToListAsync(ct);
+
+        var tagged = new List<Guid>();
+        var matched = new List<Guid>();
+        foreach (var t in triaged)
+        {
+            var live = t.AreaIds.Where(known.Contains).ToList();
+            if (live.Count == 0)
+                continue;
+            tagged.Add(t.Id);
+            if (live.Exists(wanted.Contains))
+                matched.Add(t.Id);
+        }
+
+        var hit = matched.ToArray();
+        var anyTag = tagged.ToArray();
+        var namespaced = areas.NamespaceServiceIds.Distinct().ToArray();
+        if (namespaced.Length == 0)
+            return i => hit.Contains(i.Id);
+        if (anyTag.Length == 0)
+            return i => hit.Contains(i.Id) || namespaced.Contains(i.ServiceId);
+        return i => hit.Contains(i.Id) || (!anyTag.Contains(i.Id) && namespaced.Contains(i.ServiceId));
     }
 
     // Free text: a case-insensitive substring of the title or error type, or a fingerprint prefix.
@@ -121,6 +156,16 @@ public sealed class MartenIssueStore(IDocumentStore store) : IIssueStore
         await using var s = _store.QuerySession();
         return await s.Query<Issue>()
             .FirstOrDefaultAsync(i => i.ProjectId == projectId && i.Fingerprint == fingerprint, ct);
+    }
+
+    public async Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default)
+    {
+        // One COUNT per status, executed by Postgres: no Issue rows are loaded.
+        await using var s = _store.QuerySession();
+        var counts = new Dictionary<IssueStatus, int>();
+        foreach (var status in Enum.GetValues<IssueStatus>())
+            counts[status] = await s.Query<Issue>().CountAsync(i => i.ProjectId == projectId && i.Status == status, ct);
+        return counts;
     }
 
     public Task<bool> SetStatusAsync(

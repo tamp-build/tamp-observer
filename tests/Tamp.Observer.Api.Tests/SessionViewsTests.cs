@@ -221,6 +221,7 @@ public sealed class SessionViewsTests
 
         public Task<Issue?> GetAsync(Guid projectId, Guid issueId, CancellationToken ct = default) => Task.FromResult<Issue?>(null);
 
+        public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default) =>
             Task.FromResult(false);
     }

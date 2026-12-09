@@ -4,7 +4,6 @@ using Tamp.Observer.Alerting;
 using Tamp.Observer.Api;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -15,19 +14,15 @@ namespace Tamp.Observer.Api.Tests;
 /// duplicate; and the events endpoint's reads see what the watcher wrote.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class HealthWatcherIntegrationTests : IAsyncLifetime
+public sealed class HealthWatcherIntegrationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
     private static readonly DateTimeOffset T0 = new(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private string _conn = null!;
 
-    public async Task InitializeAsync()
-    {
-        await _postgres.StartAsync();
-        _conn = _postgres.GetConnectionString();
-    }
+    // A database of its own per test: the tests read the whole event log and contend for its advisory lock.
+    public async Task InitializeAsync() => _conn = await pg.CreateDatabaseAsync();
 
-    public async Task DisposeAsync() => await _postgres.DisposeAsync();
+    public Task DisposeAsync() => pg.DropDatabaseAsync(_conn);
 
     private sealed class Replica : IAsyncDisposable
     {

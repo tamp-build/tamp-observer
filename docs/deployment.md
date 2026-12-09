@@ -36,6 +36,36 @@ The floor is Postgres-only: no Valkey, no ClickHouse. The collector lands OTLP t
 drains it to Postgres, and the API serves both the read interface and the built Svelte SPA (ADR 0014) from one
 container.
 
+### Backfilling the rollup
+
+The series charts (sparklines, error-rate series, occurrence histograms) are served from a time-bucketed rollup
+the evaluator maintains as it admits telemetry. Telemetry stored before that rollup existed is folded in by an
+evaluator one-shot:
+
+```
+docker compose run --rm evaluator rollup-backfill
+```
+
+It never touches the live rollup. It writes into separate backfill tables, which every series read adds to the
+live rollup, and it only writes what the live rollup has not already counted, so:
+
+* it is idempotent: each run rebuilds the backfill tables from scratch, so running it twice gives exactly the
+  same series as running it once, and a window that is part backfilled and part live comes out the same as a
+  clean run;
+* it is safe to run while the evaluator is admitting, and telemetry admitted after a run is never counted twice;
+* a run is a single Postgres transaction: one that fails or is interrupted leaves the previous result in place,
+  and a second run started while one is in progress is refused.
+
+It covers events inside the rollup retention (`OBSERVER_ROLLUP_RETENTION_DAYS`, default 90) whose raw spans and
+logs are still stored (`OBSERVER_TELEMETRY_RETENTION_DAYS`, default 30). Because every run rebuilds from the raw
+telemetry, a re-run after raw retention has pruned older events drops the backfilled history for them; run it
+once soon after an upgrade, and re-run it only as needed. On the ClickHouse tier, run it with
+`OBSERVER_SINK=clickhouse` (below).
+
+Releases before this one added the backfill straight into the live rollup. History folded in that way stays as it
+is (including any doubling from running the old one-shot more than once), and the current one-shot adds nothing on
+top of it, since the live rollup already covers those events.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier
@@ -65,9 +95,13 @@ docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/comp
   series charts is kept in both: Postgres holds the canonical copy, and ClickHouse keeps its own materialized
   copy (AggregatingMergeTree / SummingMergeTree, native TTL from `OBSERVER_ROLLUP_RETENTION_DAYS`) so its
   series reads never fall back to a raw scan. Telemetry stored before the rollup existed is folded in by the
-  evaluator one-shot `rollup-backfill` run with `OBSERVER_SINK=clickhouse`: it is idempotent (each run rebuilds
-  the backfilled history and never refolds what the live rollup already counted) and bounded by the rollup
-  retention, so it is safe to re-run after an upgrade.
+  evaluator one-shot `rollup-backfill` run with `OBSERVER_SINK=clickhouse`: like the floor's (see
+  [Backfilling the rollup](#backfilling-the-rollup)) it is idempotent (each run rebuilds the backfilled history
+  and never refolds what the live rollup already counted) and bounded by the rollup retention, so it is safe to
+  re-run after an upgrade.
+  The `_backfill` tables are created by the evaluator's schema ensure step. An API upgraded before the evaluator
+  has created them reads the live rollup alone on both tiers (charts keep drawing, minus any not-yet-backfilled
+  history), and a tier with no rollup tables at all reads as empty, so the roll order of the two does not matter.
 * **DuckDB tier** (ADR 0005): an in-process read accelerator, not a service. The API spins an embedded DuckDB
   per query, attaches the same Postgres via DuckDB's postgres extension, runs the columnar aggregation there,
   and goes idle. DuckDB downloads that extension on first use (needs network); an air-gapped install
@@ -107,7 +141,7 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page.   |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). |
-| `OBSERVER_OTLP_TOKEN` | collector | a random token             | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020). |
+| `OBSERVER_OTLP_TOKEN` | collector, api | a random token        | (unset)    | Set: OTLP needs `Authorization: Bearer <token>` (ADR 0020); the API sends it on its own OTLP. |
 | `OBSERVER_OTLP_TOKEN_PREVIOUS` | collector | a random token    | (unset)    | Second accepted token during a rollover.             |
 | `OBSERVER_OTLP_BIND`| compose   | host interface address          | `127.0.0.1`| Where compose publishes 4317/4318.                   |
 
@@ -214,6 +248,26 @@ One implementation detail worth knowing if you tinker: the issuer is `http://id.
 (browsers resolve `*.localhost` to loopback automatically) and the API container (reaches it via a
 `host-gateway` entry in `docker-compose.yml`). That sidesteps the usual OIDC-in-Docker issuer-mismatch trap.
 
+### Hostnames on Kubernetes
+
+The chart's host values are placeholders (`*.example.com`). Every install sets its own, typically in a values file
+kept with the deployment rather than in this repository:
+
+```yaml
+api:
+  oidc:
+    authority: "https://auth.your-domain/dex"
+dex:
+  issuer: "https://auth.your-domain/dex"
+  redirectUris: ["https://observer.your-domain/", "https://observer.your-domain/callback"]
+  allowedOrigins: ["https://observer.your-domain"]
+ingress:            # only when ingress.enabled
+  hosts: { api: observer.your-domain, auth: auth.your-domain, otlpHttp: otlp.your-domain }
+```
+
+An existing install that relied on the chart's previous built-in hosts must add these values (in particular
+`dex.allowedOrigins`, which is easy to miss) before upgrading, or sign-in fails on CORS.
+
 ### Using your own identity provider (production, connected dev, or air-gapped)
 
 Point the API at your IdP and drop the bundled one:
@@ -294,8 +348,27 @@ mapped, or not mapped to that project. A `401` usually means the token's audienc
 5. Store the client secret in your CI system's secret store, fetch a token from your IdP's token endpoint in the
    release job, and `PUT` each map as above. Revoke or rotate the secret at the IdP; nothing to change here.
 
-Remove the dev default from `docker-compose.yml` (and the `tamp-observer-ci-dev` client from the Dex config)
-when you point at a real IdP.
+**Clear the dev default when you point at a real IdP.** `docker-compose.yml` ships a dev CI client
+(`tamp-observer-ci-dev`) mapped to the `demo` project, with a published dev secret. Set
+`OBSERVER_SYMBOL_UPLOAD_CLIENTS` to your own mapping, or to an empty string to close uploads, and remove the
+`tamp-observer-ci-dev` client from the Dex config. Leaving the default in place lets anyone who knows the
+published dev secret upload to `demo` if the bundled Dex is still your authority.
+
+#### Kubernetes (Helm)
+
+The chart exposes the mapping as `api.symbolUploadClients`, rendered into the API container as
+`OBSERVER_SYMBOL_UPLOAD_CLIENTS`. It defaults to empty, so a fresh install admits no machine identity and CI
+uploads stay closed. The format is the same: `clientId=projectKey[,projectKey...]`, entries separated by `;`.
+
+```yaml
+api:
+  symbolUploadClients: "ci-client=web-frontend,admin;other-ci=mobile"
+```
+
+With `--set`, escape the separators (`--set 'api.symbolUploadClients=ci-client=web-frontend\,admin'`) or use a
+values file. Changing the value rolls the API pods; a malformed value fails API startup rather than being
+half-applied. The chart does not create the IdP client; register it as described above.
+
 ## Ingest authentication
 
 The OTLP front door (gRPC `4317`, HTTP `4318`) can require a **shared-secret bearer token** (ADR 0020). It is
@@ -404,9 +477,15 @@ exporters:
       authorization: "Bearer ${env:OBSERVER_OTLP_TOKEN}"
 ```
 
-**Not yet token-aware:** the API's own self-telemetry and its browser-telemetry relay (`OBSERVER_SELF_OTLP`) do not
-send the token, so the collector refuses them while auth is on. Leave auth off on an instance that depends on
-them, or accept losing that self-telemetry until they learn the token.
+### The API's own senders
+
+The API sends OTLP to the collector in two places: its own self-telemetry (`OBSERVER_SELF_OTLP`) and the relay that
+forwards the SPA's browser errors (`/ingest/client`, to `OBSERVER_SELF_OTLP_HTTP`). Both read the current token from
+the same `OBSERVER_OTLP_TOKEN` the collector reads and send it as `Authorization: Bearer <token>`. With no token set
+they send no header, as before. Compose passes `OBSERVER_OTLP_TOKEN` to the api service, and the Helm chart gives the
+api the same Secret key whenever `collector.ingestAuth.enabled` is on, so there is nothing extra to configure. The
+API reads the token at startup and never logs it. If `OBSERVER_SELF_OTLP` points at some other collector, that
+collector receives the same header.
 
 ### Rotating the token
 
@@ -419,6 +498,9 @@ read at startup, so each step that changes it restarts the collector (OTLP sende
    * Helm: set `otlp-token` to the new token and `otlp-token-previous` to the old one in the Secret, then
      `kubectl rollout restart deployment/<release>-tamp-observer-collector` (and the log agent DaemonSet, if
      enabled). A chart-created Secret rolls the pods by itself on `helm upgrade`.
-2. **Move every sender to the new token.** Both are accepted throughout.
+2. **Move every sender to the new token.** Both are accepted throughout. The API reads the token at startup, so
+   restart it too: `docker compose up -d api` (Compose), or
+   `kubectl rollout restart deployment/<release>-tamp-observer-api` (Helm). A chart-created Secret rolls the api with
+   the collector on `helm upgrade`.
 3. **Retire the old token.** Remove `OBSERVER_OTLP_TOKEN_PREVIOUS` (Compose) or the `otlp-token-previous` key
    (Helm) and restart the collector again. The old token is now refused.

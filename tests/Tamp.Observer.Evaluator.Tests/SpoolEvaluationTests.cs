@@ -10,7 +10,6 @@ using Tamp.Observer.Evaluator;
 using Tamp.Observer.Evaluator.Otlp;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Evaluator.Tests;
@@ -22,19 +21,20 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// same wire-compatible schema the evaluator reads (field numbers match real collector output).
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class SpoolEvaluationTests : IAsyncLifetime
+public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private string _spoolDir = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
+        // A database of its own per test: the tests read back every project, version, Issue and span stored.
+        _conn = await pg.CreateDatabaseAsync();
         // Admit upserts the materialized rollup (TOBS-25) in the same transaction as the docs, so the rollup
         // tables + observer_hist_add() must exist before the first DrainAsync, or the upsert 42P01s.
-        await RollupSchema.EnsureAsync(_postgres.GetConnectionString());
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        await RollupSchema.EnsureAsync(_conn);
+        _store = ObserverStore.For(_conn);
         _spoolDir = Path.Combine(Path.GetTempPath(), "tobs-spool-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_spoolDir);
     }
@@ -42,7 +42,7 @@ public sealed class SpoolEvaluationTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
         try { Directory.Delete(_spoolDir, recursive: true); } catch { /* best effort */ }
     }
 
@@ -214,6 +214,97 @@ public sealed class SpoolEvaluationTests : IAsyncLifetime
         Assert.Equal(IssueStatus.Unresolved, issue.Status);
         Assert.Equal("NullReferenceException", issue.ErrorType);
         Assert.Equal([1L], issue.AffectedVersionSequences);
+    }
+
+    private const string ExType = "System.InvalidOperationException";
+    private const string ExMessage = "the cart is empty";
+    private const string ExStack = "System.InvalidOperationException: the cart is empty\n   at Shop.Cart.Checkout() in Cart.cs:line 42";
+
+    /// <summary>
+    /// TOBS-91: an exception recorded the OTel way, as a span event with no exception.* attributes on the span, forms
+    /// an Issue with the event's type, message and stack, under the same fingerprint as the attribute form of the
+    /// same exception (so the two collapse into one Issue).
+    /// </summary>
+    [Fact]
+    public async Task An_exception_span_event_forms_the_same_issue_as_the_attribute_form()
+    {
+        await SeedProjectAsync("acme");
+        var eventForm = ErrorSpan(start: 1000);
+        eventForm.Events.Add(ExceptionEvent(ExType, ExMessage, ExStack));
+        LandSpan("acme", "api", "v1", eventForm);
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(1, (await evaluator.DrainAsync()).Admitted);
+
+        var project = await ProjectIdAsync("acme");
+        Issue issue;
+        await using (var q = _store.QuerySession())
+        {
+            issue = await q.Query<Issue>().SingleAsync();
+            Assert.Equal(ExType, issue.ErrorType);
+            Assert.Equal(ExType, issue.Title);
+            Assert.Equal(1, issue.Count);
+
+            var stored = await q.Query<IngestedSpan>().SingleAsync();
+            Assert.Equal(issue.Fingerprint, stored.Fingerprint);
+            Assert.Equal(ExType, stored.Attributes["exception.type"]);
+            Assert.Equal(ExMessage, stored.Attributes["exception.message"]);
+            Assert.Equal(ExStack, stored.Attributes["exception.stacktrace"]);
+        }
+
+        // The stack-trace panel's read serves the event's exception.
+        var reads = new MartenObservabilityStore(_store, _conn);
+        var detail = await reads.GetLatestExceptionAsync(project, issue.Fingerprint);
+        Assert.Equal((ExType, ExMessage, ExStack), (detail!.Type, detail.Message, detail.Stacktrace));
+
+        // The attribute form of the same exception lands on the same Issue.
+        var attributeForm = ErrorSpan(start: 2000);
+        attributeForm.Attributes.Add(Attr("exception.type", ExType));
+        attributeForm.Attributes.Add(Attr("exception.message", ExMessage));
+        attributeForm.Attributes.Add(Attr("exception.stacktrace", ExStack));
+        LandSpan("acme", "api", "v1", attributeForm);
+        Assert.Equal(1, (await evaluator.DrainAsync()).Admitted);
+
+        await using (var q = _store.QuerySession())
+        {
+            var same = await q.Query<Issue>().SingleAsync();
+            Assert.Equal(issue.Id, same.Id);
+            Assert.Equal(2, same.Count);
+            var fingerprints = (await q.Query<IngestedSpan>().ToListAsync()).Select(sp => sp.Fingerprint).Distinct();
+            Assert.Equal([issue.Fingerprint], fingerprints);
+        }
+    }
+
+    /// <summary>TOBS-91: exception.* attributes already on the span win over an exception event, so existing senders
+    /// see no change: the Issue and the stored span are exactly what the attributes alone would give.</summary>
+    [Fact]
+    public async Task Span_exception_attributes_win_over_an_exception_event()
+    {
+        await SeedProjectAsync("acme");
+        var both = ErrorSpan(start: 1000);
+        both.Attributes.Add(Attr("exception.type", "AttributeError"));
+        both.Attributes.Add(Attr("exception.message", "from the attribute"));
+        both.Events.Add(ExceptionEvent("EventError", "from the event", "at Event()"));
+        LandSpan("acme", "api", "v1", both);
+
+        var attributesOnly = ErrorSpan(start: 2000);
+        attributesOnly.Attributes.Add(Attr("exception.type", "AttributeError"));
+        attributesOnly.Attributes.Add(Attr("exception.message", "from the attribute"));
+        LandSpan("acme", "api", "v1", attributesOnly);
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(2, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var issue = await q.Query<Issue>().SingleAsync();
+        Assert.Equal("AttributeError", issue.ErrorType);
+        Assert.Equal(2, issue.Count);
+
+        var first = await q.Query<IngestedSpan>().SingleAsync(sp => sp.StartUnixNano == 1000);
+        Assert.Equal(issue.Fingerprint, first.Fingerprint);
+        Assert.Equal("AttributeError", first.Attributes["exception.type"]);
+        Assert.Equal("from the attribute", first.Attributes["exception.message"]);
+        Assert.False(first.Attributes.ContainsKey("exception.stacktrace"));
     }
 
     [Fact]
@@ -393,6 +484,42 @@ public sealed class SpoolEvaluationTests : IAsyncLifetime
         var data = new TracesData
         {
             ResourceSpans = { new ResourceSpans { Resource = resource, ScopeSpans = { new ScopeSpans { Spans = { span } } } } },
+        };
+        Land("traces", data.ToByteArray());
+    }
+
+    private static Span ErrorSpan(ulong start) => new()
+    {
+        TraceId = ByteString.CopyFrom(new byte[16]),
+        SpanId = ByteString.CopyFrom(new byte[8]),
+        Name = "POST /checkout",
+        Kind = 2,
+        StartTimeUnixNano = start,
+        EndTimeUnixNano = start + 100,
+        Status = new Status { Code = 2, Message = ExMessage },
+    };
+
+    private static Span.Types.Event ExceptionEvent(string type, string message, string stack)
+    {
+        var e = new Span.Types.Event { Name = "exception", TimeUnixNano = 1050 };
+        e.Attributes.Add(Attr("exception.type", type));
+        e.Attributes.Add(Attr("exception.message", message));
+        e.Attributes.Add(Attr("exception.stacktrace", stack));
+        return e;
+    }
+
+    private void LandSpan(string projectKey, string service, string version, Span span)
+    {
+        var data = new TracesData
+        {
+            ResourceSpans =
+            {
+                new ResourceSpans
+                {
+                    Resource = BuildResource(projectKey, service, version, "prod"),
+                    ScopeSpans = { new ScopeSpans { Spans = { span } } },
+                },
+            },
         };
         Land("traces", data.ToByteArray());
     }

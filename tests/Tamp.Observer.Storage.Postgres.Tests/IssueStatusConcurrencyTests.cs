@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -14,17 +13,17 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// top of whatever the projection wrote in between.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class IssueStatusConcurrencyTests : IAsyncLifetime
+public sealed class IssueStatusConcurrencyTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private MartenEventSink _sink = null!;
     private MartenIssueStore _issues = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync(); // a refused batch is checked by counting every stored span
+        _store = ObserverStore.For(_conn);
         _sink = new MartenEventSink(_store);
         _issues = new MartenIssueStore(_store);
     }
@@ -32,7 +31,7 @@ public sealed class IssueStatusConcurrencyTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]
@@ -151,6 +150,37 @@ public sealed class IssueStatusConcurrencyTests : IAsyncLifetime
         Assert.Equal(4L, (await _issues.GetAsync(seeded.ProjectId, seeded.Id))!.ResolvedInVersionSequence);
         Assert.True(await _issues.SetStatusAsync(seeded.ProjectId, seeded.Id, IssueStatus.Unresolved));
         Assert.Null((await _issues.GetAsync(seeded.ProjectId, seeded.Id))!.ResolvedInVersionSequence);
+    }
+
+    [Fact]
+    public async Task Counts_by_status_are_computed_in_the_database_per_project()
+    {
+        var project = Guid.NewGuid();
+        var statuses = new[]
+        {
+            IssueStatus.Unresolved, IssueStatus.Unresolved, IssueStatus.Unresolved,
+            IssueStatus.Resolved, IssueStatus.Regressed, IssueStatus.Regressed,
+        };
+        await using (var s = _store.LightweightSession())
+        {
+            foreach (var status in statuses)
+            {
+                var issue = NewIssue(project);
+                issue.Status = status;
+                s.Insert(issue);
+            }
+            s.Insert(NewIssue(Guid.NewGuid())); // another project: must not be counted
+            await s.SaveChangesAsync();
+        }
+
+        var counts = await _issues.CountByStatusAsync(project);
+
+        Assert.Equal(3, counts.GetValueOrDefault(IssueStatus.Unresolved));
+        Assert.Equal(1, counts.GetValueOrDefault(IssueStatus.Resolved));
+        Assert.Equal(2, counts.GetValueOrDefault(IssueStatus.Regressed));
+        Assert.Equal(0, counts.GetValueOrDefault(IssueStatus.Ignored));
+        Assert.Equal(6, counts.Values.Sum());
+        Assert.Equal(0, (await _issues.CountByStatusAsync(Guid.NewGuid())).Values.Sum());
     }
 
     private static Issue NewIssue(Guid projectId) => new()

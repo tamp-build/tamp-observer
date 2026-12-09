@@ -1,6 +1,6 @@
 import { record } from "rrweb";
 import { captureAttributes, type CaptureContext } from "./session-attributes";
-import { CONSOLE_TAG, NETWORK_TAG, hookConsole, hookFetch, type ConsoleTarget, type FetchHolder } from "./capture";
+import { CONSOLE_TAG, NETWORK_TAG, scrubUrl, hookConsole, hookFetch, type ConsoleTarget, type FetchHolder } from "./capture";
 
 // Client-side session recording (ADR 0010): rrweb captures the DOM as a structured event log, batched into
 // bursty chunks shipped to the session front door over the session's life (ADR 0010 section 2). Masking is
@@ -10,6 +10,17 @@ import { CONSOLE_TAG, NETWORK_TAG, hookConsole, hookFetch, type ConsoleTarget, t
 
 const ingestUrl = (import.meta.env.VITE_API_BASE ?? "") + "/ingest/replay";
 const FLUSH_MS = 5000;
+
+const META_EVENT = 4;
+
+// rrweb Meta events carry the page href including its query string; scrub it like network rows (TOBS-82).
+function scrubMeta(event: unknown): unknown {
+  const e = event as { type?: number; data?: { href?: unknown } };
+  if (e?.type === META_EVENT && typeof e.data?.href === "string") {
+    return { ...e, data: { ...e.data, href: scrubUrl(e.data.href, location.origin) } };
+  }
+  return event;
+}
 
 export interface Recording {
   sessionId: string;
@@ -44,7 +55,7 @@ export function startRecording(projectKey: string, context: Pick<CaptureContext,
     buffer = [];
     const body = JSON.stringify({
       sessionId,
-      startUrl: location.href,
+      startUrl: scrubUrl(location.href, location.origin),
       userAgent: navigator.userAgent,
       attributes,
       events,
@@ -64,7 +75,7 @@ export function startRecording(projectKey: string, context: Pick<CaptureContext,
 
   const stopRecord = record({
     emit(event) {
-      buffer.push(event);
+      buffer.push(scrubMeta(event));
     },
     maskAllInputs: true,
   });

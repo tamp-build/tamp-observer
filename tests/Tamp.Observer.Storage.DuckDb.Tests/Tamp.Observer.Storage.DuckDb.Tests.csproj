@@ -25,6 +25,13 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
+    <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
+    <Compile Include="..\Shared\SpanExceptionIngest.cs" Link="Shared\SpanExceptionIngest.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Every integration class starts its own Postgres container: run at most four classes at once (TOBS-89). -->
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

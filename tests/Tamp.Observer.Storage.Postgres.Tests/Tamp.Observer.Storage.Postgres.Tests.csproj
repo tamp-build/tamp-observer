@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
+    <ProjectReference Include="..\..\src\Tamp.Observer.Evaluator\Tamp.Observer.Evaluator.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Abstractions\Tamp.Observer.Storage.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Postgres\Tamp.Observer.Storage.Postgres.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Symbolication\Tamp.Observer.Symbolication.csproj" />
@@ -24,6 +25,13 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
+    <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
+    <Compile Include="..\Shared\SeededTelemetry.cs" Link="Shared\SeededTelemetry.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Every integration class starts its own Postgres container: run at most four classes at once (TOBS-89). -->
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

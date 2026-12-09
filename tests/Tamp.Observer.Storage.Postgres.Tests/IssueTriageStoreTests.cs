@@ -3,7 +3,6 @@ using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -14,17 +13,17 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// surviving the evaluator's whole-document Issue upsert.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class IssueTriageStoreTests : IAsyncLifetime
+public sealed class IssueTriageStoreTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private MartenIssueTriageStore _triage = null!;
     private MartenAllowedIdentityStore _allow = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync();
+        _store = ObserverStore.For(_conn);
         _triage = new MartenIssueTriageStore(_store);
         _allow = new MartenAllowedIdentityStore(_store);
     }
@@ -32,7 +31,7 @@ public sealed class IssueTriageStoreTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]

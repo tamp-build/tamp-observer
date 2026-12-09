@@ -20,4 +20,8 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.RawBucket.Valkey\Tamp.Observer.RawBucket.Valkey.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\ValkeyFixture.cs" Link="Shared\ValkeyFixture.cs" />
+  </ItemGroup>
+
 </Project>

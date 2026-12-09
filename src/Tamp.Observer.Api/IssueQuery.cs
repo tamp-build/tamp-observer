@@ -170,10 +170,11 @@ public static class IssueQueryParser
 }
 
 /// <summary>
-/// Maps parsed query terms onto entity ids (TOBS-32): service names, version strings and areas resolve against the
-/// project's discovered Services and ServiceVersions. An Area today is the Service's OTel
-/// <c>service.namespace</c> (the connector's Area facet), so <c>area:billing</c> selects the services in that
-/// namespace. A term that matches nothing yields an empty constraint, so the list is honestly empty.
+/// Maps parsed query terms onto entity ids (TOBS-32): service names and version strings resolve against the
+/// project's discovered Services and ServiceVersions. An <c>area:</c> name resolves two ways (TOBS-72): against the
+/// project's Area vocabulary, which the store matches to the Issues tagged with it in triage, and against the
+/// Services' OTel <c>service.namespace</c> (the connector's Area facet), which stands in for an Issue nobody has
+/// tagged. A term that matches nothing yields an empty constraint, so the list is honestly empty.
 /// </summary>
 public static class IssueQueryResolver
 {
@@ -181,18 +182,22 @@ public static class IssueQueryResolver
     public static bool NeedsCatalog(IssueQueryTerms terms) =>
         terms.Services.Count > 0 || terms.Versions.Count > 0 || terms.Areas.Count > 0;
 
-    /// <summary>Load the catalog the issue query resolves names against, only when the terms need it.</summary>
-    public static async Task<(IReadOnlyList<Service> Services, IReadOnlyList<ServiceVersion> Versions)> LoadCatalogAsync(
-        IDocumentStore docs, Guid projectId, IssueQueryTerms terms, CancellationToken ct)
+    /// <summary>Load the catalog the issue query resolves names against, only when the terms need it: the
+    /// Services always, the versions for a <c>version:</c> term and the Area vocabulary for an <c>area:</c> term.</summary>
+    public static async Task<(IReadOnlyList<Service> Services, IReadOnlyList<ServiceVersion> Versions, IReadOnlyList<Area> Areas)>
+        LoadCatalogAsync(IDocumentStore docs, Guid projectId, IssueQueryTerms terms, CancellationToken ct)
     {
         if (!NeedsCatalog(terms))
-            return ([], []);
+            return ([], [], []);
         await using var s = docs.QuerySession();
         var services = await s.Query<Service>().Where(v => v.ProjectId == projectId).ToListAsync(ct);
         IReadOnlyList<ServiceVersion> versions = terms.Versions.Count > 0
             ? await s.Query<ServiceVersion>().Where(v => v.ProjectId == projectId).ToListAsync(ct)
             : [];
-        return (services, versions);
+        IReadOnlyList<Area> areas = terms.Areas.Count > 0
+            ? await s.Query<Area>().Where(a => a.ProjectId == projectId).ToListAsync(ct)
+            : [];
+        return (services, versions, areas);
     }
 
     public static IssueFilter Resolve(
@@ -203,7 +208,8 @@ public static class IssueQueryResolver
         IssueStatus? status = null,
         Guid? serviceId = null,
         IssueSort sort = IssueSort.LastSeen,
-        int limit = 100)
+        int limit = 100,
+        IReadOnlyList<Area>? areas = null)
     {
         ArgumentNullException.ThrowIfNull(terms);
 
@@ -214,10 +220,23 @@ public static class IssueQueryResolver
         HashSet<Guid>? serviceSet = serviceId is { } only ? [only] : null;
         if (terms.Services.Count > 0)
             serviceSet = Intersect(serviceSet, terms.Services.SelectMany(n => ServicesNamed(services, n)));
+
+        // area: is its own constraint rather than a narrowing of the service set: a triage tag can put an Issue in an
+        // Area whatever its Service's namespace, so the store decides per Issue (see IssueAreaFilter).
+        IssueAreaFilter? areaFilter = null;
         if (terms.Areas.Count > 0)
-            serviceSet = Intersect(serviceSet, services
-                .Where(s => s.Namespace is { } ns && terms.Areas.Contains(ns, StringComparer.OrdinalIgnoreCase))
-                .Select(s => s.Id));
+        {
+            areaFilter = new IssueAreaFilter(
+                (areas ?? [])
+                    .Where(a => terms.Areas.Contains(a.Name, StringComparer.OrdinalIgnoreCase))
+                    .Select(a => a.Id)
+                    .Distinct()
+                    .ToList(),
+                services
+                    .Where(s => s.Namespace is { } ns && terms.Areas.Contains(ns, StringComparer.OrdinalIgnoreCase))
+                    .Select(s => s.Id)
+                    .ToList());
+        }
 
         List<IssueVersionRef>? versionRefs = null;
         if (terms.Versions.Count > 0)
@@ -237,6 +256,7 @@ public static class IssueQueryResolver
             serviceSet?.ToList(),
             versionRefs,
             text.Count > 0 ? text : null,
+            Areas: areaFilter,
             Sort: sort,
             Limit: Math.Clamp(limit <= 0 ? 100 : limit, 1, 1000));
     }

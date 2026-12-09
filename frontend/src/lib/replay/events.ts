@@ -84,6 +84,19 @@ export function fmtOffset(ms: number): string {
 const TRACEPARENT = /^[\da-f]{2}-([\da-f]{32})-[\da-f]{16}-[\da-f]{2}$/i;
 const TRACE_ID = /^[\da-f]{32}$/i;
 
+/** A trace id safe to put in a /traces/... link: exactly 32 hex chars (any case, normalized to lower), else undefined.
+ *  Client-sent custom events carry attacker-controllable values, so nothing else may reach a link path. */
+export function validTraceId(v: unknown): string | undefined {
+  return typeof v === "string" && TRACE_ID.test(v) ? v.toLowerCase() : undefined;
+}
+
+/** The checked pieces of a trace link: the normalized id and its path, or undefined when the id is not a trace id
+ *  (the link is then not rendered). */
+export function traceLink(v: unknown): { id: string; path: string } | undefined {
+  const id = validTraceId(v);
+  return id ? { id, path: `/traces/${id}` } : undefined;
+}
+
 function header(headers: unknown, name: string): string | undefined {
   if (!headers || typeof headers !== "object") return undefined;
   for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
@@ -195,7 +208,7 @@ function networkRow(atMs: number, r: NetworkInput): EventRow {
   const method = typeof r.method === "string" && r.method ? r.method.toUpperCase() : "GET";
   const status = typeof r.status === "number" ? r.status : undefined;
   const durationMs = typeof r.durationMs === "number" && r.durationMs >= 0 ? r.durationMs : undefined;
-  const traceId = typeof r.traceId === "string" && r.traceId ? r.traceId : undefined;
+  const traceId = validTraceId(r.traceId);
   const path = pathOf(typeof r.url === "string" ? r.url : "");
   // status 0 is how a browser reports a request that never got a response (network/CORS failure).
   const isError = status !== undefined && (status === 0 || status >= 400);
@@ -249,7 +262,7 @@ export function serverErrorOffset(e: ServerError, startMs: number): number {
 }
 
 function serverRow(e: ServerError, startMs: number): EventRow {
-  const traceId = e.traceId ?? undefined;
+  const traceId = validTraceId(e.traceId);
   return {
     atMs: Math.max(0, serverErrorOffset(e, startMs)),
     kind: "server",

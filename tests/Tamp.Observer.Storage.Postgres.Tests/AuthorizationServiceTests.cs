@@ -2,7 +2,6 @@ using Tamp.Observer.Tests.Shared;
 using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -12,23 +11,23 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// grants are honored, non-grants denied, and the zero-assignment bootstrap depends on enforcement mode.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class AuthorizationServiceTests : IAsyncLifetime
+public sealed class AuthorizationServiceTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private IDocumentStore _store = null!;
     private MartenAuthorizationService _auth = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync(); // the bootstrap reads instance-wide role assignments and settings
+        _store = ObserverStore.For(_conn);
         _auth = new MartenAuthorizationService(_store);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]

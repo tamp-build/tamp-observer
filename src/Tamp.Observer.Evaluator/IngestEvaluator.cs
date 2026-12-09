@@ -183,7 +183,11 @@ public sealed partial class IngestEvaluator(
 
             var instanceId = attrs.Get(ResourceKeys.ServiceInstanceId) ?? Synthetic.UnknownInstance;
 
-            foreach (var s in res.Spans)
+            // An exception recorded the OTel way (a span event) is promoted onto the span's attributes before anything
+            // reads them, so it fingerprints, projects and stores exactly like the attribute form (TOBS-91).
+            var resSpans = res.Spans.Select(ExceptionEventPromotion.Promote).ToList();
+
+            foreach (var s in resSpans)
             {
                 // Stamp the Issue fingerprint onto error occurrences so an Issue links back to its latest span.
                 string? fingerprint = null;
@@ -272,7 +276,7 @@ public sealed partial class IngestEvaluator(
             }
 
             // Project error signals into Issues (ADR 0015): ERROR-status spans and error-severity logs.
-            foreach (var s in res.Spans)
+            foreach (var s in resSpans)
             {
                 if (s.StatusCode != 2)
                     continue;

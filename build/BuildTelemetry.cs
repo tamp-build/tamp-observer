@@ -7,7 +7,7 @@ using OpenTelemetry.Trace;
 /// Exports the build's own ADR 0018 diagnostics (the Tamp.Build* ActivitySources and the Tamp.Build Meter) to
 /// a tamp-observer collector over OTLP, so CI dogfoods the platform with real build telemetry (TOBS-21). Off
 /// unless OTEL_EXPORTER_OTLP_ENDPOINT is set, so local builds pay nothing. The OTLP endpoint, protocol, and
-/// headers (the Cloudflare Access service-token headers in CI) come from the standard OTEL_EXPORTER_OTLP_*
+/// headers (the access-gate service-token headers in CI) come from the standard OTEL_EXPORTER_OTLP_*
 /// environment variables; this only adds the resource identity the evaluator keys on.
 /// </summary>
 internal static class BuildTelemetry

@@ -9,14 +9,55 @@ namespace Tamp.Observer.Storage.Postgres;
 /// document API cannot express. The evaluator (the writer) ensures them at startup, mirroring
 /// <c>ClickHouseSchema.EnsureAsync</c>. Lives in the same <c>observer</c> schema as the Marten documents so the
 /// DuckDB accelerator can read it over the existing ATTACH.
+/// <para>Each rollup table has a <c>_backfill</c> twin (TOBS-74) with the same key and columns, holding what
+/// <see cref="PostgresRollupBackfill"/> folded from stored telemetry that the live rollup never counted. The twins
+/// are rebuilt from scratch on every backfill run (which is what makes the backfill idempotent), are pruned on the
+/// same retention as the live tables, and every rollup read adds a twin's rows to its live table's
+/// (<see cref="LiveAndBackfill"/>).</para>
 /// </summary>
 public static class RollupSchema
 {
     private const string Schema = ObserverStoreConfiguration.SchemaName;
 
-    private static readonly string CreateSignal = $@"
+    public const string SignalTable = "observer_rollup_signal";
+    public const string OperationTable = "observer_rollup_operation";
+    public const string IssueTable = "observer_rollup_issue";
+    public const string SessionTable = "observer_rollup_issue_session";
+
+    /// <summary>The four rollup tables the reads aggregate (and the backfill mirrors).</summary>
+    public static readonly string[] RollupTables = [SignalTable, OperationTable, IssueTable, SessionTable];
+
+    /// <summary>The backfill twin of a rollup table (TOBS-74).</summary>
+    public static string Backfill(string table) => table + "_backfill";
+
+    /// <summary>A derived table yielding <paramref name="columns"/> of every row of <paramref name="table"/> and of
+    /// its backfill twin that match <paramref name="where"/>, for a rollup read to aggregate as one table. The live
+    /// rollup and its twin never count the same event, so their rows simply add.</summary>
+    /// <param name="withBackfill">False reads the live table alone: the fallback when the twin does not exist yet
+    /// (see <see cref="ReadWithBackfillFallbackAsync"/>).</param>
+    public static string LiveAndBackfill(string table, string columns, string where, bool withBackfill = true) =>
+        $"(SELECT {columns} FROM {Schema}.{table} WHERE {where} "
+        + (withBackfill ? $"UNION ALL SELECT {columns} FROM {Schema}.{Backfill(table)} WHERE {where}" : "")
+        + ")";
+
+    /// <summary>Run a rollup read that adds the backfill twins. An API upgraded before the evaluator's schema ensure
+    /// step has created the twins (TOBS-79) hits undefined_table on the first attempt: the read then runs again over
+    /// the live rollup alone, and only if that table is missing too (a fresh install) does it read as empty.
+    /// The error is raised while the statement is planned, before any row reaches the caller, so the retry cannot
+    /// double count. A read made of several statements wraps each one separately.</summary>
+    public static async Task ReadWithBackfillFallbackAsync(Func<bool, Task> read)
+    {
+        try { await read(true); }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            try { await read(false); }
+            catch (PostgresException ex2) when (ex2.SqlState == "42P01") { }
+        }
+    }
+
+    private static string CreateSignal(string table) => $@"
 CREATE SCHEMA IF NOT EXISTS {Schema};
-CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_signal (
+CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     project_id   uuid   NOT NULL,
     service_id   uuid   NOT NULL,
     signal       text   NOT NULL,
@@ -34,21 +75,23 @@ CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_signal (
     // The raw-bucket wait (received to admitted, TOBS-33) arrived after the table shipped: add it in place on
     // existing installs. admit_hist stays nullable so rows written before it read as "no samples". The
     // instance-wide health reads slice by time alone, which the (project, service, signal, bucket) key cannot serve,
-    // so they get their own bucket_start index.
-    private static readonly string AddAdmitColumns = $@"
-ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_hist bigint[];
-ALTER TABLE {Schema}.observer_rollup_signal ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;";
+    // so each signal table (the live one and its backfill twin, TOBS-74) gets its own bucket_start index, built
+    // separately and concurrently (TOBS-85, see BucketIndexSql).
+    private static string AddAdmitColumns(string table) => $@"
+ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_hist bigint[];
+ALTER TABLE {Schema}.{table} ADD COLUMN IF NOT EXISTS admit_max bigint NOT NULL DEFAULT 0;";
 
-    /// <summary>Name of the instance-wide bucket_start index on the signal rollup.</summary>
-    public const string BucketIndexName = "observer_rollup_signal_bucket";
+    /// <summary>Name of the instance-wide bucket_start index on a signal rollup table.</summary>
+    public static string BucketIndexName(string table) => table + "_bucket";
 
-    /// <summary>Builds the bucket index without blocking rollup writes (TOBS-85). CONCURRENTLY cannot run inside a
-    /// transaction or a multi-statement batch, so it is always sent as its own statement on a plain connection.</summary>
-    public static readonly string CreateBucketIndexSql =
-        $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {BucketIndexName} ON {Schema}.observer_rollup_signal (bucket_start)";
+    /// <summary>Builds a signal table's bucket index without blocking rollup writes (TOBS-85). CONCURRENTLY cannot run
+    /// inside a transaction or a multi-statement batch, so it is always sent as its own statement on a plain
+    /// connection.</summary>
+    public static string BucketIndexSql(string table) =>
+        $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {BucketIndexName(table)} ON {Schema}.{table} (bucket_start)";
 
-    private static readonly string CreateOperation = $@"
-CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_operation (
+    private static string CreateOperation(string table) => $@"
+CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     project_id   uuid   NOT NULL,
     service_id   uuid   NOT NULL,
     operation    text   NOT NULL,
@@ -59,8 +102,8 @@ CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_operation (
     PRIMARY KEY (project_id, service_id, operation, bucket_start)
 );";
 
-    private static readonly string CreateIssue = $@"
-CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_issue (
+    private static string CreateIssue(string table) => $@"
+CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     project_id   uuid   NOT NULL,
     service_id   uuid   NOT NULL,
     fingerprint  text   NOT NULL,
@@ -69,8 +112,8 @@ CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_issue (
     PRIMARY KEY (project_id, service_id, fingerprint, bucket_start)
 );";
 
-    private static readonly string CreateIssueSession = $@"
-CREATE TABLE IF NOT EXISTS {Schema}.observer_rollup_issue_session (
+    private static string CreateIssueSession(string table) => $@"
+CREATE TABLE IF NOT EXISTS {Schema}.{table} (
     project_id     uuid   NOT NULL,
     service_id     uuid   NOT NULL,
     fingerprint    text   NOT NULL,
@@ -128,15 +171,13 @@ VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
     last_seen_nano = GREATEST(observer_rollup_issue_session.last_seen_nano, excluded.last_seen_nano);";
 
-    /// <summary>Delete rollup rows older than @cutoff (bucket_start, or last_seen_nano for the session set).
-    /// TOBS-25 retention: the rollup is bounded even though raw span/log retention (TOBS-24) is not built yet.</summary>
-    public static readonly string[] PruneSql =
-    [
-        "DELETE FROM observer.observer_rollup_signal WHERE bucket_start < @cutoff",
-        "DELETE FROM observer.observer_rollup_operation WHERE bucket_start < @cutoff",
-        "DELETE FROM observer.observer_rollup_issue WHERE bucket_start < @cutoff",
-        "DELETE FROM observer.observer_rollup_issue_session WHERE last_seen_nano < @cutoff",
-    ];
+    /// <summary>Delete rollup rows older than @cutoff (bucket_start, or last_seen_nano for the session set), from
+    /// the live tables and their backfill twins alike. TOBS-25 retention: the rollup is bounded even though raw
+    /// span/log retention (TOBS-24) is not built yet.</summary>
+    public static readonly string[] PruneSql = RollupTables
+        .SelectMany(t => new[] { t, Backfill(t) })
+        .Select(t => $"DELETE FROM {Schema}.{t} WHERE {(t.StartsWith(SessionTable, StringComparison.Ordinal) ? "last_seen_nano" : "bucket_start")} < @cutoff")
+        .ToArray();
 
     /// <summary>Delete rollup rows older than the cutoff (Unix nanos). Returns total rows removed.</summary>
     public static async Task<int> PruneAsync(string connectionString, long cutoffNano, CancellationToken ct = default)
@@ -153,18 +194,29 @@ ON CONFLICT (project_id, service_id, fingerprint, session_id) DO UPDATE SET
         return removed;
     }
 
-    /// <summary>Create the rollup schema objects if they do not exist (idempotent).</summary>
+    /// <summary>Create the rollup schema objects, backfill twins included, if they do not exist (idempotent).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
-        foreach (var ddl in new[] { CreateSignal, AddAdmitColumns, CreateOperation, CreateIssue, CreateIssueSession, HistAddFn })
+        var ddls = new[]
+        {
+            CreateSignal(SignalTable), AddAdmitColumns(SignalTable),
+            CreateOperation(OperationTable), CreateIssue(IssueTable), CreateIssueSession(SessionTable),
+            // Backfill twins (TOBS-74): same key and columns, rebuilt by every backfill run.
+            CreateSignal(Backfill(SignalTable)), AddAdmitColumns(Backfill(SignalTable)),
+            CreateOperation(Backfill(OperationTable)), CreateIssue(Backfill(IssueTable)),
+            CreateIssueSession(Backfill(SessionTable)),
+            HistAddFn,
+        };
+        foreach (var ddl in ddls)
         {
             await using var cmd = new NpgsqlCommand(ddl, conn);
             await cmd.ExecuteNonQueryAsync(ct);
         }
 
-        await EnsureIndexConcurrentlyAsync(conn, BucketIndexName, CreateBucketIndexSql, ct);
+        foreach (var table in new[] { SignalTable, Backfill(SignalTable) })
+            await EnsureIndexConcurrentlyAsync(conn, BucketIndexName(table), BucketIndexSql(table), ct);
     }
 
     /// <summary>Create an index with CREATE INDEX CONCURRENTLY IF NOT EXISTS, as its own statement (TOBS-85). An

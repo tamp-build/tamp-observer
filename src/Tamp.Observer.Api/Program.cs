@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Marten;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -106,6 +105,9 @@ var selfEnv = Environment.GetEnvironmentVariable("OBSERVER_SELF_ENV") ?? "dev";
 // on the HTTP port (collectors expose both), overridable explicitly.
 var selfOtlpHttp = Environment.GetEnvironmentVariable("OBSERVER_SELF_OTLP_HTTP")
     ?? (!string.IsNullOrWhiteSpace(selfOtlp) ? selfOtlp.Replace(":4317", ":4318") : null);
+// OTLP ingest auth (ADR 0020, TOBS-92): the API's own sends to the collector (self-telemetry and the browser relay)
+// carry the same bearer token the collector requires, read from the collector's own variable. Unset = no header.
+var ingestToken = CollectorIngestToken.FromEnvironment();
 if (!string.IsNullOrWhiteSpace(selfOtlp))
 {
     builder.Services.AddTampObserver(o =>
@@ -116,10 +118,12 @@ if (!string.IsNullOrWhiteSpace(selfOtlp))
         o.ServiceVersion = "0.1.0-alpha";
         o.DeploymentEnvironment = selfEnv;
         o.CollectorEndpoint = selfOtlp;
+        ingestToken.ApplyTo(o);
     });
 }
 
-// HttpClient for the browser-telemetry relay (POST /ingest/client -> collector OTLP/HTTP).
+// The browser-telemetry relay (POST /ingest/client -> collector OTLP/HTTP) and its HttpClient.
+builder.Services.AddSingleton(new ClientTelemetryRelay(selfOtlpHttp, ingestToken));
 builder.Services.AddHttpClient();
 
 // Read-only Valkey address for the Storage & health page (raw-bucket introspection). Absent on the floor tier.
@@ -254,6 +258,7 @@ app.MapPost("/ingest/client", async (
         HttpContext http,
         IDocumentStore docs,
         IHttpClientFactory httpFactory,
+        ClientTelemetryRelay relay,
         CancellationToken ct) =>
     {
         var key = http.Request.Headers["X-Tamp-Project-Key"].ToString();
@@ -261,7 +266,7 @@ app.MapPost("/ingest/client", async (
             return Results.Unauthorized();
         if (body.Events is null || body.Events.Length == 0)
             return Results.NoContent();
-        if (selfOtlpHttp is null)
+        if (!relay.Enabled)
             return Results.Accepted(); // relay not configured; drop quietly so the floor is unaffected
 
         await using var qs = docs.QuerySession();
@@ -270,12 +275,11 @@ app.MapPost("/ingest/client", async (
             return Results.Unauthorized();
 
         var payload = ClientTelemetry.BuildOtlpLogs(key, "tamp-observer-web", selfEnv, body);
-        var client = httpFactory.CreateClient();
-        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
         try
         {
-            var res = await client.PostAsync($"{selfOtlpHttp.TrimEnd('/')}/v1/logs", content, ct);
-            return res.IsSuccessStatusCode ? Results.Accepted() : Results.StatusCode(StatusCodes.Status502BadGateway);
+            return await relay.SendLogsAsync(httpFactory.CreateClient(), payload, ct)
+                ? Results.Accepted()
+                : Results.StatusCode(StatusCodes.Status502BadGateway);
         }
         catch
         {
@@ -809,8 +813,8 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/events", async (
     .Produces(StatusCodes.Status403Forbidden);
 
 // Issues: the error-grouping surface (ADR 0015). ViewErrors. `q` is the list's query grammar (TOBS-32:
-// is:/service:/version:/area: + free text, see IssueQueryParser), evaluated in the store so it reaches every
-// issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
+// is:/service:/version:/area: + free text, see IssueQueryParser; area: matches triage tags, falling back to the
+// service namespace for untagged issues, TOBS-72), evaluated in the store so it reaches every issue; `sort` is last|first|events. A malformed query is a 400 naming the bad term, never half-applied.
 api.MapGet("/projects/{projectId:guid}/issues", async (
         Guid projectId, string? status, Guid? service, int? limit, string? q, string? sort,
         HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, IDocumentStore docs, CancellationToken ct) =>
@@ -824,8 +828,9 @@ api.MapGet("/projects/{projectId:guid}/issues", async (
             return Results.BadRequest(string.Join("; ", terms.Errors));
         if (!IssueQueryParser.TryParseSort(sort, out var order))
             return Results.BadRequest("sort must be one of: last, first, events");
-        var (catalogServices, catalogVersions) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
-        var filter = IssueQueryResolver.Resolve(projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100);
+        var (catalogServices, catalogVersions, catalogAreas) = await IssueQueryResolver.LoadCatalogAsync(docs, projectId, terms, ct);
+        var filter = IssueQueryResolver.Resolve(
+            projectId, terms, catalogServices, catalogVersions, st, service, order, limit ?? 100, catalogAreas);
         return Results.Ok(await issues.QueryAsync(filter, ct));
     })
     .WithName("ListIssues")
@@ -872,19 +877,15 @@ api.MapGet("/projects/{projectId:guid}/issues/by-fingerprint", async (
 
 // Issue counts by status (the Issues tab badges + Overview open-issue tile). ViewErrors.
 api.MapGet("/projects/{projectId:guid}/issues/counts", async (
-        Guid projectId, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
+        Guid projectId, HttpContext http, IAllowedIdentityStore allow, IIssueStore issues, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ViewErrors, ct);
         if (denied is not null)
             return denied;
-        await using var s = docs.QuerySession();
-        var statuses = await s.Query<Issue>().Where(i => i.ProjectId == projectId).Select(i => i.Status).ToListAsync(ct);
+        var c = await issues.CountByStatusAsync(projectId, ct);
+        int N(IssueStatus s) => c.GetValueOrDefault(s);
         return Results.Ok(new IssueCounts(
-            statuses.Count(x => x == IssueStatus.Unresolved),
-            statuses.Count(x => x == IssueStatus.Regressed),
-            statuses.Count(x => x == IssueStatus.Resolved),
-            statuses.Count(x => x == IssueStatus.Ignored),
-            statuses.Count));
+            N(IssueStatus.Unresolved), N(IssueStatus.Regressed), N(IssueStatus.Resolved), N(IssueStatus.Ignored), c.Values.Sum()));
     })
     .WithName("IssueCounts")
     .Produces<IssueCounts>()
@@ -1082,12 +1083,16 @@ api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
         if (denied is not null)
             return denied;
         if (!Enum.TryParse<IssueStatus>(body.Status, ignoreCase: true, out var st))
-            return Results.BadRequest("status must be one of: unresolved, resolved, ignored, regressed");
+            return Results.BadRequest("status must be one of: unresolved, resolved, ignored");
+        // Regressed is derived: only the evaluator sets it, when a resolved Issue recurs in a later version.
+        if (st == IssueStatus.Regressed)
+            return Results.BadRequest("status 'regressed' is set by the evaluator and cannot be set directly");
         var ok = await issues.SetStatusAsync(projectId, issueId, st, body.ResolvedInVersionSequence, ct);
         return ok ? Results.NoContent() : Results.NotFound();
     })
     .WithName("SetIssueStatus")
     .Produces(StatusCodes.Status204NoContent)
+    .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 

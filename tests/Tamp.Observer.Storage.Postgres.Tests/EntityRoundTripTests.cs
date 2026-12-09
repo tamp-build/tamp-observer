@@ -1,7 +1,6 @@
 using Tamp.Observer.Tests.Shared;
 using Marten;
 using Tamp.Observer.Domain;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -13,23 +12,22 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// This is the spike's "prove we can do it" evidence.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class EntityRoundTripTests : IAsyncLifetime
+public sealed class EntityRoundTripTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder()
-        .Build();
+    private string _conn = null!;
 
     private IDocumentStore _store = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync(); // singleton settings and fixed project keys
+        _store = ObserverStore.For(_conn);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     /// <summary>
@@ -59,7 +57,7 @@ public sealed class EntityRoundTripTests : IAsyncLifetime
 
         // Now simulate a legacy document: strip the key from the stored JSON, the way a document
         // written before the property existed would look.
-        await using (var conn = new Npgsql.NpgsqlConnection(_postgres.GetConnectionString()))
+        await using (var conn = new Npgsql.NpgsqlConnection(_conn))
         {
             await conn.OpenAsync();
             await using var cmd = conn.CreateCommand();

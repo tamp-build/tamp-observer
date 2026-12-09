@@ -15,7 +15,8 @@
   import Icon from "../components/ui/Icon.svelte";
   import { int64, timeAgo } from "../format";
   import { guard, timeout } from "../net";
-  import { fmtOffset, serverErrorOffset, sessionStart, type RrEvent, type ServerError } from "../replay/events";
+  import { loadSessionDetail } from "../replay/detail";
+  import { fmtOffset, serverErrorOffset, sessionStart, traceLink, type RrEvent, type ServerError } from "../replay/events";
   import {
     fmtClock,
     filterSessions,
@@ -43,6 +44,7 @@
   let sessions = $state<Session[]>([]);
   let events = $state<unknown[] | null>(null);
   let detail = $state<Detail | null>(null);
+  let detailError = $state<string | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let query = $state("");
@@ -85,7 +87,8 @@
   );
   // Header links: the first correlated error that resolved to an Issue, and the first one carrying a trace.
   const primaryIssue = $derived(serverErrors.find((e) => e.issueId));
-  const primaryTrace = $derived(primaryIssue?.traceId ? primaryIssue : serverErrors.find((e) => e.traceId));
+  // A server-supplied id only becomes a link when it is a real trace id, so the first error with a valid one is used.
+  const primaryTrace = $derived(traceLink(primaryIssue?.traceId) ?? traceLink(serverErrors.find((e) => traceLink(e.traceId))?.traceId));
 
   const visible = $derived(filterSessions(sessions, { query, errorsOnly }));
 
@@ -105,15 +108,15 @@
 
   async function loadDetail(id: string) {
     // Metadata is an enrichment: a session without it (404) still replays, just without the header extras.
-    try {
-      const { data } = await api.GET("/api/projects/{projectId}/sessions/{sessionId}", {
+    // Any other failure is surfaced (detailError) instead of reading as "not recorded".
+    const out = await loadSessionDetail(() =>
+      api.GET("/api/projects/{projectId}/sessions/{sessionId}", {
         params: { path: { projectId, sessionId: id } },
         ...timeout(),
-      });
-      detail = data ?? null;
-    } catch {
-      detail = null;
-    }
+      }),
+    );
+    detail = out.detail;
+    detailError = out.error;
   }
 
   async function loadSession(id: string) {
@@ -121,6 +124,7 @@
     error = null;
     events = null;
     detail = null;
+    detailError = null;
     const meta = loadDetail(id);
     error = await guard("load session events", async () => {
       const { data, response } = await api.GET("/api/projects/{projectId}/sessions/{sessionId}/events", {
@@ -166,8 +170,8 @@
           <span class="pill regr tight">{primaryIssue.errorType ?? "Issue"}</span>{#if offsetOf(primaryIssue)}at {offsetOf(primaryIssue)}{/if}
         </a>
       {/if}
-      {#if primaryTrace?.traceId}
-        <a class="btn mono" href={router.projectHref(projectId, `/traces/${primaryTrace.traceId}`)} use:link data-keep-filters="true">Trace {primaryTrace.traceId.slice(0, 8)}</a>
+      {#if primaryTrace}
+        <a class="btn mono" href={router.projectHref(projectId, primaryTrace.path)} use:link data-keep-filters="true">Trace {primaryTrace.id.slice(0, 8)}</a>
       {/if}
     </div>
   </section>
@@ -182,6 +186,11 @@
   {:else if error}
     <section class="panel pad"><ErrorState message={`Could not load session (${error}).`} onretry={() => loadSession(sessionId)} /></section>
   {:else if events}
+    {#if detailError}
+      <section class="panel pad" role="alert">
+        <ErrorState message={`Could not load session details (${detailError}). Masking, identity and server errors are unavailable.`} onretry={() => loadDetail(sessionId)} />
+      </section>
+    {/if}
     <ReplayPlayer {projectId} {events} {serverErrors} maskingNote={maskingNote(attrs)} {seekToMs} />
   {/if}
 {:else}

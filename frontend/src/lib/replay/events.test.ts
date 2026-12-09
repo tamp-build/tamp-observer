@@ -10,6 +10,8 @@ import {
   fmtOffset,
   matchesFilter,
   pathOf,
+  traceLink,
+  validTraceId,
   serverErrorOffset,
   sessionStart,
   traceIdFrom,
@@ -189,7 +191,7 @@ describe("buildRows", () => {
   it("reads console and network custom events", () => {
     const r = buildRows([
       { type: 5, timestamp: 0, data: { tag: "tamp.console", payload: { level: "assert", message: "bad" } } },
-      { type: 5, timestamp: 1, data: { tag: "network", payload: { method: "GET", url: "/a", status: 0, durationMs: 12, traceId: "abc" } } },
+      { type: 5, timestamp: 1, data: { tag: "network", payload: { method: "GET", url: "/a", status: 0, durationMs: 12, traceId: TRACE } } },
       { type: 5, timestamp: 2, data: { tag: "network", payload: { url: "/b" } } },
       { type: 5, timestamp: 3, data: { payload: {} } },
       { type: 6, timestamp: 4, data: { plugin: "rrweb/console@1", payload: { payload: { a: 1 } } } },
@@ -197,7 +199,7 @@ describe("buildRows", () => {
       { type: 4, timestamp: 6, data: {} },
     ]);
     expect(r[0]).toMatchObject({ kind: "console", text: "assert: bad", isError: true });
-    expect(r[1]).toMatchObject({ label: "GET 0", isError: true, text: "/a · 12 ms", traceId: "abc" });
+    expect(r[1]).toMatchObject({ label: "GET 0", isError: true, text: "/a · 12 ms", traceId: TRACE });
     expect(r[2]).toMatchObject({ label: "GET", isError: false, text: "/b" });
     expect(r[3]).toMatchObject({ kind: "custom", text: "custom" });
     expect(r[4]).toMatchObject({ text: 'log: {"a":1}' });
@@ -272,5 +274,47 @@ describe("upcoming server error", () => {
       { atUnixNano: (T0 + 3000) * 1_000_000, errorType: "A" },
     ];
     expect(upcomingServerError(many, start, 2000)!.error.errorType).toBe("A");
+  });
+});
+
+describe("trace link validation (TOBS-82)", () => {
+  const custom = (traceId: unknown): RrEvent => ({
+    type: 5,
+    timestamp: T0 + 1,
+    data: { tag: "tamp.network", payload: { method: "GET", url: "/api/x", status: 200, traceId } },
+  });
+  const trace = (traceId: unknown) => buildRows([{ type: 4, timestamp: T0, data: {} }, custom(traceId)], [], T0).find((r) => r.kind === "network")?.traceId;
+
+  it("keeps a valid 32-hex trace id, case-insensitively", () => {
+    expect(trace(TRACE)).toBe(TRACE);
+    expect(trace(TRACE.toUpperCase())).toBe(TRACE);
+  });
+
+  it("drops anything that is not 32 hex chars", () => {
+    expect(trace("../../issues/1")).toBeUndefined();
+    expect(trace(`${TRACE}/x`)).toBeUndefined();
+    expect(trace(TRACE.slice(1))).toBeUndefined();
+    expect(trace("g".repeat(32))).toBeUndefined();
+    expect(trace(42)).toBeUndefined();
+  });
+
+  it("applies to server error rows too", () => {
+    const rows = buildRows([{ type: 4, timestamp: T0, data: {} }], [{ atUnixNano: T0 * 1_000_000, traceId: "../evil" }], T0);
+    expect(rows.find((r) => r.kind === "server")?.traceId).toBeUndefined();
+  });
+});
+
+describe("traceLink", () => {
+  const id = "0af7651916cd43dd8448eb211c80319c";
+  it("builds the /traces path for a valid id, normalized to lower case", () => {
+    expect(traceLink(id.toUpperCase())).toEqual({ id, path: `/traces/${id}` });
+  });
+  it("renders no link for anything that is not a 32-hex trace id", () => {
+    for (const bad of ["../admin", `${id}/../x`, "abc", `${id}0`, "", null, undefined, 42, { a: 1 }]) {
+      expect(traceLink(bad)).toBeUndefined();
+    }
+  });
+  it("drops an invalid server-error trace id from the replay rows' link", () => {
+    expect(validTraceId("javascript:alert(1)")).toBeUndefined();
   });
 });

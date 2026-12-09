@@ -3,7 +3,6 @@ using Marten;
 using Npgsql;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -15,19 +14,17 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// the retention pass prunes closed events past their keep window (never open ones) and logs its purges.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class HealthEventLogIntegrationTests : IAsyncLifetime
+public sealed class HealthEventLogIntegrationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
     private static readonly DateTimeOffset T0 = new(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
     private string _conn = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _conn = _postgres.GetConnectionString();
+        _conn = await pg.CreateDatabaseAsync(); // several tests start before the table exists
     }
 
-    public async Task DisposeAsync() => await _postgres.DisposeAsync();
+    public Task DisposeAsync() => pg.DropDatabaseAsync(_conn);
 
     [Fact]
     public async Task Ensure_is_idempotent_and_safe_to_race()

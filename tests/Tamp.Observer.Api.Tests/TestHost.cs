@@ -243,6 +243,12 @@ public sealed class FakeIssueStore : IIssueStore
     public Task<Issue?> GetByFingerprintAsync(Guid projectId, string fingerprint, CancellationToken ct = default) =>
         Task.FromResult(Issues.FirstOrDefault(i => i.ProjectId == projectId && i.Fingerprint == fingerprint));
 
+    public Task<IReadOnlyDictionary<IssueStatus, int>> CountByStatusAsync(Guid projectId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyDictionary<IssueStatus, int>>(Issues
+            .Where(i => i.ProjectId == projectId)
+            .GroupBy(i => i.Status)
+            .ToDictionary(g => g.Key, g => g.Count()));
+
     public Task<bool> SetStatusAsync(Guid projectId, Guid issueId, IssueStatus status, long? resolvedInVersionSequence = null, CancellationToken ct = default)
     {
         var issue = Issues.FirstOrDefault(i => i.ProjectId == projectId && i.Id == issueId);

@@ -4,7 +4,6 @@ using System.Text;
 using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
 using Xunit;
 
 namespace Tamp.Observer.Storage.Postgres.Tests;
@@ -14,23 +13,23 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// idempotent (role updates in place), and an unregistered email is not found.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class AllowedIdentityStoreTests : IAsyncLifetime
+public sealed class AllowedIdentityStoreTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
+    private string _conn = null!;
     private Marten.IDocumentStore _store = null!;
     private MartenAllowedIdentityStore _allow = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgres.StartAsync();
-        _store = ObserverStore.For(_postgres.GetConnectionString());
+        _conn = await pg.CreateDatabaseAsync(); // the tests list every admitted identity
+        _store = ObserverStore.For(_conn);
         _allow = new MartenAllowedIdentityStore(_store);
     }
 
     public async Task DisposeAsync()
     {
         _store.Dispose();
-        await _postgres.DisposeAsync();
+        await pg.DropDatabaseAsync(_conn);
     }
 
     [Fact]

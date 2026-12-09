@@ -4,8 +4,6 @@ using StackExchange.Redis;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
 using Tamp.Observer.Storage.Postgres;
-using Testcontainers.PostgreSql;
-using Testcontainers.Redis;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -17,24 +15,23 @@ namespace Tamp.Observer.Api.Tests;
 /// collected" rather than failing when a source is missing.
 /// </summary>
 [Trait("Category", "Integration")]
-public sealed class HealthReportIntegrationTests : IAsyncLifetime
+public sealed class HealthReportIntegrationTests(PostgresFixture pg, ValkeyFixture valkey)
+    : IClassFixture<PostgresFixture>, IClassFixture<ValkeyFixture>, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _postgres = TestPostgres.Builder().Build();
-    private readonly RedisContainer _valkey = new RedisBuilder("valkey/valkey:8-alpine").Build();
     private IDocumentStore _docs = null!;
     private string _conn = null!;
 
     public async Task InitializeAsync()
     {
-        await Task.WhenAll(_postgres.StartAsync(), _valkey.StartAsync());
-        _conn = _postgres.GetConnectionString();
+        // A database of its own per test: one test reads a fresh install with no rollup schema at all.
+        _conn = await pg.CreateDatabaseAsync();
         _docs = ObserverStore.For(_conn);
     }
 
     public async Task DisposeAsync()
     {
         _docs.Dispose();
-        await Task.WhenAll(_postgres.DisposeAsync().AsTask(), _valkey.DisposeAsync().AsTask());
+        await pg.DropDatabaseAsync(_conn);
     }
 
     private static long[] Waits(long nanos, int count)
@@ -62,7 +59,7 @@ public sealed class HealthReportIntegrationTests : IAsyncLifetime
             new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), DateTimeOffset.UtcNow);
 
         // A raw stream with one delivered-but-unacked entry in the evaluator group.
-        var valkeyConn = _valkey.GetConnectionString();
+        var valkeyConn = valkey.ConnectionString; // only this test touches Valkey
         await using (var mux = await ConnectionMultiplexer.ConnectAsync(valkeyConn))
         {
             var db = mux.GetDatabase();

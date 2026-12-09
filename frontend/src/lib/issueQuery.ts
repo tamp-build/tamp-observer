@@ -59,13 +59,25 @@ export function termValues(query: string, key: QueryKey): string[] {
   return out;
 }
 
+/** One `key:value` term, quoted when the value has whitespace or a comma so it stays a single token (the parser
+ *  splits terms on whitespace). Quotes inside the value cannot be escaped by the grammar, so they are dropped. A
+ *  comma still separates alternatives on the server even inside quotes; quoting only keeps the term in one piece. */
+export function queryTerm(key: QueryKey, value: string): string {
+  const v = value.replace(/"/g, "").trim();
+  return `${key}:${/[\s,]/.test(v) ? `"${v}"` : v}`;
+}
+
+/** The query text for a release's issue list: its version and service, each quoted as needed. */
+export function releaseQuery(version: string, serviceName: string): string {
+  return `${queryTerm("version", version)} ${queryTerm("service", serviceName)}`;
+}
+
 /** Replace every `key:` term with a single `key:value` (quoted when it has spaces), or drop them when value is
  *  null. Other terms keep their order; the new term goes last. */
 export function setTerm(query: string, key: QueryKey, value: string | null): string {
   const kept = tokenize(query).filter((t) => keyOf(t) !== key);
   if (value != null && value.trim() !== "") {
-    const v = value.trim();
-    kept.push(`${key}:${/\s/.test(v) ? `"${v}"` : v}`);
+    kept.push(queryTerm(key, value));
   }
   return kept.join(" ");
 }
@@ -82,11 +94,16 @@ export function nextSort(sort: IssueSortKey): IssueSortKey {
   return sort === "last" ? "events" : sort === "events" ? "first" : "last";
 }
 
-/** Distinct, sorted, non-empty areas (service namespaces) for the Area menu. */
-export function areasFrom(namespaces: (string | null | undefined)[]): string[] {
-  return [...new Set(namespaces.filter((n): n is string => !!n && n.trim() !== "").map((n) => n.trim()))].sort((a, b) =>
-    a.localeCompare(b),
-  );
+/** Distinct, sorted, non-empty areas for the Area menu: the Area vocabulary's names and the service namespaces,
+ *  which area: matches either way (TOBS-72). The server compares names case-insensitively, so names differing only
+ *  in case are one entry, spelled as first given (list the vocabulary first). */
+export function areasFrom(names: (string | null | undefined)[]): string[] {
+  const byKey = new Map<string, string>();
+  for (const n of names) {
+    const v = n?.trim();
+    if (v && !byKey.has(v.toLowerCase())) byKey.set(v.toLowerCase(), v);
+  }
+  return [...byKey.values()].sort((a, b) => a.localeCompare(b));
 }
 
 /** How a release moved the error rate: a change of at least one percentage point counts, either way. Unknown
