@@ -119,17 +119,22 @@ public sealed class DuckDbIssueReadTests(DuckDbPostgresFixture db) : IClassFixtu
             Log(project, svc, 100, "boom", fingerprint: "ex-log-only", attrs: ExceptionAttrs("OnlyLog", "m", "s")),
             Log(project, svc, 100, "no exception attributes", fingerprint: "ex-bare"));
 
-        Assert.Equal(new ExceptionDetail("LogError", "from log", "at Log()"),
-            await Reads.GetLatestExceptionAsync(project, "ex-log-newer"));
-        Assert.Equal(new ExceptionDetail("SpanError", "newest", "at Span()"),
-            await Reads.GetLatestExceptionAsync(project, "ex-span-newer"));
-        Assert.Equal(new ExceptionDetail("OnlySpan", "m", "s"), await Reads.GetLatestExceptionAsync(project, "ex-span-only"));
-        Assert.Equal(new ExceptionDetail("OnlyLog", "m", "s"), await Reads.GetLatestExceptionAsync(project, "ex-log-only"));
+        Assert.Equal(("LogError", "from log", "at Log()", (Guid?)svc),
+            Core(await Reads.GetLatestExceptionAsync(project, "ex-log-newer")));
+        Assert.Equal(("SpanError", "newest", "at Span()", (Guid?)svc),
+            Core(await Reads.GetLatestExceptionAsync(project, "ex-span-newer")));
+        Assert.Equal(("OnlySpan", "m", "s", (Guid?)svc), Core(await Reads.GetLatestExceptionAsync(project, "ex-span-only")));
+        Assert.Equal(("OnlyLog", "m", "s", (Guid?)svc), Core(await Reads.GetLatestExceptionAsync(project, "ex-log-only")));
 
         // An occurrence without exception.* attributes still resolves, with every field null.
-        Assert.Equal(new ExceptionDetail(null, null, null), await Reads.GetLatestExceptionAsync(project, "ex-bare"));
+        Assert.Equal(((string?)null, (string?)null, (string?)null, (Guid?)svc), Core(await Reads.GetLatestExceptionAsync(project, "ex-bare")));
         Assert.Null(await Reads.GetLatestExceptionAsync(project, "ex-unknown"));
     }
+
+    // The type, message and stack of the newest occurrence, plus the service it came from (TOBS-27 added the
+    // release ids to ExceptionDetail; the version is whatever the fixture stamped).
+    private static (string?, string?, string?, Guid?)? Core(ExceptionDetail? d) =>
+        d is null ? null : (d.Type, d.Message, d.Stacktrace, d.ServiceId);
 
     [Fact]
     public async Task Issue_series_buckets_spans_and_logs_per_fingerprint_with_distinct_sessions()
