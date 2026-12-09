@@ -75,12 +75,11 @@ describe("fromErrorEvent", () => {
       message: "x is undefined",
       stack: err.stack,
       url: `${ORIGIN}/app.js`,
-      type: "TypeError",
     });
   });
 
   it("reads a thrown non-error and a message-only event", () => {
-    expect(fromErrorEvent({ error: { code: 7 }, target: win }, win)).toMatchObject({ message: '{"code":7}', stack: null, type: undefined });
+    expect(fromErrorEvent({ error: { code: 7 }, target: win }, win)).toMatchObject({ message: '{"code":7}', stack: null });
     expect(fromErrorEvent({ message: "Script error.", target: win }, win)).toMatchObject({ message: "Script error.", url: null });
   });
 
@@ -102,9 +101,8 @@ describe("fromErrorEvent", () => {
 describe("fromRejection", () => {
   it("reads errors and other reasons", () => {
     const err = new Error("nope");
-    expect(fromRejection(err)).toEqual({ kind: "unhandled", message: "nope", stack: err.stack, type: "Error" });
-    expect(fromRejection(new RangeError("r")).type).toBe("RangeError");
-    expect(fromRejection("plain")).toEqual({ kind: "unhandled", message: "plain", stack: null, type: undefined });
+    expect(fromRejection(err)).toEqual({ kind: "unhandled", message: "nope", stack: err.stack });
+    expect(fromRejection("plain")).toEqual({ kind: "unhandled", message: "plain", stack: null });
     expect(fromRejection(undefined).message).toBe("undefined");
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
@@ -182,7 +180,19 @@ describe("installErrorCapture", () => {
 
     const body = sent[0].body as unknown as Record<string, unknown>;
     expect(body).toMatchObject({ serviceName: "shop-web", serviceVersion: "1.4.2", deploymentEnvironment: "production" });
-    expect(sent[0].body.events[0]).toMatchObject({ message: "boom", exceptionType: "TypeError" });
+    expect(sent[0].body.events[0]).toMatchObject({ message: "boom" });
+  });
+
+  it("sends no exceptionType for a JavaScript error, so it keeps grouping by message (TOBS-104)", async () => {
+    const { win, sent, capture } = setup();
+    win.fire("error", { message: "x is undefined", error: new TypeError("x is undefined"), target: win });
+    win.fire("unhandledrejection", { reason: new RangeError("out of range") });
+    await capture.flush();
+
+    expect(sent[0].body.events).toHaveLength(2);
+    for (const e of sent[0].body.events) expect(e).not.toHaveProperty("exceptionType");
+    expect(fromErrorEvent({ error: new TypeError("t"), target: {} }, {})).not.toHaveProperty("type");
+    expect(fromRejection(new TypeError("t"))).not.toHaveProperty("type");
   });
 
   it("leaves an unstated identity out of the body rather than sending null", async () => {

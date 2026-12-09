@@ -19,7 +19,10 @@ export interface ClientEventPayload {
   url?: string;
   status?: number;
   stack?: string;
-  /** The error's class (Error.name, or a .NET full type name): exception.type, which Issues group by (TOBS-104). */
+  /** A .NET exception's full type name, sent as exception.type so it groups like a server exception (TOBS-104).
+   *  Only the Blazor connector's WebAssembly forwarding sets it. A JavaScript error never carries one: JS error
+   *  names are too coarse to group by (nearly everything is a TypeError or an Error), so JS errors group by their
+   *  normalized message instead. */
   exceptionType?: string;
   atUnixMs: number;
 }
@@ -65,7 +68,6 @@ export function toPayload(e: AppError): ClientEventPayload {
     url: e.url,
     status: e.status,
     stack: e.stack,
-    exceptionType: e.type,
     atUnixMs: Date.parse(e.at) || Date.now(),
   };
 }

@@ -311,6 +311,30 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal([1L], issue.AffectedVersionSequences);
     }
 
+    /// <summary>TOBS-104: the browser relay now adds exception.message to error logs. Without an exception.type the
+    /// fingerprint is the logger category plus the normalized body, so exception.message must not move it: a JS error
+    /// relayed with it lands in the same Issue as one relayed without it.</summary>
+    [Fact]
+    public async Task Exception_message_does_not_change_how_an_untyped_error_log_groups()
+    {
+        await SeedProjectAsync("acme");
+        LandErrorLog("acme", "web", "Cannot read properties of undefined (reading 'id') at row 41", exceptionMessage: null);
+        LandErrorLog("acme", "web", "Cannot read properties of undefined (reading 'id') at row 42",
+            exceptionMessage: "Cannot read properties of undefined (reading 'id') at row 42");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(2, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var service = await q.Query<Service>().SingleAsync();
+        var issue = await q.Query<Issue>().SingleAsync();
+        Assert.Equal(2, issue.Count);
+        Assert.Null(issue.ErrorType);
+        var expected = IssueFingerprint.Compute(service.Id, LogGrouping.Key("Cannot read properties of undefined (reading 'id') at row 41", null));
+        Assert.Equal(expected, issue.Fingerprint);
+        Assert.All(await q.Query<IngestedLog>().ToListAsync(), l => Assert.Equal(expected, l.Fingerprint));
+    }
+
     /// <summary>TOBS-65: the evaluator numbers each new Issue per Project, and a later pass that re-projects the
     /// Issue (rewriting the whole document) keeps its number.</summary>
     [Fact]
@@ -693,6 +717,32 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         var data = new LogsData
         {
             ResourceLogs = { new ResourceLogs { Resource = resource, ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        };
+        Land("logs", data.ToByteArray());
+    }
+
+    private void LandErrorLog(string projectKey, string service, string body, string? exceptionMessage)
+    {
+        var record = new LogRecord
+        {
+            TimeUnixNano = 2000,
+            SeverityNumber = 17,
+            SeverityText = "ERROR",
+            Body = new AnyValue { StringValue = body },
+        };
+        record.Attributes.Add(Attr("client.kind", "script"));
+        if (exceptionMessage is not null)
+            record.Attributes.Add(Attr(ResourceKeys.ExceptionMessage, exceptionMessage));
+        var data = new LogsData
+        {
+            ResourceLogs =
+            {
+                new ResourceLogs
+                {
+                    Resource = BuildResource(projectKey, service, "v1", "prod"),
+                    ScopeLogs = { new ScopeLogs { LogRecords = { record } } },
+                },
+            },
         };
         Land("logs", data.ToByteArray());
     }

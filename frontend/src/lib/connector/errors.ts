@@ -3,21 +3,23 @@
 // from WebAssembly here). Batched to the session front door's client relay (POST /ingest/client) in the wire shape
 // the observer SPA's own sink uses, stamped with the session id so each error links to its replay, and with the
 // host app's service, version and environment so the errors land under the app rather than the observer (TOBS-104).
-// Each error carries its class (Error.name, or a .NET type name), which the relay states as exception.type.
+// Only a .NET exception the host forwards carries a type (its full type name, sent as exception.type so it groups like
+// the same exception on the server). Script errors and rejections send none: JavaScript error names are too coarse to
+// group by, so those group by their normalized message, exactly as before.
 //
 // Messages and stacks go through the replay capture's scrubbing (secret-shaped values, emails, long numbers,
 // query strings) and are bounded, because this runs inside someone else's application.
 import type { ClientEventPayload } from "../sink";
 import { scrubText, scrubUrl } from "../replay/capture";
-import { errorType } from "../errorType";
 
 export const ERROR_FLUSH_MS = 5000;
 export const MAX_BATCH = 25;
 export const MAX_QUEUE = 100;
 export const MAX_MESSAGE = 1000;
 export const MAX_STACK = 8000;
-/** Longest error type sent; the relay drops anything longer. */
-export const MAX_TYPE = 256;
+/** Longest error type sent. Generous: a generic .NET type's full name carries its assembly-qualified arguments, which
+ *  the relay strips to the open generic name before applying its own, shorter cap. */
+export const MAX_TYPE = 2048;
 
 /** One error as the host or a browser hook reports it, before scrubbing. */
 export interface ReportedError {
@@ -28,8 +30,8 @@ export interface ReportedError {
   message: string;
   stack?: string | null;
   url?: string | null;
-  /** The error's class: a JavaScript Error.name, or a .NET exception's full type name. Becomes exception.type, which
-   *  Issues group by. */
+  /** A .NET exception's full type name (the Blazor connector's WebAssembly forwarding). Becomes exception.type, which
+   *  Issues group by. Never set for a JavaScript error, whose name is too coarse to group by. */
   type?: string | null;
 }
 
@@ -89,18 +91,12 @@ export function fromErrorEvent(e: ErrorEventLike, globalTarget: unknown): Report
     message: err instanceof Error ? describe(err) : e.message || describe(err),
     stack: err instanceof Error ? (err.stack ?? null) : null,
     url: e.filename || null,
-    type: errorType(err),
   };
 }
 
 /** An unhandled rejection's reason as a reported error. */
 export function fromRejection(reason: unknown): ReportedError {
-  return {
-    kind: "unhandled",
-    message: describe(reason),
-    stack: reason instanceof Error ? (reason.stack ?? null) : null,
-    type: errorType(reason),
-  };
+  return { kind: "unhandled", message: describe(reason), stack: reason instanceof Error ? (reason.stack ?? null) : null };
 }
 
 /** Where listeners are added: the window for errors, the document for visibility. */

@@ -12,7 +12,8 @@ export interface BrowserConfig {
   /** Base URL of the tamp-observer API serving /ingest/replay and /ingest/client: absolute, or a same-origin path
    *  such as "/observer" behind a reverse proxy. Required (an empty string means this origin's root). */
   endpoint: string;
-  /** The service the browser's errors are filed under (service.name). Optional: the relay has a default. */
+  /** The service the browser's errors are filed under (service.name), if the project already has it. Optional: the
+   *  relay has a default. */
   serviceName?: string | null;
   environment?: string | null;
   version?: string | null;
