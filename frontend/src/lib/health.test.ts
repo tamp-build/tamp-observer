@@ -237,11 +237,13 @@ describe("storage tiers (TOBS-147)", () => {
   });
 
   it("shows the Valkey tile only with Valkey, and defines rejected and quarantined with no dropped figure", () => {
-    const kpis = { ingestRatePerSec: 2, freshnessP95Sec: 0.4, bufferedPending: "12", dominantStream: "raw", rejected24h: 2, deadLetters: "5" };
+    const kpis = { ingestRatePerSec: 2, freshnessP95Sec: 0.4, bufferedPending: "12", dominantStream: "raw", rejected24h: 2, deadLetters: "5", rejectedRecords24h: "7" };
     const onFloor = kpiTiles(kpis, floor, 10);
     expect(onFloor.map((t) => t.key)).toEqual(["ingest", "freshness", "rejected", "quarantined"]);
     expect(onFloor.some((t) => /valkey|dropped/i.test(t.label))).toBe(false);
     expect(onFloor.find((t) => t.key === "rejected")).toMatchObject({ label: "Rejected · 24h", value: "2" });
+    expect(onFloor.find((t) => t.key === "rejected")?.note).toMatch(/ · 7 records$/);
+    expect(kpiTiles({ ...kpis, rejectedRecords24h: undefined }, floor, 10).find((t) => t.key === "rejected")?.note).toMatch(/ · 0 records$/);
     expect(onFloor.find((t) => t.key === "quarantined")).toMatchObject({ label: "Quarantined · held", value: "5" });
     expect(onFloor.find((t) => t.key === "freshness")?.note).toBe("received → queryable · target under 10s");
 

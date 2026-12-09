@@ -28,12 +28,14 @@ public sealed partial class SpoolIngestWorker(
                 if (stats.Total > 0)
                     LogDrained(stats.Total, stats.Admitted, stats.Quarantined);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
             catch (Exception ex)
             {
+                // Including a cancellation that is not this worker stopping (a store client's own timeout): that is a
+                // failed drain like any other, retried next interval, never the end of ingest (TOBS-133).
                 LogDrainFailed(ex);
             }
 

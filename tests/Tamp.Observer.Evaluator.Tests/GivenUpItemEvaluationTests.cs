@@ -65,9 +65,10 @@ public sealed class GivenUpItemEvaluationTests(PostgresFixture pg) : IClassFixtu
 
         var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => evaluator.DrainAsync());
 
-        var (item, error) = Assert.Single(bucket.Failures);
+        var (item, error, transient) = Assert.Single(bucket.Failures);
         Assert.Equal("h1", item.Handle);
         Assert.Same(thrown, error);
+        Assert.False(transient); // an error the store did not call transient counts towards quarantine (TOBS-133)
         Assert.Empty(bucket.Acknowledged); // stays in the bucket, to be delivered again
     }
 
@@ -117,7 +118,7 @@ public sealed class GivenUpItemEvaluationTests(PostgresFixture pg) : IClassFixtu
     {
         private bool _read;
         public List<object> Acknowledged { get; } = [];
-        public List<(RawBucketItem Item, Exception Error)> Failures { get; } = [];
+        public List<(RawBucketItem Item, Exception Error, bool Transient)> Failures { get; } = [];
 
         public Task<IReadOnlyList<RawBucketItem>> ReadReadyAsync(int maxItems, CancellationToken ct = default)
         {
@@ -132,9 +133,9 @@ public sealed class GivenUpItemEvaluationTests(PostgresFixture pg) : IClassFixtu
             return Task.CompletedTask;
         }
 
-        public Task RecordFailureAsync(RawBucketItem item, Exception error, CancellationToken ct = default)
+        public Task RecordFailureAsync(RawBucketItem item, Exception error, bool transient, CancellationToken ct = default)
         {
-            Failures.Add((item, error));
+            Failures.Add((item, error, transient));
             return Task.CompletedTask;
         }
     }

@@ -19,7 +19,8 @@ admin this way; further users can then be managed under **Users & roles**.
 
 Then point your app's OTLP exporter at `localhost:4317` (gRPC) or `:4318` (HTTP) and open `http://localhost:8080`.
 Telemetry must carry a `tamp.project.key` resource attribute matching the Project key, or it is quarantined,
-not admitted (ADR 0004/0007).
+not admitted (ADR 0004/0007). Each resource is judged on its own, so one sender's bad resource never takes
+another's data with it; see [Quarantine and poison items](#quarantine-and-poison-items).
 
 The collector ports are published on `127.0.0.1` only and ingest is unauthenticated until you set a token. To
 accept OTLP from another host, read [Ingest authentication](#ingest-authentication) first.
@@ -311,13 +312,51 @@ entry, Valkey holds the only copy. Two things keep it (TOBS-132):
   consumer that holds nothing and has been idle as long is removed from the group. The Helm chart runs the evaluator
   with the `Recreate` strategy, so two pods never read under the same name.
 
-  An entry that keeps failing is retried with a backoff (1 s, doubling to 1 min), so a short outage of the store
-  does not exhaust it. Once it has been delivered more than `OBSERVER_VALKEY_MAX_DELIVERIES` times it is quarantined
-  with the last error the evaluator hit on it (or a note that the evaluator stopped while handling it, when it was
-  killed), so it stops holding back the entries behind it. That limit is a trade-off too: an outage of the telemetry
-  store longer than the retries (about 4 minutes at the default 10) quarantines the entry at the head of the stream,
-  and a quarantined event keeps its metadata, not its payload. Raise it if your store's outages run longer. An entry
-  that is malformed (no envelope, or one that is not JSON) is quarantined on its first delivery.
+  An entry that keeps failing is retried with a backoff (1 s, doubling to 1 min). Once it has been delivered more
+  than `OBSERVER_VALKEY_MAX_DELIVERIES` times it is quarantined, with its bytes, and the last error the evaluator hit
+  on it (or a note that the evaluator stopped while handling it, when it was killed), so it stops holding back the
+  entries behind it. A transient failure (the store unreachable, a timeout) does not count (TOBS-133): the entry is
+  redelivered without raising its delivery count, so an outage of any length quarantines nothing. An entry that is
+  malformed (no envelope, or one that is not JSON) is quarantined on its first delivery. See
+  [Quarantine and poison items](#quarantine-and-poison-items) for the file spool's equivalent.
+
+### Quarantine and poison items
+
+What the evaluator cannot admit goes to quarantine, a durable record with a reason (ADR 0004). Since TOBS-133:
+
+* **Judged per resource.** The collector's `batch` processor merges requests that arrive within about 200 ms,
+  from any senders, into one landed item. Each resource in it is admitted or quarantined on its own, with its
+  own reason (`unknown project 'x'`, `missing service.name`, `missing tamp.project.key`), so a valid project's
+  data is never quarantined because another sender's resource shared its item. A whole item is quarantined only
+  when it does not parse, holds no resource, or keeps failing (below). The Storage & health page counts each
+  quarantined resource or item once under **rejected**, with the spans, logs and metric points in them beside it.
+* **The bytes are kept for replay.** A quarantined resource keeps a standalone OTLP payload of its signal
+  (`TracesData`, `LogsData` or `MetricsData`, protobuf, as the collector lands them) holding just that resource,
+  as the sender sent it; a quarantined whole item keeps the item. They live in the Postgres table
+  `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
+  after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
+  than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay. To take one out for
+  inspection or replay:
+
+  ```
+  psql "$DB" -c "\copy (SELECT encode(payload, 'base64') FROM observer.observer_quarantine_payload WHERE id = '<id>') TO 'item.b64'"
+  ```
+
+  There is no replay command yet; a payload can be resent to the collector's OTLP/HTTP endpoint
+  (`/v1/traces`, `/v1/logs` or `/v1/metrics`, `Content-Type: application/x-protobuf`) once its cause is fixed.
+* **Strings the stores cannot hold are sanitized.** OTLP allows U+0000 in a string, which Postgres refuses in
+  `text` and `jsonb`; an unpaired UTF-16 surrogate cannot be stored anywhere. Both become U+FFFD as the payload
+  is parsed, the same for every tier, and each span, log record or metric point that had something replaced
+  (in its own strings or its resource's) carries the attribute `tamp.sanitized.chars` with how many. Search
+  for that attribute to find them.
+* **A poison item stops nothing for long.** A write the store refuses every time (a data error, not an outage)
+  is retried with a backoff (1 s, doubling to 1 min) while the items behind it wait, so arrival order holds, and
+  after the limit it is quarantined whole with its last error and ingest carries on. On the file spool the limit
+  is `OBSERVER_SPOOL_MAX_ATTEMPTS` (default 10, about 4 minutes of retries); on Valkey it is
+  `OBSERVER_VALKEY_MAX_DELIVERIES`. A transient failure (Postgres or ClickHouse unreachable or timing out, a
+  ClickHouse server overloaded) is never counted on either tier and is retried for as long as it lasts. The file
+  spool keeps its counts in memory: a restart starts them again, and an item that kills the evaluator outright
+  is not counted there (Valkey counts that too).
 
 ## One evaluator at a time
 
@@ -393,6 +432,9 @@ The overlays set these; you can also set them directly.
 | `OBSERVER_VALKEY_CONSUMER` | evaluator | a name                  | `evaluator`| Valkey consumer name; keep it fixed across restarts. A standby evaluator can share it: it reads only once it holds the writer lock (see "One evaluator at a time"). |
 | `OBSERVER_VALKEY_CLAIM_IDLE_SEC` | evaluator | seconds (> 0)     | `300`      | Claim another consumer's entries left pending this long. Keep it above one batch's processing time. |
 | `OBSERVER_VALKEY_MAX_DELIVERIES` | evaluator | count (> 0)       | `10`       | Deliveries before an entry that keeps failing is quarantined. See "Valkey durability". |
+| `OBSERVER_SPOOL_MAX_ATTEMPTS` | evaluator | count (> 0)          | `10`       | File spool: failures, not counting transient ones, before an event is quarantined. See "Quarantine and poison items". |
+| `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` | evaluator | days (> 0) | `30`   | How long quarantined bytes are kept for replay; the records stay. |
+| `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` | evaluator | MB (> 0)      | `1024`     | Most quarantined bytes kept; past it the oldest are removed first. |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006).      |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006).  |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`.            |

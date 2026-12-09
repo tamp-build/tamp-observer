@@ -32,7 +32,11 @@ public sealed class CompositeTieredEventSink(IEventSink entitySink, IEventSink t
         // Telemetry to the analytical tier, with no entity provisioning and no metrics (kept in Postgres above).
         // The rollup goes here as well: the analytical tier keeps its own materialized copy (TOBS-25 stage 5) so
         // its series reads are served locally. Postgres stays canonical; the columnar copy is derived.
-        var telemetry = batch with { NewServices = [], NewEnvironments = [], NewVersions = [], Issues = [], Metrics = null, Alerts = null };
+        // Quarantined resources (TOBS-133) are custody, kept in the system of record above, never here.
+        var telemetry = batch with
+        {
+            NewServices = [], NewEnvironments = [], NewVersions = [], Issues = [], Metrics = null, Alerts = null, Quarantined = null,
+        };
         if (!telemetry.IsEmpty)
             await _telemetrySink.WriteAsync(telemetry, ct);
     }
