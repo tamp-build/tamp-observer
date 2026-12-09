@@ -65,8 +65,9 @@ public sealed record LatencyPercentiles(long Count, double P50, double P95, doub
 /// <para>Series p95 values (span and operation series, and an operation's overall p95) are a different, approximate
 /// statistic, the same on every tier: the estimate <see cref="LatencyHistogram.Percentile(IReadOnlyList{long}, double, long)"/>
 /// reads from the summed per-minute latency histograms and their maximum. The Postgres and ClickHouse tiers read those
-/// from the rollup; DuckDB builds them from the raw spans on the same minute grid (TOBS-159), so a series p95 agrees
-/// to the nanosecond across tiers, while it can differ from this nearest-rank value over the same spans.</para>
+/// from the rollup, and so does DuckDB for the operation series (the Postgres rollup over its attach, TOBS-172); DuckDB
+/// builds the span series' from the raw spans on the same minute grid (TOBS-159). A series p95 therefore agrees to the
+/// nanosecond across tiers, while it can differ from this nearest-rank value over the same spans.</para>
 /// </summary>
 public static class NearestRank
 {
@@ -83,7 +84,41 @@ public static class NearestRank
 }
 
 /// <summary>Per-operation frequency and error count.</summary>
-public sealed record OperationStat(string Operation, long Count, long ErrorCount);
+public sealed record OperationStat(string Operation, long Count, long ErrorCount)
+{
+    /// <summary>The number of operations a top-operations read returns when it is not given a positive limit.</summary>
+    public const int DefaultLimit = 10;
+
+    /// <summary>The most operations a top-operations read returns, whatever limit it is given.</summary>
+    public const int MaxLimit = 10_000;
+
+    /// <summary>The limit every tier applies to the top operations and the operation series (TOBS-172): a non-positive
+    /// limit is the default, and any limit is capped at <see cref="MaxLimit"/>.</summary>
+    public static int Limit(int limit) => limit <= 0 ? DefaultLimit : Math.Min(limit, MaxLimit);
+
+    /// <summary>The order every tier ranks operations in (TOBS-172): most calls first, a tie broken on the name compared
+    /// ordinally, never in a database's collation. Shared by the top operations and the operation series, so the two
+    /// reads the Overview joins pick the same operations at the limit's edge.</summary>
+    public static IOrderedEnumerable<T> Rank<T>(IEnumerable<T> items, Func<T, string> operation, Func<T, long> count) =>
+        items.OrderByDescending(count).ThenBy(operation, StringComparer.Ordinal);
+
+    /// <summary>Sum (operation, calls, errors) rows per operation and keep the top <paramref name="limit"/> in
+    /// <see cref="Rank{T}">rank</see> order (TOBS-172). Every tier reads these rows from its operation rollup and
+    /// its backfill twin, so they may name an operation more than once.</summary>
+    public static IReadOnlyList<OperationStat> Top(IEnumerable<(string Operation, long Count, long ErrorCount)> rows, int limit)
+    {
+        var totals = new Dictionary<string, (long Count, long Errors)>(StringComparer.Ordinal);
+        foreach (var (op, count, errors) in rows)
+        {
+            var t = totals.GetValueOrDefault(op);
+            totals[op] = (t.Count + count, t.Errors + errors);
+        }
+        return Rank(totals, kv => kv.Key, kv => kv.Value.Count)
+            .Take(Limit(limit))
+            .Select(kv => new OperationStat(kv.Key, kv.Value.Count, kv.Value.Errors))
+            .ToList();
+    }
+}
 
 /// <summary>One bucket of a time series: the bucket's start (Unix nanos), the volume + errors in it, and (when
 /// served from the rollup, TOBS-25) the p95 latency in nanos and the bytes ingested in the bucket. P95Nano/Bytes
@@ -288,8 +323,11 @@ public interface IObservabilityStore
     /// Service, Environment and Version.</summary>
     Task<LatencyPercentiles> GetLatencyPercentilesAsync(SpanQuery query, CancellationToken ct = default);
 
-    /// <summary>Top operations (span names) by frequency over the window, with their error counts. A rollup read: a
-    /// query scoped to an Environment or Version is refused (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
+    /// <summary>Top operations (span names) by frequency over the window, with their error counts. Served from the
+    /// operation rollup on every tier (TOBS-172), the same source as <see cref="GetOperationSeriesAsync"/>, so it sees
+    /// as far back as the rollup is kept rather than only as far as raw spans are, ranked by
+    /// <see cref="OperationStat.Rank{T}"/> and limited by <see cref="OperationStat.Limit"/>. A rollup read: a query
+    /// scoped to an Environment or Version is refused (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
     Task<IReadOnlyList<OperationStat>> GetTopOperationsAsync(SpanQuery query, int limit = 10, CancellationToken ct = default);
 
     /// <summary>All spans and logs for a trace within a Project (the error-to-trace-to-log walk).</summary>
@@ -322,7 +360,8 @@ public interface IObservabilityStore
     Task<long?> GetIssueSessionCountAsync(Guid projectId, TimeWindow window, CancellationToken ct = default);
 
     /// <summary>Top operations over the window with calls/errors, p95 latency, and a dense call-volume series each
-    /// (TOBS-25). Providers back this from their rollup, so a query scoped to an Environment or Version is refused
+    /// (TOBS-25). Every tier backs this from its operation rollup (TOBS-172), ranked and limited as
+    /// <see cref="GetTopOperationsAsync"/> is, so a query scoped to an Environment or Version is refused
     /// (<see cref="SpanQuery.RequireUnscoped"/>).</summary>
     Task<IReadOnlyList<OperationSeries>> GetOperationSeriesAsync(SpanQuery query, int buckets, int limit = 10, CancellationToken ct = default);
 
