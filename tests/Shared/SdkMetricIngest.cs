@@ -22,6 +22,13 @@ public static class SdkMetricIngest
     /// <summary>A gauge that is finite in the first export and NaN in the second.</summary>
     public const string Ratio = "cache.hit_ratio";
 
+    /// <summary>A credential-bearing attribute the first export's <c>queue.depth</c> gauge carries (TOBS-169): every
+    /// tier's sink must store it gated, never as sent. See <see cref="AssertCredentialGatedAsync"/>.</summary>
+    public const string CredentialKey = "http.request.header.authorization";
+
+    /// <summary>The value sent for <see cref="CredentialKey"/>, which must not appear in any stored document.</summary>
+    public const string CredentialValue = "Bearer tobs169-metric-secret";
+
     /// <summary>What an admit produced: the project and service the points were stamped with, and a window holding them.</summary>
     public sealed record Admitted(Guid ProjectId, Guid ServiceId, TimeWindow Window);
 
@@ -40,7 +47,7 @@ public static class SdkMetricIngest
         var before = NowNanos();
         var finite = SdkOtlpExport.Metrics(SdkOtlpExport.Resource(projectKey, "api", "v1", "prod"), meter =>
         {
-            meter.CreateGauge<double>("queue.depth").Record(42.5);
+            meter.CreateGauge<double>("queue.depth").Record(42.5, new KeyValuePair<string, object?>(CredentialKey, CredentialValue));
             meter.CreateCounter<long>("requests").Add(7);
             meter.CreateObservableGauge(Ratio, () => 0.75);
         });
@@ -94,6 +101,20 @@ public static class SdkMetricIngest
 
         var depth = await reads.GetMetricSeriesAsync(admitted.ProjectId, "queue.depth", admitted.Window, buckets: 4);
         Assert.Equal([42.5, null, null, null], depth.Select(b => b.Value));
+    }
+
+    /// <summary>
+    /// TOBS-169: what <see cref="AdmitAsync"/> stored for the <c>queue.depth</c> point. Metric points live in Postgres on
+    /// every tier (the tiered sink keeps them there and DuckDB reads those documents), so the stored document is the one
+    /// to check whichever sink admitted it: the credential attribute keeps its key with the "not captured" value, and
+    /// the value sent appears nowhere in it.
+    /// </summary>
+    public static async Task AssertCredentialGatedAsync(IDocumentStore store, Admitted admitted)
+    {
+        await using var q = store.QuerySession();
+        var point = await q.Query<IngestedMetric>().SingleAsync(m => m.ProjectId == admitted.ProjectId && m.Name == "queue.depth");
+        Assert.Equal(AttributeRedaction.NotCaptured, point.Attributes[CredentialKey]);
+        Assert.DoesNotContain(CredentialValue, await q.Json.FindByIdAsync<IngestedMetric>(point.Id));
     }
 
     /// <summary>A gauge reported for three attribute sets (0.25, 0.5 and 0.75) in one export, so all three tie.</summary>

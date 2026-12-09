@@ -40,6 +40,7 @@ public sealed class SdkMetricParityTests(ClickHouseFixture fx, PostgresFixture p
         var postgres = new MartenObservabilityStore(_store, _conn);
         var clickhouse = new ClickHouseObservabilityStore(fx.ConnectionString, postgres);
 
+        await SdkMetricIngest.AssertCredentialGatedAsync(_store, admitted);
         await SdkMetricIngest.AssertReadsAsync(postgres, admitted);
         await SdkMetricIngest.AssertReadsAsync(clickhouse, admitted);
 
