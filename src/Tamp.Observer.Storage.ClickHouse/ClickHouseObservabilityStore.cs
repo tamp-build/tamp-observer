@@ -388,12 +388,12 @@ GROUP BY fingerprint";
         await conn.OpenAsync(ct);
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
-SELECT src, at_nano, attributes FROM (
-    (SELECT 'span' AS src, start_unix_nano AS at_nano, attributes FROM {ClickHouseSchema.SpansTable}
+SELECT src, at_nano, attributes, service_id, version_id FROM (
+    (SELECT 'span' AS src, start_unix_nano AS at_nano, attributes, service_id, version_id FROM {ClickHouseSchema.SpansTable}
      WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
      ORDER BY at_nano DESC LIMIT 1)
     UNION ALL
-    (SELECT 'log' AS src, time_unix_nano AS at_nano, attributes FROM {ClickHouseSchema.LogsTable}
+    (SELECT 'log' AS src, time_unix_nano AS at_nano, attributes, service_id, version_id FROM {ClickHouseSchema.LogsTable}
      WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
      ORDER BY at_nano DESC LIMIT 1)
 )
@@ -407,7 +407,72 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
         return new ExceptionDetail(
             attrs.GetValueOrDefault("exception.type"),
             attrs.GetValueOrDefault("exception.message"),
-            attrs.GetValueOrDefault("exception.stacktrace"));
+            attrs.GetValueOrDefault("exception.stacktrace"),
+            (Guid)reader["service_id"],
+            (Guid)reader["version_id"]);
+    }
+
+    /// <summary>Occurrences (error spans + error logs) stamped with the Issue fingerprint over the window, counted
+    /// per Environment, largest first, unattributed last on a tie (TOBS-26, TOBS-78). Same semantics as the
+    /// Postgres and DuckDB tiers; the fingerprint column and its skip index make this a cheap GROUP BY.</summary>
+    public async Task<IReadOnlyList<EnvironmentCount>> GetIssueEnvironmentCountsAsync(
+        Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT env, count() AS c FROM (
+    SELECT environment_id AS env FROM {ClickHouseSchema.SpansTable}
+    WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
+      AND start_unix_nano >= {{start:Int64}} AND start_unix_nano < {{end:Int64}}
+    UNION ALL
+    SELECT environment_id AS env FROM {ClickHouseSchema.LogsTable}
+    WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
+      AND time_unix_nano >= {{start:Int64}} AND time_unix_nano < {{end:Int64}}
+) GROUP BY env";
+        BindWindow(cmd, projectId, window);
+        cmd.AddParameter("fingerprint", "String", fingerprint);
+        var result = new List<EnvironmentCount>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var n = Convert.ToInt64(reader["c"]);
+            var env = reader["env"];
+            result.Add(new EnvironmentCount(env is Guid g ? g : null, n));
+        }
+        return result.OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId).ToList();
+    }
+
+    /// <summary>The distinct exception stack traces captured on error occurrences (spans and logs) of one release,
+    /// most recently seen first, at most <paramref name="limit"/> (TOBS-70). Drives the Symbols page.</summary>
+    public async Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, 1000);
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = (ClickHouseCommand)conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT estack FROM (
+    SELECT JSONExtractString(attributes, 'exception.stacktrace') AS estack, start_unix_nano AS at_nano
+    FROM {ClickHouseSchema.SpansTable}
+    WHERE project_id = {{projectId:UUID}} AND version_id = {{versionId:UUID}}
+    UNION ALL
+    SELECT JSONExtractString(attributes, 'exception.stacktrace') AS estack, time_unix_nano AS at_nano
+    FROM {ClickHouseSchema.LogsTable}
+    WHERE project_id = {{projectId:UUID}} AND version_id = {{versionId:UUID}}
+)
+WHERE trim(estack) != ''
+GROUP BY estack
+ORDER BY max(at_nano) DESC
+LIMIT {limit}";
+        cmd.AddParameter("projectId", "UUID", projectId);
+        cmd.AddParameter("versionId", "UUID", versionId);
+        var stacks = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            stacks.Add((string)reader["estack"]);
+        return stacks;
     }
 
     // The browser-minted session correlation key inside the attributes JSON ('' when absent).
