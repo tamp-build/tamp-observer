@@ -134,6 +134,31 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(expectedVersions, versions.Select(v => v.VersionString).ToArray());
     }
 
+    /// <summary>TOBS-156: an empty or whitespace-only service.version names no version, exactly like a missing one,
+    /// so all of them file under the one synthetic unversioned bucket instead of a version per blank spelling.</summary>
+    [Fact]
+    public async Task Blank_versions_share_the_unversioned_bucket_with_a_missing_one()
+    {
+        await SeedProjectAsync("acme");
+        LandTraces("acme", "api", "", "prod");
+        LandTraces("acme", "api", "   ", "prod");
+        LandTraces("acme", "api", "\t", "prod");
+        LandTraces("acme", "api", "v1", "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        var stats = await evaluator.DrainAsync();
+
+        Assert.Equal(4, stats.Admitted);
+        await using var q = _store.QuerySession();
+        var versions = await q.Query<ServiceVersion>().OrderBy(v => v.Sequence).ToListAsync();
+        Assert.Equal(2, versions.Count);
+        Assert.Equal(Synthetic.UnversionedBuild, versions[0].VersionString);
+        Assert.True(versions[0].IsSynthetic);
+        Assert.Equal(("v1", false), (versions[1].VersionString, versions[1].IsSynthetic));
+        var spans = await q.Query<IngestedSpan>().ToListAsync();
+        Assert.Equal(3, spans.Count(s => s.VersionId == versions[0].Id));
+    }
+
     [Fact]
     public async Task Admit_stores_spans_and_logs_stamped_with_entity_ids()
     {

@@ -1,3 +1,4 @@
+using Tamp.Observer.Domain;
 using Tamp.Observer.Evaluator;
 using Xunit;
 
@@ -100,5 +101,55 @@ public sealed class RollupAccumulatorTests
         Assert.Equal(Sec, metric[0].AdmitMaxNano);
         Assert.Equal((60 * Sec, 1L), (metric[1].BucketStart, metric[1].EventCount));
         Assert.Equal(0, metric[1].LatHist.Sum()); // metric points carry no latency
+    }
+
+    private const long Day = 86_400 * Sec;
+    private static readonly long Now = DateTimeOffset.Parse("2026-12-09T10:00:00Z").ToUnixTimeMilliseconds() * 1_000_000L;
+    private static long BucketOf(long t) => t - t % RollupAccumulator.DefaultBucketNanos;
+
+    /// <summary>TOBS-156: a clock far off charts at its received time, in every rollup and the session set; the source
+    /// delay is still measured from the event's own time.</summary>
+    [Theory]
+    [InlineData(-365 * Day)] // a year slow
+    [InlineData(2 * Day)]    // two days fast
+    public void A_skewed_clock_is_bucketed_at_its_received_time(long offset)
+    {
+        var a = new RollupAccumulator();
+        var received = Now + 17 * Sec;
+        a.AddSpan(P, S, "op", received + offset, 1000, isError: true, "fp", "sess", receivedAtNano: received);
+        a.AddLog(P, S, received + offset, isError: true, "fp", "sess", receivedAtNano: received);
+        a.AddMetric(P, S, received + offset, receivedAtNano: received);
+
+        var delta = a.Build();
+        Assert.All(delta.Signals, r => Assert.Equal(BucketOf(received), r.BucketStart));
+        Assert.Equal(BucketOf(received), Assert.Single(delta.Operations).BucketStart);
+        Assert.Equal((BucketOf(received), 2L), (Assert.Single(delta.Issues).BucketStart, delta.Issues[0].Count));
+        Assert.Equal(received, Assert.Single(delta.Sessions).LastSeenNano);
+        var fresh = delta.Signals.Single(r => r.Signal == "span").FreshHist;
+        Assert.Equal(1, fresh[LatencyHistogram.Bucketize(Math.Max(0, -offset))]);
+    }
+
+    [Fact]
+    public void An_honest_clock_is_bucketed_at_its_own_time_even_when_delivered_late()
+    {
+        var a = new RollupAccumulator();
+        var happened = Now - 20 * 3600 * Sec; // twenty hours before it arrived: inside the default day
+        a.AddSpan(P, S, "op", happened, 1000, isError: true, "fp", "sess", receivedAtNano: Now);
+        var delta = a.Build();
+        Assert.Equal(BucketOf(happened), Assert.Single(delta.Signals).BucketStart);
+        Assert.Equal(happened, Assert.Single(delta.Sessions).LastSeenNano);
+    }
+
+    [Fact]
+    public void The_tolerance_is_configurable()
+    {
+        var a = new RollupAccumulator(clockSkew: new ClockSkewTolerance(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(1)));
+        a.AddSpan(P, S, "late", Now - 10 * 60 * Sec, 1000, false, null, null, receivedAtNano: Now);  // past 5 min
+        a.AddSpan(P, S, "fast", Now + 2 * 60 * Sec, 1000, false, null, null, receivedAtNano: Now);   // past 1 min
+        a.AddSpan(P, S, "ok", Now - 4 * 60 * Sec, 1000, false, null, null, receivedAtNano: Now);
+        var ops = a.Build().Operations.ToDictionary(o => o.Operation, o => o.BucketStart);
+        Assert.Equal(BucketOf(Now), ops["late"]);
+        Assert.Equal(BucketOf(Now), ops["fast"]);
+        Assert.Equal(BucketOf(Now - 4 * 60 * Sec), ops["ok"]);
     }
 }

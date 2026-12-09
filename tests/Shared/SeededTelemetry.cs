@@ -74,6 +74,78 @@ internal static class SeededTelemetry
         return result;
     }
 
+    /// <summary>How far each of <see cref="SkewedBatches"/>' three agents' clocks are off: honest, a year slow, and
+    /// two days fast (TOBS-156).</summary>
+    public static readonly long[] AgentClockOffsets = [0, -365 * 86_400_000_000_000L, 2 * 86_400_000_000_000L];
+
+    /// <summary>
+    /// Batches from three agents whose clocks disagree (TOBS-156): <paramref name="services"/>[0] is honest,
+    /// [1] runs a year slow and [2] two days fast (<see cref="AgentClockOffsets"/>). One batch arrives per minute of
+    /// <paramref name="minutes"/>, received at a millisecond inside that minute; each event really happened up to 20s
+    /// before its batch was received, and carries that time plus its agent's clock error. So the honest agent's
+    /// events chart when they happened and the skewed agents' when they were received, all inside
+    /// [<paramref name="t0"/>, t0 + minutes), while the skewed agents' own timestamps are a year before and two days
+    /// after it. Each batch carries the rollup delta the evaluator's accumulator folds from it.
+    /// </summary>
+    public static List<AdmittedBatch> SkewedBatches(
+        Guid project, Guid[] services, long t0, int minutes, bool attributeBytes = true, int seed = 20261209)
+    {
+        if (services.Length != AgentClockOffsets.Length)
+            throw new ArgumentException("one service per agent clock", nameof(services));
+        var rng = new Random(seed);
+        var ops = new[] { "GET /a", "POST /b", "db.query" };
+        var sessions = new[] { "s-1", "s-2", "s-3" };
+        var result = new List<AdmittedBatch>(minutes);
+        for (var minute = 0; minute < minutes; minute++)
+        {
+            // Received inside the minute but after its first 20s, so even the honest agent's events stay inside it.
+            var receivedMs = (t0 + minute * Bucket) / 1_000_000 + 20_000 + rng.Next(0, 39_000);
+            var received = DateTimeOffset.FromUnixTimeMilliseconds(receivedMs).AddTicks(rng.Next(0, 10_000));
+            var receivedNano = receivedMs * 1_000_000L;
+            var spans = new List<IngestedSpan>();
+            var logs = new List<IngestedLog>();
+            var accum = new RollupAccumulator();
+            for (var i = 0; i < 24; i++)
+            {
+                var agent = i % services.Length;
+                var op = ops[rng.Next(ops.Length)];
+                var start = receivedNano - rng.NextInt64(20_000_000_000) + AgentClockOffsets[agent];
+                var duration = (long)Math.Pow(10, 3 + rng.NextDouble() * 6);
+                var isError = rng.NextDouble() < 0.3;
+                var attrs = new Dictionary<string, string>();
+                if (rng.NextDouble() < 0.7) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
+                var s = new IngestedSpan
+                {
+                    ProjectId = project, ServiceId = services[agent], VersionId = Guid.NewGuid(), TraceId = $"sk-{minute}-{i}",
+                    SpanId = $"sks-{minute}-{i}", Name = op, Kind = 2, StartUnixNano = start, EndUnixNano = start + duration,
+                    DurationNano = duration, StatusCode = isError ? 2 : 0, Attributes = attrs,
+                    Fingerprint = isError ? $"fp-{op}" : null, ReceiptId = $"rk-{minute}", ReceivedAt = received,
+                };
+                spans.Add(s);
+                accum.AddStoredSpan(s);
+            }
+            for (var i = 0; i < 9; i++)
+            {
+                var agent = i % services.Length;
+                var isError = rng.NextDouble() < 0.4;
+                var attrs = new Dictionary<string, string>();
+                if (rng.NextDouble() < 0.5) attrs["tamp.session.id"] = sessions[rng.Next(sessions.Length)];
+                var l = new IngestedLog
+                {
+                    ProjectId = project, ServiceId = services[agent], VersionId = Guid.NewGuid(),
+                    TimeUnixNano = receivedNano - rng.NextInt64(20_000_000_000) + AgentClockOffsets[agent],
+                    SeverityNumber = isError ? 17 : 9, Body = isError ? "failed" : "ok", Attributes = attrs,
+                    Fingerprint = isError ? "fp-log" : null, ReceiptId = $"rk-{minute}", ReceivedAt = received,
+                };
+                logs.Add(l);
+                accum.AddStoredLog(l);
+            }
+            if (attributeBytes) accum.AttributeBytes(rng.Next(10_000, 200_000));
+            result.Add(new AdmittedBatch([], [], [], spans, logs, [], accum.Build()));
+        }
+        return result;
+    }
+
     /// <summary>The same batches as stored before the rollup existed: telemetry only, no rollup deltas.</summary>
     public static AdmittedBatch Legacy(AdmittedBatch batch) => batch with { Rollups = null };
 
