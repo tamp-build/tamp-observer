@@ -110,6 +110,30 @@ public sealed class StartupConfigTests
     }
 
     [Fact]
+    public async Task The_store_tier_matches_case_insensitively_and_reports_its_canonical_name()
+    {
+        // TOBS-137: the API and the evaluator read their tier dials the same way.
+        using var env = new EnvScope(("OBSERVER_STORE", "DuckDB"), ("OBSERVER_CLICKHOUSE", null));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+
+        var health = await client.GetFromJsonAsync<StorageHealth>("/api/health/storage");
+
+        Assert.IsType<DuckDbObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+        Assert.Equal(new StorageHealth("postgres", "duckdb", false), health);
+    }
+
+    [Fact]
+    public void A_blank_store_tier_reads_from_postgres()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", " "));
+        using var app = new BareFactory();
+
+        Assert.IsType<Storage.Postgres.MartenObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+    }
+
+    [Fact]
     public void The_default_tier_reads_from_postgres()
     {
         using var env = new EnvScope(("OBSERVER_STORE", null));

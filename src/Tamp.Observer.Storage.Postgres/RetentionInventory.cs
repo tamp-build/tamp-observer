@@ -2,8 +2,9 @@ using Npgsql;
 
 namespace Tamp.Observer.Storage.Postgres;
 
-/// <summary>One retained data type as Postgres sees it: its on-disk size (table + indexes + TOAST) and the event
-/// time of its oldest row in Unix nanoseconds. Null where the table does not exist yet or holds no rows.</summary>
+/// <summary>One retained data type as Postgres sees it: its on-disk size (table + indexes + TOAST) and the time
+/// its retention is measured from for its oldest row, in Unix nanoseconds (the received time for telemetry, TOBS-137).
+/// Null where the table does not exist yet or holds no rows.</summary>
 public sealed record RetentionInventoryRow(string Type, long? SizeBytes, long? OldestUnixNano);
 
 /// <summary>
@@ -15,28 +16,33 @@ public static class RetentionInventory
 {
     private const string Schema = ObserverStoreConfiguration.SchemaName;
 
-    /// <summary>The retained types, in display order: name, the tables that hold it, and the SQL expression of its
-    /// event time on the first table.</summary>
-    public static readonly IReadOnlyList<(string Type, string[] Tables, string OldestExpr)> Types =
+    /// <summary>The retained types, in display order: name, the tables that hold it, and the SQL aggregate over the
+    /// first table that yields its oldest record in Unix nanoseconds, measured on the same time its prune uses.</summary>
+    public static readonly IReadOnlyList<(string Type, string[] Tables, string OldestAgg)> Types =
     [
-        ("spans", ["mt_doc_ingestedspan"], "(data->>'StartUnixNano')::bigint"),
-        ("logs", ["mt_doc_ingestedlog"], "(data->>'TimeUnixNano')::bigint"),
-        ("metrics", ["mt_doc_ingestedmetric"], "(data->>'TimeUnixNano')::bigint"),
+        // Telemetry is pruned by received time, not the agent's clock (TOBS-137), so its age is read the same way.
+        ("spans", ["mt_doc_ingestedspan"], OldestReceived),
+        ("logs", ["mt_doc_ingestedlog"], OldestReceived),
+        ("metrics", ["mt_doc_ingestedmetric"], OldestReceived),
         // The backfill twins (TOBS-74) are part of the rollup's footprint and pruned with it.
-        ("rollup", [.. RollupSchema.RollupTables, .. RollupSchema.RollupTables.Select(RollupSchema.Backfill)], "bucket_start"),
+        ("rollup", [.. RollupSchema.RollupTables, .. RollupSchema.RollupTables.Select(RollupSchema.Backfill)], "min(bucket_start)"),
         // Pruned by end time (open events are kept), so the oldest record is the earliest end, an open event
         // counting as ending now.
-        ("health-events", [HealthEventSchema.Table], "(extract(epoch from COALESCE(ended_at, now())) * 1000000000)::bigint"),
+        ("health-events", [HealthEventSchema.Table], "min((extract(epoch from COALESCE(ended_at, now())) * 1000000000)::bigint)"),
         // The alert history (TOBS-99), pruned by when each alert fired.
-        ("alerts", [AlertHistorySchema.Table], "(extract(epoch from fired_at) * 1000000000)::bigint"),
+        ("alerts", [AlertHistorySchema.Table], "min((extract(epoch from fired_at) * 1000000000)::bigint)"),
     ];
+
+    // min() over the indexed expression itself, converted afterwards, so the planner reads it off the ReceivedAt index.
+    private static string OldestReceived =>
+        $"(extract(epoch from min({TelemetryRetention.ReceivedAtExpr})) * 1000000000)::bigint";
 
     public static async Task<IReadOnlyList<RetentionInventoryRow>> ReadAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
         var rows = new List<RetentionInventoryRow>(Types.Count);
-        foreach (var (type, tables, oldestExpr) in Types)
+        foreach (var (type, tables, oldestAgg) in Types)
         {
             long? size = null;
             var timeTableExists = false;
@@ -55,7 +61,7 @@ public static class RetentionInventory
             long? oldest = null;
             if (timeTableExists)
             {
-                await using var cmd = new NpgsqlCommand($"SELECT min({oldestExpr}) FROM {Schema}.{tables[0]}", conn);
+                await using var cmd = new NpgsqlCommand($"SELECT {oldestAgg} FROM {Schema}.{tables[0]}", conn);
                 if (await cmd.ExecuteScalarAsync(ct) is long o)
                     oldest = o;
             }

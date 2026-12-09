@@ -201,16 +201,20 @@ public sealed class RollupIntegrationTests(PostgresFixture pg) : IClassFixture<P
     {
         var project = Guid.NewGuid();
         var service = Guid.NewGuid();
-        var oldT = Bucket * 10;
-        var newT = Bucket * 1000;
-        IngestedSpan Span(long start) => new() { ProjectId = project, ServiceId = service, TraceId = "t", SpanId = Guid.NewGuid().ToString(), Name = "op", StartUnixNano = start, EndUnixNano = start + 1, DurationNano = 1, ReceiptId = "r", ReceivedAt = DateTimeOffset.UtcNow };
-        IngestedLog Log(long time) => new() { ProjectId = project, ServiceId = service, TimeUnixNano = time, Body = "b", ReceiptId = "r", ReceivedAt = DateTimeOffset.UtcNow };
+        var now = DateTimeOffset.UtcNow;
+        var oldR = now.AddDays(-40);
+        var t = Bucket * 1000;
+        IngestedSpan Span(DateTimeOffset received) => new() { ProjectId = project, ServiceId = service, TraceId = "t", SpanId = Guid.NewGuid().ToString(), Name = "op", StartUnixNano = t, EndUnixNano = t + 1, DurationNano = 1, ReceiptId = "r", ReceivedAt = received };
+        IngestedLog Log(DateTimeOffset received) => new() { ProjectId = project, ServiceId = service, TimeUnixNano = t, Body = "b", ReceiptId = "r", ReceivedAt = received };
 
-        await _sink.WriteAsync(new AdmittedBatch([], [], [], [Span(oldT), Span(newT)], [Log(oldT), Log(newT)], [], null,
-            [Metric(project, service, "m", 1, oldT), Metric(project, service, "m", 2, newT)]));
+        var oldMetric = Metric(project, service, "m", 1, t);
+        oldMetric.ReceivedAt = oldR;
+        await _sink.WriteAsync(new AdmittedBatch([], [], [], [Span(oldR), Span(now)], [Log(oldR), Log(now)], [], null,
+            [oldMetric, Metric(project, service, "m", 2, t)]));
 
-        var removed = await TelemetryRetention.PruneAsync(_conn, cutoffNano: Bucket * 500);
-        Assert.Equal(3, removed); // 1 span + 1 log + 1 metric older than the cutoff
+        // Retention keys on received time (TOBS-137): the rows share one event time and differ only in when they arrived.
+        var removed = await TelemetryRetention.PruneAsync(_conn, now.AddDays(-30));
+        Assert.Equal(3, removed); // 1 span + 1 log + 1 metric received before the cutoff
 
         await using var q = _store.QuerySession();
         Assert.Equal(1, await q.Query<IngestedSpan>().Where(s => s.ProjectId == project).CountAsync());

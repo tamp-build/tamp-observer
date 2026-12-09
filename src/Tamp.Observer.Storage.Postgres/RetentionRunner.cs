@@ -32,7 +32,11 @@ public static class RetentionRunner
         var errors = new List<string>();
         try
         {
-            status.LastTelemetryRemoved = await TelemetryRetention.PruneAsync(connectionString, CutoffNano(now, policy.Telemetry), ct);
+            // By received time, never the agent's clock (TOBS-137). Ensuring the documents first puts the ReceivedAt
+            // indexes in place on an install upgraded from before them, so the first pass is not a full scan.
+            foreach (var type in TelemetryDocuments)
+                await store.Storage.Database.EnsureStorageExistsAsync(type, ct);
+            status.LastTelemetryRemoved = await TelemetryRetention.PruneAsync(connectionString, now - policy.Telemetry, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -102,6 +106,8 @@ public static class RetentionRunner
         }
         return status;
     }
+
+    private static readonly Type[] TelemetryDocuments = [typeof(IngestedSpan), typeof(IngestedLog), typeof(IngestedMetric)];
 
     /// <summary>The component and rule of a purge in the health-event log.</summary>
     public const string PurgeComponent = "Retention";

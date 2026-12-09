@@ -28,12 +28,11 @@ builder.Services.AddTampObserverStore(connectionString);
 // Storage-tier read dial (ADR 0005/0006, TOBS-19): the floor reads from Postgres. DuckDB is an in-process
 // accelerator that reads the same Postgres (no extra service); ClickHouse reads its own columnar tier (and
 // requires the evaluator to be writing there via OBSERVER_SINK=clickhouse). Absent OBSERVER_STORE = postgres
-// floor; only the Postgres read path is on by default, the analytical tiers are opt-in.
-var storeTier = Environment.GetEnvironmentVariable("OBSERVER_STORE") ?? "postgres";
+// floor; only the Postgres read path is on by default, the analytical tiers are opt-in. The value matches
+// case-insensitively and an unknown one refuses to boot, read the same way as the evaluator's dials (TOBS-137).
+var storeTier = TierDials.Store(Environment.GetEnvironmentVariable(TierDials.StoreVariable));
 switch (storeTier)
 {
-    case "postgres":
-        break;
     case "duckdb":
         builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString));
         break;
@@ -42,8 +41,6 @@ switch (storeTier)
             ?? throw new InvalidOperationException("OBSERVER_STORE=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
         builder.Services.AddSingleton<IObservabilityStore>(new ClickHouseObservabilityStore(clickHouse));
         break;
-    default:
-        throw new InvalidOperationException($"OBSERVER_STORE '{storeTier}' is not one of: postgres, duckdb, clickhouse.");
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
 // using rather than whatever the environment says at request time (TOBS-67).
