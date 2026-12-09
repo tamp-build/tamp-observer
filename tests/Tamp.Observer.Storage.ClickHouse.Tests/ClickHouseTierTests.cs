@@ -278,7 +278,7 @@ INSERT INTO {ClickHouseSchema.SpansTable} VALUES
         await ClickHouseSchema.EnsureAsync(conn);
         await ClickHouseSchema.EnsureAsync(conn); // idempotent
 
-        var reads = new ClickHouseObservabilityStore(conn);
+        var reads = new ClickHouseObservabilityStore(conn, NoSystemOfRecord.Instance);
         var legacy = Assert.Single((await reads.GetTraceAsync(project, "legacy-trace")).Spans);
         Assert.Null(legacy.Fingerprint);
 
