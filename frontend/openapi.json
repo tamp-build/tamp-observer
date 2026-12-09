@@ -3398,6 +3398,12 @@
               "string"
             ],
             "format": "int64"
+          },
+          "exceptionType": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -3426,6 +3432,24 @@
             "items": {
               "$ref": "#/components/schemas/ClientEvent"
             }
+          },
+          "serviceName": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "serviceVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "deploymentEnvironment": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },

@@ -1,7 +1,11 @@
 // Browser error capture for an embedded connector (TOBS-22): uncaught script errors, failed resource loads and
 // unhandled promise rejections, plus errors the host reports itself (the Blazor connector forwards .NET exceptions
 // from WebAssembly here). Batched to the session front door's client relay (POST /ingest/client) in the wire shape
-// the observer SPA's own sink uses, stamped with the session id so each error links to its replay.
+// the observer SPA's own sink uses, stamped with the session id so each error links to its replay, and with the
+// host app's service, version and environment so the errors land under the app rather than the observer (TOBS-104).
+// Only a .NET exception the host forwards carries a type (its full type name, sent as exception.type so it groups like
+// the same exception on the server). Script errors and rejections send none: JavaScript error names are too coarse to
+// group by, so those group by their normalized message, exactly as before.
 //
 // Messages and stacks go through the replay capture's scrubbing (secret-shaped values, emails, long numbers,
 // query strings) and are bounded, because this runs inside someone else's application.
@@ -13,6 +17,9 @@ export const MAX_BATCH = 25;
 export const MAX_QUEUE = 100;
 export const MAX_MESSAGE = 1000;
 export const MAX_STACK = 8000;
+/** Longest error type sent. Generous: a generic .NET type's full name carries its assembly-qualified arguments, which
+ *  the relay strips to the open generic name before applying its own, shorter cap. */
+export const MAX_TYPE = 2048;
 
 /** One error as the host or a browser hook reports it, before scrubbing. */
 export interface ReportedError {
@@ -23,6 +30,9 @@ export interface ReportedError {
   message: string;
   stack?: string | null;
   url?: string | null;
+  /** A .NET exception's full type name (the Blazor connector's WebAssembly forwarding). Becomes exception.type, which
+   *  Issues group by. Never set for a JavaScript error, whose name is too coarse to group by. */
+  type?: string | null;
 }
 
 function clip(s: string, max: number): string {
@@ -50,6 +60,8 @@ export function toClientEvent(e: ReportedError, origin: string, now: number): Cl
   };
   if (e.stack) event.stack = clip(scrubText(e.stack), MAX_STACK);
   if (e.url) event.url = scrubUrl(e.url, origin);
+  const type = typeof e.type === "string" ? e.type.trim() : "";
+  if (type && type.length <= MAX_TYPE) event.exceptionType = type;
   return event;
 }
 
@@ -103,6 +115,11 @@ export interface ErrorCaptureOptions {
   sessionId: () => string | null;
   origin: string;
   userAgent: string;
+  /** The host app's identity, stated on every batch (service.name, service.version, deployment.environment). Each is
+   *  optional: the relay files a batch without one under its own defaults. */
+  serviceName?: string | null;
+  serviceVersion?: string | null;
+  environment?: string | null;
   /** Default: the global fetch at send time (so the replay recorder's hook and its exclusions apply). */
   send?: (url: string, init: RequestInit) => Promise<unknown>;
   now?: () => number;
@@ -126,6 +143,11 @@ export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
   const send = opts.send ?? ((url: string, init: RequestInit) => globalThis.fetch(url, init));
   let queue: ClientEventPayload[] = [];
   let stopped = false;
+  // Only the stated values: an absent one is left out of the body rather than sent as null.
+  const identity: Record<string, string> = {};
+  if (opts.serviceName) identity.serviceName = opts.serviceName;
+  if (opts.serviceVersion) identity.serviceVersion = opts.serviceVersion;
+  if (opts.environment) identity.deploymentEnvironment = opts.environment;
 
   function report(e: ReportedError): void {
     if (stopped) return;
@@ -146,7 +168,7 @@ export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
       await send(opts.ingestUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": opts.projectKey },
-        body: JSON.stringify({ sessionId: opts.sessionId(), userAgent: opts.userAgent, events: batch }),
+        body: JSON.stringify({ sessionId: opts.sessionId(), userAgent: opts.userAgent, ...identity, events: batch }),
         keepalive,
       });
     } catch {

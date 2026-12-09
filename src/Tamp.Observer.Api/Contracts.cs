@@ -126,12 +126,23 @@ public sealed record IssueLastAlertView(Guid IssueId, AlertEventView? Latest);
 public sealed record SpaConfig(
     string OidcAuthority, string OidcAudience, string OidcClientId, string ClientProjectKey, string Environment);
 
-/// <summary>One browser-captured event the SPA ships to <c>/ingest/client</c>.</summary>
+/// <summary>One browser-captured event shipped to <c>/ingest/client</c>. <see cref="ExceptionType"/> is a .NET
+/// exception's full type name (the Blazor connector's WebAssembly forwarding) and becomes <c>exception.type</c> on an
+/// error-level event, which is what the evaluator groups Issues by (TOBS-104). JavaScript errors send none and group
+/// by their normalized message, as before.</summary>
 public sealed record ClientEvent(
-    string? Kind, string? Level, string Message, string? Url, int? Status, string? Stack, long? AtUnixMs);
+    string? Kind, string? Level, string Message, string? Url, int? Status, string? Stack, long? AtUnixMs,
+    string? ExceptionType = null);
 
-/// <summary>A batch of browser events plus the session context used to correlate them (ADR 0010/0018).</summary>
-public sealed record ClientTelemetryRequest(string? SessionId, string? UserAgent, ClientEvent[] Events);
+/// <summary>A batch of browser events plus the session context used to correlate them (ADR 0010/0018), and the
+/// identity of the app that sent it (TOBS-104): <see cref="ServiceName"/>, <see cref="ServiceVersion"/> and
+/// <see cref="DeploymentEnvironment"/> become the batch's <c>service.name</c>, <c>service.version</c> and
+/// <c>deployment.environment</c>, but only when the project already has them (see <see cref="ClientIdentityResolver"/>).
+/// All three are optional; an absent, malformed or unknown value falls back to the observer's own web service and
+/// environment, and an unknown version is left off.</summary>
+public sealed record ClientTelemetryRequest(
+    string? SessionId, string? UserAgent, ClientEvent[] Events,
+    string? ServiceName = null, string? ServiceVersion = null, string? DeploymentEnvironment = null);
 
 /// <summary>One delivered replay chunk from the browser SDK (ADR 0010): a batch of rrweb events plus the
 /// session identity and first-chunk context. <see cref="Events"/> is the raw rrweb events JSON array.

@@ -4,6 +4,7 @@ import {
   MAX_BATCH,
   MAX_MESSAGE,
   MAX_QUEUE,
+  MAX_TYPE,
   fromErrorEvent,
   fromRejection,
   installErrorCapture,
@@ -51,6 +52,16 @@ describe("toClientEvent", () => {
     expect(e.level).toBe("warn");
     expect(e.message).toHaveLength(MAX_MESSAGE);
     expect(toClientEvent({ message: "" }, ORIGIN, 1).message).toBe("Unknown error");
+  });
+
+  it("sends the error's class as exceptionType, trimmed, and leaves out a blank or overlong one", () => {
+    expect(toClientEvent({ message: "m", type: " System.InvalidOperationException " }, ORIGIN, 1).exceptionType)
+      .toBe("System.InvalidOperationException");
+    expect(toClientEvent({ message: "m", type: "E".repeat(MAX_TYPE) }, ORIGIN, 1).exceptionType).toHaveLength(MAX_TYPE);
+    expect(toClientEvent({ message: "m", type: "E".repeat(MAX_TYPE + 1) }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+    expect(toClientEvent({ message: "m", type: "  " }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+    expect(toClientEvent({ message: "m", type: null }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
+    expect(toClientEvent({ message: "m" }, ORIGIN, 1)).not.toHaveProperty("exceptionType");
   });
 });
 
@@ -160,6 +171,36 @@ describe("installErrorCapture", () => {
     capture.report({ kind: "dotnet", message: "System.InvalidOperationException: bad" });
     await capture.flush();
     expect(sent[0].body.events[0]).toMatchObject({ kind: "dotnet", message: "System.InvalidOperationException: bad" });
+  });
+
+  it("states the host app's service, version and environment on every batch (TOBS-104)", async () => {
+    const { win, sent, capture } = setup({ serviceName: "shop-web", serviceVersion: "1.4.2", environment: "production" });
+    win.fire("error", { message: "boom", error: new TypeError("boom"), target: win });
+    await capture.flush();
+
+    const body = sent[0].body as unknown as Record<string, unknown>;
+    expect(body).toMatchObject({ serviceName: "shop-web", serviceVersion: "1.4.2", deploymentEnvironment: "production" });
+    expect(sent[0].body.events[0]).toMatchObject({ message: "boom" });
+  });
+
+  it("sends no exceptionType for a JavaScript error, so it keeps grouping by message (TOBS-104)", async () => {
+    const { win, sent, capture } = setup();
+    win.fire("error", { message: "x is undefined", error: new TypeError("x is undefined"), target: win });
+    win.fire("unhandledrejection", { reason: new RangeError("out of range") });
+    await capture.flush();
+
+    expect(sent[0].body.events).toHaveLength(2);
+    for (const e of sent[0].body.events) expect(e).not.toHaveProperty("exceptionType");
+    expect(fromErrorEvent({ error: new TypeError("t"), target: {} }, {})).not.toHaveProperty("type");
+    expect(fromRejection(new TypeError("t"))).not.toHaveProperty("type");
+  });
+
+  it("leaves an unstated identity out of the body rather than sending null", async () => {
+    const { sent, capture } = setup({ serviceName: null, serviceVersion: "", environment: undefined });
+    capture.report({ message: "m" });
+    await capture.flush();
+
+    expect(Object.keys(sent[0].body).sort()).toEqual(["events", "sessionId", "userAgent"]);
   });
 
   it("sends a full batch at once and keeps the queue bounded", async () => {

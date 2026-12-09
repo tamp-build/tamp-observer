@@ -14,7 +14,8 @@ internal sealed record BrowserClientConfig(
     string? Environment,
     string? Version,
     bool Replay,
-    bool Errors);
+    bool Errors,
+    string? ServiceName = null);
 
 /// <summary>
 /// The Blazor connector configuration after the environment fallback (explicit option first, environment second).
@@ -23,6 +24,7 @@ internal sealed record BrowserClientConfig(
 internal sealed class BlazorConnectorSettings
 {
     internal const string IngestEndpointKey = "TAMP_OBSERVER_INGEST_ENDPOINT";
+    internal const string ServiceNameKey = "OTEL_SERVICE_NAME";
 
     // The web defaults (camelCase). The default encoder also escapes '<', '>' and '&', so the JSON is safe to place
     // inside a <script> element verbatim: it can never close the element or open another.
@@ -59,7 +61,8 @@ internal sealed class BlazorConnectorSettings
                 FirstNonBlank(options.DeploymentEnvironment, Get(resource, "deployment.environment"), Get(resource, "deployment.environment.name")),
                 FirstNonBlank(options.ServiceVersion, Get(resource, "service.version")),
                 options.CaptureReplay,
-                options.CaptureErrors),
+                options.CaptureErrors,
+                FirstNonBlank(options.ServiceName, configuration[ServiceNameKey], Get(resource, "service.name"))),
         };
     }
 

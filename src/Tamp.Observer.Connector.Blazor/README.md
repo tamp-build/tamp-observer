@@ -14,6 +14,8 @@ WebAssembly, and static SSR pages):
   it.
 
 Replay and errors go to the tamp-observer session front door (`POST /ingest/replay` and `POST /ingest/client`).
+Browser errors are filed under your app's service, version and environment once the server side has reported them
+(see "Where browser errors land").
 Server-side telemetry is not this package's job: the ASP.NET Core connector
 (`Tamp.Observer.Connector.AspNetCore`) exports it over OTLP and does
 the server half of the correlation.
@@ -50,6 +52,7 @@ builder.AddTampObserverBlazor(o =>
 {
     o.ProjectKey = "my-project";
     o.IngestEndpoint = "https://observer.example.com";   // the tamp-observer API, see "Ingest endpoint" below
+    o.ServiceName = "shop-web";                          // optional; must already exist, see "Where browser errors land"
     o.ServiceVersion = "1.4.2";
     o.DeploymentEnvironment = "production";
 });
@@ -146,8 +149,9 @@ Every option is optional in code; the environment (or, in WebAssembly, `wwwroot/
 |---|---|---|---|
 | `ProjectKey` | The project key the front door authenticates (`tamp.project.key`). It is sent to the browser; it is not a secret. | `tamp.project.key` in `OTEL_RESOURCE_ATTRIBUTES` | none (connector off) |
 | `IngestEndpoint` | Base URL of the tamp-observer API serving the session front door. | `TAMP_OBSERVER_INGEST_ENDPOINT` | none (connector off) |
-| `ServiceVersion` | `service.version` stated on each session. | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | none |
-| `DeploymentEnvironment` | `deployment.environment` stated on each session. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none |
+| `ServiceName` | `service.name` the browser's errors are filed under, if the project already has that service. | `OTEL_SERVICE_NAME`, then `service.name` in `OTEL_RESOURCE_ATTRIBUTES` | none (the observer's default web service) |
+| `ServiceVersion` | `service.version` stated on each session, and on each browser error if that service already has the version. | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | none |
+| `DeploymentEnvironment` | `deployment.environment` stated on each session, and on each browser error if the project already has the environment. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none (the observer's own environment) |
 | `CaptureReplay` | Record a session replay. | none | `true` |
 | `CaptureErrors` | Capture browser errors, and .NET exceptions in WebAssembly. | none | `true` |
 
@@ -155,6 +159,32 @@ Registration overloads: `builder.AddTampObserverBlazor(configure?)` on an `IHost
 `builder.Configuration`; `services.AddTampObserverBlazor(configuration, configure?)` reads the configuration you
 pass (in WebAssembly, `builder.Configuration`); `services.AddTampObserverBlazor(configure?)` reads the process
 environment.
+
+### Where browser errors land
+
+Each batch of browser errors states the app's `ServiceName`, `ServiceVersion` and `DeploymentEnvironment`, and the
+front door's client relay files the errors under them as OTLP logs. **The browser can only attribute errors to a
+service, environment and version the server side has already reported.** The project key is public (every visitor's
+browser holds it), so the relay never lets it create anything: a stated service or environment is used only when the
+project already has one by that name, which happens when your server's OTLP telemetry (the ASP.NET Core connector,
+for example) has reported it, and a stated version only when that service already has it. Otherwise the errors are
+filed under the observer's default web service and environment, with no version.
+
+That makes the default the useful one. `ServiceName` falls back the same way the ASP.NET Core connector's does, so
+the browser's errors share the service your server already reports, in the environment and version it already
+reports. If you set a separate name such as `shop-web`, that service has to exist in the project first (something on
+the server side must report under it), or the browser's errors fall back to the default.
+
+The values must also be short and plain: letters, digits and `. _ - / : @` for the service name, up to 128
+characters; the version and environment follow the same rule as the replay session's labels, up to 64 characters. A
+value that is malformed or unknown is not an error. It is ignored, so it can never cost you the errors themselves.
+
+WebAssembly .NET exceptions carry their full type name as `exception.type` (the spelling the ASP.NET Core connector
+uses on the server; a generic type is reduced to its open generic name, e.g. `App.Failure`1`), and tamp-observer
+groups errors into Issues by `exception.type` within a service. So the same .NET exception class thrown in
+WebAssembly and on the server, under one service, is one Issue. JavaScript errors (script errors, failed resource
+loads, unhandled rejections) send no type: JavaScript error names are too coarse to group by (nearly everything is a
+`TypeError` or an `Error`), so they group by their message, with numbers and ids normalized away.
 
 ### Off when unconfigured
 

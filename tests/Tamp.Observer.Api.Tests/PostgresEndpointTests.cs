@@ -434,6 +434,119 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         Assert.Equal("/v1/logs", collector.LastPath);
     }
 
+    // TOBS-104: the browser key is public, so a batch may attribute its errors only to a service, environment and
+    // version the project already has (registered from server-side telemetry); anything else falls back.
+
+    private async Task<(Project Project, Service Service)> ProjectWithKnownIdentityAsync()
+    {
+        var project = await fx.NewProjectAsync();
+        var service = new Service { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceName = "shop-web" };
+        await fx.StoreAsync(
+            service,
+            new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = project.Id, Name = "production" },
+            new ServiceVersion { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = service.Id, VersionString = "1.4.2", Sequence = 1 },
+            // The same version string on another service, and the same names in another project, must not count.
+            new ServiceVersion { Id = Guid.NewGuid(), ProjectId = project.Id, ServiceId = Guid.NewGuid(), VersionString = "2.0.0", Sequence = 1 });
+        var other = await fx.NewProjectAsync();
+        await fx.StoreAsync(
+            new Service { Id = Guid.NewGuid(), ProjectId = other.Id, ServiceName = "other-web" },
+            new DeploymentEnvironment { Id = Guid.NewGuid(), ProjectId = other.Id, Name = "other-env" });
+        return (project, service);
+    }
+
+    private async Task<JsonElement> RelayAsync(string projectKey, ClientTelemetryRequest request)
+    {
+        await using var collector = await StubHttpEndpoint.StartAsync(200);
+        await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl));
+        using var browser = relay.CreateClient();
+        browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", projectKey);
+
+        var response = await browser.PostAsJsonAsync("/ingest/client", request);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        using var sent = JsonDocument.Parse(Assert.Single(collector.Received).Body);
+        return sent.RootElement.GetProperty("resourceLogs")[0].Clone();
+    }
+
+    [Fact]
+    public async Task Client_telemetry_is_relayed_under_a_service_environment_and_version_the_project_has()
+    {
+        var (project, _) = await ProjectWithKnownIdentityAsync();
+
+        var resourceLogs = await RelayAsync(project.Key, new ClientTelemetryRequest(
+            "sess-1", "test-agent",
+            [new ClientEvent("dotnet", "error", "System.InvalidOperationException: bad", "/x", null, "trace", 1, "System.InvalidOperationException")],
+            ServiceName: "shop-web", ServiceVersion: "1.4.2", DeploymentEnvironment: "production"));
+
+        var resource = Strings(resourceLogs.GetProperty("resource"));
+        Assert.Equal(project.Key, resource["tamp.project.key"]);
+        Assert.Equal("shop-web", resource["service.name"]);
+        Assert.Equal("1.4.2", resource["service.version"]);
+        Assert.Equal("production", resource["deployment.environment"]);
+        var record = Strings(resourceLogs.GetProperty("scopeLogs")[0].GetProperty("logRecords")[0]);
+        Assert.Equal("System.InvalidOperationException", record["exception.type"]);
+        Assert.Equal("System.InvalidOperationException: bad", record["exception.message"]);
+    }
+
+    [Fact]
+    public async Task Client_telemetry_naming_a_service_and_environment_the_project_lacks_falls_back_to_the_defaults()
+    {
+        var (project, _) = await ProjectWithKnownIdentityAsync();
+
+        // Unknown names, and names that exist only in another project.
+        foreach (var (service, environment) in new[] { ("made-up-web", "made-up-env"), ("other-web", "other-env") })
+        {
+            var resource = Strings((await RelayAsync(project.Key, new ClientTelemetryRequest(
+                null, null, [new ClientEvent("script", "error", "boom", null, null, null, 1)],
+                ServiceName: service, ServiceVersion: "1.4.2", DeploymentEnvironment: environment))).GetProperty("resource"));
+
+            Assert.Equal(ClientTelemetry.DefaultService, resource["service.name"]);
+            Assert.False(resource.ContainsKey("service.version"));
+            Assert.NotEqual(environment, resource["deployment.environment"]);
+            Assert.False(string.IsNullOrEmpty(resource["deployment.environment"]));
+        }
+    }
+
+    [Fact]
+    public async Task Client_telemetry_with_a_version_the_known_service_lacks_omits_the_version()
+    {
+        var (project, _) = await ProjectWithKnownIdentityAsync();
+
+        // 9.9.9 exists nowhere; 2.0.0 exists, but on another service.
+        foreach (var version in new[] { "9.9.9", "2.0.0" })
+        {
+            var resource = Strings((await RelayAsync(project.Key, new ClientTelemetryRequest(
+                null, null, [new ClientEvent("script", "error", "boom", null, null, null, 1)],
+                ServiceName: "shop-web", ServiceVersion: version, DeploymentEnvironment: "production"))).GetProperty("resource"));
+
+            Assert.Equal("shop-web", resource["service.name"]);
+            Assert.Equal("production", resource["deployment.environment"]);
+            Assert.False(resource.ContainsKey("service.version"));
+        }
+    }
+
+    [Fact]
+    public async Task Client_telemetry_with_a_malformed_identity_is_relayed_under_the_defaults()
+    {
+        // A bad label costs the label, never the errors: the batch is accepted and filed as the observer's own UI.
+        var (project, _) = await ProjectWithKnownIdentityAsync();
+
+        var resourceLogs = await RelayAsync(project.Key, new ClientTelemetryRequest(
+            null, null, [new ClientEvent(null, "error", "boom", null, null, null, 1, "not a type")],
+            ServiceName: "<script>", ServiceVersion: new string('9', 500), DeploymentEnvironment: "bad;env"));
+
+        var resource = Strings(resourceLogs.GetProperty("resource"));
+        Assert.Equal(ClientTelemetry.DefaultService, resource["service.name"]);
+        Assert.False(resource.ContainsKey("service.version"));
+        Assert.NotEqual("bad;env", resource["deployment.environment"]);
+        Assert.False(Strings(resourceLogs.GetProperty("scopeLogs")[0].GetProperty("logRecords")[0]).ContainsKey("exception.type"));
+    }
+
+    private static Dictionary<string, string> Strings(JsonElement withAttributes) =>
+        withAttributes.GetProperty("attributes").EnumerateArray().ToDictionary(
+            a => a.GetProperty("key").GetString()!,
+            a => a.GetProperty("value").GetProperty("stringValue").GetString()!);
+
     [Fact]
     public async Task Client_telemetry_with_an_unknown_project_key_is_not_relayed()
     {

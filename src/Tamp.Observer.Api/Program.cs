@@ -264,9 +264,11 @@ app.MapPost("/ingest/replay", async (
     .AllowAnonymous()
     .WithName("IngestReplay");
 
-// Browser telemetry relay (ADR 0018): the SPA captures its own errors and ships them here; browsers cannot hold
-// the Access-gated OTLP endpoint, so the API relays them to the collector as OTLP logs (service
-// tamp-observer-web) under the project key the browser carries. Correlates to replay by tamp.session.id.
+// Browser telemetry relay (ADR 0018): the SPA and the embedded connectors capture browser errors and ship them here;
+// browsers cannot hold the Access-gated OTLP endpoint, so the API relays them to the collector as OTLP logs under the
+// project key the browser carries. Correlates to replay by tamp.session.id. The batch may name its own service, version
+// and environment (TOBS-104), used only when the project already has them (the browser key is public, so it can
+// attribute but never create); otherwise tamp-observer-web and this deployment's environment, as before.
 app.MapPost("/ingest/client", async (
         ClientTelemetryRequest body,
         HttpContext http,
@@ -288,7 +290,10 @@ app.MapPost("/ingest/client", async (
         if (project is null)
             return Results.Unauthorized();
 
-        var payload = ClientTelemetry.BuildOtlpLogs(key, "tamp-observer-web", selfEnv, body);
+        // The browser may only attribute to a service, environment and version the project already has (TOBS-104).
+        var identity = await ClientIdentityResolver.ResolveAsync(
+            new MartenClientIdentityCatalog(qs), project.Id, body, ClientTelemetry.DefaultService, selfEnv, ct);
+        var payload = ClientTelemetry.BuildOtlpLogs(key, identity, body);
         try
         {
             return await relay.SendLogsAsync(httpFactory.CreateClient(), payload, ct)

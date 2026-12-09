@@ -569,6 +569,16 @@ api the same Secret key whenever `collector.ingestAuth.enabled` is on, so there 
 API reads the token at startup and never logs it. If `OBSERVER_SELF_OTLP` points at some other collector, that
 collector receives the same header.
 
+The relay serves the embedded connectors as well as the SPA. A batch may state the sending app's `serviceName`,
+`serviceVersion` and `deploymentEnvironment`, but the browser's project key is public, so the relay only lets it
+attribute, never create: a stated service or environment is used only when the project already has one by that name
+(registered by the evaluator from OTLP telemetry, which the ingest token gates), and a stated version only when that
+service already has it. Anything absent, malformed or unknown falls back to the `tamp-observer-web` service and
+`OBSERVER_SELF_ENV`, with no version, and never costs the batch. The lookup is one batched query per request.
+Error-level events also carry `exception.message`, and `exception.type` when the sender knows the error's class (only
+.NET exceptions forwarded from WebAssembly do); `exception.type` is what Issues group by, and an event without one
+groups by its message as before.
+
 ### Rotating the token
 
 The collector accepts two tokens at once, so senders never all have to switch at the same instant. The token is

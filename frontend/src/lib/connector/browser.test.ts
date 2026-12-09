@@ -22,7 +22,7 @@ import { normalizeConfig, reportError, sessionId, start, stop } from "./browser"
 import { SESSION_COOKIE, SESSION_STORAGE_KEY } from "./session";
 
 const ENDPOINT = "https://observer.example";
-const CONFIG = { projectKey: "blazor", endpoint: `${ENDPOINT}/`, environment: "test", version: "1.2.3" };
+const CONFIG = { projectKey: "blazor", endpoint: `${ENDPOINT}/`, serviceName: "shop-web", environment: "test", version: "1.2.3" };
 
 interface Posted {
   url: string;
@@ -65,9 +65,10 @@ describe("the browser connector", () => {
   );
 
   it("normalizes the config", () => {
-    expect(normalizeConfig({ projectKey: " k ", endpoint: " /observer// ", environment: " ", version: 7, replay: false })).toEqual({
+    expect(normalizeConfig({ projectKey: " k ", endpoint: " /observer// ", serviceName: 3, environment: " ", version: 7, replay: false })).toEqual({
       projectKey: "k",
       endpoint: "/observer",
+      serviceName: null,
       environment: null,
       version: null,
       replay: false,
@@ -109,7 +110,7 @@ describe("the browser connector", () => {
   it("ships reported errors to the client relay, never recording its own posts as network rows", async () => {
     vi.useFakeTimers();
     const id = start(CONFIG);
-    reportError({ kind: "dotnet", message: "System.Exception: boom" });
+    reportError({ kind: "dotnet", message: "System.Exception: boom", type: "System.Exception" });
     reportError(null as never);
 
     // Both timers fire while recording: the error post goes through the recorder's fetch hook.
@@ -120,7 +121,11 @@ describe("the browser connector", () => {
     const batch = toClient()[0];
     expect(batch.headers.get("X-Tamp-Project-Key")).toBe("blazor");
     expect(batch.body.sessionId).toBe(id);
-    expect(batch.body.events).toEqual([expect.objectContaining({ kind: "dotnet", message: "System.Exception: boom" })]);
+    expect(batch.body.events).toEqual([
+      expect.objectContaining({ kind: "dotnet", message: "System.Exception: boom", exceptionType: "System.Exception" }),
+    ]);
+    // The app's identity from the rendered config (TOBS-104), so its errors land under its own service.
+    expect(batch.body).toMatchObject({ serviceName: "shop-web", serviceVersion: "1.2.3", deploymentEnvironment: "test" });
     const network = toReplay()
       .flatMap((p) => p.body.events as { type: number; data: { tag?: string } }[])
       .filter((e) => e.type === 5 && e.data.tag === "tamp.network");

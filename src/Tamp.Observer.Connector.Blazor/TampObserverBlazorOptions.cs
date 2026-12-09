@@ -24,11 +24,24 @@ public sealed class TampObserverBlazorOptions
     /// </summary>
     public string? IngestEndpoint { get; set; }
 
-    /// <summary>The app version stated on each session (<c>service.version</c>). Falls back to <c>service.version</c> in <c>OTEL_RESOURCE_ATTRIBUTES</c>.</summary>
+    /// <summary>
+    /// The service the browser's errors are filed under (<c>service.name</c>). Falls back to <c>OTEL_SERVICE_NAME</c>,
+    /// then <c>service.name</c> in <c>OTEL_RESOURCE_ATTRIBUTES</c>, the same chain as the ASP.NET Core connector, so by
+    /// default browser and server errors share the app's service. The observer only accepts a service the project
+    /// already has (the browser's project key is public, so it can attribute errors but never create a service): a
+    /// separate name such as <c>shop-web</c> works only once something on the server side reports under it. Without an
+    /// accepted one the observer files the errors under its own default web service. Letters, digits and
+    /// <c>. _ - / : @</c>, up to 128 characters; the observer ignores anything else.
+    /// </summary>
+    public string? ServiceName { get; set; }
+
+    /// <summary>The app version stated on each session, and on each browser error when the service already has that
+    /// version (<c>service.version</c>). Falls back to <c>service.version</c> in <c>OTEL_RESOURCE_ATTRIBUTES</c>.</summary>
     public string? ServiceVersion { get; set; }
 
     /// <summary>
-    /// The deployment environment stated on each session (<c>deployment.environment</c>). Falls back to
+    /// The deployment environment stated on each session, and on each browser error when the project already has it
+    /// (<c>deployment.environment</c>). Falls back to
     /// <c>deployment.environment</c> (or <c>deployment.environment.name</c>) in <c>OTEL_RESOURCE_ATTRIBUTES</c>.
     /// </summary>
     public string? DeploymentEnvironment { get; set; }
