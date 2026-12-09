@@ -240,8 +240,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     }
 
     /// <summary>The live-tail read (TOBS-150): received strictly after the position, in received order. Marten compares
-    /// and sorts a <see cref="DateTimeOffset"/> member as timestamptz through the same expression its index on
-    /// ReceivedAt is built over, so the bound is an index range. Exposed for the index test.</summary>
+    /// a Guid member as a uuid cast and compares and sorts a <see cref="DateTimeOffset"/> member as timestamptz, the
+    /// expressions the (project, received) index is built over (TelemetryIndexes, TOBS-188), so a poll is a walk along
+    /// that index over this project's rows only, not along the ReceivedAt index every project shares. Exposed for the
+    /// index test.</summary>
     internal static IQueryable<IngestedLog> TailQuery(IQuerySession session, LogTailQuery query)
     {
         var (from, id) = (query.After.ReceivedAt, query.After.Id);

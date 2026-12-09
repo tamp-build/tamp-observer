@@ -119,9 +119,14 @@ public sealed class DuckDbConnectionTests(DuckDbPostgresFixture db) : IClassFixt
         Assert.Equal([0L, 0], (await reads.GetSpanSeriesAsync(query, buckets: 2)).Select(b => b.Count));
         Assert.Empty(await reads.GetOperationSeriesAsync(query, buckets: 2));
         Assert.Empty(await reads.GetIssueSeriesAsync(p, Window, buckets: 2));
+        // The metric reads and the tail run inside Postgres (postgres_query, TOBS-174, TOBS-187): a missing table is
+        // Postgres's error there, not the attach's, and still reads as empty.
         Assert.Empty(await reads.GetLatestMetricsAsync(p, Window));
         Assert.Equal([new MetricBucket(0, null), new MetricBucket(500, null)],
             await reads.GetMetricSeriesAsync(p, "queue.depth", Window, buckets: 2));
+        var tail = await reads.TailLogsAsync(new LogTailQuery(p, LogReceipt.StartingAt(DateTimeOffset.UnixEpoch)));
+        Assert.Empty(tail.Logs);
+        Assert.Null(tail.Last);
     }
 
     [Fact]
