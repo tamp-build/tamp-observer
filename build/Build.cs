@@ -63,6 +63,8 @@ class Build : TampBuild
     [FromPath("npm", Optional = true)] readonly Tool NpmBin = null!;
 
     AbsolutePath Frontend => RootDirectory / "frontend";
+    // Written by `npm run test:coverage` (reportsDirectory in frontend/vite.config.ts).
+    AbsolutePath FrontendLcov => Artifacts / "test-results" / "frontend" / "lcov.info";
 
     // Optional so .NET-only lanes do not require helm on PATH (k8s deploy chart, rule #3 dogfood).
     [FromPath("helm", Optional = true)] readonly Tool HelmBin = null!;
@@ -189,17 +191,20 @@ class Build : TampBuild
                 "build/**,src/Tamp.Observer.TestIngestor/**,design/**")
             .SetProperty("sonar.cs.opencover.reportsPaths", $"{CoverageDir.Value}/**/coverage.opencover.xml")
             .SetProperty("sonar.go.coverage.reportPaths", GoCoverage.Value)
+            // The SPA's vitest coverage (FrontendTest). Its SF paths are repo-relative (frontend/src/...),
+            // matching the files the scan indexes from the repo root.
+            .SetProperty("sonar.javascript.lcov.reportPaths", FrontendLcov.Value)
 ));
 
     Target SonarEnd => _ => _
-        .After(nameof(Test), nameof(CollectorCoverageMap))
+        .After(nameof(Test), nameof(CollectorCoverageMap), nameof(FrontendTest))
         .DependsOn(nameof(SonarBegin))
         .Description("Finalize SonarCloud and submit results.")
         .Executes(() => SonarScanner.End(SonarTool, s => s.SetToken(SonarToken)));
 
     Target Sonar => _ => _
-        .DependsOn(nameof(SonarBegin), nameof(Test), nameof(CollectorCoverageMap), nameof(SonarEnd))
-        .Description("Full SonarCloud analysis: begin, .NET build + test coverage, Go test coverage, end.");
+        .DependsOn(nameof(SonarBegin), nameof(Test), nameof(CollectorCoverageMap), nameof(FrontendTest), nameof(SonarEnd))
+        .Description("Full SonarCloud analysis: begin, .NET build + test coverage, Go test coverage, frontend test coverage, end.");
 
     // ----- Go collector targets (dogfood Tamp.Go, rule #3) -----
 
@@ -286,17 +291,14 @@ class Build : TampBuild
 
     Target FrontendTest => _ => _
         .DependsOn(nameof(FrontendCheck))
-        .Description("Run the SPA's unit tests (vitest) over src/lib's pure logic.")
+        .Description("Run the SPA's unit tests (vitest) with coverage; the lcov feeds SonarCloud.")
         .Executes(() => Npm.Run(NpmBin, s =>
         {
             s.SetWorkingDirectory(Frontend);
-            // Plain `test`, not `test:coverage`. The coverage side is NOT wired into Sonar: the v8
-            // provider does not remap through this project's TypeScript source maps and reports
-            // every file at 0% lines even when its tests pass (format.ts came out 100% functions,
-            // 100% branches, 0% lines), and istanbul aborts instrumenting the untested files.
-            // Feeding Sonar a report that says 0% would be worse than feeding it nothing -- see the
-            // note on tamp-observer#19. `npm run test:coverage` still works locally.
-            s.Script = "test";
+            // With coverage, so every lane that runs the tests also proves the coverage configuration still
+            // works: the Sonar target consumes the same lcov (sonar.javascript.lcov.reportPaths), and a
+            // coverage setup that only runs nightly would break silently between scans (TOBS-51).
+            s.Script = "test:coverage";
         }));
 
     Target FrontendBuild => _ => _
