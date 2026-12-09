@@ -86,6 +86,14 @@ public sealed class HealthAlertTests
         var map = ChannelFactory.Routing(settings);
         Assert.Contains("smtp", map[AlertKind.Health]);
 
+        // A key is a kind's name, in any case; a number names no kind and is dropped (TOBS-130).
+        var numeric = new ChannelSettings();
+        numeric.Routing["0"] = ["slack"];
+        numeric.Routing["2"] = ["slack"];
+        numeric.Routing["regressedissue"] = ["smtp"];
+        var numericMap = ChannelFactory.Routing(numeric);
+        Assert.Equal([AlertKind.RegressedIssue], numericMap.Keys);
+
         // With nothing enabled the fallback channels get everything, health included.
         var none = ChannelFactory.Dispatcher(new ChannelSettings(), http, [fallback]);
         await none.DispatchAsync([Health()], new EnforcementGate(EnforcementMode.Advisory));

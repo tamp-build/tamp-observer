@@ -20,13 +20,19 @@ var connectionString = Environment.GetEnvironmentVariable("OBSERVER_DB")
     ?? "Host=localhost;Port=5432;Database=observer;Username=observer;Password=observer";
 var spoolDirectory = Environment.GetEnvironmentVariable("OBSERVER_SPOOL")
     ?? "./_spool";
+// Tier dials, resolved before anything else so a misspelled value stops the evaluator here instead of silently
+// writing the floor while the API reads another tier (TOBS-137). Unset keeps the floor; values match
+// case-insensitively; anything else throws with the valid values.
 // Raw-bucket tier dial (ADR 0004 section 2): "file" (floor) or "valkey" (high).
-var rawBucketTier = Environment.GetEnvironmentVariable("OBSERVER_RAWBUCKET") ?? "file";
+var rawBucketTier = TierDials.RawBucket(Environment.GetEnvironmentVariable(TierDials.RawBucketVariable));
+// Storage-tier write dial (ADR 0005/0006, TOBS-19): "postgres" (floor) or "clickhouse".
+var sinkTier = TierDials.Sink(Environment.GetEnvironmentVariable(TierDials.SinkVariable));
 var valkeyConnection = Environment.GetEnvironmentVariable("OBSERVER_VALKEY") ?? "localhost:6379";
 // Valkey only (TOBS-132). The consumer name must stay the same across restarts, so the entries a stopped evaluator left
-// pending are redelivered to its successor at once; set a distinct one per evaluator only when running several. Entries
-// another consumer has left pending longer than the claim idle time are claimed. An entry delivered more than the max
-// deliveries without being consumed is quarantined with its last error instead of blocking the stream.
+// pending are redelivered to its successor at once. A standby evaluator can share it, since it reads only once it holds
+// the writer lock (TOBS-136). Entries another consumer has left pending longer than the claim idle time are claimed. An
+// entry delivered more than the max deliveries without being consumed is quarantined with its last error instead of
+// blocking the stream.
 var valkeyConsumer = Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CONSUMER");
 var valkeyClaimIdle = TimeSpan.FromSeconds(
     int.TryParse(Environment.GetEnvironmentVariable("OBSERVER_VALKEY_CLAIM_IDLE_SEC"), out var ci) && ci > 0
@@ -73,7 +79,14 @@ if (args.Length >= 2 && args[0] == "create-project")
 if (args.Length >= 2 && args[0] == "allow-user")
 {
     var email = args[1];
-    var role = args.Length >= 3 && Enum.TryParse<Role>(args[2], ignoreCase: true, out var r) ? r : Role.Viewer;
+    // A role by name only (TOBS-130): a number such as "7" would store a role that grants nothing.
+    var role = Role.Viewer;
+    if (args.Length >= 3 && !EnumNames.TryParse(args[2], out role))
+    {
+        Console.Error.WriteLine($"unknown role '{args[2]}': must be one of {string.Join(", ", EnumNames.Lower<Role>())}");
+        Environment.ExitCode = 2;
+        return;
+    }
     using var store = ObserverStore.For(connectionString);
     await ObserverSchema.ApplyAsync(store, connectionString);
     await new MartenAllowedIdentityStore(store).AddAsync(email, role);
@@ -94,7 +107,7 @@ static RollupFold NewRollupFold()
     return new RollupFold(fold.AddStoredSpan, fold.AddStoredLog, fold.Build);
 }
 
-if (args.Length >= 1 && args[0] == "rollup-backfill" && Environment.GetEnvironmentVariable("OBSERVER_SINK") == "clickhouse")
+if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
         ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
@@ -122,8 +135,7 @@ builder.Services.AddTampObserverStore(connectionString);
 // Storage-tier write dial (ADR 0005/0006, TOBS-19): the floor writes everything to Postgres. Dialing the
 // telemetry tier up to ClickHouse keeps entities/issues in Postgres (the system of record) and fans the
 // high-volume spans/logs to ClickHouse via a composite sink. Absent OBSERVER_SINK = postgres floor; the
-// loosening to a second tier is explicit, never defaulted on.
-var sinkTier = Environment.GetEnvironmentVariable("OBSERVER_SINK") ?? "postgres";
+// loosening to a second tier is explicit, never defaulted on. The dial itself is read at the top.
 if (sinkTier == "clickhouse")
 {
     var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
@@ -141,6 +153,23 @@ if (sinkTier == "clickhouse")
     }
 }
 
+// One evaluator writes at a time (TOBS-136): registered before every worker that writes, this holds a Postgres advisory
+// lock for the life of the process and does not let the host go on until it has it. A second evaluator on the same
+// database logs that it is standing by and takes over when the first stops. Boot work that writes data runs once the
+// lock is held, before the first drain: the Issue short numbers (TOBS-65), which the evaluator assigns as it creates
+// Issues, so it owns the counter and ledger. The backfill numbers any Issue written before numbering existed: existing
+// Issues take the low numbers in first-seen order, and new ones continue after them.
+builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
+    connectionString,
+    async ct =>
+    {
+        var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);
+        if (backfilled > 0)
+            sp.GetRequiredService<ILogger<EvaluatorWriterLock>>().LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
+    },
+    sp.GetRequiredService<IHostApplicationLifetime>(),
+    sp.GetRequiredService<ILogger<EvaluatorWriterLock>>()));
+
 builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
 {
     "valkey" => new ValkeyRawBucketReader(valkeyConnection, consumerName: valkeyConsumer,
@@ -149,8 +178,9 @@ builder.Services.AddSingleton<IRawBucketReader>(sp => rawBucketTier switch
         ClaimIdle = valkeyClaimIdle,
         MaxDeliveries = valkeyMaxDeliveries,
     },
-    // A consumed spool file that cannot be deleted is held, never admitted twice, and logged here (TOBS-116); orphans
-    // past the grace period are removed and unreadable files skipped (TOBS-118).
+    // "file", the only other value TierDials admits. A consumed spool file that cannot be deleted is held, never
+    // admitted twice, and logged here (TOBS-116); orphans past the grace period are removed and unreadable files
+    // skipped (TOBS-118).
     _ => new FileSpoolRawBucketReader(spoolDirectory, sp.GetRequiredService<ILogger<FileSpoolRawBucketReader>>())
     {
         OrphanGrace = spoolOrphanGrace,
@@ -222,13 +252,9 @@ var host = builder.Build();
 // purges by the retention pass), the alert history (TOBS-99) and outbox (TOBS-128), and the Issue short numbers
 // (TOBS-65). Postgres is always the system of record, so this runs whatever the telemetry-tier dial. Serialized with
 // the API's own apply and any other evaluator's by an advisory lock; on an existing schema it creates nothing.
-await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-
-// Issue short numbers (TOBS-65): the evaluator assigns them as it creates Issues, so it owns the counter and ledger.
-// The backfill ensures them, then numbers any Issue written before numbering existed, before the first drain:
-// existing Issues take the low numbers in first-seen order, and new ones continue after them.
-var backfilled = await IssueShortIds.BackfillAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString);
-if (backfilled > 0)
-    Console.WriteLine($"issue short ids: numbered {backfilled} existing issue(s)");
+// It also repairs version sequences that concurrent evaluators duplicated before TOBS-136, before Marten builds the
+// unique (ServiceId, Sequence) index the duplicates would refuse (whichever process applies the schema first does it).
+ObserverSchemaStartup.LogRepair(host.Services.GetRequiredService<ILogger<ObserverSchemaStartup>>(),
+    await ObserverSchema.ApplyAsync(host.Services.GetRequiredService<IDocumentStore>(), connectionString));
 
 await host.RunAsync();

@@ -194,13 +194,13 @@ public sealed class ReadEndpointTests
     public async Task Latest_metrics_are_served_for_the_window()
     {
         using var app = new ApiFactory();
-        app.Store.LatestMetrics.Add(new MetricLatest("up", Service, 1, 99));
+        app.Store.LatestMetrics.Add(new MetricLatest("up", Service, 1, 99, MetricKinds.Gauge, 1));
         using var client = app.CreateAuthedClient();
 
         var rows = await client.GetFromJsonAsync<List<MetricLatest>>($"/api/projects/{Project}/metrics?start=1&end=2");
 
         Assert.Equal(new TimeWindow(1, 2), app.Store.LastWindow);
-        Assert.Equal(new MetricLatest("up", Service, 1, 99), Assert.Single(rows!));
+        Assert.Equal(new MetricLatest("up", Service, 1, 99, MetricKinds.Gauge, 1), Assert.Single(rows!));
     }
 
     [Fact]
@@ -629,9 +629,10 @@ public sealed class ReadEndpointTests
     public async Task Every_read_is_open_to_a_viewer(string path)
     {
         using var app = new ApiFactory(role: Role.Viewer);
-        // A trace and a session that exist: an empty one is a 404 (TOBS-146).
+        // A trace and a session that exist: an empty one is a 404 (TOBS-146), its correlation walk too (TOBS-153).
         app.Store.Traces["t-1"] = new TraceView([Span("t-1", "s-1", "GET /a", 0, 10, 0)], []);
         app.Blobs.Seed(Project, StoredSession, "[]");
+        await app.Replays.UpsertAsync(new ReplaySession { Id = Guid.NewGuid(), SessionId = "s-1", ProjectId = Project, EventCount = 1 });
         using var client = app.CreateAuthedClient();
 
         var response = await client.GetAsync($"/api/projects/{Project}{path}");

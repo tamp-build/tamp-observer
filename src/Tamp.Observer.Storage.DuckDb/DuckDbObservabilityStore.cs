@@ -548,8 +548,9 @@ FROM {_spans} WHERE {where} GROUP BY op, b";
         }).ToList();
     }
 
-    // Metric reads fetch rows and reduce in C# (like the issue series): the gauge count is low-volume, and it
-    // avoids DuckDB window/arg_max and DOUBLE-cast quirks over the Postgres json scanner. Value is read as text
+    // Metric reads fetch rows and reduce in C# with MetricReadings, the definition the Marten floor uses too (TOBS-155),
+    // so ties between attribute sets at one instant combine identically on both tiers. The gauge count is low-volume,
+    // and it avoids DuckDB window/arg_max and DOUBLE-cast quirks over the Postgres json scanner. Value is read as text
     // and parsed invariantly, which also reads the "NaN", "Infinity" and "-Infinity" strings a non-finite point is
     // stored as (TOBS-149) back to the same doubles the Marten reads return.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
@@ -558,33 +559,27 @@ FROM {_spans} WHERE {where} GROUP BY op, b";
 SELECT json_extract_string(data,'$.Name') AS name,
        json_extract_string(data,'$.ServiceId') AS svc,
        json_extract_string(data,'$.Value') AS val,
-       CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t
+       CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t,
+       json_extract_string(data,'$.Kind') AS kind
 FROM {_metrics}
 WHERE json_extract_string(data,'$.ProjectId') = $projectId
   AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start
   AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) < $end";
         // A metric table Marten has not created yet reads as no rows (ReadAsync); an unreachable Postgres throws.
-        var latest = new Dictionary<(string, string), (double Val, long T)>();
+        var points = new List<StoredMetricPoint>();
         await using (var lease = await OpenAsync(ct))
         {
             await ReadAsync(lease.Conn, sql,
                 [("projectId", projectId.ToString()), ("start", window.StartUnixNano), ("end", window.EndUnixNano)], r =>
-                {
-                    var key = ((string)r["name"], (string)r["svc"]);
-                    var t = Convert.ToInt64(r["t"]);
-                    if (!latest.TryGetValue(key, out var cur) || t >= cur.T) latest[key] = (ParseDouble(r["val"]), t);
-                }, ct);
+                    points.Add(new StoredMetricPoint(
+                        (string)r["name"], Guid.Parse((string)r["svc"]), ParseDouble(r["val"]), Convert.ToInt64(r["t"]),
+                        r["kind"] as string)), ct);
         }
-        return latest
-            .Select(kv => new MetricLatest(kv.Key.Item1, Guid.Parse(kv.Key.Item2), kv.Value.Val, kv.Value.T))
-            .OrderBy(m => m.Name, StringComparer.Ordinal)
-            .ToList();
+        return MetricReadings.Latest(points);
     }
 
     public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
     {
-        buckets = Math.Clamp(buckets, 1, 500);
-        var width = Math.Max(1, (window.EndUnixNano - window.StartUnixNano) / buckets);
         var where = "json_extract_string(data,'$.ProjectId') = $projectId"
             + " AND json_extract_string(data,'$.Name') = $name"
             + " AND CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) >= $start"
@@ -600,28 +595,17 @@ WHERE json_extract_string(data,'$.ProjectId') = $projectId
             bind.Add(("serviceId", svc.ToString()));
         }
         var sql = $@"
-SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val
+SELECT CAST(json_extract_string(data,'$.TimeUnixNano') AS BIGINT) AS t, json_extract_string(data,'$.Value') AS val,
+       json_extract_string(data,'$.Kind') AS kind
 FROM {_metrics} WHERE {where}";
-        var last = new double[buckets];
-        var lastAt = new long[buckets];
-        var seen = new bool[buckets];
+        var points = new List<StoredMetricPoint>();
         await using (var lease = await OpenAsync(ct))
         {
             await ReadAsync(lease.Conn, sql, bind.ToArray(), r =>
-            {
-                // A non-finite point is skipped, never the bucket's value, as on the Marten floor (TOBS-149).
-                var value = ParseDouble(r["val"]);
-                if (!double.IsFinite(value))
-                    return;
-                var t = Convert.ToInt64(r["t"]);
-                var b = (int)Math.Clamp((t - window.StartUnixNano) / width, 0, buckets - 1);
-                if (!seen[b] || t >= lastAt[b]) { last[b] = value; lastAt[b] = t; seen[b] = true; }
-            }, ct);
+                points.Add(new StoredMetricPoint(
+                    name, serviceId ?? Guid.Empty, ParseDouble(r["val"]), Convert.ToInt64(r["t"]), r["kind"] as string)), ct);
         }
-        var series = new List<MetricBucket>(buckets);
-        for (var i = 0; i < buckets; i++)
-            series.Add(new MetricBucket(window.StartUnixNano + (long)i * width, last[i]));
-        return series;
+        return MetricReadings.Series(points, window, buckets);
     }
 
     /// <summary>

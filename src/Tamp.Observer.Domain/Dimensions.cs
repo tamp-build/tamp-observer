@@ -22,6 +22,12 @@ public readonly record struct InstanceId(string Value, bool IsSynthesized = fals
 {
     /// <summary>The <see cref="Synthetic.UnknownInstance"/> value, flagged as synthesized.</summary>
     public static InstanceId Unknown { get; } = new(Synthetic.UnknownInstance, IsSynthesized: true);
+
+    /// <summary>The instance to stamp for a raw <c>service.instance.id</c> (TOBS-137). Missing, empty and
+    /// whitespace-only all mean the agent named no instance, so they share the <see cref="Synthetic.UnknownInstance"/>
+    /// bucket instead of an empty instance of their own.</summary>
+    public static string ValueOrUnknown(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? Synthetic.UnknownInstance : raw;
 }
 
 /// <summary>

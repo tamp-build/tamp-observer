@@ -203,20 +203,62 @@ public static class ChannelMapper
         }
     }
 
-    /// <summary>Replace the stored routing matrix with the given rows (channel keys are normalized/validated).</summary>
+    /// <summary>
+    /// Validate a routing write before anything is applied (TOBS-153). Every row must name an alert kind of
+    /// <see cref="AlertKinds"/>, once, and every channel in it a channel type of <see cref="ChannelFactory.Types"/>;
+    /// names match case-insensitively. Returns errors keyed <c>rows[i].kind</c> and <c>rows[i].channels</c> naming the
+    /// unknown values (or <c>rows</c> when there are none), empty when the write is valid. Without this, an unknown
+    /// name was dropped from the saved matrix and the save still reported success.
+    /// </summary>
+    public static Dictionary<string, string[]> ValidateRouting(RoutingUpdate u)
+    {
+        var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        if (u.Rows is null)
+        {
+            errors["rows"] = ["rows is required"];
+            return errors;
+        }
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < u.Rows.Count; i++)
+        {
+            var row = u.Rows[i];
+            if (row is null)
+            {
+                errors[$"rows[{i}]"] = ["a row must name an alert kind and its channels"];
+                continue;
+            }
+            if (CanonicalKind(row.Kind) is not { } kind)
+                errors[$"rows[{i}].kind"] =
+                    [$"unknown alert kind '{row.Kind}' (known: {string.Join(", ", AlertKinds.Select(k => k.Key))})"];
+            else if (!seen.Add(kind))
+                errors[$"rows[{i}].kind"] = [$"alert kind '{kind}' appears in more than one row"];
+            var unknown = (row.Channels ?? []).Where(c => CanonicalType(c) is null).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (unknown.Count > 0)
+                errors[$"rows[{i}].channels"] =
+                    [$"unknown channel type {string.Join(", ", unknown.Select(c => $"'{c}'"))} (known: {string.Join(", ", ChannelFactory.Types)})"];
+        }
+        return errors;
+    }
+
+    /// <summary>Replace the stored routing matrix with the given rows, validated first by <see cref="ValidateRouting"/>.
+    /// Kind and channel names are stored in their canonical spelling, the one dispatch and the view look up.</summary>
     public static void ApplyRouting(ChannelSettings s, RoutingUpdate u)
     {
-        var valid = AlertKinds.Select(k => k.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var types = ChannelFactory.Types.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var map = new Dictionary<string, List<string>>();
         foreach (var row in u.Rows)
         {
-            if (!valid.Contains(row.Kind))
+            if (CanonicalKind(row.Kind) is not { } kind)
                 continue;
-            map[row.Kind] = row.Channels.Where(types.Contains).Distinct().ToList();
+            map[kind] = (row.Channels ?? []).Select(CanonicalType).OfType<string>().Distinct().ToList();
         }
         s.Routing = map;
     }
+
+    private static string? CanonicalKind(string? kind) =>
+        AlertKinds.Select(k => k.Key).FirstOrDefault(k => string.Equals(k, kind?.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    private static string? CanonicalType(string? type) =>
+        ChannelFactory.Types.FirstOrDefault(t => string.Equals(t, type?.Trim(), StringComparison.OrdinalIgnoreCase));
 
     private static string? Trim(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
 }

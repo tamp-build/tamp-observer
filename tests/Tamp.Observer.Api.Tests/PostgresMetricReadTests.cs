@@ -50,17 +50,26 @@ public sealed class PostgresMetricReadTests(PostgresApiFixture fx)
             Assert.Equal(JsonValueKind.String, row.GetProperty("name").ValueKind);
             Assert.Equal(JsonValueKind.String, row.GetProperty("serviceId").ValueKind);
             Assert.Equal(JsonValueKind.Number, row.GetProperty("value").ValueKind);
+            // TOBS-155: how the reading was combined, so the panel can say "sum of 3" rather than show one series.
+            Assert.Equal("gauge", row.GetProperty("kind").GetString());
+            Assert.Equal(1, row.GetProperty("points").GetInt32());
         }
 
-        // One sparkline per name: the last value in each bucket, across services unless one is named.
+        // One sparkline per name: the reading at the newest instant in each bucket, across services unless one is named.
+        // A bucket with no point is null (TOBS-155), never a 0 that reads like a real one.
         var all = await client.GetFromJsonAsync<List<MetricBucket>>(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=queue.depth&buckets=4");
         var apiOnly = await client.GetFromJsonAsync<List<MetricBucket>>(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=queue.depth&buckets=4&service={api.Id}");
 
         Assert.Equal([T0, T0 + 1_000, T0 + 2_000, T0 + 3_000], all!.Select(b => b.StartUnixNano));
-        Assert.Equal([10.0, 0, 4, 25], all!.Select(b => b.Value));
-        Assert.Equal([10.0, 0, 0, 25], apiOnly!.Select(b => b.Value));
+        Assert.Equal([10.0, null, 4, 25], all!.Select(b => b.Value));
+        Assert.Equal([10.0, null, null, 25], apiOnly!.Select(b => b.Value));
+        using (var raw = JsonDocument.Parse(await client.GetStringAsync(
+            $"/api/projects/{project.Id}/metrics/series?{range}&name=queue.depth&buckets=4")))
+            Assert.Equal(
+                [JsonValueKind.Number, JsonValueKind.Null, JsonValueKind.Number, JsonValueKind.Number],
+                raw.RootElement.EnumerateArray().Select(b => b.GetProperty("value").ValueKind));
     }
 
     /// <summary>
@@ -105,10 +114,10 @@ public sealed class PostgresMetricReadTests(PostgresApiFixture fx)
         // The NaN is the newest point of its bucket, and is skipped rather than becoming the bucket's value.
         var ratio = await client.GetFromJsonAsync<List<MetricBucket>>(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=cache.hit_ratio&buckets=4");
-        Assert.Equal([0.75, 0, 0, 0], ratio!.Select(b => b.Value));
+        Assert.Equal([0.75, null, null, null], ratio!.Select(b => b.Value));
         var max = await client.GetFromJsonAsync<List<MetricBucket>>(
             $"/api/projects/{project.Id}/metrics/series?{range}&name=rate.max&buckets=4");
-        Assert.Equal([0.0, 0, 0, 0], max!.Select(b => b.Value));
+        Assert.Equal([null, null, null, null], max!.Select(b => b.Value));
     }
 
     private static IngestedMetric Point(Guid projectId, Guid serviceId, string name, double value, long at) => new()

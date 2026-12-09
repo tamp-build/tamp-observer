@@ -106,12 +106,13 @@ public static class ChannelFactory
     }
 
     /// <summary>Translate the stored routing matrix to a dispatcher map. Planned alert kinds that are not real
-    /// <see cref="AlertKind"/> values are dropped (they cannot fire yet).</summary>
+    /// <see cref="AlertKind"/> values are dropped (they cannot fire yet), and so is a key that is not a kind's name:
+    /// a number such as "0" names no kind, however Enum.TryParse would read it (TOBS-130).</summary>
     public static Dictionary<AlertKind, IReadOnlySet<string>> Routing(ChannelSettings s)
     {
         var map = new Dictionary<AlertKind, IReadOnlySet<string>>();
         foreach (var (kind, channels) in s.Routing)
-            if (Enum.TryParse<AlertKind>(kind, ignoreCase: true, out var k))
+            if (EnumNames.TryParse<AlertKind>(kind, out var k))
                 map[k] = channels.ToHashSet(StringComparer.OrdinalIgnoreCase);
         return map;
     }

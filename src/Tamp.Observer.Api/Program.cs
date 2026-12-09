@@ -28,12 +28,11 @@ builder.Services.AddTampObserverStore(connectionString);
 // Storage-tier read dial (ADR 0005/0006, TOBS-19): the floor reads from Postgres. DuckDB is an in-process
 // accelerator that reads the same Postgres (no extra service); ClickHouse reads its own columnar tier (and
 // requires the evaluator to be writing there via OBSERVER_SINK=clickhouse). Absent OBSERVER_STORE = postgres
-// floor; only the Postgres read path is on by default, the analytical tiers are opt-in.
-var storeTier = Environment.GetEnvironmentVariable("OBSERVER_STORE") ?? "postgres";
+// floor; only the Postgres read path is on by default, the analytical tiers are opt-in. The value matches
+// case-insensitively and an unknown one refuses to boot, read the same way as the evaluator's dials (TOBS-137).
+var storeTier = TierDials.Store(Environment.GetEnvironmentVariable(TierDials.StoreVariable));
 switch (storeTier)
 {
-    case "postgres":
-        break;
     case "duckdb":
         builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString));
         break;
@@ -45,8 +44,6 @@ switch (storeTier)
         builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
             clickHouse, new MartenObservabilityStore(sp.GetRequiredService<IDocumentStore>(), connectionString)));
         break;
-    default:
-        throw new InvalidOperationException($"OBSERVER_STORE '{storeTier}' is not one of: postgres, duckdb, clickhouse.");
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
 // using rather than whatever the environment says at request time (TOBS-67).
@@ -227,6 +224,10 @@ builder.Services.AddSingleton<IAlertRecorder>(new PostgresAlertRecorder(connecti
 
 // Unix-nanosecond timestamps go out as strings so a browser reads them exactly (TOBS-139); see UnixNanoJson.
 builder.Services.ConfigureHttpJsonOptions(o => UnixNanoJson.Apply(o.SerializerOptions));
+// A request that cannot be bound to an endpoint's parameters (a required query parameter left out, a value that does
+// not parse, a missing or malformed JSON body) throws, so BindingFailures can answer with a validation problem naming
+// the parameter instead of a bare 400 (TOBS-153). In every environment, not only Development.
+builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
 
 // OpenAPI document (ADR 0014): this is the contract the typed TS client is generated from.
 builder.Services.AddOpenApi();
@@ -265,6 +266,8 @@ app.Use(async (ctx, next) =>
 
 // A request under an API prefix that no endpoint matched is a JSON 404 problem (TOBS-146), whatever its method.
 app.Use(UnmatchedPaths.Middleware);
+// A request the framework could not bind is a 400 validation problem naming the parameter (TOBS-153).
+app.Use(BindingFailures.Middleware);
 
 app.UseAuthentication();
 app.UseAuthorization();
@@ -551,12 +554,17 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
     .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
-// Save the routing matrix: the given rows replace the stored matrix (ADR 0016).
+// Save the routing matrix: the given rows replace the stored matrix (ADR 0016). An alert kind or channel type this
+// build does not know is a 400 ValidationProblem naming it (keyed rows[i].kind, rows[i].channels) and nothing is
+// saved (TOBS-153), rather than being dropped from the saved matrix without a word.
 api.MapPut("/channels/routing", async (RoutingUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
         if (denied is not null)
             return denied;
+        var errors = ChannelMapper.ValidateRouting(body);
+        if (errors.Count > 0)
+            return Results.ValidationProblem(errors, title: "The routing was not saved.");
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
         ChannelMapper.ApplyRouting(settings, body);
@@ -566,6 +574,7 @@ api.MapPut("/channels/routing", async (RoutingUpdate body, HttpContext http, IAl
     })
     .WithName("SaveChannelRouting")
     .Produces<ChannelsView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Send a test alert through one channel and record the outcome (ADR 0016). A refused reachback channel or an
@@ -621,14 +630,20 @@ api.MapPost("/users/allow", async (AllowUserRequest body, HttpContext http, IAll
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.ManageUsers, ct);
         if (denied is not null)
             return denied;
+        // A validation problem keyed by the field (TOBS-153), as every other refused input is, so the form can show it.
         if (string.IsNullOrWhiteSpace(body.Email))
-            return Results.BadRequest("email required");
-        var role = Enum.TryParse<Role>(body.Role, ignoreCase: true, out var r) ? r : Role.Viewer;
+            return ReadQuery.Check().Error("email", "email is required").Problem!;
+        // No role admits a viewer. A given role must name one (TOBS-130): a number such as "7" would store a role
+        // that grants nothing and lists as a bare number, and a mistyped name would silently admit a viewer.
+        var role = Role.Viewer;
+        if (!string.IsNullOrWhiteSpace(body.Role) && !EnumNames.TryParse(body.Role, out role))
+            return ReadQuery.Check().Error("role", "role must be one of: " + string.Join(", ", EnumNames.Lower<Role>())).Problem!;
         await allow.AddAsync(body.Email, role, ct);
         return Results.Ok(new UserView(AllowedIdentity.Normalize(body.Email), role.ToString(), DateTimeOffset.UtcNow));
     })
     .WithName("AllowUser")
     .Produces<UserView>()
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status403Forbidden);
 
 // Storage/health (what tiers this instance runs). AdministerInstance only. The API knows its read store and
@@ -1247,7 +1262,8 @@ api.MapGet("/projects/{projectId:guid}/versions/{versionId:guid}/symbols/missing
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Correlation anchored on a trace (the trace page's reverse link back to the issue + session). ViewTraces.
+// Correlation anchored on a trace (the trace page's reverse link back to the issue + session). ViewTraces. A trace
+// with no error occurrence and nothing stored under it is a 404 (TOBS-153), as the trace read is, not an empty walk.
 api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
         Guid projectId, string traceId,
         HttpContext http, IAllowedIdentityStore allow,
@@ -1262,13 +1278,17 @@ api.MapGet("/projects/{projectId:guid}/traces/{traceId}/correlation", async (
         var view = await CorrelationBuilder.BuildAsync(
             projectId, occ ?? CorrelationBuilder.Anchor(traceId: traceId), issueId, errorType, issueShortId, store, replays, ct,
             hasError: occ is not null);
+        if (occ is null && view.Trace is null && view.Logs is null)
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "trace not found");
         return Results.Ok(view);
     })
     .WithName("TraceCorrelation")
     .Produces<CorrelationView>()
+    .ProducesProblem(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
-// Correlation anchored on a session (the replay page's reverse link back to the issue + trace). ViewReplay.
+// Correlation anchored on a session (the replay page's reverse link back to the issue + trace). ViewReplay. A session
+// with no error occurrence and no recording is a 404 (TOBS-153), as the session detail is, not an empty walk.
 api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async (
         Guid projectId, string sessionId,
         HttpContext http, IAllowedIdentityStore allow,
@@ -1284,10 +1304,13 @@ api.MapGet("/projects/{projectId:guid}/sessions/{sessionId}/correlation", async 
         var view = await CorrelationBuilder.BuildAsync(
             projectId, occ ?? CorrelationBuilder.Anchor(sessionId: sessionId), issueId, errorType, issueShortId, store, replays, ct,
             hasError: occ is not null);
+        if (occ is null && view.Replay is not { Available: true })
+            return Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "session not found");
         return Results.Ok(view);
     })
     .WithName("SessionCorrelation")
     .Produces<CorrelationView>()
+    .ProducesProblem(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 
 // The occurrence's Issue, with its short number (TOBS-98) so the walk's Error card can show and link ISS-n.
@@ -1309,17 +1332,19 @@ api.MapPost("/projects/{projectId:guid}/issues/{issueId:guid}/status", async (
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.EditCapturePolicy, ct);
         if (denied is not null)
             return denied;
-        if (!Enum.TryParse<IssueStatus>(body.Status, ignoreCase: true, out var st))
-            return Results.BadRequest("status must be one of: unresolved, resolved, ignored");
+        // A status by name only, parsed as the list's ?status= filter parses it (TOBS-130): a number such as "7" is
+        // refused rather than stored as a status no view lists.
+        if (!ReadQuery.TryParseIssueStatus(body.Status, out var st))
+            return ReadQuery.Check().Error("status", "status must be one of: unresolved, resolved, ignored").Problem!;
         // Regressed is derived: only the evaluator sets it, when a resolved Issue recurs in a later version.
         if (st == IssueStatus.Regressed)
-            return Results.BadRequest("status 'regressed' is set by the evaluator and cannot be set directly");
+            return ReadQuery.Check().Error("status", "status 'regressed' is set by the evaluator and cannot be set directly").Problem!;
         var ok = await issues.SetStatusAsync(projectId, issueId, st, body.ResolvedInVersionSequence, ct);
         return ok ? Results.NoContent() : Results.NotFound();
     })
     .WithName("SetIssueStatus")
     .Produces(StatusCodes.Status204NoContent)
-    .Produces(StatusCodes.Status400BadRequest)
+    .ProducesValidationProblem()
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status403Forbidden);
 

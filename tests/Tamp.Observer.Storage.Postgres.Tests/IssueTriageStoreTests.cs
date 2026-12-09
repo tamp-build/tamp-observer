@@ -166,6 +166,34 @@ public sealed class IssueTriageStoreTests(PostgresFixture pg) : IClassFixture<Po
         Assert.Null(await _triage.GetAsync(Guid.NewGuid(), issue));
     }
 
+    /// <summary>TOBS-153: Areas created under a project that does not exist (the API allowed it before TOBS-146) are
+    /// removed by the retention pass; the vocabulary of a real project is untouched, and a second pass removes
+    /// nothing.</summary>
+    [Fact]
+    public async Task The_retention_pass_removes_areas_of_projects_that_do_not_exist()
+    {
+        var project = new Project { Id = Guid.NewGuid(), Key = "k-" + Guid.NewGuid().ToString("N"), Name = "real" };
+        await using (var s = _store.LightweightSession())
+        {
+            s.Store(project);
+            await s.SaveChangesAsync();
+        }
+        var kept = await _triage.EnsureAreaAsync(project.Id, "billing");
+        var missingProject = Guid.NewGuid();
+        await _triage.EnsureAreaAsync(missingProject, "billing");
+        await _triage.EnsureAreaAsync(missingProject, "checkout");
+        await RollupSchema.EnsureAsync(_conn);
+
+        var status = await RetentionRunner.RunOnceAsync(_conn, _store,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1)), DateTimeOffset.UtcNow);
+
+        Assert.Null(status.LastError);
+        Assert.Empty(await _triage.ListAreasAsync(missingProject));
+        Assert.Equal([kept.Id], (await _triage.ListAreasAsync(project.Id)).Select(a => a.Id));
+        Assert.Equal(0, await OrphanAreas.RemoveAsync(_store)); // idempotent
+        Assert.Equal([kept.Id], (await _triage.ListAreasAsync(project.Id)).Select(a => a.Id));
+    }
+
     private async Task<(Guid Project, Guid Issue)> SeedIssue()
     {
         var project = Guid.NewGuid();

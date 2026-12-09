@@ -99,11 +99,13 @@ public sealed class DuckDbPostgresFixture : IAsyncLifetime
         ReceivedAt = DateTimeOffset.UtcNow,
     };
 
-    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time) => new()
+    public static IngestedMetric Metric(Guid project, Guid service, string name, double value, long time,
+        string kind = MetricKinds.Gauge) => new()
     {
         ProjectId = project,
         ServiceId = service,
         Name = name,
+        Kind = kind,
         Value = value,
         TimeUnixNano = time,
         ReceiptId = Guid.NewGuid().ToString("N"),

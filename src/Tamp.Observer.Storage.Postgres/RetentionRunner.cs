@@ -10,7 +10,8 @@ public sealed record RetentionPolicy(
     TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null);
 
 /// <summary>
-/// One retention pass (TOBS-24): prune raw telemetry and the rollup past their windows, then record what was done
+/// One retention pass (TOBS-24): prune raw telemetry and the rollup past their windows, clear Areas left under
+/// projects that do not exist (<see cref="OrphanAreas"/>, TOBS-153), then record what was done
 /// as the <see cref="RetentionStatus"/> singleton so the Storage and health page can show the schedule (TOBS-33).
 /// Best-effort throughout: a failed prune is captured in the status rather than thrown, and a failed status write
 /// is swallowed, so a pass never takes the evaluator down.
@@ -32,7 +33,11 @@ public static class RetentionRunner
         var errors = new List<string>();
         try
         {
-            status.LastTelemetryRemoved = await TelemetryRetention.PruneAsync(connectionString, CutoffNano(now, policy.Telemetry), ct);
+            // By received time, never the agent's clock (TOBS-137). Ensuring the documents first puts the ReceivedAt
+            // indexes in place on an install upgraded from before them, so the first pass is not a full scan.
+            foreach (var type in TelemetryDocuments)
+                await store.Storage.Database.EnsureStorageExistsAsync(type, ct);
+            status.LastTelemetryRemoved = await TelemetryRetention.PruneAsync(connectionString, now - policy.Telemetry, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -78,6 +83,16 @@ public static class RetentionRunner
                 errors.Add($"alert outbox prune failed: {ex.Message}");
             }
         }
+        try
+        {
+            // Areas left under projects that do not exist (TOBS-153). Bookkeeping, not telemetry, so not counted as
+            // removed rows.
+            await OrphanAreas.RemoveAsync(store, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            errors.Add($"orphan area cleanup failed: {ex.Message}");
+        }
         status.LastRunAt = now;
         status.LastError = errors.Count == 0 ? null : string.Join("; ", errors);
         Accumulate(previous, status, now);
@@ -112,6 +127,8 @@ public static class RetentionRunner
         }
         return status;
     }
+
+    private static readonly Type[] TelemetryDocuments = [typeof(IngestedSpan), typeof(IngestedLog), typeof(IngestedMetric)];
 
     /// <summary>The component and rule of a purge in the health-event log.</summary>
     public const string PurgeComponent = "Retention";

@@ -599,6 +599,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return stacks;
     }
 
+    // Both metric reads load the window's points and reduce them with MetricReadings, the definition every tier shares
+    // (TOBS-155), so a tie between attribute sets at one instant reads the same here as on DuckDB.
     public async Task<IReadOnlyList<MetricLatest>> GetLatestMetricsAsync(Guid projectId, TimeWindow window, CancellationToken ct = default)
     {
         await using var session = _store.QuerySession();
@@ -606,40 +608,18 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             .Where(m => m.ProjectId == projectId
                 && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano)
             .ToListAsync(ct);
-        return points
-            .GroupBy(m => (m.Name, m.ServiceId))
-            .Select(g => g.OrderByDescending(m => m.TimeUnixNano).First())
-            .Select(m => new MetricLatest(m.Name, m.ServiceId, m.Value, m.TimeUnixNano))
-            .OrderBy(m => m.Name, StringComparer.Ordinal)
-            .ToList();
+        return MetricReadings.Latest(points.Select(Stored));
     }
 
     public async Task<IReadOnlyList<MetricBucket>> GetMetricSeriesAsync(Guid projectId, string name, TimeWindow window, int buckets, Guid? serviceId = null, CancellationToken ct = default)
     {
-        buckets = Math.Clamp(buckets, 1, 500);
         await using var session = _store.QuerySession();
         var q = session.Query<IngestedMetric>()
             .Where(m => m.ProjectId == projectId && m.Name == name
                 && m.TimeUnixNano >= window.StartUnixNano && m.TimeUnixNano < window.EndUnixNano);
         if (serviceId is Guid svc) q = q.Where(m => m.ServiceId == svc);
         var points = await q.ToListAsync(ct);
-
-        var width = BucketWidth(window, buckets);
-        var last = new double?[buckets];
-        var lastAt = new long[buckets];
-        foreach (var m in points)
-        {
-            // A non-finite point (NaN, +/-Infinity) has no place on a chart: it is skipped, never the bucket's value
-            // (TOBS-149). The latest read still reports it as the newest value.
-            if (!double.IsFinite(m.Value))
-                continue;
-            var b = BucketIndex(m.TimeUnixNano, window.StartUnixNano, width, buckets);
-            if (last[b] is null || m.TimeUnixNano >= lastAt[b]) { last[b] = m.Value; lastAt[b] = m.TimeUnixNano; }
-        }
-        var series = new List<MetricBucket>(buckets);
-        for (var i = 0; i < buckets; i++)
-            series.Add(new MetricBucket(window.StartUnixNano + (long)i * width, last[i] ?? 0));
-        return series;
+        return MetricReadings.Series(points.Select(Stored), window, buckets);
     }
 
     // Read the latency maximum (TOBS-143) where the rollup has it. An API upgraded before the evaluator's schema
@@ -653,6 +633,8 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             await read("0::bigint AS lat_max");
         }
     }
+
+    private static StoredMetricPoint Stored(IngestedMetric m) => new(m.Name, m.ServiceId, m.Value, m.TimeUnixNano, m.Kind);
 
     private async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
