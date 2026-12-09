@@ -18,7 +18,9 @@
   import EmptyState from "../components/ui/EmptyState.svelte";
   import Icon from "../components/ui/Icon.svelte";
   import { issueStatusLabel, int64, timeAgo } from "../format";
-  import { ratePct, releaseTrend } from "../issueQuery";
+  import { ratePct, releaseQuery, releaseTrend } from "../issueQuery";
+  import { requestFailed, topIssueCell } from "../overview";
+  import ErrorState from "../components/ui/ErrorState.svelte";
 
   interface Props {
     projectId: string;
@@ -51,6 +53,7 @@
   let issueSeriesMap = $state<Record<string, Series>>({});
   let opIssues = $state<Map<string, OpIssue>>(new Map());
   let releases = $state<Release[] | null>(null);
+  let opIssuesFailed = $state(false);
   let loading = $state(true);
 
   // Distinct metric names present, newest-value first, for the metrics panel.
@@ -74,7 +77,7 @@
     return w?.rate == null ? null : Number(w.rate);
   }
   function versionHref(r: Release): string {
-    return router.projectHref(projectId, `/issues?q=${encodeURIComponent(`version:${r.version} service:${r.serviceName}`)}`);
+    return router.projectHref(projectId, `/issues?q=${encodeURIComponent(releaseQuery(r.version, r.serviceName))}`);
   }
   function opErrorRate(o: Op): number {
     const c = int64(o.count);
@@ -107,6 +110,7 @@
     spanSeries = sr.data ?? [];
     opSeries = opsr.data ?? [];
     metrics = mt.data ?? [];
+    opIssuesFailed = requestFailed(opi);
     opIssues = new Map((opi.data ?? []).map((o) => [o.operation, o]));
     releases = rel.data ?? null;
     const map: Record<string, Series> = {};
@@ -202,6 +206,9 @@
       <!-- Operations -->
       <section class="panel">
         <div class="panel-head"><h2 class="h">Operations</h2><span class="muted small">sorted by calls · top issue from error spans</span></div>
+        {#if opIssuesFailed}
+          <ErrorState message="Could not load the top issue per operation. The top issue column is unavailable." onretry={load} />
+        {/if}
         {#if ops.length === 0}
           <EmptyState message="No operations in this window." />
         {:else}
@@ -220,7 +227,7 @@
                   <span class="msg">{top.errorType ?? top.title}</span>
                   <span class="mono muted">{int64(top.count).toLocaleString()}</span>
                 </a>
-              {:else}<span class="muted small">{int64(op.errorCount) > 0 ? "not grouped" : "none"}</span>{/if}
+              {:else}<span class="muted small" class:err={opIssuesFailed}>{topIssueCell(int64(op.errorCount), opIssuesFailed)}</span>{/if}
             </div>
           {/each}
         {/if}

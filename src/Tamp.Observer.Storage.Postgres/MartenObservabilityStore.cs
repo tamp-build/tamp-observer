@@ -119,18 +119,35 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     {
         // Error occurrences only: the evaluator stamps a fingerprint on exactly the spans it projected into an Issue.
         // An empty fingerprint belongs to no Issue (TOBS-76/77), so "has a fingerprint" means non-empty everywhere.
-        await using var session = _store.QuerySession();
-        var pairs = await WindowedSpans(session, query)
-            .Where(s => s.Fingerprint != null && s.Fingerprint != "")
-            .Select(s => new OperationFingerprint { Name = s.Name, Fingerprint = s.Fingerprint })
-            .ToListAsync(ct);
-        return OperationIssue.TopPerOperation(pairs.Select(p => (p.Name, p.Fingerprint!, 1L)));
-    }
-
-    private sealed class OperationFingerprint
-    {
-        public string Name { get; set; } = "";
-        public string? Fingerprint { get; set; }
+        // Grouped in the database (one row per operation and fingerprint, never one per span), so a long window on a
+        // busy project costs a GROUP BY rather than a large read; the top-per-operation pick is shared with DuckDB.
+        // The time predicate is written as Marten's computed index on the time field is.
+        var sql = "SELECT data ->> 'Name', data ->> 'Fingerprint', COUNT(*) FROM "
+            + $"{ObserverStoreConfiguration.SchemaName}.mt_doc_ingestedspan "
+            + "WHERE CAST(data ->> 'StartUnixNano' as bigint) >= @s AND CAST(data ->> 'StartUnixNano' as bigint) < @e "
+            + "AND data ->> 'ProjectId' = @p "
+            + (query.ServiceId is not null ? "AND data ->> 'ServiceId' = @svc " : "")
+            + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
+            + "AND data ->> 'Name' IS NOT NULL "
+            + "GROUP BY 1, 2";
+        var rows = new List<(string, string, long)>();
+        try
+        {
+            await using var conn = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("p", query.ProjectId.ToString());
+            cmd.Parameters.AddWithValue("s", query.Window.StartUnixNano);
+            cmd.Parameters.AddWithValue("e", query.Window.EndUnixNano);
+            if (query.ServiceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc.ToString());
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                rows.Add((reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+        }
+        catch (PostgresException ex) when (ex.SqlState == "42P01")
+        {
+            // No span documents written yet: nothing to group.
+        }
+        return OperationIssue.TopPerOperation(rows);
     }
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)

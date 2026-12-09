@@ -3,7 +3,7 @@
   // row highlighted, future rows dimmed), click a row to seek. Network and server rows link to their trace, server
   // rows to their issue. The row logic lives in events.ts; this is presentation only.
   import { router, link } from "../router.svelte";
-  import { currentRowIndex, filterCounts, filterRows, fmtOffset, type EventRow, type Filter } from "./events";
+  import { currentRowIndex, filterCounts, filterRows, fmtOffset, traceLink, type EventRow, type Filter } from "./events";
 
   interface Props {
     projectId: string;
@@ -68,10 +68,10 @@
             <span class="k mono">{r.label}</span>
             <span class="m mono">{r.text}</span>
           </button>
-          {#if r.issueId || r.traceId}
+          {#if r.issueId || traceLink(r.traceId)}
             <span class="links mono">
               {#if r.issueId}<a href={router.projectHref(projectId, `/issues/${r.issueId}`)} use:link data-keep-filters="true">issue</a>{/if}
-              {#if r.traceId}<a href={router.projectHref(projectId, `/traces/${r.traceId}`)} use:link data-keep-filters="true">trace {r.traceId.slice(0, 8)}</a>{/if}
+              {#if traceLink(r.traceId)}{@const t = traceLink(r.traceId)!}<a href={router.projectHref(projectId, t.path)} use:link data-keep-filters="true">trace {t.id.slice(0, 8)}</a>{/if}
             </span>
           {/if}
         </li>
