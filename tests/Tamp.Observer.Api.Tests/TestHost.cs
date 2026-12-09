@@ -421,6 +421,7 @@ public sealed class ApiFactory(
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         builder.UseSetting(HealthWatchSettings.EnabledKey, "0");
+        builder.UseSetting(ObserverSchemaStartup.EnabledKey, "0");
         builder.UseSetting(ReplayRetentionSettings.EnabledKey, "0");
         foreach (var (key, value) in settings ?? new Dictionary<string, string>())
             builder.UseSetting(key, value);
