@@ -16,7 +16,10 @@ namespace Tamp.Observer.Storage.Postgres;
 /// the same DDL at once on a fresh database: the loser of two concurrent CREATEs fails on a catalog unique index
 /// (pg_type, pg_class, pg_namespace), and a first request waited behind the DDL. Applying everything before a process
 /// serves requests or starts its workers, one process at a time under <see cref="ApplyLockKey"/>, leaves nothing for
-/// them to create. Every step is idempotent, so a process starting on an existing schema creates nothing.</para>
+/// them to create. Every step is idempotent, so a process starting on an existing schema creates nothing; and each
+/// step reads the catalog and sends only the DDL for what is missing (<see cref="SchemaCatalog"/>, TOBS-157), so on
+/// an up-to-date database it takes no lock on any table (not even the ACCESS EXCLUSIVE an ALTER TABLE ... IF NOT
+/// EXISTS takes) and rewrites no function.</para>
 /// </summary>
 public static class ObserverSchema
 {
@@ -131,12 +134,24 @@ public sealed class ObserverSchemaStartup(IDocumentStore store, string connectio
     /// <summary>Whether a raw <see cref="EnabledKey"/> value leaves the apply on.</summary>
     public static bool IsEnabled(string? raw) => raw?.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "no");
 
-    public async Task StartingAsync(CancellationToken cancellationToken)
+    public Task StartingAsync(CancellationToken cancellationToken) =>
+        ApplyAndLogAsync(store, connectionString, log, cancellationToken);
+
+    /// <summary>
+    /// Apply the schema (<see cref="ObserverSchema.ApplyAsync"/>) and log how long it took and what the version
+    /// sequence repair changed, if anything. Every process that applies the schema logs through this, the API and
+    /// evaluator hosts and the evaluator's admin one-shots alike (TOBS-157): whichever process starts first after an
+    /// upgrade is the one that repairs, so each of them has to say so.
+    /// </summary>
+    public static async Task<SequenceRepair> ApplyAndLogAsync(
+        IDocumentStore store, string connectionString, ILogger log, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(log);
         var started = System.Diagnostics.Stopwatch.StartNew();
-        var repair = await ObserverSchema.ApplyAsync(store, connectionString, cancellationToken);
+        var repair = await ObserverSchema.ApplyAsync(store, connectionString, ct);
         log.LogInformation("Database schema applied in {ElapsedMs} ms", started.ElapsedMilliseconds);
         LogRepair(log, repair);
+        return repair;
     }
 
     /// <summary>Log what the version sequence repair changed, if anything (TOBS-136).</summary>

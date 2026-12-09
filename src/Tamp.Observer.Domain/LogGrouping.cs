@@ -31,7 +31,7 @@ public static partial class LogGrouping
     /// Replace volatile NUMERIC literals (GUIDs, hex, bare numbers) with placeholders so every occurrence of one
     /// error class maps to one stable key. Quoted spans are deliberately NOT stripped: a quoted table/column/script
     /// name (e.g. `handler_beta` vs `handler_alpha`) is the class DISCRIMINATOR, not a volatile
-    /// value — stripping it over-collapses distinct error classes into one Issue (the bug the live Sample restart
+    /// value; stripping it over-collapses distinct error classes into one Issue (the bug the live Sample restart
     /// corpus exposed, TOBS-42). Numbers inside quotes (ids like '45204') are still parameterized by the number
     /// pass, so a quoted literal value with digits still collapses while a pure-identifier name is preserved.
     /// </summary>

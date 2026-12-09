@@ -28,16 +28,18 @@ public static class QuarantinePayloadSchema
 
     private const long DdlLockKey = 0x746F62735F717031; // "tobs_qp1"
 
-    private static readonly string Create = $@"
-CREATE SCHEMA IF NOT EXISTS {Schema};
+    private static readonly string CreateTable = $@"
 CREATE TABLE IF NOT EXISTS {Qualified} (
     id             uuid        PRIMARY KEY,
     quarantined_at timestamptz NOT NULL,
     signal         text        NOT NULL,
     size_bytes     integer     NOT NULL,
     payload        bytea       NOT NULL
-);
-CREATE INDEX IF NOT EXISTS {Table}_at ON {Qualified} (quarantined_at);";
+);";
+
+    private const string AtIndex = $"{Table}_at";
+
+    private static readonly string CreateAtIndex = $"CREATE INDEX IF NOT EXISTS {AtIndex} ON {Qualified} (quarantined_at);";
 
     /// <summary>Insert one payload unless one with the same id exists (a retried write). Marten positional parameters:
     /// id, quarantined at, signal, size, payload. Queued into the session that stores the record.</summary>
@@ -45,7 +47,8 @@ CREATE INDEX IF NOT EXISTS {Table}_at ON {Qualified} (quarantined_at);";
         $"INSERT INTO {Qualified} (id, quarantined_at, signal, size_bytes, payload) VALUES (?, ?, ?, ?, ?) "
         + "ON CONFLICT (id) DO NOTHING";
 
-    /// <summary>Create the table if it does not exist (idempotent, safe to race).</summary>
+    /// <summary>Create the table and its index where they do not exist (idempotent, safe to race). On an up-to-date
+    /// database it only reads the catalog, so it takes no lock on the table (TOBS-157).</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(connectionString);
@@ -54,18 +57,9 @@ CREATE INDEX IF NOT EXISTS {Table}_at ON {Qualified} (quarantined_at);";
     }
 
     /// <summary>Create the table on an open connection (the writers' lazy ensure).</summary>
-    public static async Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default)
-    {
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
-        {
-            lockCmd.Parameters.AddWithValue("k", DdlLockKey);
-            await lockCmd.ExecuteNonQueryAsync(ct);
-        }
-        await using (var cmd = new NpgsqlCommand(Create, conn, tx))
-            await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-    }
+    public static Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default) =>
+        SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
+            plan.EnsureSchema().Table(Table, CreateTable).Index(AtIndex, CreateAtIndex), ct);
 
     /// <summary>
     /// Remove payloads quarantined before <paramref name="cutoff"/>, then, while the rest hold more than

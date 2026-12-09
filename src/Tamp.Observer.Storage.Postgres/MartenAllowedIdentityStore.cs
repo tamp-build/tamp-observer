@@ -59,12 +59,12 @@ public sealed class MartenAllowedIdentityStore(IDocumentStore store) : IAllowedI
     }
 
     /// <summary>
-    /// A stable id for an email. SHA-256 truncated to 16 bytes — this is an identifier, not a digest
+    /// A stable id for an email. SHA-256 truncated to 16 bytes: this is an identifier, not a digest
     /// anyone verifies, so truncation is fine.
     /// </summary>
     /// <remarks>
-    /// Was MD5 (csharpsquid:S4790). MD5 here was never password hashing or a security boundary — it
-    /// derived a namespaced id — so the CRITICAL severity overstated it. It was still worth removing:
+    /// Was MD5 (csharpsquid:S4790). MD5 here was never password hashing or a security boundary (it
+    /// derived a namespaced id), so the CRITICAL severity overstated it. It was still worth removing:
     /// this is the <em>allowed-identity</em> store, and MD5 sitting in the file a reader checks to see
     /// how admission works costs that reader time on every visit, however benign it turns out to be.
     /// A collision would also have merged two admission rows, which is an access-control correctness
