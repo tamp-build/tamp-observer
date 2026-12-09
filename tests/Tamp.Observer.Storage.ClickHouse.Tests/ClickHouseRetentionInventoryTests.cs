@@ -85,6 +85,73 @@ public sealed class ClickHouseRetentionInventoryTests(ClickHouseFixture fx)
         Assert.True(rollupRow.SizeBytes > 0);
     }
 
+    [Fact]
+    public async Task The_oldest_row_is_exact_when_it_lands_in_a_later_part()
+    {
+        // TOBS-185: the oldest row is read in bounded steps over the parts, never a min() over the whole table. Each
+        // write is its own part; the oldest rows arrive in the middle one, so neither the first nor the last part
+        // written holds them.
+        var conn = await fx.CreateEnsuredDatabaseAsync("inv_parts");
+        var oldest = await WriteOutOfOrderAsync(conn);
+
+        var inventory = await ClickHouseRetentionInventory.ReadAsync(conn);
+
+        Assert.Equal((3L, Nano(oldest)), Pick(inventory, "spans"));
+        Assert.Equal((3L, Nano(oldest)), Pick(inventory, "logs"));
+    }
+
+    [Fact]
+    public async Task The_oldest_row_is_exact_when_the_parts_carry_no_ttl_information()
+    {
+        // Parts written without a TTL (a table from before retention, or one whose TTL was removed) carry no TTL
+        // information, so the first step points at the earliest-written part, which does not hold the oldest rows.
+        // The bound it gives is newer than the oldest row, and the bounded read must still find it.
+        var conn = await fx.CreateEnsuredDatabaseAsync("inv_nottl");
+        foreach (var table in new[] { ClickHouseSchema.SpansTable, ClickHouseSchema.LogsTable })
+            await ExecAsync(conn, $"ALTER TABLE {table} REMOVE TTL");
+        var oldest = await WriteOutOfOrderAsync(conn);
+
+        var inventory = await ClickHouseRetentionInventory.ReadAsync(conn);
+
+        Assert.Equal((3L, Nano(oldest)), Pick(inventory, "spans"));
+        Assert.Equal((3L, Nano(oldest)), Pick(inventory, "logs"));
+    }
+
+    private static (long Rows, long? Oldest) Pick(ClickHouseInventory inventory, string type)
+    {
+        var row = inventory.Types.Single(t => t.Type == type);
+        return (row.Rows, row.OldestUnixNano);
+    }
+
+    // Three writes (three parts per table) received an hour ago, twelve days ago and three days ago, in that order.
+    // Returns the oldest received time.
+    private static async Task<DateTimeOffset> WriteOutOfOrderAsync(string conn)
+    {
+        var sink = new ClickHouseEventSink(conn);
+        // Whole milliseconds, so a received time reads back exactly as written.
+        var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var (project, service, version) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var received = new[] { now.AddHours(-1), now.AddDays(-12), now.AddDays(-3) };
+        for (var i = 0; i < received.Length; i++)
+        {
+            var span = Span(project, service, version, $"t{i}", "op", Nano(now), 5, 0);
+            span.ReceivedAt = received[i];
+            var log = Log(project, service, version, null, $"body {i}", Nano(now));
+            log.ReceivedAt = received[i];
+            await sink.WriteAsync(new AdmittedBatch([], [], [], [span], [log], [], RollupDelta.Empty));
+        }
+        return received.Min();
+    }
+
+    private static async Task ExecAsync(string connectionString, string sql)
+    {
+        await using var conn = new ClickHouseConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
     private async Task<string> CreateDatabaseAsync(string name)
     {
         await using (var c = new ClickHouseConnection(fx.ConnectionString))
