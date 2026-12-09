@@ -35,6 +35,7 @@
     <Compile Include="..\Shared\ValkeyFixture.cs" Link="Shared\ValkeyFixture.cs" />
     <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
     <Compile Include="..\Shared\SdkMetricIngest.cs" Link="Shared\SdkMetricIngest.cs" />
+    <Compile Include="..\Shared\LogEventTimeIngest.cs" Link="Shared\LogEventTimeIngest.cs" />
   </ItemGroup>
 
   <ItemGroup>

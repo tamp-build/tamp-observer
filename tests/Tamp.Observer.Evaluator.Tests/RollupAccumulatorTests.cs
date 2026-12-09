@@ -140,6 +140,38 @@ public sealed class RollupAccumulatorTests
         Assert.Equal(happened, Assert.Single(delta.Sessions).LastSeenNano);
     }
 
+    /// <summary>TOBS-LOGTIME: an event whose own time is unknown (0) charts at its received time, as the admit path
+    /// stores it, in every rollup and the session set, and is left out of freshness rather than counted as a delay of
+    /// some 56 years. It is still counted, and a span's duration still feeds latency.</summary>
+    [Fact]
+    public void An_unknown_event_time_charts_at_its_received_time_and_is_left_out_of_freshness()
+    {
+        var a = new RollupAccumulator();
+        var received = Now + 17 * Sec;
+        a.AddSpan(P, S, "op", 0, 0, isError: true, "fp", "sess", receivedAtNano: received);
+        a.AddLog(P, S, 0, isError: true, "fp", "sess", receivedAtNano: received);
+        a.AddMetric(P, S, 0, receivedAtNano: received);
+        // A known time in the same bucket, so the histogram it fills shows freshness is still measured for the others.
+        a.AddLog(P, S, received - 3 * Sec, isError: false, null, null, receivedAtNano: received);
+
+        var delta = a.Build();
+        Assert.All(delta.Signals, r => Assert.Equal(BucketOf(received), r.BucketStart));
+        Assert.Equal(BucketOf(received), Assert.Single(delta.Operations).BucketStart);
+        Assert.Equal((BucketOf(received), 2L), (Assert.Single(delta.Issues).BucketStart, delta.Issues[0].Count));
+        Assert.Equal(received, Assert.Single(delta.Sessions).LastSeenNano);
+
+        var bySignal = delta.Signals.ToDictionary(r => r.Signal);
+        Assert.Equal((1L, 1L), (bySignal["span"].EventCount, bySignal["span"].ErrorCount));
+        Assert.Equal((2L, 1L), (bySignal["log"].EventCount, bySignal["log"].ErrorCount));
+        Assert.Equal(1L, bySignal["metric"].EventCount);
+        Assert.Equal(0, bySignal["span"].FreshHist.Sum());
+        Assert.Equal(0, bySignal["metric"].FreshHist.Sum());
+        var logFresh = bySignal["log"].FreshHist;
+        Assert.Equal(1, logFresh.Sum());
+        Assert.Equal(1, logFresh[LatencyHistogram.Bucketize(3 * Sec)]);
+        Assert.Equal(1, bySignal["span"].LatHist.Sum());
+    }
+
     [Fact]
     public void The_tolerance_is_configurable()
     {

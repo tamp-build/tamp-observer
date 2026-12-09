@@ -403,6 +403,10 @@ public sealed partial class IngestEvaluator(
             {
                 // Stamp the Issue fingerprint onto error occurrences so an Issue links back to its latest span.
                 var fingerprint = s.StatusCode == 2 ? IssueGrouping.ForSpan(s).Fingerprint(service.Id) : null;
+                // A span with no start time (OTLP requires one, so the sender is broken) has no time of its own and
+                // no duration: it is stored, and charted, when it was received, with no duration and no source delay,
+                // rather than at Unix time 0 where no trace read would ever find it (TOBS-LOGTIME).
+                var (start, end) = s.StartUnixNano > 0 ? (s.StartUnixNano, s.EndUnixNano) : (receivedAtNano, receivedAtNano);
 
                 spans.Add(new IngestedSpan
                 {
@@ -415,9 +419,9 @@ public sealed partial class IngestEvaluator(
                     ParentSpanId = s.ParentSpanId,
                     Name = s.Name,
                     Kind = s.Kind,
-                    StartUnixNano = s.StartUnixNano,
-                    EndUnixNano = s.EndUnixNano,
-                    DurationNano = s.EndUnixNano - s.StartUnixNano,
+                    StartUnixNano = start,
+                    EndUnixNano = end,
+                    DurationNano = end - start,
                     StatusCode = s.StatusCode,
                     StatusMessage = s.StatusMessage,
                     InstanceId = instanceId,
@@ -427,7 +431,7 @@ public sealed partial class IngestEvaluator(
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
-                rollup.AddSpan(project.Id, service.Id, s.Name, s.StartUnixNano, s.EndUnixNano - s.StartUnixNano,
+                rollup.AddSpan(project.Id, service.Id, s.Name, s.StartUnixNano, end - start,
                     s.StatusCode == 2, fingerprint, s.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
             }
 
@@ -436,6 +440,10 @@ public sealed partial class IngestEvaluator(
                 var fingerprint = l.SeverityNumber >= 17 // OTLP SEVERITY_NUMBER_ERROR
                     ? IssueGrouping.ForLog(l).Fingerprint(service.Id)
                     : null;
+                // The record's own time, or its observed time when it has none (OTLP; TOBS-LOGTIME). A record with
+                // neither is stored when it was received, the time the rollup charts it at, so a log search over the
+                // bucket that counts it finds it; stored at 0 it was charted but never findable.
+                var eventTime = l.EventTimeUnixNano;
 
                 logs.Add(new IngestedLog
                 {
@@ -443,7 +451,7 @@ public sealed partial class IngestEvaluator(
                     ServiceId = service.Id,
                     EnvironmentId = environmentId,
                     VersionId = version.Id,
-                    TimeUnixNano = l.TimeUnixNano,
+                    TimeUnixNano = eventTime > 0 ? eventTime : receivedAtNano,
                     SeverityNumber = l.SeverityNumber,
                     SeverityText = l.SeverityText,
                     Body = l.Body,
@@ -455,12 +463,14 @@ public sealed partial class IngestEvaluator(
                     ReceiptId = item.Envelope.ReceiptId,
                     ReceivedAt = item.Envelope.ReceivedAt,
                 });
-                rollup.AddLog(project.Id, service.Id, l.TimeUnixNano, l.SeverityNumber >= 17,
+                rollup.AddLog(project.Id, service.Id, eventTime, l.SeverityNumber >= 17,
                     fingerprint, l.Attributes.GetValueOrDefault(ResourceKeys.SessionId), receivedAtNano, admittedAtNano);
             }
 
             foreach (var mp in res.Metrics)
             {
+                // OTLP requires a data point's time; one sent without it is stored when it was received, where the
+                // rollup charts it, not at Unix time 0 (TOBS-LOGTIME).
                 metrics.Add(new IngestedMetric
                 {
                     ProjectId = project.Id,
@@ -470,7 +480,7 @@ public sealed partial class IngestEvaluator(
                     Name = mp.Name,
                     Kind = mp.Kind,
                     Value = mp.Value,
-                    TimeUnixNano = mp.TimeUnixNano,
+                    TimeUnixNano = mp.TimeUnixNano > 0 ? mp.TimeUnixNano : receivedAtNano,
                     InstanceId = instanceId,
                     // Gated like span and log attributes (TOBS-28): a metric point's attributes are stored too (TOBS-169).
                     Attributes = AttributeRedaction.Redact(Stamped(mp.Attributes, mp.SanitizedChars + res.SanitizedChars, ref sanitized)),
