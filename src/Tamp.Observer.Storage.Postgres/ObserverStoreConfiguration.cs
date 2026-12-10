@@ -164,7 +164,19 @@ public static class ObserverStoreConfiguration
 
         // Symbol artifacts (ADR 0017): one per (Project, Service, Version, generated file). Explicit index
         // name because the auto-generated one exceeds Postgres's 63-char identifier limit.
+        // Every field but the content is duplicated into its own column (TOBS-228). The map is inline in the same
+        // jsonb, and Postgres decompresses all of a TOASTed jsonb to read any one field out of it, once per field read:
+        // listing a release's maps on every stack-trace view cost about 350 ms per 20 MB map, with no map loaded.
+        // With the columns, the listing, the lookups and the unique index never touch the document; only loading a
+        // map reads it.
         options.Schema.For<SymbolArtifact>()
+            .Duplicate(x => x.ProjectId)
+            .Duplicate(x => x.ServiceId)
+            .Duplicate(x => x.VersionId)
+            .Duplicate(x => x.GeneratedFile)
+            .Duplicate(x => x.Bytes)
+            .Duplicate(x => x.UploadedAtUtc)
+            .Duplicate(x => x.UploadedBy)
             .UniqueIndex(Marten.Schema.UniqueIndexType.Computed, "uq_symbol_artifact", x => x.ProjectId, x => x.ServiceId, x => x.VersionId, x => x.GeneratedFile);
     }
 }
