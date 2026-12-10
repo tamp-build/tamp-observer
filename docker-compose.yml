@@ -147,6 +147,7 @@ services:
       OBSERVER_PUBLIC_URL: "${OBSERVER_PUBLIC_URL:-}"
       # Alert channels from the environment, used only while the saved channel settings enable none (ADR 0016). Each is
       # off while empty. SMTP needs host[:port], from and to (comma separated); NO_TLS=1 allows a plaintext relay.
+      # USERNAME and PASSWORD log in to the relay, together and only over TLS (TOBS-219).
       OBSERVER_ALERT_SLACK_WEBHOOK: "${OBSERVER_ALERT_SLACK_WEBHOOK:-}"
       OBSERVER_ALERT_TELEGRAM_TOKEN: "${OBSERVER_ALERT_TELEGRAM_TOKEN:-}"
       OBSERVER_ALERT_TELEGRAM_CHAT: "${OBSERVER_ALERT_TELEGRAM_CHAT:-}"
@@ -154,6 +155,8 @@ services:
       OBSERVER_ALERT_SMTP_FROM: "${OBSERVER_ALERT_SMTP_FROM:-}"
       OBSERVER_ALERT_SMTP_TO: "${OBSERVER_ALERT_SMTP_TO:-}"
       OBSERVER_ALERT_SMTP_NO_TLS: "${OBSERVER_ALERT_SMTP_NO_TLS:-}"
+      OBSERVER_ALERT_SMTP_USERNAME: "${OBSERVER_ALERT_SMTP_USERNAME:-}"
+      OBSERVER_ALERT_SMTP_PASSWORD: "${OBSERVER_ALERT_SMTP_PASSWORD:-}"
     volumes:
       - observer-spool:/spool
     # Reads and deletes in the spool through the spool group (see spool-init).

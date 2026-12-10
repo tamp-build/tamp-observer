@@ -1,3 +1,4 @@
+using Tamp.Observer.Alerting;
 using Tamp.Observer.Api;
 using Tamp.Observer.Domain;
 using Xunit;
@@ -24,7 +25,7 @@ public sealed class ChannelMapperTests
 {
     private static ChannelSettings Configured() => new()
     {
-        Smtp = new SmtpConfig { Enabled = true, Host = "relay.internal:25", From = "o@x", To = "ops@x" },
+        Smtp = new SmtpConfig { Enabled = true, Host = "relay.internal:25", From = "o@x", To = "ops@x", Username = "alerts", Password = "smtp-SECRET-pw" },
         Slack = new SlackConfig { Enabled = true, WebhookUrl = "https://hooks.slack.com/services/T/B/secret" },
         Telegram = new TelegramConfig { Enabled = true, BotToken = "123456:SECRET", ChatId = "-100123" },
     };
@@ -57,6 +58,7 @@ public sealed class ChannelMapperTests
         // flagged that UI hint as a leak, which is a false positive in the test, not a bug.
         Assert.DoesNotContain("/T/B/secret", json, StringComparison.Ordinal);
         Assert.DoesNotContain("123456:SECRET", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("smtp-SECRET-pw", json, StringComparison.Ordinal);
 
         // And prove the assertion can actually fail, so it is not passing vacuously on a typo.
         Assert.Contains("/T/B/secret", Configured().Slack.WebhookUrl!, StringComparison.Ordinal);
@@ -69,7 +71,9 @@ public sealed class ChannelMapperTests
         var smtp = view.Channels.Single(c => c.Type == "smtp");
 
         Assert.Equal("relay.internal:25", smtp.Fields.Single(f => f.Key == "host").Value);
-        Assert.All(smtp.Fields, f => Assert.False(f.Secret));
+        // The SMTP username is not a secret and round-trips (TOBS-219); the password is the one secret field.
+        Assert.Equal("alerts", smtp.Fields.Single(f => f.Key == "username").Value);
+        Assert.Equal(["password"], smtp.Fields.Where(f => f.Secret).Select(f => f.Key));
     }
 
     // ---- 2. preservation ----
@@ -468,5 +472,155 @@ public sealed class ChannelMapperTests
             null, new SlackUpdate(false, "not a url"), null), EnforcementMode.Enforcing);
 
         Assert.Equal("Refused under Enforcing mode: reachback channel.", Assert.Single(Assert.Single(errors, e => e.Key == "slack.webhookUrl").Value));
+    }
+
+    // ---- 6. SMTP login (TOBS-219) ----
+
+    private static ChannelSettings StoredSmtp(string? username = null, string? password = null, bool useSsl = true) => new()
+    {
+        Smtp = new SmtpConfig
+        {
+            Enabled = true, Host = "relay.internal:587", From = "o@x.internal", To = "ops@x.internal",
+            Username = username, Password = password, UseSsl = useSsl,
+        },
+    };
+
+    private static ChannelConfigUpdate Login(string? username, string? password = null, bool clearPassword = false) =>
+        new(new SmtpUpdate(true, "relay.internal:587", "o@x.internal", "ops@x.internal", username, password, clearPassword), null, null);
+
+    [Fact]
+    public void The_smtp_password_is_reported_only_as_set_and_the_username_is_returned()
+    {
+        var smtp = ChannelMapper.Build(StoredSmtp("alerts", "pw"), EnforcementMode.Advisory).Channels.Single(c => c.Type == "smtp");
+        var password = smtp.Fields.Single(f => f.Key == "password");
+        var username = smtp.Fields.Single(f => f.Key == "username");
+
+        Assert.True(password.Secret);
+        Assert.True(password.Set);
+        Assert.Null(password.Value);
+        Assert.False(username.Secret);
+        Assert.Equal("alerts", username.Value);
+
+        var none = ChannelMapper.Build(new ChannelSettings(), EnforcementMode.Advisory).Channels.Single(c => c.Type == "smtp");
+        Assert.False(none.Fields.Single(f => f.Key == "password").Set);
+        Assert.False(none.Fields.Single(f => f.Key == "username").Set);
+    }
+
+    [Fact]
+    public void A_new_login_is_stored_with_the_username_trimmed_and_the_password_as_typed()
+    {
+        var s = StoredSmtp();
+
+        ChannelMapper.Apply(s, Login("  alerts  ", " pass word "));
+
+        Assert.Equal("alerts", s.Smtp.Username);
+        Assert.Equal(" pass word ", s.Smtp.Password);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void A_blank_smtp_password_keeps_the_stored_one(string? blank)
+    {
+        var s = StoredSmtp("alerts", "stored-pw");
+
+        Assert.Empty(ChannelMapper.Validate(s, Login("alerts", blank)));
+        ChannelMapper.Apply(s, Login("alerts", blank));
+
+        Assert.Equal("stored-pw", s.Smtp.Password);
+        Assert.Equal("alerts", s.Smtp.Username);
+    }
+
+    [Fact]
+    public void ClearPassword_removes_the_stored_password_with_the_username()
+    {
+        var s = StoredSmtp("alerts", "stored-pw");
+
+        Assert.Empty(ChannelMapper.Validate(s, Login(null, clearPassword: true)));
+        ChannelMapper.Apply(s, Login(null, clearPassword: true));
+
+        Assert.Null(s.Smtp.Password);
+        Assert.Null(s.Smtp.Username);
+        Assert.Null(ChannelFactory.SmtpOptions(s).Username);
+    }
+
+    [Fact]
+    public void A_new_password_and_a_clear_in_one_write_is_refused()
+    {
+        var errors = ChannelMapper.Validate(StoredSmtp("alerts", "stored-pw"), Login("alerts", "new-SECRET", clearPassword: true));
+
+        Assert.Equal(["smtp.password"], errors.Keys);
+        Assert.DoesNotContain(errors.Values.SelectMany(v => v), m => m.Contains("SECRET", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Blanking_the_username_with_a_password_stored_is_refused_until_the_password_is_cleared()
+    {
+        var stored = StoredSmtp("alerts", "stored-pw");
+
+        var errors = ChannelMapper.Validate(stored, Login(""));
+
+        Assert.Equal(["smtp.username"], errors.Keys);
+        Assert.Contains("clear the password", Assert.Single(errors["smtp.username"]), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_password_without_a_username_is_refused()
+    {
+        var errors = ChannelMapper.Validate(StoredSmtp(), Login(null, "pw"));
+
+        Assert.Equal(["smtp.username"], errors.Keys);
+    }
+
+    [Fact]
+    public void A_username_without_a_password_is_refused()
+    {
+        var errors = ChannelMapper.Validate(StoredSmtp(), Login("alerts"));
+
+        Assert.Equal(["smtp.password"], errors.Keys);
+        Assert.Equal(["smtp.password"], ChannelMapper.Validate(StoredSmtp("alerts", "pw"), Login("alerts", clearPassword: true)).Keys);
+    }
+
+    [Fact]
+    public void A_username_with_a_line_break_is_refused()
+    {
+        var errors = ChannelMapper.Validate(StoredSmtp(), Login("alerts\r\nRCPT TO:<x@example.test>", "pw"));
+
+        Assert.Equal(["smtp.username"], errors.Keys);
+    }
+
+    [Fact]
+    public void A_login_is_refused_while_tls_to_the_relay_is_off()
+    {
+        // The channel would refuse to send the password over plaintext; the save is refused first, so no channel is
+        // left configured that cannot send.
+        var errors = ChannelMapper.Validate(StoredSmtp(useSsl: false), Login("alerts", "pw"));
+
+        Assert.Equal(["smtp.username"], errors.Keys);
+        Assert.Contains("TLS", Assert.Single(errors["smtp.username"]), StringComparison.Ordinal);
+        // Without a login the same relay still saves.
+        Assert.Empty(ChannelMapper.Validate(StoredSmtp(useSsl: false), Login(null)));
+    }
+
+    [Fact]
+    public void A_login_over_tls_is_valid_and_reaches_the_channel_options()
+    {
+        var s = StoredSmtp();
+        Assert.Empty(ChannelMapper.Validate(s, Login("alerts", "pw")));
+
+        ChannelMapper.Apply(s, Login("alerts", "pw"));
+        var options = ChannelFactory.SmtpOptions(s);
+
+        Assert.Equal(("alerts", "pw", true, false), (options.Username, options.Password, options.UseSsl, options.AllowPlaintextCredentials));
+    }
+
+    [Fact]
+    public void Smtp_login_changes_save_under_enforcing()
+    {
+        const EnforcementMode mode = EnforcementMode.Enforcing;
+        // SMTP is not reachback (ADR 0016, TOBS-215), so its login is editable under any mode.
+        Assert.Empty(ChannelMapper.Validate(StoredSmtp(), Login("alerts", "pw"), mode));
+        Assert.Empty(ChannelMapper.Validate(StoredSmtp("alerts", "pw"), Login(null, clearPassword: true), mode));
     }
 }

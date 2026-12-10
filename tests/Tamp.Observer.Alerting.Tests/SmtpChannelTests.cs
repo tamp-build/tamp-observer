@@ -96,6 +96,34 @@ public sealed class SmtpChannelTests
         Assert.Null(Record.Exception(() => new System.Net.Mail.MailMessage().Subject = SmtpChannel.Subject(alert)));
     }
 
+    /// <summary>TOBS-219: SmtpClient drops a refused login (535) and carries on unauthenticated, so the send fails later
+    /// with the relay's "authentication required" (530). With a login offered over TLS, that 530 is recorded as the
+    /// login not being accepted, the relay's words kept.</summary>
+    [Fact]
+    public void A_530_after_a_login_over_tls_is_reported_as_the_login_not_accepted()
+    {
+        var relay = new System.Net.Mail.SmtpException(System.Net.Mail.SmtpStatusCode.MustIssueStartTlsFirst, "5.7.0 Authentication required");
+
+        Assert.True(SmtpChannel.LoginNotAccepted(Options(useSsl: true, username: "alerts"), relay));
+        var message = SmtpChannel.LoginNotAcceptedMessage(relay.Message);
+        Assert.StartsWith("SMTP login not accepted", message, StringComparison.Ordinal);
+        Assert.EndsWith("the relay then said: 5.7.0 Authentication required", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_530_is_not_called_a_login_failure_without_a_login_or_without_tls()
+    {
+        var relay = new System.Net.Mail.SmtpException(System.Net.Mail.SmtpStatusCode.MustIssueStartTlsFirst, "Must issue a STARTTLS command first");
+        var other = new System.Net.Mail.SmtpException(System.Net.Mail.SmtpStatusCode.MailboxUnavailable, "5.1.1 no such user");
+
+        // No login offered: the relay wants one, and the message says so already.
+        Assert.False(SmtpChannel.LoginNotAccepted(Options(useSsl: true), relay));
+        // Plaintext: 530 means "STARTTLS first", not a refused login.
+        Assert.False(SmtpChannel.LoginNotAccepted(Options(useSsl: false, username: "alerts", allowPlaintext: true), relay));
+        // Any other refusal is the relay's own reason.
+        Assert.False(SmtpChannel.LoginNotAccepted(Options(useSsl: true, username: "alerts"), other));
+    }
+
     [Fact]
     public void A_one_line_headline_is_the_subject_unchanged() =>
         Assert.Equal(AlertText.Headline(Alert()), SmtpChannel.Subject(Alert()));

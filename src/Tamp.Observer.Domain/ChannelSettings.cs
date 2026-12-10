@@ -3,7 +3,7 @@ namespace Tamp.Observer.Domain;
 /// <summary>
 /// Installation-wide notification channel configuration (ADR 0016, TOBS-29). One document per installation,
 /// the shared source of truth for both the admin API (display, send-test, routing) and the evaluator (live
-/// alert dispatch). Secrets (Slack webhook, Telegram bot token) are stored here but never returned to the
+/// alert dispatch). Secrets (Slack webhook, Telegram bot token, SMTP password) are stored here but never returned to the
 /// browser; the admin API masks them.
 /// </summary>
 public class ChannelSettings
@@ -53,6 +53,14 @@ public class SmtpConfig
     /// </para>
     /// </remarks>
     public bool UseSsl { get; set; } = true;
+
+    /// <summary>The SMTP AUTH login, when the relay needs one (TOBS-219). Not a secret: the admin view returns it.
+    /// Unset, the channel sends without logging in.</summary>
+    public string? Username { get; set; }
+
+    /// <summary>The SMTP AUTH password for <see cref="Username"/> (TOBS-219). A secret like the Slack webhook and the
+    /// Telegram bot token: stored here, never returned to the browser.</summary>
+    public string? Password { get; set; }
 
     public bool Configured => !string.IsNullOrWhiteSpace(Host) && !string.IsNullOrWhiteSpace(From) && !string.IsNullOrWhiteSpace(To);
 }

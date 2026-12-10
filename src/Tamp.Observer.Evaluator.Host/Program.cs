@@ -283,25 +283,10 @@ if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SLACK_WEBHOOK") is { Leng
 if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_TELEGRAM_TOKEN") is { Length: > 0 } tgToken
     && Environment.GetEnvironmentVariable("OBSERVER_ALERT_TELEGRAM_CHAT") is { Length: > 0 } tgChat)
     envChannels.Add(new TelegramChannel(alertHttp, tgToken, tgChat));
-if (Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_HOST") is { Length: > 0 } smtpHost
-    && Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_FROM") is { Length: > 0 } smtpFrom
-    && Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_TO") is { Length: > 0 } smtpTo)
-{
-    // host[:port], parsed the same way as the admin-configured relay (TOBS-148). A value that does not parse fails
-    // startup rather than quietly dialling "host:port" on port 25.
-    if (!SmtpRelayAddress.TryParse(smtpHost, out var smtpRelay, out var smtpHostError))
-        throw new InvalidOperationException($"OBSERVER_ALERT_SMTP_HOST is not a valid host[:port]: {smtpHostError}");
-    envChannels.Add(new SmtpChannel(new SmtpChannelOptions
-    {
-        Host = smtpRelay.Host,
-        Port = smtpRelay.Port,
-        From = smtpFrom,
-        To = smtpTo.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-        // TLS is on unless explicitly disabled (tamp-observer#15). The opt-out exists so a
-        // plaintext-only relay on a trusted path stays usable; it has to be asked for by name.
-        UseSsl = !string.Equals(Environment.GetEnvironmentVariable("OBSERVER_ALERT_SMTP_NO_TLS"), "1", StringComparison.Ordinal),
-    }));
-}
+// SMTP: host[:port], from and to; TLS unless OBSERVER_ALERT_SMTP_NO_TLS=1; a login from OBSERVER_ALERT_SMTP_USERNAME
+// and _PASSWORD (TOBS-219). A host that does not parse, half a login, or a login without TLS fails startup.
+if (SmtpEnvironment.Options(Environment.GetEnvironmentVariable) is { } smtpOptions)
+    envChannels.Add(new SmtpChannel(smtpOptions));
 
 // The address people open the UI at (TOBS-98), so a new / regressed Issue alert can link straight to /issues/ISS-n.
 // Optional: unset or not an absolute http(s) URL, alerts name the Issue by its short id with no link.
