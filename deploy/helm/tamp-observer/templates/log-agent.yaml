@@ -14,9 +14,13 @@ metadata:
     {{- include "tamp-observer.labels" . | nindent 4 }}
 ---
 # k8sattributes enriches pods in OTHER namespaces (sample), so this is a ClusterRole, not the namespaced Role
-# the api's health page uses. get/list/watch on pods is the minimum the processor needs. Each agent watches only
-# its own node's pods (a spec.nodeName field selector, TOBS-196), which a pods rule already covers. The namespaces
-# and replicasets rules are only used if the agent extracts namespace or deployment metadata.
+# the api's health page uses. get/list/watch on pods is all the processor needs. Each agent watches only its own
+# node's pods (a spec.nodeName field selector, TOBS-196), which the pods rule already covers.
+# No namespaces or replicasets rules (TOBS-207): with the extract settings in config.logagent.yaml (namespace, pod
+# name and uid, node name, and a pod label) k8sattributes starts only the pod informer. In the pinned processor it
+# watches namespaces only to extract namespace labels or annotations or k8s.cluster.uid, and replicasets only for
+# k8s.deployment.uid or deployment or replicaset labels or annotations; k8s.namespace.name is read off the pod and
+# k8s.deployment.name from the ReplicaSet name. Add the matching rule here if the agent config ever extracts those.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -25,10 +29,7 @@ metadata:
     {{- include "tamp-observer.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: ["pods", "namespaces"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["replicasets"]
+    resources: ["pods"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -108,7 +109,13 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
             {{- with .Values.logAgent.extraEnv }}
+            {{- range . }}
+            {{- if and (kindIs "map" .) (eq (toString .name) "K8S_NODE_NAME") }}
+            {{- fail "logAgent.extraEnv must not set K8S_NODE_NAME: the chart sets it from the downward API (spec.nodeName), and the log agent's k8sattributes pod watch is filtered to that node (TOBS-196). An extraEnv entry renders after it and would replace it, pinning every agent to one node or, if blank, watching every pod in the cluster. Remove K8S_NODE_NAME from logAgent.extraEnv." }}
+            {{- end }}
+            {{- end }}
             # logAgent.extraEnv (TOBS-178): anything the chart has no value for, after the chart's own variables.
+            # K8S_NODE_NAME is refused above (TOBS-207): it must stay the downward-API value.
             {{- toYaml . | nindent 12 }}
             {{- end }}
           volumeMounts:

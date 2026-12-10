@@ -666,6 +666,14 @@ partial class Build : TampBuild
         {
             ["collector.rawBucket"] = "kafka",
         }),
+        // TOBS-207: logAgent.extraEnv renders after the chart's own env, so a K8S_NODE_NAME there would replace the
+        // spec.nodeName value the log agent's node-filtered pod watch needs (TOBS-196).
+        ("log-agent-extra-env-node-name", "logAgent.extraEnv must not set K8S_NODE_NAME", new()
+        {
+            ["logAgent.enabled"] = "true",
+            ["logAgent.extraEnv[0].name"] = "K8S_NODE_NAME",
+            ["logAgent.extraEnv[0].value"] = "lint-node",
+        }),
     ];
 
     void HelmCheckRefusals()

@@ -99,6 +99,9 @@ processors:
     # not set) rather than silently watching the whole cluster. Set but empty means no filter, so do not blank it.
     filter:
       node_from_env_var: K8S_NODE_NAME
+    # RBAC (TOBS-207): every field below is read off the pod, so the chart's ClusterRole grants pods only. Extracting
+    # namespace labels or annotations or k8s.cluster.uid also needs namespaces; k8s.deployment.uid or deployment or
+    # replicaset labels or annotations also need apps/replicasets. Add those rules to log-agent.yaml first.
     extract:
       metadata:
         - k8s.namespace.name
