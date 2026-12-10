@@ -160,8 +160,9 @@ stores and never reaches the raw bucket or the evaluator.
 * **No rate limit and no quota.** Nothing limits requests per key, per client address or per Project per day. ADR 0025
   section 4 proposes rate limits, quotas and an Issue-creation cap for browser-sourced logs.
 * **Key existence.** Answering an unknown key the same way as a known one, as ADR 0025 suggests.
-* **The door count is not pinned.** Nothing fails if another anonymous `/ingest/*` route is added; a test that lists
-  the anonymous ingest routes and fails when the set grows would hold ADR 0009's line.
+* **The door count is pinned (TOBS-233).** `AnonymousRoutesTests` (`tests/Tamp.Observer.Api.Tests/`) lists every
+  route a caller reaches without a token, the three `/ingest` doors among them, and fails, naming this ADR and ADR
+  0009, when the set changes; it also checks that each `/ingest` door refuses a request without a project key.
 * **Whether the credential scan should be on for browser-sourced logs by default**, given it is the only masking that
   can apply to them.
 

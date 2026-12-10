@@ -286,6 +286,93 @@ public sealed class ReplayIngestTests
         Assert.Equal("strict", s.Attributes[ReplaySessionAttributes.Masking]);
     }
 
+    // ----- the credential scan on the session's start URL and user agent (TOBS-233) -----
+
+    private const string Jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    private const string NotCaptured = AttributeRedaction.NotCaptured;
+
+    // A start URL with a password in its user information, a token under a sensitive query key next to an ordinary one,
+    // and a JWT in its fragment; a user agent carrying a bearer token.
+    private const string StartUrlWithCredentials =
+        "https://app:s3cr3t@app.example/start?access_token=abc123def&tab=2&api_key=k9&page=1#id_token=" + Jwt;
+    private const string UserAgentWithToken = "Mozilla/5.0 (X11) Bearer 9f8e7d6c5b4a39281706f5e4";
+
+    private static ReplayChunkRequest ChunkWithCredentials(string events = "[{\"type\":4},{\"type\":2}]") =>
+        new(Session, StartUrlWithCredentials, UserAgentWithToken, JsonDocument.Parse(events).RootElement, null);
+
+    [Fact]
+    public async Task With_the_credential_scan_on_the_start_url_and_user_agent_are_stored_masked()
+    {
+        var s = await ReplayIngest.AcceptAsync(Project, ChunkWithCredentials(), new BlobStore(), new SessionStore(), T0,
+            new CredentialScan(enabled: true), default);
+
+        Assert.Equal(
+            $"https://{NotCaptured}@app.example/start?access_token={NotCaptured}&tab=2&api_key={NotCaptured}&page=1#id_token={NotCaptured}",
+            s.StartUrl);
+        Assert.Equal($"Mozilla/5.0 (X11) Bearer {NotCaptured}", s.UserAgent);
+    }
+
+    [Fact]
+    public async Task With_the_credential_scan_off_the_start_url_and_user_agent_are_stored_as_sent()
+    {
+        var byDefault = await ReplayIngest.AcceptAsync(Project, ChunkWithCredentials(), new BlobStore(), new SessionStore(), T0, default);
+        var off = await ReplayIngest.AcceptAsync(Project, ChunkWithCredentials(), new BlobStore(), new SessionStore(), T0,
+            CredentialScan.Off, default);
+
+        foreach (var s in new[] { byDefault, off })
+        {
+            Assert.Equal(StartUrlWithCredentials, s.StartUrl);
+            Assert.Equal(UserAgentWithToken, s.UserAgent);
+        }
+    }
+
+    [Fact]
+    public async Task The_credential_scan_never_touches_the_recorded_events()
+    {
+        // The events are governed by the recorder's masking level (ADR 0010 section 5): the server stores them byte for
+        // byte, credential-shaped text included, whatever the scan says.
+        var events = $$$"""[{"type":4,"data":{"href":"https://u:pw@app.example/?token=abc123def"}},{"type":3,"data":{"text":"Bearer {{{Jwt}}}"}}]""";
+        var blobs = new BlobStore();
+
+        await ReplayIngest.AcceptAsync(Project, ChunkWithCredentials(events), blobs, new SessionStore(), T0,
+            new CredentialScan(enabled: true), default);
+
+        var stored = System.Text.Encoding.UTF8.GetString(Assert.Single(blobs.Chunks));
+        Assert.Equal(JsonDocument.Parse(events).RootElement.GetRawText(), stored);
+        Assert.DoesNotContain(NotCaptured, stored);
+    }
+
+    [Fact]
+    public async Task A_later_chunk_masks_nothing_because_it_cannot_set_the_start_url()
+    {
+        // The start URL and user agent are the first chunk's; a later chunk's are ignored, masked or not.
+        var store = new SessionStore();
+        var scan = new CredentialScan(enabled: true);
+        await ReplayIngest.AcceptAsync(Project, Chunk(), new BlobStore(), store, T0, scan, default);
+
+        var s = await ReplayIngest.AcceptAsync(Project, ChunkWithCredentials(), new BlobStore(), store, T0.AddSeconds(1), scan, default);
+
+        Assert.Equal(2, s.ChunkCount);
+        Assert.Equal("https://app.example/start", s.StartUrl);
+        Assert.Equal("UA/1.0", s.UserAgent);
+    }
+
+    [Theory]
+    [InlineData("https://app.example/start?tab=2&input_tokens=5")] // nothing credential-shaped, kept
+    [InlineData("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")]
+    [InlineData("")]
+    public void Masking_keeps_a_value_with_nothing_to_mask(string value)
+    {
+        Assert.Same(value, ReplayIngest.MaskCredentials(new CredentialScan(enabled: true), value));
+    }
+
+    [Fact]
+    public void Masking_keeps_an_absent_value_absent()
+    {
+        Assert.Null(ReplayIngest.MaskCredentials(new CredentialScan(enabled: true), null));
+        Assert.Null(ReplayIngest.MaskCredentials(CredentialScan.Off, null));
+    }
+
     private sealed class SessionStore : IReplaySessionStore
     {
         public ReplaySession? Saved { get; private set; }

@@ -111,13 +111,28 @@ public static class ReplayIngest
     /// the request is aborted), the chunk's blob is taken back before the failure propagates: the read path serves
     /// whatever the blob store holds, so a chunk the sender was told failed must not be served.</para>
     /// </summary>
+    public static Task<ReplaySession> AcceptAsync(
+        Guid projectId, ReplayChunkRequest body, IReplayBlobStore blobs, IReplaySessionStore sessions,
+        DateTimeOffset now, CancellationToken ct) =>
+        AcceptAsync(projectId, body, blobs, sessions, now, CredentialScan.Off, ct);
+
+    /// <summary>
+    /// <see cref="AcceptAsync(Guid, ReplayChunkRequest, IReplayBlobStore, IReplaySessionStore, DateTimeOffset, CancellationToken)"/>
+    /// under <paramref name="credentialScan"/> (TOBS-233): with the scan on, the session's start URL and user agent are
+    /// stored through <see cref="MaskCredentials"/>; off, they are stored as sent. The events are stored as sent either
+    /// way: the recorder's masking level governs what they hold, and the server never rewrites them.
+    /// </summary>
     public static async Task<ReplaySession> AcceptAsync(
         Guid projectId, ReplayChunkRequest body, IReplayBlobStore blobs, IReplaySessionStore sessions,
-        DateTimeOffset now, CancellationToken ct)
+        DateTimeOffset now, CredentialScan credentialScan, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(body);
         ArgumentNullException.ThrowIfNull(blobs);
         ArgumentNullException.ThrowIfNull(sessions);
+        ArgumentNullException.ThrowIfNull(credentialScan);
+        // Masked once, here, not in the advance below, which can run more than once.
+        var startUrl = MaskCredentials(credentialScan, body.StartUrl);
+        var userAgent = MaskCredentials(credentialScan, body.UserAgent);
         var raw = Encoding.UTF8.GetBytes(body.Events.GetRawText());
         var events = body.Events.GetArrayLength();
         var attributes = ReplaySessionAttributes.Sanitize(body.Attributes);
@@ -138,8 +153,8 @@ public static class ReplayIngest
                     ProjectId = projectId,
                     StartedAtUtc = first,
                     LastEventAtUtc = last,
-                    StartUrl = body.StartUrl,
-                    UserAgent = body.UserAgent,
+                    StartUrl = startUrl,
+                    UserAgent = userAgent,
                 };
                 // Chunks can arrive in any order (a retried chunk, or one that lost a race): the session spans the
                 // earliest and latest event any of them carried, and never shrinks.
@@ -159,6 +174,22 @@ public static class ReplayIngest
             await TakeBackAsync(blobs, projectId, body.SessionId, chunkKey);
             throw;
         }
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> with its credential-shaped substrings masked by <paramref name="scan"/> (TOBS-233): the
+    /// <c>user:password</c> of a URL, the value of a query parameter under a sensitive key (<c>access_token=</c>,
+    /// <c>api_key=</c>, <c>password=</c>), a JWT, a bearer token, an AWS access key id, each replaced by
+    /// <see cref="AttributeRedaction.NotCaptured"/>. The same scan the evaluator runs over log bodies and attribute
+    /// values, so both are judged by one set of rules. Null stays null; the same string when the scan is off.
+    /// </summary>
+    public static string? MaskCredentials(CredentialScan scan, string? value)
+    {
+        ArgumentNullException.ThrowIfNull(scan);
+        if (value is null)
+            return null;
+        int masked = 0, unscanned = 0;
+        return scan.Mask(value, ref masked, ref unscanned);
     }
 
     /// <summary>
