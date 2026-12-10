@@ -80,6 +80,26 @@ public sealed class SmtpChannelTests
         Assert.IsNotType<InvalidOperationException>(ex);
     }
 
+    /// <summary>TOBS-217: a line break in the reported exception type would make MailMessage refuse the subject, and
+    /// the alert would fail on every attempt. The subject is the headline on one line.</summary>
+    [Theory]
+    [InlineData("Vendor.Failure\r\nBcc: someone@example.test")]
+    [InlineData("Vendor.Failure\nBcc: someone@example.test")]
+    [InlineData("Vendor.Failure\r\rBcc: someone@example.test")]
+    public void The_subject_is_the_headline_on_one_line(string errorType)
+    {
+        var alert = Alert() with { ErrorType = errorType, ShortId = 7 };
+
+        Assert.Equal("[NEW] ISS-7 Vendor.Failure Bcc: someone@example.test (count 3, version seq 2)", SmtpChannel.Subject(alert));
+        // And MailMessage takes it, which it does not take the raw headline.
+        Assert.Throws<ArgumentException>(() => new System.Net.Mail.MailMessage().Subject = AlertText.Headline(alert));
+        Assert.Null(Record.Exception(() => new System.Net.Mail.MailMessage().Subject = SmtpChannel.Subject(alert)));
+    }
+
+    [Fact]
+    public void A_one_line_headline_is_the_subject_unchanged() =>
+        Assert.Equal(AlertText.Headline(Alert()), SmtpChannel.Subject(Alert()));
+
     // Same shape as AlertDispatcherTests.Sample, so these read alongside each other.
     private static AlertEvent Alert() =>
         new(AlertKind.NewIssue, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "fp", "NullRef",

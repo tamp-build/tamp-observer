@@ -59,7 +59,7 @@ public sealed class SmtpChannel(SmtpChannelOptions options) : INotificationChann
                 "unencrypted connection. Set UseSsl (preferred), or set AllowPlaintextCredentials " +
                 "if the path to this relay is genuinely trusted.");
 
-        using var message = new MailMessage { From = new MailAddress(options.From), Subject = AlertText.Headline(alert), Body = AlertText.Format(alert) };
+        using var message = new MailMessage { From = new MailAddress(options.From), Subject = Subject(alert), Body = AlertText.Format(alert) };
         foreach (var to in options.To)
             message.To.Add(to);
 
@@ -69,4 +69,13 @@ public sealed class SmtpChannel(SmtpChannelOptions options) : INotificationChann
 
         await client.SendMailAsync(message, ct);
     }
+
+    /// <summary>
+    /// The email subject: the alert's <see cref="AlertText.Headline"/> on one line (TOBS-217). The headline carries
+    /// the Issue's exception type or title as the sender reported it, which can hold line breaks, and
+    /// <see cref="MailMessage.Subject"/> refuses a CR or LF (a header is one line), so such an alert failed on every
+    /// attempt while the chat channels delivered it. Each run of line breaks becomes one space.
+    /// </summary>
+    public static string Subject(AlertEvent alert) =>
+        string.Join(' ', AlertText.Headline(alert).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
 }
