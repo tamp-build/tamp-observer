@@ -4,7 +4,8 @@ using Tamp.Observer.Domain;
 namespace Tamp.Observer.Storage.Postgres;
 
 /// <summary>Marten-backed symbol artifact store (ADR 0017): artifacts keyed by project/service/version/file;
-/// saving the same key again replaces the stored artifact.</summary>
+/// saving the same key again replaces the stored artifact. Every field but the content has a column of its own
+/// (<see cref="ObserverStoreConfiguration"/>, TOBS-228), so only <see cref="FindAsync"/> reads the map itself.</summary>
 public sealed class MartenSymbolArtifactStore(IDocumentStore store) : ISymbolArtifactStore
 {
     public async Task<SymbolArtifact?> FindAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default)
@@ -23,8 +24,8 @@ public sealed class MartenSymbolArtifactStore(IDocumentStore store) : ISymbolArt
         {
             // Re-uploading the map for the same release file replaces it (the unique index allows one), so
             // an upload without an id takes over the existing document's id.
-            var existing = await FindAsync(artifact.ProjectId, artifact.ServiceId, artifact.VersionId, artifact.GeneratedFile, ct);
-            artifact.Id = existing?.Id ?? Guid.NewGuid();
+            artifact.Id = await FindIdAsync(artifact.ProjectId, artifact.ServiceId, artifact.VersionId, artifact.GeneratedFile, ct)
+                ?? Guid.NewGuid();
         }
         if (artifact.UploadedAtUtc == default)
             artifact.UploadedAtUtc = DateTimeOffset.UtcNow;
@@ -55,12 +56,22 @@ public sealed class MartenSymbolArtifactStore(IDocumentStore store) : ISymbolArt
 
     public async Task<bool> DeleteAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct = default)
     {
-        var existing = await FindAsync(projectId, serviceId, versionId, generatedFile, ct);
-        if (existing is null)
+        if (await FindIdAsync(projectId, serviceId, versionId, generatedFile, ct) is not Guid id)
             return false;
         await using var session = store.LightweightSession();
-        session.Delete<SymbolArtifact>(existing.Id);
+        session.Delete<SymbolArtifact>(id);
         await session.SaveChangesAsync(ct);
         return true;
+    }
+
+    /// <summary>The id of the artifact stored for a release file, without loading the map.</summary>
+    private async Task<Guid?> FindIdAsync(Guid projectId, Guid serviceId, Guid versionId, string generatedFile, CancellationToken ct)
+    {
+        await using var session = store.QuerySession();
+        var ids = await session.Query<SymbolArtifact>()
+            .Where(a => a.ProjectId == projectId && a.ServiceId == serviceId && a.VersionId == versionId && a.GeneratedFile == generatedFile)
+            .Select(a => a.Id)
+            .ToListAsync(ct);
+        return ids.Count == 0 ? null : ids[0];
     }
 }

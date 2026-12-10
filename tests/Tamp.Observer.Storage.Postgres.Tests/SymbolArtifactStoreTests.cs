@@ -8,7 +8,8 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 
 /// <summary>
 /// Proves symbol artifacts persist and symbolicate end to end over Marten (ADR 0017): a stored source map
-/// resolves a minified frame to the original source.
+/// resolves a minified frame to the original source. Artifacts stored before their fields had columns of their own
+/// (TOBS-228) are still found, listed, replaced and deleted after the schema is applied.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class SymbolArtifactStoreTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -140,5 +141,51 @@ public sealed class SymbolArtifactStoreTests(PostgresFixture pg) : IClassFixture
 
         Assert.Null(await _artifacts.FindAsync(p, s, v, "app.min.js"));
         Assert.Equal("vendor.js", Assert.Single(await _artifacts.ListAsync(p, v)).GeneratedFile);
+    }
+
+    [Fact]
+    public async Task An_artifact_stored_before_the_field_columns_existed_is_still_served_after_the_schema_apply()
+    {
+        var p = Guid.NewGuid();
+        var s = Guid.NewGuid();
+        var v = Guid.NewGuid();
+        // The table as every release before TOBS-228 made it: the fields only inside the document.
+        using (var before = Marten.DocumentStore.For(options =>
+        {
+            options.Connection(_conn);
+            options.DatabaseSchemaName = ObserverStoreConfiguration.SchemaName;
+            options.Schema.For<SymbolArtifact>().UniqueIndex(
+                Marten.Schema.UniqueIndexType.Computed, "uq_symbol_artifact", x => x.ProjectId, x => x.ServiceId, x => x.VersionId, x => x.GeneratedFile);
+        }))
+        {
+            await new MartenSymbolArtifactStore(before).SaveAsync(new SymbolArtifact
+            {
+                ProjectId = p,
+                ServiceId = s,
+                VersionId = v,
+                Kind = SymbolKind.JavaScriptSourceMap,
+                GeneratedFile = "app.min.js",
+                Content = Map,
+                UploadedBy = "dev@example.test",
+            });
+        }
+
+        await ObserverSchema.ApplyAsync(_store, _conn);
+
+        var listed = Assert.Single(await _artifacts.ListAsync(p, v));
+        Assert.Equal(("app.min.js", s, v, "dev@example.test", System.Text.Encoding.UTF8.GetByteCount(Map)),
+            (listed.GeneratedFile, listed.ServiceId, listed.VersionId, listed.UploadedBy, listed.Bytes));
+        Assert.NotEqual(default, listed.UploadedAtUtc);
+        Assert.Equal("greet", (await new SourceMapSymbolicator(_artifacts).SymbolicateAsync(p, s, v, new MinifiedFrame("app.min.js", 1, 1)))!.Name);
+
+        // A re-upload replaces it rather than adding a second row, and a delete finds it.
+        var replacement = new SymbolArtifact
+        {
+            ProjectId = p, ServiceId = s, VersionId = v, Kind = SymbolKind.JavaScriptSourceMap, GeneratedFile = "app.min.js", Content = Map,
+        };
+        await _artifacts.SaveAsync(replacement);
+        Assert.Equal(listed.Id, replacement.Id);
+        Assert.True(await _artifacts.DeleteAsync(p, s, v, "app.min.js"));
+        Assert.Empty(await _artifacts.ListAsync(p));
     }
 }

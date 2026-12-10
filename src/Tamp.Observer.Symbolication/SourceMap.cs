@@ -123,6 +123,11 @@ internal sealed class SourceMap
                     segments.Add(new Segment(genCol, 0, 0, 0, 0, false, false));
                 }
             }
+            // Lookups binary-search a line by generated column (TOBS-228: a minified bundle is often one line of
+            // hundreds of thousands of segments). Bundlers emit them in column order; a map that does not is sorted
+            // here, once, so the lookup is correct either way.
+            if (!InColumnOrder(segments))
+                segments.Sort(static (a, b) => a.GenCol.CompareTo(b.GenCol));
             lines[l] = segments;
         }
 
@@ -171,16 +176,19 @@ internal sealed class SourceMap
         // unsymbolicated rather than credited to the mapped segment before it (TOBS-130). Where several segments
         // share that column, a mapped one wins and the lowest original position among them, as Mozilla's
         // source-map library resolves the same map.
+        // The line is in generated-column order (Parse), so the covering column is found by binary search and the
+        // segments that share it sit just before the last one at or before the target.
         var line = _lines[generatedLine];
-        var coverCol = -1;
-        foreach (var seg in line)
-            if (seg.GenCol <= generatedColumn && seg.GenCol > coverCol)
-                coverCol = seg.GenCol;
+        var at = LastAtOrBefore(line, generatedColumn);
+        if (at < 0)
+            return false;
+        var coverCol = line[at].GenCol;
 
         Segment? best = null;
-        foreach (var seg in line)
+        for (var i = at; i >= 0 && line[i].GenCol == coverCol; i--)
         {
-            if (seg.GenCol != coverCol || !seg.HasSource)
+            var seg = line[i];
+            if (!seg.HasSource)
                 continue;
             if (best is not { } b || (seg.SrcIdx, seg.OrigLine, seg.OrigCol).CompareTo((b.SrcIdx, b.OrigLine, b.OrigCol)) < 0)
                 best = seg;
@@ -193,6 +201,35 @@ internal sealed class SourceMap
         result = (_sources[match.SrcIdx], match.OrigLine, match.OrigCol, name);
         sourceIndex = match.SrcIdx;
         return true;
+    }
+
+    private static bool InColumnOrder(List<Segment> segments)
+    {
+        for (var i = 1; i < segments.Count; i++)
+            if (segments[i].GenCol < segments[i - 1].GenCol)
+                return false;
+        return true;
+    }
+
+    /// <summary>The index of the last segment whose generated column is at or before <paramref name="column"/>, or
+    /// -1 when the line starts after it.</summary>
+    private static int LastAtOrBefore(List<Segment> line, int column)
+    {
+        int lo = 0, hi = line.Count - 1, at = -1;
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (line[mid].GenCol <= column)
+            {
+                at = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+        return at;
     }
 
     private static List<int> DecodeVlq(string segment)
