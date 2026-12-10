@@ -12,6 +12,7 @@ public static class TierDials
     public const string SinkVariable = "OBSERVER_SINK";
     public const string StoreVariable = "OBSERVER_STORE";
     public const string RawBucketVariable = "OBSERVER_RAWBUCKET";
+    public const string ClickHouseVariable = "OBSERVER_CLICKHOUSE";
 
     /// <summary>Where the evaluator writes admitted telemetry. The first value is the default.</summary>
     public static readonly IReadOnlyList<string> SinkValues = ["postgres", "clickhouse"];
@@ -30,6 +31,17 @@ public static class TierDials
 
     /// <summary>The evaluator's raw-bucket tier from <c>OBSERVER_RAWBUCKET</c>.</summary>
     public static string RawBucket(string? value) => Parse(RawBucketVariable, value, RawBucketValues);
+
+    /// <summary>The ClickHouse connection string from <c>OBSERVER_CLICKHOUSE</c>, or null when it is unset, empty or
+    /// whitespace (TOBS-209). A blank value names no server, so it counts as unset rather than reaching the ClickHouse
+    /// client and failing on the first write or read.</summary>
+    public static string? ClickHouse(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>The ClickHouse connection string a dial set to clickhouse needs, or the startup error naming
+    /// <paramref name="dialVariable"/> when <c>OBSERVER_CLICKHOUSE</c> is unset or blank (TOBS-209).</summary>
+    public static string RequireClickHouse(string dialVariable, string? value) =>
+        ClickHouse(value) ?? throw new InvalidOperationException(
+            $"{dialVariable}=clickhouse requires {ClickHouseVariable} (connection string), which is unset or empty.");
 
     /// <summary>Resolve <paramref name="value"/> of <paramref name="variable"/> against <paramref name="allowed"/>,
     /// whose first entry is the default. Throws <see cref="InvalidOperationException"/> for an unknown value.</summary>

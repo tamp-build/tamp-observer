@@ -40,8 +40,9 @@ switch (storeTier)
         builder.Services.AddSingleton<IObservabilityStore>(new DuckDbObservabilityStore(connectionString, clockSkew: clockSkew));
         break;
     case "clickhouse":
-        var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
-            ?? throw new InvalidOperationException("OBSERVER_STORE=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
+        // Empty or whitespace counts as unset and refuses to boot here (TOBS-209).
+        var clickHouse = TierDials.RequireClickHouse(
+            TierDials.StoreVariable, Environment.GetEnvironmentVariable(TierDials.ClickHouseVariable));
         // Metrics and the ingest-health rollup stay in Postgres on this tier (ADR 0005): the ClickHouse store reads
         // those from the Postgres floor rather than answering empty (TOBS-135).
         builder.Services.AddSingleton<IObservabilityStore>(sp => new ClickHouseObservabilityStore(
@@ -50,8 +51,8 @@ switch (storeTier)
 }
 // Resolved once with the tier above, so the storage health report describes the store this process is actually
 // using rather than whatever the environment says at request time (TOBS-67).
-var clickHouseConn = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE");
-var clickHouseConfigured = !string.IsNullOrWhiteSpace(clickHouseConn);
+var clickHouseConn = TierDials.ClickHouse(Environment.GetEnvironmentVariable(TierDials.ClickHouseVariable));
+var clickHouseConfigured = clickHouseConn is not null;
 
 // AuthN: always external OIDC (ADR 0013). A configurable authority serves both the GitHub-OIDC MVP
 // (connected/dev) and the definable in-enclave IdP (Keycloak/AD) that air-gapped installs require. When no
@@ -175,6 +176,14 @@ if (ObserverSchemaStartup.IsEnabled(builder.Configuration[ObserverSchemaStartup.
 builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();
 if (allowHttpMetadata && !generatingOpenApi)
     builder.Services.AddHostedService<OidcHttpMetadataGuard>();
+
+// The evaluator's sink is set in its own process, so the API learns it only from the evaluator's last retention report
+// (TOBS-206). When that report names a sink this store cannot read, spans and logs are invisible here: warn as the API
+// starts (TOBS-209). Not a refusal, since the evaluator may be mid-way through a tier move.
+builder.Services.AddSingleton<IRetentionStatusSource, MartenRetentionStatusSource>();
+if (!generatingOpenApi)
+    builder.Services.AddHostedService(sp => new EvaluatorSinkStartupCheck(
+        sp.GetRequiredService<IRetentionStatusSource>(), storeTier, sp.GetRequiredService<ILogger<EvaluatorSinkStartupCheck>>()));
 
 if (healthWatch.Enabled && !generatingOpenApi)
 {
