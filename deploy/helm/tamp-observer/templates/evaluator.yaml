@@ -76,6 +76,9 @@ spec:
               value: {{ .Values.clockSkew.pastMinutes | toString | quote }}
             - name: OBSERVER_CLOCK_SKEW_FUTURE_MINUTES
               value: {{ .Values.clockSkew.futureMinutes | toString | quote }}
+            {{- /* Credential scan (TOBS-213, TOBS-235): from credentialScan, the same values the api gets; evaluator.extraEnv may
+            not set them. */}}
+            {{- include "tamp-observer.credentialScanEnv" . | nindent 12 }}
             {{- /* Alert delivery (TOBS-128): the outbox worker's per-channel timeout and retry policy. */}}
             - name: OBSERVER_ALERT_CHANNEL_TIMEOUT_SEC
               value: {{ .Values.alerting.channelTimeoutSec | toString | quote }}

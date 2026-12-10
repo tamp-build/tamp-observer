@@ -487,7 +487,9 @@ partial class Build : TampBuild
             + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-178), and "
             + "every log-agent container gets K8S_NODE_NAME from spec.nodeName for its node-scoped pod watch (TOBS-196), and "
             + "the api reads spans and logs from the tier the evaluator writes them to, with a mismatched or unconnected "
-            + "storage tier refused at render time (TOBS-208).")
+            + "storage tier refused at render time (TOBS-208), and the api and the evaluator carry the same credential scan "
+            + "settings from credentialScan, with an extraEnv entry for either variable or an out-of-range maxChars refused "
+            + "at render time (TOBS-235).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -512,6 +514,7 @@ partial class Build : TampBuild
                 HelmCheckPullSecretsAndExtraEnv(mode.Name, mode.Values);
                 HelmCheckLogAgentNodeName(mode.Name, mode.Values);
                 HelmCheckStorageTiers(mode.Name, mode.Values);
+                HelmCheckCredentialScan(mode.Name, mode.Values);
 
                 if (mode.IngressBodySize is not { } expected)
                     continue;
@@ -530,6 +533,7 @@ partial class Build : TampBuild
                 Console.WriteLine($"  {mode.Name}: ingress proxy-body-size {(actual.Length == 0 ? "absent" : actual)}, as expected");
             }
             HelmCheckRefusals();
+            HelmCheckCredentialScanValuesFile();
         });
 
     static string ReadRendered(string file) =>
@@ -723,7 +727,58 @@ partial class Build : TampBuild
         {
             ["api.store"] = "flatfile",
         }),
+        // TOBS-235: the api and the evaluator read the credential scan settings separately. extraEnv renders after the
+        // chart's own variables, so an entry for either would change one pod only; the chart sets both from credentialScan.
+        ("api-extra-env-scan-enabled", "api.extraEnv must not set OBSERVER_CREDENTIAL_SCAN_ENABLED", new()
+        {
+            ["api.extraEnv[0].name"] = "OBSERVER_CREDENTIAL_SCAN_ENABLED",
+            ["api.extraEnv[0].value"] = "1",
+        }),
+        ("api-extra-env-scan-max-chars", "api.extraEnv must not set OBSERVER_CREDENTIAL_SCAN_MAX_CHARS", new()
+        {
+            ["api.extraEnv[0].name"] = "OBSERVER_CREDENTIAL_SCAN_MAX_CHARS",
+            ["api.extraEnv[0].value"] = "2048",
+        }),
+        // Found past the first entry, and with credentialScan itself on (the refusal is not just the default case).
+        ("evaluator-extra-env-scan-enabled", "evaluator.extraEnv must not set OBSERVER_CREDENTIAL_SCAN_ENABLED", new()
+        {
+            ["credentialScan.enabled"] = "true",
+            ["evaluator.extraEnv[0].name"] = "LINT_EXTRA_EVALUATOR",
+            ["evaluator.extraEnv[0].value"] = "evaluator",
+            ["evaluator.extraEnv[1].name"] = "OBSERVER_CREDENTIAL_SCAN_ENABLED",
+            ["evaluator.extraEnv[1].value"] = "0",
+        }),
+        ("evaluator-extra-env-scan-max-chars", "evaluator.extraEnv must not set OBSERVER_CREDENTIAL_SCAN_MAX_CHARS", new()
+        {
+            ["evaluator.extraEnv[0].name"] = "OBSERVER_CREDENTIAL_SCAN_MAX_CHARS",
+            ["evaluator.extraEnv[0].value"] = "2048",
+        }),
+        // maxChars outside what CredentialScan.FromEnvironment accepts (MinMaxChars to MaxMaxChars, a plain whole
+        // number): both hosts would refuse to start, so the render says so first.
+        ("scan-max-chars-below-range", CredentialScanMaxCharsRefusal, new()
+        {
+            ["credentialScan.maxChars"] = "1023",
+        }),
+        ("scan-max-chars-above-range", CredentialScanMaxCharsRefusal, new()
+        {
+            ["credentialScan.maxChars"] = "16777217",
+        }),
+        ("scan-max-chars-negative", CredentialScanMaxCharsRefusal, new()
+        {
+            ["credentialScan.maxChars"] = "-2048",
+        }),
+        ("scan-max-chars-not-a-number", CredentialScanMaxCharsRefusal, new()
+        {
+            ["credentialScan.maxChars"] = "lots",
+        }),
+        ("scan-enabled-not-a-bool", "credentialScan.enabled must be true or false", new()
+        {
+            ["credentialScan.enabled"] = "yes",
+        }),
     ];
+
+    const string CredentialScanMaxCharsRefusal =
+        "credentialScan.maxChars must be a whole number of characters from 1024 to 16777216";
 
     // A ClickHouse connection string for the lint renders; nothing connects to it.
     const string HelmLintClickHouse = "Host=lint-clickhouse;Port=8123;Database=observer";
@@ -953,6 +1008,99 @@ partial class Build : TampBuild
         Console.WriteLine($"  {mode}: evaluator writes {sink}, api reads {store}{(setStore.Length == 0 ? " (follows the sink)" : "")}");
     }
 
+    // TOBS-235: the api and the evaluator read OBSERVER_CREDENTIAL_SCAN_ENABLED and OBSERVER_CREDENTIAL_SCAN_MAX_CHARS
+    // separately, so both pods must carry identical values, once each, from credentialScan: ENABLED always ("1" or "0"),
+    // MAX_CHARS only when credentialScan.maxChars is set (unset, both use the built-in default).
+    void HelmCheckCredentialScan(string mode, Dictionary<string, string> values)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var pods = new Dictionary<string, string>
+        {
+            ["api"] = ReadRendered((templates / "api.yaml").Value),
+            ["evaluator"] = ReadRendered((templates / "evaluator.yaml").Value),
+        };
+        var setMaxChars = values.GetValueOrDefault("credentialScan.maxChars", "").Trim();
+        var expected = new Dictionary<string, string?>
+        {
+            ["OBSERVER_CREDENTIAL_SCAN_ENABLED"] = values.GetValueOrDefault("credentialScan.enabled") == "true" ? "1" : "0",
+            ["OBSERVER_CREDENTIAL_SCAN_MAX_CHARS"] = setMaxChars.Length > 0 ? setMaxChars : null,
+        };
+        var problems = new List<string>();
+        foreach (var (name, value) in expected)
+        {
+            var seen = new Dictionary<string, string?>();
+            foreach (var (pod, doc) in pods)
+            {
+                var count = Regex.Matches(doc, $@"^\s+- name: {Regex.Escape(name)}\s*$", RegexOptions.Multiline).Count;
+                var actual = HelmEnvValue(doc, name);
+                seen[pod] = actual;
+                if (count > 1)
+                    problems.Add($"the {pod} sets {name} {count} times");
+                if (actual != value)
+                    problems.Add($"the {pod}'s {name} is {(actual is null ? "unset" : $"'{actual}'")}, expected "
+                        + (value is null ? "unset (the built-in default)" : $"'{value}'"));
+            }
+            if (seen["api"] != seen["evaluator"])
+                problems.Add($"{name} differs: the api has {seen["api"] ?? "unset"}, the evaluator {seen["evaluator"] ?? "unset"}");
+        }
+        if (problems.Count > 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: credential scan: {string.Join("; ", problems)}.");
+        Console.WriteLine($"  {mode}: credential scan {(expected["OBSERVER_CREDENTIAL_SCAN_ENABLED"] == "1" ? "on" : "off")}, "
+            + $"max chars {expected["OBSERVER_CREDENTIAL_SCAN_MAX_CHARS"] ?? "default"}, identical on the api and the evaluator");
+    }
+
+    // TOBS-235: a number in a values file reaches the chart as a float64 (the int64 the --set modes give is the other
+    // path), and a large one would print in exponent form. A whole maxChars from a file must render as the integer on
+    // both pods; a fraction, or a number out of range, must be refused like the --set refusals above.
+    void HelmCheckCredentialScanValuesFile()
+    {
+        var dir = Artifacts / "helm-values";
+        System.IO.Directory.CreateDirectory(dir.Value);
+        string WriteValues(string name, string maxChars)
+        {
+            var path = (dir / $"{name}.yaml").Value;
+            System.IO.File.WriteAllText(path, $"# Generated by HelmLint. Do not edit.\ncredentialScan:\n  enabled: true\n  maxChars: {maxChars}\n");
+            return path;
+        }
+
+        const string mode = "credential-scan-values-file";
+        var outDir = Artifacts / "helm" / mode;
+        if (System.IO.Directory.Exists(outDir.Value))
+            outDir.Delete();
+        var accepted = WriteValues(mode, "16777216");
+        ProcessRunner.Run(Helm.Template(HelmBin, s =>
+        {
+            s.Release = "lint";
+            s.Chart = Chart.Value;
+            s.OutputDir = outDir.Value;
+            s.ValuesFiles.Add(accepted);
+        }), stdout: TextWriter.Null, sourceTargetName: nameof(HelmLint));
+        HelmCheckCredentialScan(mode, new() { ["credentialScan.enabled"] = "true", ["credentialScan.maxChars"] = "16777216" });
+
+        foreach (var (name, maxChars) in new[]
+                 {
+                     ("scan-max-chars-file-fraction", "2048.5"),
+                     ("scan-max-chars-file-below-range", "1023"),
+                     ("scan-max-chars-file-exponent", "1.0e12"),
+                 })
+        {
+            var file = WriteValues(name, maxChars);
+            var stderr = new StringWriter();
+            var exit = ProcessRunner.Execute(Helm.Template(HelmBin, s =>
+            {
+                s.Release = "lint";
+                s.Chart = Chart.Value;
+                s.ValuesFiles.Add(file);
+            }), stdout: TextWriter.Null, stderr: stderr, sourceTargetName: nameof(HelmLint));
+            if (exit == 0)
+                throw new InvalidOperationException($"HelmLint: {name} (maxChars: {maxChars} in a values file) must fail the render, but it rendered.");
+            if (!stderr.ToString().Contains(CredentialScanMaxCharsRefusal, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    $"HelmLint: {name} failed the render without saying '{CredentialScanMaxCharsRefusal}':\n{stderr}");
+            Console.WriteLine($"  {name}: render refused, as expected: {CredentialScanMaxCharsRefusal}");
+        }
+    }
+
     // Each workload's extraEnv values key, by component label. A workload added later must be listed here.
     static readonly Dictionary<string, string> HelmExtraEnvKeys = new()
     {
@@ -1136,6 +1284,18 @@ partial class Build : TampBuild
             ["api.store"] = "clickhouse",
             ["clickhouse.enabled"] = "true",
             ["secrets.existingSecret"] = "lint-observer-secrets",
+        }),
+        // TOBS-235: the credential scan on, with a maxChars, renders the same two values into the api and the evaluator.
+        // The other modes leave it off with maxChars unset, which renders ENABLED "0" on both and no MAX_CHARS.
+        ("credential-scan-on", false, null, new()
+        {
+            ["credentialScan.enabled"] = "true",
+            ["credentialScan.maxChars"] = "2048",
+        }),
+        // The top of the accepted range renders, the scan left off.
+        ("credential-scan-max-chars-top", false, null, new()
+        {
+            ["credentialScan.maxChars"] = "16777216",
         }),
         // TOBS-132: Valkey persistence turned off renders a memory-only Valkey with no volume.
         ("valkey-persistence-off", false, null, new()
