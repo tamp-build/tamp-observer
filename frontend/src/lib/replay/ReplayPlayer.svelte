@@ -10,7 +10,7 @@
   import { router, link } from "../router.svelte";
   import EventList from "./EventList.svelte";
   import { buildRows, fmtOffset, recordingProblem, serverErrorIssuePath, sessionStart, upcomingServerError, upcomingText, type RrEvent, type ServerError } from "./events";
-  import { activityHistogram, clampOffset, idleStretches, markersFromRows, nextErrorOffset, playOffset, replayerOffset, IDLE_THRESHOLD_MS } from "./timeline";
+  import { activityHistogram, clampOffset, idleStretches, markersFromRows, nextErrorOffset, playOffset, replayerOffset, sliderKeyTarget, IDLE_THRESHOLD_MS } from "./timeline";
 
   interface Props {
     projectId: string;
@@ -145,6 +145,16 @@
     else if (e.key === "ArrowRight") goto(current + 5000, playing);
   }
 
+  // Home and End on the focused seek slider (WAI-ARIA slider pattern, TOBS-241). Only while the slider has focus, so the
+  // page keeps its own Home/End scrolling. Home keeps playing if it was; End lands on the finished recording, paused,
+  // with its last event applied (goto hands the Replayer one millisecond past the end, TOBS-240).
+  function onSliderKey(e: KeyboardEvent) {
+    const to = sliderKeyTarget(e.key, total);
+    if (to === null) return;
+    e.preventDefault();
+    goto(to, playing && to < total);
+  }
+
   function fail(e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
     failure = `the player could not rebuild it (${message}).`;
@@ -250,6 +260,7 @@
           onpointermove={onPointerMove}
           onpointerup={onPointerUp}
           onpointercancel={() => (dragging = false)}
+          onkeydown={onSliderKey}
         >
           <div class="bars" aria-hidden="true">
             {#each histogram as h, i (i)}

@@ -116,3 +116,11 @@ export function replayerOffset(ms: number, totalMs: number): number {
 export function playOffset(ms: number, totalMs: number): number {
   return clampOffset(ms, totalMs) >= totalMs ? 0 : replayerOffset(ms, totalMs);
 }
+
+/** Where a seek-slider key sends the playhead (WAI-ARIA slider pattern, TOBS-241): Home to the start, End to the total
+ *  length, whose seek applies the recording's last event through replayerOffset. Any other key is not the slider's. */
+export function sliderKeyTarget(key: string, totalMs: number): number | null {
+  if (key === "Home") return 0;
+  if (key === "End") return totalMs;
+  return null;
+}
