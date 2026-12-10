@@ -88,6 +88,12 @@ public interface IEventSink
     /// <summary>True when this sink writes telemetry to a separate tier after the system of record commits, and so
     /// can finish an <see cref="AdmittedBatch.TelemetryOnly"/> batch (TOBS-134). A sink without one writes nothing for
     /// such a batch, so the evaluator does not hand it one: a receipt still owing a telemetry tier write when the tier
-    /// is switched off is quarantined instead (TOBS-206).</summary>
-    bool WritesTelemetryTier => false;
+    /// is switched off is quarantined instead (TOBS-206).
+    /// <para>
+    /// There is deliberately no default (TOBS-211): every sink states its value. A single-tier sink, including the
+    /// telemetry tier's own sink, answers false; <see cref="CompositeTieredEventSink"/> answers true; a sink that
+    /// delegates to another (a decorator) forwards the inner sink's value, or a wrapped tiered sink would read as
+    /// running without the tier and the evaluator would quarantine the telemetry it owes.
+    /// </para></summary>
+    bool WritesTelemetryTier { get; }
 }
