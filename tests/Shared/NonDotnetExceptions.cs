@@ -247,4 +247,110 @@ public static class NonDotnetExceptions
         $"\t/src/internal/pricing/discount.go:{line}\n" +
         "example.com/orders/internal/api.(*Handler).quote(0xc00011c000, {0xa44d80, 0xc0001c2000}, 0xc0001d4000)\n" +
         "\t/src/internal/api/handler.go:71 +0x1c5\n");
+
+    // ---- Go crash dumps written by the runtime to stderr and collected as a log body (TOBS-247) ----
+    // Shapes from the Go runtime, release-branch.go1.25: runtime/panic.go fatalpanic -> printpanics (one "panic: "
+    // line per active panic, oldest first, later ones tab-indented, " [recovered]" or " [recovered, repanicked]"
+    // after a recovered value) -> dopanic_m ("[signal ...]" when a signal raised it, then a blank line, the
+    // goroutine header and traceback); runtime/error.go printpanicval and printindented (a string as is, a newline
+    // inside it as newline and tab) and preprintpanics in panic.go (an error printed as its Error()); and
+    // runtime/traceback.go goroutineheader ("goroutine N [running]:"), printFuncName (runtime.gopanic printed as
+    // "panic", shown when it is not the innermost frame) and printcreatedby1 ("created by ... in goroutine N").
+    // The panicking frame itself (gopanic, goPanicIndex, panicmem, sigpanic) is runtime code, hidden at the default
+    // GOTRACEBACK=single. "exit status 2" is printed by go run, not the runtime.
+
+    /// <summary>
+    /// An index out of range in a worker goroutine: <c>runtime/error.go</c> <c>boundsError.Error()</c>, format
+    /// <c>"index out of range [%x] with length %y"</c> after <c>"runtime error: "</c>, panicked by the compiler's bounds
+    /// check (<c>goPanicIndex</c>). <c>pricing.Discount</c> was inlined into its caller, so its location has no
+    /// <c>+0x</c> offset. The same code as <see cref="GoPanic"/>, unrecovered.
+    /// </summary>
+    public static string GoCrashIndexOutOfRange(int line = 44, int index = 5, bool goRun = false) =>
+        $"panic: runtime error: index out of range [{index}] with length 3\n" +
+        "\n" +
+        "goroutine 34 [running]:\n" +
+        "example.com/orders/internal/pricing.Discount(...)\n" +
+        $"\t/src/internal/pricing/discount.go:{line}\n" +
+        "example.com/orders/internal/worker.(*Repricer).run(0xc0000b6000)\n" +
+        "\t/src/internal/worker/repricer.go:58 +0x1c5\n" +
+        "created by example.com/orders/internal/worker.Start in goroutine 1\n" +
+        "\t/src/internal/worker/worker.go:22 +0x9d\n" +
+        (goRun ? "exit status 2\n" : "");
+
+    /// <summary>
+    /// A nil pointer dereference: the fault is a SIGSEGV, <c>sigpanic</c> calls <c>panicmem</c>, which panics with
+    /// <c>memoryError</c>, <c>errorString("invalid memory address or nil pointer dereference")</c>, printed with the
+    /// <c>"runtime error: "</c> prefix; <c>dopanic_m</c> prints the signal line
+    /// (<c>"[signal " signame " code=" " addr=" " pc=" "]"</c>) before the traceback. The method was called on a nil
+    /// receiver, the <c>0x0</c> first argument.
+    /// </summary>
+    public static string GoCrashNilDereference(int line = 27, string address = "0x18", string pc = "0x6f2b54") =>
+        "panic: runtime error: invalid memory address or nil pointer dereference\n" +
+        $"[signal SIGSEGV: segmentation violation code=0x1 addr={address} pc={pc}]\n" +
+        "\n" +
+        "goroutine 51 [running]:\n" +
+        "example.com/orders/internal/store.(*Cache).Get(0x0, {0xc0001a4030, 0x8})\n" +
+        $"\t/src/internal/store/cache.go:{line} +0x34\n" +
+        "example.com/orders/internal/worker.(*Repricer).run(0xc0000b6000)\n" +
+        "\t/src/internal/worker/repricer.go:61 +0x8e\n" +
+        "created by example.com/orders/internal/worker.Start in goroutine 1\n" +
+        "\t/src/internal/worker/worker.go:22 +0x9d\n";
+
+    /// <summary>
+    /// <c>panic(fmt.Sprintf("order %s has no line items", id))</c> on the main goroutine, which has no
+    /// <c>"created by"</c> line: <c>printpanicval</c> prints a string as is. <c>importer.Load</c> was inlined.
+    /// </summary>
+    public static string GoCrashPanicString(int line = 52, string orderId = "1042") =>
+        $"panic: order {orderId} has no line items\n" +
+        "\n" +
+        "goroutine 1 [running]:\n" +
+        "example.com/orders/internal/importer.mustParse({0xc000014090, 0x24})\n" +
+        $"\t/src/internal/importer/parse.go:{line} +0x1b4\n" +
+        "example.com/orders/internal/importer.Load(...)\n" +
+        "\t/src/internal/importer/load.go:31\n" +
+        "main.main()\n" +
+        "\t/src/cmd/importer/main.go:18 +0x45\n" +
+        "exit status 2\n";
+
+    /// <summary>
+    /// <c>panic(fmt.Errorf("load config %q: %w", path, err))</c>: <c>preprintpanics</c> replaces an <c>error</c> value
+    /// with its <c>Error()</c>, so the dump shows the message and nothing of the <c>*fmt.wrapError</c> type.
+    /// </summary>
+    public static string GoCrashPanicError(int line = 40, string path = "/etc/orders/config.yaml") =>
+        $"panic: load config \"{path}\": open {path}: no such file or directory\n" +
+        "\n" +
+        "goroutine 1 [running]:\n" +
+        "example.com/orders/internal/config.MustLoad({0x7a1b2c, 0x17})\n" +
+        $"\t/src/internal/config/config.go:{line} +0x1a5\n" +
+        "main.main()\n" +
+        "\t/src/cmd/orders/main.go:14 +0x2f\n";
+
+    /// <summary>
+    /// A chained panic: the worker's deferred handler recovers the index out of range and panics again with it
+    /// wrapped. <c>printpanics</c> prints the oldest panic first, marked <c>" [recovered]"</c>, then the new one after
+    /// a tab. The handler runs on the panicking stack, so the traceback shows it, then <c>panic(...)</c> (gopanic,
+    /// shown because it is not the innermost frame), then the code that panicked first. With
+    /// <paramref name="repanicked"/> the handler re-panics with the same value instead, which Go 1.25 prints once as
+    /// <c>" [recovered, repanicked]"</c> (<c>preprintpanics</c> marks it, <c>printpanics</c> skips the repeat).
+    /// </summary>
+    public static string GoCrashChained(bool repanicked = false, int line = 44, string batch = "77") =>
+        (repanicked
+            ? "panic: runtime error: index out of range [5] with length 3 [recovered, repanicked]\n"
+            : "panic: runtime error: index out of range [5] with length 3 [recovered]\n" +
+              $"\tpanic: reprice batch {batch}: runtime error: index out of range [5] with length 3\n") +
+        "\n" +
+        "goroutine 34 [running]:\n" +
+        "example.com/orders/internal/worker.(*Repricer).run.func1()\n" +
+        "\t/src/internal/worker/repricer.go:49 +0x7c\n" +
+        "panic({0x7f2a40?, 0xc000130000?})\n" +
+        "\t/usr/local/go/src/runtime/panic.go:783 +0x132\n" +
+        "example.com/orders/internal/pricing.Discount(...)\n" +
+        $"\t/src/internal/pricing/discount.go:{line}\n" +
+        "example.com/orders/internal/worker.(*Repricer).run(0xc0000b6000)\n" +
+        "\t/src/internal/worker/repricer.go:58 +0x1c5\n" +
+        "created by example.com/orders/internal/worker.Start in goroutine 1\n" +
+        "\t/src/internal/worker/worker.go:22 +0x9d\n";
+
+    /// <summary>An application's own error log that mentions a panic in prose: not a runtime crash dump.</summary>
+    public const string GoPanicProse = "worker 3 recovered from panic: order 1042 has no line items, restarting";
 }
