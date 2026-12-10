@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Tamp;
@@ -272,7 +273,7 @@ partial class Build
         return problems;
     }
 
-    // ----- Smoke: the real images against a real spool volume (nightly) -----
+    // ----- Smoke: the real images against a real spool volume, read back as a signed-in user (nightly) -----
 
     [Parameter("ComposeSmoke: compose project name. Isolates the smoke stack's containers, network, volumes and images.")]
     readonly string ComposeSmokeProject = "tobs-smoke";
@@ -280,23 +281,45 @@ partial class Build
     [Parameter("ComposeSmoke: loopback host port for the collector's OTLP/HTTP receiver.")]
     readonly int ComposeSmokeOtlpPort = 34318;
 
+    [Parameter("ComposeSmoke: loopback host port for the api, which the smoke reads back through as a signed-in user.")]
+    readonly int ComposeSmokeApiPort = 38080;
+
+    [Parameter("ComposeSmoke: loopback host port for the bundled Dex, which the smoke signs in at.")]
+    readonly int ComposeSmokeDexPort = 35556;
+
+    [Parameter("ComposeSmoke: build the images without the layer cache, to time a first build on a host that has built before.")]
+    readonly bool ComposeSmokeNoCache = false;
+
     AbsolutePath ComposeSmokeDir => Artifacts / "compose-smoke";
 
     Target ComposeSmoke => _ => _
-        .Description("Build and run the floor compose stack (postgres, spool-init, collector, evaluator) under an isolated "
-            + "project, starting from a root-owned spool volume as Docker or an older release leaves it, send one OTLP log "
-            + "and check it reaches Postgres and leaves the spool empty (TOBS-112). Removes its containers, volumes and "
-            + "images afterwards. Needs Docker.")
-        .Executes(async () =>
+        .Description("Install the whole floor compose stack (postgres, dex, spool-init, collector, evaluator, api) as a first "
+            + "install would, under an isolated project (ADR 0001, TOBS-229): build the images, start from a root-owned spool "
+            + "volume as Docker or an older release leaves it (TOBS-112), create a project and admit the dev user with the "
+            + "evaluator one-shots, sign in at the bundled Dex with the authorization code flow the UI uses, send one OTLP span "
+            + "and one log, and read both back through the api as that user; then check the log reached Postgres and the "
+            + "spool drained. Prints how long each step took. ComposeSmokeTeardown removes the stack afterwards, also on a "
+            + "failure or Ctrl+C. Needs Docker.")
+        .Triggers(nameof(ComposeSmokeTeardown))
+        .Executes(async ct =>
         {
-            var files = new[] { ComposeFile, WriteComposeSmokeOverride() };
+            var files = ComposeSmokeFileSet();
             var marker = $"compose-smoke {Guid.NewGuid():N}";
             const string project = "compose-smoke";
+            var timings = new List<(string Step, TimeSpan Took)>();
 
             // Start clean, in case an earlier run was killed before its own teardown.
             ProcessRunner.Run(ComposeSmokeDown(files), sourceTargetName: nameof(ComposeSmoke));
             try
             {
+                var step = Stopwatch.StartNew();
+                ProcessRunner.Run(Docker.Compose.BuildImages(s =>
+                {
+                    ComposeSmokeFiles(s, files);
+                    s.NoCache = ComposeSmokeNoCache;
+                }), sourceTargetName: nameof(ComposeSmoke));
+                timings.Add(($"images built (collector, evaluator, api, dex{(ComposeSmokeNoCache ? "; no layer cache" : "")})", step.Elapsed));
+
                 // Create the spool volume in the state that broke ingest: root-owned 0755, as Docker creates a named
                 // volume and as older releases left it. The up below has to repair it with no manual step.
                 ProcessRunner.Run(Docker.Compose.Run(s =>
@@ -306,31 +329,45 @@ partial class Build
                     s.AddCommandArg("-c").AddCommandArg("chown 0:0 /spool && chmod 0755 /spool");
                 }), sourceTargetName: nameof(ComposeSmoke));
 
+                // Every service, as `docker compose up` starts them. Pulls postgres and busybox only if missing.
+                var up = Stopwatch.StartNew();
                 ProcessRunner.Run(Docker.Compose.Up(s =>
                 {
                     ComposeSmokeFiles(s, files);
-                    s.SetDetach().SetBuild().SetWait().SetWaitTimeout(180);
-                    s.AddService("postgres").AddService("collector").AddService("evaluator");
+                    s.SetDetach().SetWait().SetWaitTimeout(180);
                 }), sourceTargetName: nameof(ComposeSmoke));
+                using var http = ComposeSmokeHttp();
+                await ComposeSmokeAnswering(http, ct);
+                timings.Add(("stack up and answering (api /health, Dex discovery)", up.Elapsed));
 
-                ProcessRunner.Run(Docker.Compose.Run(s =>
-                {
-                    ComposeSmokeFiles(s, files);
-                    s.SetService("evaluator").SetRm().SetNoTty().SetCommand("create-project");
-                    s.AddCommandArg(project).AddCommandArg("Compose smoke");
-                }), sourceTargetName: nameof(ComposeSmoke));
+                step.Restart();
+                ComposeSmokeOneShot(files, "create-project", project, "Compose smoke");
+                ComposeSmokeOneShot(files, "allow-user", ComposeSmokeDevEmail, "viewer");
+                timings.Add(("project created and dev user admitted (two evaluator one-shots)", step.Elapsed));
 
-                await SendSmokeLog(project, marker);
+                step.Restart();
+                var idToken = await ComposeSmokeSignIn(http, ct);
+                timings.Add(("signed in at the bundled Dex (authorization code + PKCE)", step.Elapsed));
+
+                var traceId = Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+                var sent = Stopwatch.StartNew();
+                await SendSmokeSpan(http, project, marker, traceId, ct);
+                await SendSmokeLog(http, project, marker, ct);
+                var seen = await ComposeSmokeReadBack(http, idToken, project, marker, traceId, sent, ct);
+                timings.Add(("first span visible through the api, after it was sent", seen.Span));
+                timings.Add(("first log visible through the api, after it was sent", seen.Log));
+                timings.Add(("from `up` to both visible through the api", up.Elapsed));
 
                 var deadline = DateTime.UtcNow.AddSeconds(90);
                 var landed = false;
                 var drained = false;
                 while (DateTime.UtcNow < deadline && !(landed && drained))
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(3));
                     landed = landed || ComposeSmokeQuery(files,
                         $"select count(*) from observer.mt_doc_ingestedlog where data->>'Body' = '{marker}'") == "1";
                     drained = landed && ComposeSmokeSpoolListing(files).Length == 0;
+                    if (!(landed && drained))
+                        await Task.Delay(TimeSpan.FromSeconds(3), ct);
                 }
                 if (!landed)
                     throw new InvalidOperationException(
@@ -340,27 +377,60 @@ partial class Build
                     throw new InvalidOperationException(
                         $"ComposeSmoke: the log was ingested but the spool still holds [{ComposeSmokeSpoolListing(files)}]: "
                         + "the evaluator cannot delete what it drained, so it would ingest it again.");
-                Console.WriteLine("  OTLP log landed in Postgres and the spool drained");
+                Console.WriteLine("  OTLP span and log read back through the api as the signed-in dev user; "
+                    + "the log is in Postgres once and the spool drained");
             }
-            catch
+            catch when (!ct.IsCancellationRequested)
             {
                 ProcessRunner.Execute(Docker.Compose.Logs(s =>
                 {
                     ComposeSmokeFiles(s, files);
                     s.Tail = "80";
                     s.NoColor = true;
-                    s.Services.AddRange([SpoolInit, "collector", "evaluator"]);
+                    s.Services.AddRange([SpoolInit, "collector", "evaluator", "api", "dex"]);
                 }), sourceTargetName: nameof(ComposeSmoke));
                 throw;
             }
             finally
             {
-                ProcessRunner.Run(ComposeSmokeDown(files), sourceTargetName: nameof(ComposeSmoke));
+                ComposeSmokePrintTimings(timings);
             }
         });
 
+    // Removes the smoke stack: containers, network, volumes and the images it built. Triggered by ComposeSmoke and
+    // assured, so it runs when the smoke passes, fails or is interrupted: on Ctrl+C (or SIGTERM) Tamp cancels the smoke,
+    // stops the process it was running, and gives this target its own token for the shutdown grace period (10 s unless
+    // --shutdown-timeout says otherwise; a second Ctrl+C forces the exit at once). Anything a forced exit leaves behind
+    // is removed by the down the next ComposeSmoke starts with.
+    Target ComposeSmokeTeardown => _ => _
+        .Description("Remove the ComposeSmoke stack: its containers, network, volumes and built images. Runs after ComposeSmoke "
+            + "whether it passed, failed or was interrupted.")
+        .AssuredAfterFailure()
+        .Executes(() => ProcessRunner.Run(ComposeSmokeDown(ComposeSmokeFileSet()), sourceTargetName: nameof(ComposeSmokeTeardown)));
+
+    AbsolutePath[] ComposeSmokeFileSet() => [ComposeFile, WriteComposeSmokeOverride()];
+
+    void ComposeSmokeOneShot(AbsolutePath[] files, string command, params string[] args) =>
+        ProcessRunner.Run(Docker.Compose.Run(s =>
+        {
+            ComposeSmokeFiles(s, files);
+            s.SetService("evaluator").SetRm().SetNoTty().SetCommand(command);
+            foreach (var arg in args)
+                s.AddCommandArg(arg);
+        }), sourceTargetName: nameof(ComposeSmoke));
+
+    static void ComposeSmokePrintTimings(List<(string Step, TimeSpan Took)> timings)
+    {
+        if (timings.Count == 0)
+            return;
+        Console.WriteLine("  ComposeSmoke timings:");
+        foreach (var (step, took) in timings)
+            Console.WriteLine($"    {took.TotalSeconds,7:F1} s  {step}");
+    }
+
     // Isolates the smoke stack from any stack already running on the host: the project name scopes the network,
-    // volumes and built images; this renames every container and publishes only the collector's OTLP/HTTP port.
+    // volumes and built images; this renames every container and publishes only the collector's OTLP/HTTP port, the
+    // api and Dex, each on a loopback port of its own.
     AbsolutePath WriteComposeSmokeOverride()
     {
         var output = new StringWriter();
@@ -371,9 +441,20 @@ partial class Build
                      .Order(StringComparer.Ordinal))
         {
             yaml.Append($"  {service}:\n    container_name: {ComposeSmokeProject}-{service}\n");
-            yaml.Append(service == "collector"
-                ? $"    ports: !override\n      - \"127.0.0.1:{ComposeSmokeOtlpPort}:4318\"\n"
-                : "    ports: !reset []\n");
+            yaml.Append(service switch
+            {
+                "collector" => $"    ports: !override\n      - \"127.0.0.1:{ComposeSmokeOtlpPort}:4318\"\n",
+                "api" => $"    ports: !override\n      - \"127.0.0.1:{ComposeSmokeApiPort}:8080\"\n",
+                "dex" => $"    ports: !override\n      - \"127.0.0.1:{ComposeSmokeDexPort}:5556\"\n",
+                _ => "    ports: !reset []\n",
+            });
+            // The token issuer is http://id.localhost:5556/dex. The floor reaches it through the host's published Dex port
+            // (the api's host-gateway alias); the smoke publishes Dex elsewhere, so the api reaches the smoke's own Dex
+            // by that name on the project network instead, and never a Dex another stack on this host publishes.
+            if (service == "dex")
+                yaml.Append($"    networks:\n      default:\n        aliases: [\"{ComposeSmokeIssuerHost}\"]\n");
+            if (service == "api")
+                yaml.Append("    extra_hosts: !reset []\n");
         }
         System.IO.Directory.CreateDirectory(ComposeSmokeDir.Value);
         var path = ComposeSmokeDir / "isolate.yml";
@@ -392,47 +473,9 @@ partial class Build
     CommandPlan ComposeSmokeDown(AbsolutePath[] files) => Docker.Compose.Down(s =>
     {
         ComposeSmokeFiles(s, files);
-        s.SetVolumes().SetRmi("local").SetRemoveOrphans();
+        // A short stop timeout: after Ctrl+C this runs inside Tamp's shutdown grace period (ComposeSmokeTeardown).
+        s.SetVolumes().SetRmi("local").SetRemoveOrphans().SetTimeout(3);
     });
-
-    async Task SendSmokeLog(string project, string marker)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-        var body = JsonSerializer.Serialize(new
-        {
-            resourceLogs = new[]
-            {
-                new
-                {
-                    resource = new
-                    {
-                        attributes = new object[]
-                        {
-                            new { key = "service.name", value = new { stringValue = "compose-smoke" } },
-                            new { key = "tamp.project.key", value = new { stringValue = project } },
-                        },
-                    },
-                    scopeLogs = new[]
-                    {
-                        new
-                        {
-                            scope = new { name = "compose-smoke" },
-                            logRecords = new[]
-                            {
-                                new { timeUnixNano = now.ToString(), severityNumber = 9, severityText = "INFO", body = new { stringValue = marker } },
-                            },
-                        },
-                    },
-                },
-            },
-        });
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-        using var response = await http.PostAsync($"http://127.0.0.1:{ComposeSmokeOtlpPort}/v1/logs",
-            new StringContent(body, Encoding.UTF8, "application/json"));
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException(
-                $"ComposeSmoke: the collector refused the OTLP log: {(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
-    }
 
     // The ingested-log table is created on first write, so a failed query means "not yet", not an error.
     string ComposeSmokeQuery(AbsolutePath[] files, string sql)
