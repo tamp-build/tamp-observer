@@ -220,14 +220,22 @@ and nothing masked can be recovered there. `MaskingLevel` chooses how much:
 
 `Default` is best effort: patterns miss names, addresses, free text and anything drawn rather than written. **Strict is
 the only hard guarantee.** Canvas recording and image inlining are off at every level, and network bodies and headers
-are never recorded. Query strings and fragments are never recorded at any level; `Default` and `Inputs` record page
-paths in the page URL, network rows and browser error URLs, `Strict` masks every segment of them (`/customers/42` is
-recorded as `/*********/**`). A URL that is not http(s) is recorded only as what it is, at every level: a `data:` URL
+are never recorded. The query strings and fragments of the page URL, network rows and browser error URLs are never
+recorded at any level; `Default` and `Inputs` record their paths, `Strict` masks every segment of them (`/customers/42`
+is recorded as `/*********/**`). A URL held in an attribute (an image's `src`, a link's `href`) is not one of those:
+below `Strict` it is recorded as the page wrote it, query string included, like any other attribute. A URL that is not
+http(s) is recorded only as what it is, at every level: a `data:` URL
 as its media type (`data:image/png`, never the payload), a `blob:` URL as its origin (`blob:https://app.example`), any
 other as its scheme plus its origin where it has one (`wss://push.example`, `about:`).
 
 Page text includes text placed directly in a shadow root: it is masked (`Strict`) or scrubbed (`Default`) when the page
 first loads and whenever it is added or changed later.
+
+These levels are checked in a real browser engine every night (`ReplayBrowserCheck`, TOBS-237): headless Chromium
+records a page seeded with marker strings (text, comments, input values, attributes, an image, a canvas, a shadow tree,
+the page URL, console and network rows, before and after the first snapshot) through this module, and the stored replay
+is searched for every marker. `Strict` must record none; `Default` must record exactly the ones this section says it
+leaves visible.
 
 ### What strict keeps
 

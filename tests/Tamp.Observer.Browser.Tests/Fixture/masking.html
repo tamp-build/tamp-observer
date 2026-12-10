@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Replay masking fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 16px; }
+    .box { width: 160px; height: 40px; border: 1px solid #888; }
+  </style>
+</head>
+<body>
+  <!--
+    The page the real-browser replay check (TOBS-237) records. Every string starting with the three marker letters is
+    a marker the check searches the stored replay for; Markers.cs says where each one is and whether the default
+    masking level may record it. Nothing else on the page may carry one, so the page's logic lives in fixture.js, not
+    in an inline script.
+  -->
+  <!-- QxzCommentName -->
+  <main id="fixture-root">
+    <h1>Account</h1>
+    <p id="text-name">Customer QxzTextName</p>
+    <p id="text-email">Mail qxz.textemail@example.test</p>
+    <p id="text-card">Card 4929 3812 7765 0143</p>
+    <p id="text-change">Status unchanged</p>
+
+    <span id="attr-title-name" title="QxzTitleName">title</span>
+    <span id="attr-title-email" title="qxz.titleemail@example.test">title</span>
+    <button id="attr-aria" aria-label="QxzAriaName" type="button">go</button>
+    <div id="attr-data" data-customer="QxzDataAttr" data-contact="qxz.dataemail@example.test">data</div>
+
+    <form id="form" onsubmit="return false">
+      <input id="input-preset" value="QxzInputPreset">
+      <input id="input-placeholder" placeholder="qxz.placeholder@example.test">
+      <input id="input-password" type="password" value="QxzPasswordPreset">
+      <input id="input-typed" autocomplete="off">
+      <input id="input-scripted">
+      <textarea id="textarea-preset">QxzTextareaPreset</textarea>
+    </form>
+
+    <img id="image" class="box" src="/fixture/img/qxzimgpath.png?q=QxzImgQueryValue" alt="QxzImgAlt">
+    <canvas id="canvas" width="320" height="60"></canvas>
+    <div id="css-url" class="box" style="background-image: url('/fixture/img/qxzcssurl.png')"></div>
+    <a id="link" href="https://example.test/qxzlinkpath?ref=1">link</a>
+
+    <p id="mask-class" class="tamp-mask">QxzMaskClass</p>
+    <div id="block-class" class="tamp-block"><p>QxzBlockClass</p></div>
+
+    <div id="shadow-host"></div>
+    <div id="dynamic"></div>
+  </main>
+  <script type="module" src="/fixture/fixture.js"></script>
+</body>
+</html>
