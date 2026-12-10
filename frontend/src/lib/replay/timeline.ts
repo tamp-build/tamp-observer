@@ -117,10 +117,42 @@ export function playOffset(ms: number, totalMs: number): number {
   return clampOffset(ms, totalMs) >= totalMs ? 0 : replayerOffset(ms, totalMs);
 }
 
-/** Where a seek-slider key sends the playhead (WAI-ARIA slider pattern, TOBS-241): Home to the start, End to the total
- *  length, whose seek applies the recording's last event through replayerOffset. Any other key is not the slider's. */
-export function sliderKeyTarget(key: string, totalMs: number): number | null {
-  if (key === "Home") return 0;
-  if (key === "End") return totalMs;
-  return null;
+/** The seek slider's small step: Left/Right (and Down/Up) move the playhead this far, as the back and forward buttons do. */
+export const SEEK_STEP_MS = 5_000;
+/** The seek slider's large step for PageUp/PageDown: six small steps. A fixed time rather than a share of the recording,
+ *  so each press moves the time readout by the same predictable 0:30 whatever the session's length, and far enough
+ *  to cross a minute of activity in two presses while still landing near a moment. */
+export const SEEK_PAGE_MS = 30_000;
+
+/** Where a seek-slider key sends the playhead, following the WAI-ARIA slider pattern for a horizontal slider
+ *  (TOBS-241, TOBS-242): Right and Up step forward and Left and Down step back by SEEK_STEP_MS, PageUp and PageDown
+ *  by SEEK_PAGE_MS, Home goes to the start and End to the total length (whose seek applies the recording's last
+ *  event through replayerOffset). The result stays on the track. Any other key is not the slider's: null. */
+export function sliderKeyTarget(key: string, currentMs: number, totalMs: number): number | null {
+  let to: number;
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowUp":
+      to = currentMs + SEEK_STEP_MS;
+      break;
+    case "ArrowLeft":
+    case "ArrowDown":
+      to = currentMs - SEEK_STEP_MS;
+      break;
+    case "PageUp":
+      to = currentMs + SEEK_PAGE_MS;
+      break;
+    case "PageDown":
+      to = currentMs - SEEK_PAGE_MS;
+      break;
+    case "Home":
+      to = 0;
+      break;
+    case "End":
+      to = totalMs;
+      break;
+    default:
+      return null;
+  }
+  return clampOffset(to, totalMs);
 }
