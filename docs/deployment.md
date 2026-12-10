@@ -886,10 +886,33 @@ environment, used only while the saved settings enable none (a fresh install); e
 | `OBSERVER_ALERT_SMTP_FROM`      | evaluator | Sender address.                                                      |
 | `OBSERVER_ALERT_SMTP_TO`        | evaluator | Recipients, comma separated.                                         |
 | `OBSERVER_ALERT_SMTP_NO_TLS`    | evaluator | `1` allows a plaintext relay; anything else keeps TLS on.            |
+| `OBSERVER_ALERT_SMTP_USERNAME`  | evaluator | SMTP AUTH login, for a relay that needs one; needs `_PASSWORD` too.  |
+| `OBSERVER_ALERT_SMTP_PASSWORD`  | evaluator | SMTP AUTH password; needs `_USERNAME` too.                           |
 
-Compose passes them through from `.env`. The chart has no values for them, since the webhook URL and bot token are
-secrets: give them to the evaluator from a Secret through `evaluator.extraEnv` (see
+Compose passes them through from `.env`. The chart has no values for them, since the webhook URL, bot token and SMTP
+password are secrets: give them to the evaluator from a Secret through `evaluator.extraEnv` (see
 [Extra environment and image pull secrets on Kubernetes](#extra-environment-and-image-pull-secrets-on-kubernetes)).
+
+#### SMTP login
+
+A relay that wants a login gets one from the username and password on the Notification channels page, or from
+`OBSERVER_ALERT_SMTP_USERNAME` and `OBSERVER_ALERT_SMTP_PASSWORD` (TOBS-219). The login is only ever sent over TLS:
+STARTTLS on the relay's port, on by default and turned off only by `OBSERVER_ALERT_SMTP_NO_TLS=1` (or a saved setting
+written with TLS off). A login with TLS off is refused, at startup for the environment and on save for the page, rather
+than putting the password on the wire unencrypted. A username without a password, or a password without a username,
+is refused the same way. A relay that needs no login leaves both empty.
+
+The page treats the password like the other secrets: it is never sent back to the browser, the field only says whether
+one is stored, and saving with it blank keeps the stored one. To remove it, tick "Clear the stored password on save"
+and empty the username in the same save. The username is shown and saved like any other field. Spaces at either end of
+a password are kept; a username is trimmed.
+
+The client logs in with LOGIN, NTLM or GSSAPI, whichever the relay offers; a relay that offers only PLAIN or CRAM-MD5
+cannot be logged in to. When the relay refuses the login, the .NET SMTP client does not report it: it carries on
+without logging in, and the relay then refuses the message as not authenticated. With a login configured over TLS,
+that refusal is recorded in the alert history as `SMTP login not accepted: ...`, followed by the relay's own words, so
+check the username, the password and the mechanisms the relay offers. The relay's actual reply to the login is not
+available.
 
 A channel is sent an alert once with two exceptions, since no channel takes an idempotency key: a channel that
 accepted it just before its worker died, before that was saved, and a channel that ignored the timeout and finished

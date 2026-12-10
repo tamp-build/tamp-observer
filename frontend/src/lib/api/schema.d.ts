@@ -1682,6 +1682,10 @@ export interface components {
             host: null | string;
             from: null | string;
             to: null | string;
+            username?: null | string;
+            password?: null | string;
+            /** @default false */
+            clearPassword: boolean;
         };
         SourceContextView: {
             /** Format: int32 */

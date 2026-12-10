@@ -61,4 +61,51 @@ public sealed class ChannelFactorySmtpTests
         Assert.Equal(("relay.example.test", 587), (built.Options.Host, built.Options.Port));
         Assert.Equal(("::1", 2525), (live.Options.Host, live.Options.Port));
     }
+
+    /// <summary>TOBS-219: the saved login reaches the channel. It used to be dropped here, so no installation could log
+    /// in to its relay.</summary>
+    [Fact]
+    public void The_saved_login_is_carried_to_the_channel()
+    {
+        var s = With("relay.example.test:587");
+        s.Smtp.Username = " alerts ";
+        s.Smtp.Password = " pass word ";
+
+        var options = ChannelFactory.SmtpOptions(s);
+
+        Assert.Equal("alerts", options.Username);
+        Assert.Equal(" pass word ", options.Password);
+        Assert.True(options.UseSsl);
+        Assert.False(options.AllowPlaintextCredentials);
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", "")]
+    [InlineData("  ", "orphaned")]
+    public void No_username_means_no_login_and_no_password_handed_over(string? username, string? password)
+    {
+        var s = With("relay.example.test:587");
+        s.Smtp.Username = username;
+        s.Smtp.Password = password;
+
+        var options = ChannelFactory.SmtpOptions(s);
+
+        Assert.Null(options.Username);
+        Assert.Null(options.Password);
+    }
+
+    [Fact]
+    public async Task A_stored_login_with_tls_off_is_refused_by_the_channel_not_sent_in_plaintext()
+    {
+        // The admin API refuses to save this; a document that holds it anyway still never sends the password unencrypted.
+        var s = With("relay.invalid:25", useSsl: false);
+        s.Smtp.Username = "alerts";
+        s.Smtp.Password = "pw";
+        using var http = new HttpClient();
+        var channel = ChannelFactory.Build("smtp", s, http)!;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => channel.SendAsync(
+            new AlertEvent(AlertKind.NewIssue, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "fp", "t", "E", 1, 1)));
+    }
 }

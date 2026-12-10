@@ -10,7 +10,7 @@ vi.mock("./api/client", () => ({ api: { GET, PUT, POST } }));
 
 import { INVALID_NOTICE, errorKey, routingOutcome, saveOutcome, validationErrors } from "./channels";
 
-function view() {
+function view(login: { username?: string | null; passwordSet?: boolean } = {}) {
   const f = (key: string, value: string | null, secret = false, set = false) => ({
     key,
     label: key,
@@ -34,7 +34,13 @@ function view() {
     mode: "Advisory",
     reachbackAllowed: true,
     channels: [
-      ch("smtp", false, [f("host", "relay.internal"), f("from", "o@x.internal"), f("to", "ops@x.internal")]),
+      ch("smtp", false, [
+        f("host", "relay.internal"),
+        f("from", "o@x.internal"),
+        f("to", "ops@x.internal"),
+        f("username", login.username ?? null, false, !!login.username),
+        f("password", null, true, login.passwordSet ?? false),
+      ]),
       ch("slack", true, [f("webhookUrl", null, true)]),
       ch("telegram", true, [f("botToken", null, true), f("chatId", null)]),
     ],
@@ -282,5 +288,78 @@ describe("Channels page", () => {
 
     expect(notice.textContent).toBe("Routing saved.");
     expect(notice.classList.contains("bad")).toBe(false);
+  });
+
+  // ---- SMTP login (TOBS-219) ----
+
+  it("shows the saved SMTP username and only whether a password is set", async () => {
+    GET.mockResolvedValue(ok(view({ username: "alerts", passwordSet: true })));
+    await render();
+
+    expect(input("smtp.username").value).toBe("alerts");
+    const password = input("smtp.password");
+    expect(password.type).toBe("password");
+    expect(password.value).toBe("");
+    expect(password.placeholder).toContain("leave blank to keep");
+    expect(password.closest("label")?.querySelector(".tag")?.textContent).toBe("configured");
+    expect(input("smtp.clearPassword")).not.toBeNull();
+  });
+
+  it("offers no clear control and no configured tag while no password is stored", async () => {
+    await render();
+
+    expect(host.querySelector('input[name="smtp.clearPassword"]')).toBeNull();
+    expect(input("smtp.password").closest("label")?.querySelector(".tag")).toBeNull();
+  });
+
+  it("posts the username, a blank password as null to keep the stored one, and no clear", async () => {
+    GET.mockResolvedValue(ok(view({ username: "alerts", passwordSet: true })));
+    PUT.mockResolvedValue(ok(view({ username: "alerts", passwordSet: true })));
+    await render();
+
+    await save();
+
+    expect(PUT.mock.calls[0][1].body.smtp).toMatchObject({ username: "alerts", password: null, clearPassword: false });
+  });
+
+  it("posts a typed password", async () => {
+    PUT.mockResolvedValue(ok(view({ username: "alerts", passwordSet: true })));
+    await render();
+
+    type("smtp.username", "alerts");
+    type("smtp.password", "s3cret");
+    await save();
+
+    expect(PUT.mock.calls[0][1].body.smtp).toMatchObject({ username: "alerts", password: "s3cret", clearPassword: false });
+  });
+
+  it("clears the stored password only when asked, and sends no password with the clear", async () => {
+    GET.mockResolvedValue(ok(view({ username: "alerts", passwordSet: true })));
+    PUT.mockResolvedValue(ok(view()));
+    await render();
+
+    type("smtp.password", "typed-then-cleared");
+    const clear = input("smtp.clearPassword");
+    clear.click();
+    flushSync();
+    expect(input("smtp.password").disabled).toBe(true);
+    type("smtp.username", "");
+    await save();
+
+    expect(PUT.mock.calls[0][1].body.smtp).toMatchObject({ username: "", password: null, clearPassword: true });
+  });
+
+  it("shows a refused login next to its field", async () => {
+    PUT.mockResolvedValue(refused({ "smtp.username": ["Enter the username for this password, or clear the password."] }));
+    await render();
+
+    type("smtp.password", "pw");
+    await save();
+
+    const err = host.querySelector('[data-field-error="smtp.username"]')!;
+    expect(err.textContent).toContain("clear the password");
+    expect(input("smtp.username").getAttribute("aria-describedby")).toBe(err.id);
+    // What was typed is kept for another try.
+    expect(input("smtp.password").value).toBe("pw");
   });
 });

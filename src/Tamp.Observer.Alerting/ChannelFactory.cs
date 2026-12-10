@@ -45,7 +45,8 @@ public static class ChannelFactory
     /// The SMTP options for saved settings. The relay host is <c>host[:port]</c> (TOBS-148), parsed by the same
     /// <see cref="SmtpRelayAddress"/> the admin API validates with, so a saved port is the port that is dialled.
     /// A stored value that does not parse (saved before validation existed) is passed through as the host on the
-    /// default port, which is how it behaved before, so the send fails with the relay's own error.
+    /// default port, which is how it behaved before, so the send fails with the relay's own error. The TLS choice
+    /// and the login (TOBS-219) are carried through as saved.
     /// </summary>
     public static SmtpChannelOptions SmtpOptions(ChannelSettings s)
     {
@@ -61,6 +62,12 @@ public static class ChannelFactory
             // Carried through rather than left to the option default, so the admin-configured
             // choice is the one that takes effect (tamp-observer#15).
             UseSsl = s.Smtp.UseSsl,
+            // The saved login (TOBS-219). A blank username means no login, and then no password is handed over
+            // either. Plaintext credentials are never allowed from saved settings: a login with TLS off is refused at
+            // save, and if a stored document has one anyway the channel refuses to send it (AllowPlaintextCredentials
+            // stays false).
+            Username = string.IsNullOrWhiteSpace(s.Smtp.Username) ? null : s.Smtp.Username.Trim(),
+            Password = string.IsNullOrWhiteSpace(s.Smtp.Username) || string.IsNullOrWhiteSpace(s.Smtp.Password) ? null : s.Smtp.Password,
         };
     }
 

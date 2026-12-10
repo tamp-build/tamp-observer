@@ -7,8 +7,10 @@ using Tamp.Observer.Domain;
 namespace Tamp.Observer.Api;
 
 // Notification-channel admin surface (ADR 0016, TOBS-29, design 7.5): editable per-channel config, send-test,
-// and a routing matrix. Secrets (Slack webhook, Telegram bot token) are never serialized back to the browser;
-// a field reports only whether it is set, and a blank value on save keeps the stored secret.
+// and a routing matrix. Secrets (Slack webhook, Telegram bot token, SMTP password) are never serialized back to the
+// browser; a field reports only whether it is set, and a blank value on save keeps the stored secret. The SMTP password
+// can also be cleared on purpose (SmtpUpdate.ClearPassword), since a relay that stops needing a login must be able to
+// lose it.
 
 /// <summary>The whole channels admin view: posture, each channel's config, the alert-kind catalog, and routing.</summary>
 public sealed record ChannelsView(
@@ -48,7 +50,12 @@ public sealed record RoutingRow(string Kind, IReadOnlyList<string> Channels);
 /// <summary>A config save. A null section leaves that channel untouched. A null/blank secret keeps the stored one.</summary>
 public sealed record ChannelConfigUpdate(SmtpUpdate? Smtp, SlackUpdate? Slack, TelegramUpdate? Telegram);
 
-public sealed record SmtpUpdate(bool Enabled, string? Host, string? From, string? To);
+/// <summary>The SMTP section of a config save. <see cref="Username"/> is an ordinary field (blank clears it).
+/// <see cref="Password"/> is a secret: blank keeps the stored one, and only <see cref="ClearPassword"/> removes it
+/// (TOBS-219). Sending a new password and asking to clear in the same write is refused.</summary>
+public sealed record SmtpUpdate(
+    bool Enabled, string? Host, string? From, string? To,
+    string? Username = null, string? Password = null, bool ClearPassword = false);
 
 public sealed record SlackUpdate(bool Enabled, string? WebhookUrl);
 
@@ -128,6 +135,8 @@ public static class ChannelMapper
             new("host", "Relay host", s.Smtp.Host, false, !string.IsNullOrWhiteSpace(s.Smtp.Host), "smtp.enclave.internal:25"),
             new("from", "From", s.Smtp.From, false, !string.IsNullOrWhiteSpace(s.Smtp.From), "observer@enclave.internal"),
             new("to", "To", s.Smtp.To, false, !string.IsNullOrWhiteSpace(s.Smtp.To), "oncall@enclave.internal"),
+            new("username", "Username", s.Smtp.Username, false, !string.IsNullOrWhiteSpace(s.Smtp.Username), "only if the relay needs a login"),
+            new("password", "Password", null, true, !string.IsNullOrWhiteSpace(s.Smtp.Password), "only if the relay needs a login"),
         ],
         "slack" =>
         [
@@ -164,6 +173,7 @@ public static class ChannelMapper
             var configured = !string.IsNullOrWhiteSpace(smtp.Host) && !string.IsNullOrWhiteSpace(smtp.From) && !string.IsNullOrWhiteSpace(smtp.To);
             if (smtp.Enabled && !configured)
                 Fail("smtp.enabled", "Fill in the relay host, From and To before enabling email.");
+            SmtpLoginErrors(current, smtp, Fail);
         }
         if (u.Slack is { } slack)
         {
@@ -184,6 +194,41 @@ public static class ChannelMapper
                 Fail("telegram.enabled", "Enter a bot token and chat id before enabling Telegram.");
         }
         return errors;
+    }
+
+    /// <summary>
+    /// The SMTP login rules (TOBS-219), checked against the login as it would be after the save: a blank password is
+    /// the stored one, <see cref="SmtpUpdate.ClearPassword"/> removes it. A username needs a password and the reverse,
+    /// and a login needs TLS to the relay, since without it the password would cross the network in the clear
+    /// (<see cref="SmtpChannel"/> refuses to send it then, so the save is refused rather than leave a channel that
+    /// cannot send). The TLS choice is the stored <see cref="SmtpConfig.UseSsl"/>, on unless it was turned off.
+    /// </summary>
+    private static void SmtpLoginErrors(ChannelSettings current, SmtpUpdate smtp, Action<string, string> fail)
+    {
+        if (smtp.ClearPassword && !string.IsNullOrWhiteSpace(smtp.Password))
+        {
+            fail("smtp.password", "Enter a new password or clear the stored one, not both.");
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(smtp.Username) && smtp.Username.Trim().Any(char.IsControl))
+        {
+            fail("smtp.username", "A username cannot contain line breaks or other control characters.");
+            return;
+        }
+        var password = smtp.ClearPassword ? null : string.IsNullOrWhiteSpace(smtp.Password) ? current.Smtp.Password : smtp.Password;
+        switch (SmtpLogin.Check(smtp.Username, password, current.Smtp.UseSsl))
+        {
+            case SmtpLoginProblem.PasswordWithoutUsername:
+                fail("smtp.username", "Enter the username for this password, or clear the password.");
+                break;
+            case SmtpLoginProblem.UsernameWithoutPassword:
+                fail("smtp.password", "Enter the password for this username, or leave the username blank to send without a login.");
+                break;
+            case SmtpLoginProblem.WithoutTls:
+                fail("smtp.username",
+                    "A login is refused while TLS to this relay is off: the password would cross the network unencrypted.");
+                break;
+        }
     }
 
     /// <summary>
@@ -223,7 +268,8 @@ public static class ChannelMapper
         return errors;
     }
 
-    /// <summary>Apply a config write in place. Secrets are preserved when the incoming value is blank.</summary>
+    /// <summary>Apply a config write in place. Secrets are preserved when the incoming value is blank; the SMTP password
+    /// is removed only by <see cref="SmtpUpdate.ClearPassword"/>.</summary>
     public static void Apply(ChannelSettings s, ChannelConfigUpdate u)
     {
         if (u.Smtp is { } smtp)
@@ -232,6 +278,13 @@ public static class ChannelMapper
             s.Smtp.Host = Trim(smtp.Host);
             s.Smtp.From = Trim(smtp.From);
             s.Smtp.To = Trim(smtp.To);
+            s.Smtp.Username = Trim(smtp.Username);
+            // A secret: blank keeps the stored password, ClearPassword removes it. Stored as typed, not trimmed, since
+            // spaces at either end can be part of a password.
+            if (smtp.ClearPassword)
+                s.Smtp.Password = null;
+            else if (!string.IsNullOrWhiteSpace(smtp.Password))
+                s.Smtp.Password = smtp.Password;
         }
         if (u.Slack is { } slack)
         {
