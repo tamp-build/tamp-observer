@@ -41,8 +41,9 @@ public readonly record struct DrainStats(int Admitted, int Quarantined, int Alre
 /// <para><paramref name="clockSkew"/> decides when an agent's clock is too far off to chart its events at their own
 /// time (TOBS-156); null takes <see cref="ClockSkewTolerance.Default"/>. <paramref name="ledger"/> is the admission
 /// ledger; null takes the Postgres one in <paramref name="store"/>, which is what the sink writes to.
-/// <paramref name="credentialScan"/> masks credential-shaped text in log bodies and string attribute values, and in the
-/// bytes kept for quarantine (TOBS-213); null takes <see cref="CredentialScan.Off"/>, the default.</para>
+/// <paramref name="credentialScan"/> masks credential-shaped text in log bodies, span names and status messages, and
+/// string attribute values (resource ones too, except the identity keys entities are resolved from), and in the bytes
+/// kept for quarantine (TOBS-213, TOBS-227); null takes <see cref="CredentialScan.Off"/>, the default.</para>
 /// </summary>
 public sealed partial class IngestEvaluator(
     IDocumentStore store,
@@ -425,8 +426,16 @@ public sealed partial class IngestEvaluator(
         var admittedAtNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
 
         var sanitized = 0;
-        foreach (var (res, project, serviceName) in pending)
+        foreach (var (admittedRes, project, serviceName) in pending)
         {
+            // An exception recorded the OTel way (a span event) is promoted onto the span's attributes before anything
+            // reads them, so it fingerprints, projects and stores exactly like the attribute form (TOBS-91). Then, with
+            // the credential scan on, credential-shaped text is masked before anything reads a record either, so no
+            // Issue title or grouping key is built from it (TOBS-213): in a span's name, status message and string
+            // attributes, a log body and string attributes, a metric point's string attributes, and the resource's
+            // string attributes other than the identity keys resolved below, which the scan leaves as sent (TOBS-227).
+            var res = CredentialMasking.Apply(_credentialScan,
+                admittedRes with { Spans = [.. admittedRes.Spans.Select(ExceptionEventPromotion.Promote)] });
             var attrs = res.Attributes;
 
             var service = await resolver.ResolveServiceAsync(
@@ -446,16 +455,7 @@ public sealed partial class IngestEvaluator(
             // An empty or blank service.instance.id names no instance, so it joins the unknown bucket (TOBS-137).
             var instanceId = InstanceId.ValueOrUnknown(attrs.Get(ResourceKeys.ServiceInstanceId));
 
-            // An exception recorded the OTel way (a span event) is promoted onto the span's attributes before anything
-            // reads them, so it fingerprints, projects and stores exactly like the attribute form (TOBS-91). Then, with
-            // the credential scan on, credential-shaped text is masked before anything reads a record either, so no
-            // Issue title or grouping key is built from it (TOBS-213).
-            var resSpans = res.Spans
-                .Select(s => CredentialMasking.Apply(_credentialScan, ExceptionEventPromotion.Promote(s))).ToList();
-            var resLogs = res.Logs.Select(l => CredentialMasking.Apply(_credentialScan, l)).ToList();
-            var resMetrics = res.Metrics.Select(mp => CredentialMasking.Apply(_credentialScan, mp)).ToList();
-
-            foreach (var s in resSpans)
+            foreach (var s in res.Spans)
             {
                 // Stamp the Issue fingerprint onto error occurrences so an Issue links back to its latest span.
                 var fingerprint = s.StatusCode == 2 ? IssueGrouping.ForSpan(s).Fingerprint(service.Id) : null;
@@ -495,7 +495,7 @@ public sealed partial class IngestEvaluator(
                     environmentId, version.Id);
             }
 
-            foreach (var l in resLogs)
+            foreach (var l in res.Logs)
             {
                 var fingerprint = l.SeverityNumber >= 17 // OTLP SEVERITY_NUMBER_ERROR
                     ? IssueGrouping.ForLog(l).Fingerprint(service.Id)
@@ -528,7 +528,7 @@ public sealed partial class IngestEvaluator(
                     environmentId, version.Id);
             }
 
-            foreach (var mp in resMetrics)
+            foreach (var mp in res.Metrics)
             {
                 // OTLP requires a data point's time; one sent without it is stored when it was received, where the
                 // rollup charts it, not at Unix time 0 (TOBS-175).
@@ -555,7 +555,7 @@ public sealed partial class IngestEvaluator(
             // telemetry-only redelivery (TOBS-134): its Issues already counted these.
             if (telemetryOnly)
                 continue;
-            foreach (var s in resSpans)
+            foreach (var s in res.Spans)
             {
                 if (s.StatusCode != 2)
                     continue;
@@ -563,7 +563,7 @@ public sealed partial class IngestEvaluator(
                 await issueProjector.ProjectAsync(project.Id, service.Id, version.Sequence, key.ErrorType, key.Title, key.GroupingKey, item.Envelope.ReceivedAt, ct);
             }
 
-            foreach (var l in resLogs)
+            foreach (var l in res.Logs)
             {
                 if (l.SeverityNumber < 17) // OTLP SEVERITY_NUMBER_ERROR
                     continue;

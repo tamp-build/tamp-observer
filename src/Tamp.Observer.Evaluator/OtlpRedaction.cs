@@ -21,9 +21,11 @@ namespace Tamp.Observer.Evaluator;
 /// array holding them, has its sensitive keys gated at any depth, while a body of any other type (a string message)
 /// names no key and is kept as sent, as are the bytes of a payload that does not parse as its signal.
 /// <para>With the credential scan on (<see cref="CredentialScan"/>, TOBS-213) the kept bytes are scanned as admitted
-/// telemetry is: a string log body and every string value under a key that is not sensitive, in every attribute list
-/// above and at any depth inside key-value lists and arrays, has its credential-shaped substrings masked. A replay then
-/// admits the masked text, as the original would have stored it.</para>
+/// telemetry is: a string log body, a span's name and status message, a span event's name (TOBS-227), and every string
+/// value under a key that is not sensitive, in every attribute list above and at any depth inside key-value lists and
+/// arrays, has its credential-shaped substrings masked. A resource's identity values (<see cref="ResourceKeys.IsIdentity"/>)
+/// are left as sent, as the admit path leaves them, so a replay resolves the same Project, Service, Environment and
+/// Version the original would have. A replay then admits the masked text, as the original would have stored it.</para>
 /// </remarks>
 public static class OtlpRedaction
 {
@@ -70,12 +72,17 @@ public static class OtlpRedaction
             _ => false,
         };
 
-        private bool Redact(Resource? resource) => resource is not null && Redact(resource.Attributes);
+        private bool Redact(Resource? resource) => resource is not null && Redact(resource.Attributes, resource: true);
 
         private bool Redact(InstrumentationScope? scope) => scope is not null && Redact(scope.Attributes);
 
+        // A span's name, status message and event names are free text the scan reads, as the admit path does.
         private bool Redact(Span span) =>
-            Redact(span.Attributes) | Any(span.Events, e => Redact(e.Attributes)) | Any(span.Links, l => Redact(l.Attributes));
+            Mask(span.Name, v => span.Name = v)
+            | (span.Status is { } status && Mask(status.Message, v => status.Message = v))
+            | Redact(span.Attributes)
+            | Any(span.Events, e => Mask(e.Name, v => e.Name = v) | Redact(e.Attributes))
+            | Any(span.Links, l => Redact(l.Attributes));
 
         // The body is an AnyValue, not an attribute list, but a structured one is a key-value list like any attribute
         // value, and a string one is free text the scan reads.
@@ -97,11 +104,15 @@ public static class OtlpRedaction
 
         private bool Redact(Exemplar exemplar) => Redact(exemplar.FilteredAttributes);
 
-        private bool Redact(RepeatedField<KeyValue> attributes)
+        // A resource's identity values are not scanned: entities are resolved from them (TOBS-227). Only a top-level
+        // string value is one; a key-value list under an identity key is not read by the admit path and is walked.
+        private bool Redact(RepeatedField<KeyValue> attributes, bool resource = false)
         {
             var changed = false;
             foreach (var kv in attributes)
             {
+                if (resource && ResourceKeys.IsIdentity(kv.Key) && kv.Value is { ValueCase: AnyValue.ValueOneofCase.StringValue })
+                    continue;
                 if (!AttributeRedaction.IsSensitive(kv.Key))
                 {
                     // A non-sensitive key can still hold sensitive ones, in a key-value list value or an array of them,
@@ -124,17 +135,21 @@ public static class OtlpRedaction
         {
             { ValueCase: AnyValue.ValueOneofCase.KvlistValue } => Redact(value.KvlistValue.Values),
             { ValueCase: AnyValue.ValueOneofCase.ArrayValue } => Any(value.ArrayValue.Values, Redact),
-            { ValueCase: AnyValue.ValueOneofCase.StringValue } when scan is not null => Mask(value),
+            { ValueCase: AnyValue.ValueOneofCase.StringValue } => Mask(value.StringValue, v => value.StringValue = v),
             _ => false,
         };
 
-        private bool Mask(AnyValue value)
+        // Scan one string field, writing the masked text back through set. False when the scan is off or nothing
+        // matched.
+        private bool Mask(string value, Action<string> set)
         {
-            int masked = 0, unscanned = 0;
-            var after = scan!.Mask(value.StringValue, ref masked, ref unscanned);
-            if (ReferenceEquals(after, value.StringValue))
+            if (scan is null)
                 return false;
-            value.StringValue = after;
+            int masked = 0, unscanned = 0;
+            var after = scan.Mask(value, ref masked, ref unscanned);
+            if (ReferenceEquals(after, value))
+                return false;
+            set(after);
             return true;
         }
 
