@@ -45,6 +45,9 @@ export interface ClientEventPayload {
 let projectKey = "";
 let queue: ClientEventPayload[] = [];
 let timer: number | null = null;
+// Bumped by every install and every stop (TOBS-224): an install that finds it changed after loading config was
+// stopped or superseded while it waited, and must not wire anything.
+let generation = 0;
 
 // Severity per captured kind. The server maps level "warn" to severityNumber 13 / WARN and anything
 // else to 17 / ERROR, so this is the only thing that decides how a client event shows up in the
@@ -136,7 +139,9 @@ function enqueue(e: AppError): void {
 
 /** Wire the sink once config is known. No-op (sink stays unregistered) when no client project key is set. */
 export async function installClientSink(): Promise<void> {
+  const mine = ++generation;
   const cfg = await loadConfig();
+  if (mine !== generation) return; // stopped, or installed again, while config was loading
   if (!cfg.clientProjectKey) return; // relay disabled for this deployment
   projectKey = cfg.clientProjectKey;
 
@@ -147,6 +152,7 @@ export async function installClientSink(): Promise<void> {
   // them oldest-first so the backend sees them too.
   for (const e of [...errors.recent].reverse()) enqueue(e);
   void flush();
+  if (timer !== null) window.clearInterval(timer); // a repeat install replaces the timer rather than adding one
   timer = window.setInterval(() => void flush(), FLUSH_MS);
   // Flush on the way out so the last errors are not lost.
   window.addEventListener("pagehide", onPageHide);
@@ -166,6 +172,7 @@ function onVisibilityChange(): void {
 
 /** Stop the sink (used only in teardown/tests): no timer, no hide-time flush, nothing forwarded. */
 export function stopClientSink(): void {
+  generation++;
   if (timer !== null) window.clearInterval(timer);
   timer = null;
   window.removeEventListener("pagehide", onPageHide);
