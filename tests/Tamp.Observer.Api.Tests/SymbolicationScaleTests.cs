@@ -19,10 +19,12 @@ namespace Tamp.Observer.Api.Tests;
 /// <summary>
 /// ADR 0017 at production size (TOBS-228): a source map just under the upload cap goes through the real upload
 /// endpoint into Postgres, and a minified stack is symbolicated against it again and again through the real
-/// stack-trace endpoint. It measures what the ADR claims are fine: the upload, the first (uncached) symbolication,
-/// the cached ones, the API process memory around them and the stored row's size. The budgets are an order of
-/// magnitude above what was measured, so the test fails on a regression of that size (the map reloaded, re-parsed or
-/// decompressed in Postgres on every view, memory kept per request, a row stored twice), not on a slow runner.
+/// stack-trace endpoint. It measures what the ADR claims are fine: the upload, the first symbolication after it (a
+/// cache hit: the upload's own parse is kept, TOBS-231), the cached ones, an uncached view, eight concurrent uncached
+/// views (one shared load, TOBS-231), the API process memory around them and the stored row's size. The budgets are
+/// an order of magnitude above what was measured, so the test fails on a regression of that size (the map reloaded,
+/// re-parsed or decompressed in Postgres on every view, a parse per concurrent viewer, memory kept per request, a row
+/// stored twice), not on a slow runner.
 /// </summary>
 [Trait("Category", "Integration")]
 [Collection(PostgresApiCollection.Name)]
@@ -34,6 +36,8 @@ public sealed class SymbolicationScaleTests(PostgresApiFixture fx, ITestOutputHe
     private const long TargetMapBytes = 19 * MiB + MiB / 2;
 
     private const int CachedViews = 50;
+
+    private const int ConcurrentViews = 8;
 
     private SourceMapCache Cache => fx.Services.GetRequiredService<SourceMapCache>();
 
@@ -47,28 +51,32 @@ public sealed class SymbolicationScaleTests(PostgresApiFixture fx, ITestOutputHe
         using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
         var before = Memory.Take();
 
-        // Upload through the real endpoint: body read under the cap, full v3 validation, Marten store.
+        // Upload through the real endpoint: body read under the cap, full v3 validation, Marten store, and the
+        // validation's parse kept in the cache once stored (TOBS-231).
+        var cacheBytes = Cache.SizeBytes;
         var clock = Stopwatch.StartNew();
+        SymbolArtifactView stored;
         using (var body = new ByteArrayContent(map.Utf8))
         {
             body.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             var response = await editor.PutAsync($"/api/projects/{project}/versions/{version}/symbols?file=app.min.js", body);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            var stored = (await response.Content.ReadFromJsonAsync<SymbolArtifactView>())!;
+            stored = (await response.Content.ReadFromJsonAsync<SymbolArtifactView>())!;
             Assert.Equal(map.Utf8.Length, stored.Bytes);
         }
         var upload = clock.Elapsed;
+        var charged = Cache.SizeBytes - cacheBytes;
+        Assert.True(Cache.Contains(SourceMapCacheKey.For(stored.Id, stored.UploadedAtUtc)));
         var afterUpload = Memory.Take();
         var row = await RowSizeAsync(project);
 
-        // First view: the map is loaded from Postgres, decoded and cached.
-        var (misses, hits, cacheBytes) = (Cache.Misses, Cache.Hits, Cache.SizeBytes);
+        // First view after the upload: a cache hit, nothing loaded or decoded.
+        var (misses, hits, loads) = (Cache.Misses, Cache.Hits, Cache.Loads);
         clock.Restart();
         var first = await StackAsync(viewer, project, issue);
         var firstView = clock.Elapsed;
-        Assert.Equal((misses + 1, hits), (Cache.Misses, Cache.Hits));
+        Assert.Equal((misses, hits + 1, loads), (Cache.Misses, Cache.Hits, Cache.Loads));
         AssertSymbolicated(first, map.Probes);
-        var charged = Cache.SizeBytes - cacheBytes;
         var afterFirst = Memory.Take();
 
         // Cached views: no load, no decode; only the release's artifact listing and the lookups.
@@ -80,13 +88,36 @@ public sealed class SymbolicationScaleTests(PostgresApiFixture fx, ITestOutputHe
             last = await StackAsync(viewer, project, issue);
             cached.Add(clock.Elapsed);
         }
-        Assert.Equal((misses + 1, hits + CachedViews), (Cache.Misses, Cache.Hits));
+        Assert.Equal((misses, hits + 1 + CachedViews, loads), (Cache.Misses, Cache.Hits, Cache.Loads));
         AssertSymbolicated(last, map.Probes);
         var afterCached = Memory.Take();
         cached.Sort();
         var median = cached[cached.Count / 2];
         var p95 = cached[(int)(cached.Count * 0.95)];
         var perCachedView = (afterCached.Allocated - afterFirst.Allocated) / CachedViews;
+
+        // An uncached view (the parse evicted, or the process restarted since the upload): one load and one decode.
+        Cache.Invalidate(stored.Id);
+        clock.Restart();
+        AssertSymbolicated(await StackAsync(viewer, project, issue), map.Probes);
+        var uncachedView = clock.Elapsed;
+        Assert.Equal(loads + 1, Cache.Loads);
+        var afterUncached = Memory.Take();
+        var oneLoad = afterUncached.Allocated - afterCached.Allocated;
+
+        // Concurrent uncached views of the same map share that one load and decode (TOBS-231). Before, each viewer
+        // loaded and decoded the map itself, so eight cost eight times one.
+        Cache.Invalidate(stored.Id);
+        var viewers = Enumerable.Range(0, ConcurrentViews).Select(_ => fx.As(PostgresApiFixture.ViewerEmail)).ToList();
+        clock.Restart();
+        var together = await Task.WhenAll(viewers.Select(v => StackAsync(v, project, issue)));
+        var concurrentViews = clock.Elapsed;
+        viewers.ForEach(v => v.Dispose());
+        Assert.All(together, view => AssertSymbolicated(view, map.Probes));
+        Assert.Equal(loads + 2, Cache.Loads);
+        Assert.True(Cache.Contains(SourceMapCacheKey.For(stored.Id, stored.UploadedAtUtc)));
+        var afterConcurrent = Memory.Take();
+        var concurrentAllocated = afterConcurrent.Allocated - afterUncached.Allocated;
 
         var report = new StringBuilder()
             .AppendLine(FormattableString.Invariant(
@@ -96,20 +127,35 @@ public sealed class SymbolicationScaleTests(PostgresApiFixture fx, ITestOutputHe
             .AppendLine(FormattableString.Invariant(
                 $"upload: {upload.TotalMilliseconds:F0} ms, allocated {(afterUpload.Allocated - before.Allocated) / (double)MiB:F0} MiB"))
             .AppendLine(FormattableString.Invariant(
-                $"first view: {firstView.TotalMilliseconds:F0} ms, allocated {(afterFirst.Allocated - afterUpload.Allocated) / (double)MiB:F0} MiB, cache charged {charged / (double)MiB:F1} MiB"))
+                $"upload cached its parse: cache charged {charged / (double)MiB:F1} MiB"))
+            .AppendLine(FormattableString.Invariant(
+                $"first view after upload (cache hit): {firstView.TotalMilliseconds:F0} ms, allocated {(afterFirst.Allocated - afterUpload.Allocated) / (double)MiB:F1} MiB"))
             .AppendLine(FormattableString.Invariant(
                 $"cached views x{CachedViews}: median {median.TotalMilliseconds:F1} ms, p95 {p95.TotalMilliseconds:F1} ms, max {cached[^1].TotalMilliseconds:F1} ms, allocated {perCachedView / 1024.0:F0} KiB a view"))
+            .AppendLine(FormattableString.Invariant(
+                $"uncached view: {uncachedView.TotalMilliseconds:F0} ms, allocated {oneLoad / (double)MiB:F0} MiB"))
+            .AppendLine(FormattableString.Invariant(
+                $"{ConcurrentViews} concurrent uncached views: {concurrentViews.TotalMilliseconds:F0} ms, allocated {concurrentAllocated / (double)MiB:F0} MiB ({concurrentAllocated / (double)oneLoad:F2}x one uncached view), loads {Cache.Loads - loads - 1}"))
             .AppendLine($"memory before: {before}")
             .AppendLine($"memory after upload: {afterUpload}")
             .AppendLine($"memory after first view: {afterFirst}")
             .AppendLine($"memory after {CachedViews} cached views: {afterCached}")
+            .AppendLine($"memory after an uncached view: {afterUncached}")
+            .AppendLine($"memory after {ConcurrentViews} concurrent uncached views: {afterConcurrent}")
             .ToString();
         output.WriteLine(report);
 
         // Stored once, compressed (TOAST): never larger than the document's text.
         Assert.InRange(row.Stored, 1, row.Text);
         Assert.True(upload < TimeSpan.FromSeconds(15), report);
+        // The first view after the upload reads no map: a load would allocate hundreds of MiB.
         Assert.True(firstView < TimeSpan.FromSeconds(10), report);
+        Assert.True(afterFirst.Allocated - afterUpload.Allocated < 16 * MiB, report);
+        Assert.True(uncachedView < TimeSpan.FromSeconds(10), report);
+        // Eight concurrent uncached views cost about one load, not eight: generous room for the eight listings,
+        // requests and responses on top of the one decode.
+        Assert.True(concurrentAllocated < 3 * oneLoad, report);
+        Assert.True(concurrentViews < TimeSpan.FromSeconds(20), report);
         // A cached view reads no map: before TOBS-228 the release listing alone took about 290 ms here.
         Assert.True(median < TimeSpan.FromMilliseconds(50), report);
         // The parse is held by the cache, within its budget.

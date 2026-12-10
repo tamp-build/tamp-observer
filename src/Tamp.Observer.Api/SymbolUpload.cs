@@ -54,13 +54,15 @@ public sealed record SymbolArtifactView(
 /// <summary>
 /// Source-map upload (ADR 0017): validates and stores the map for one generated file of one release. The
 /// generated file is normalised to the same key stack frames are matched on, so "assets/app.min.js?v=3"
-/// and the frame "https://host/assets/app.min.js" meet at "app.min.js".
+/// and the frame "https://host/assets/app.min.js" meet at "app.min.js". Validating parses the whole map; once the
+/// map is stored that parse goes into the parsed-map cache, so the first view after an upload loads nothing
+/// (TOBS-231), and a delete drops the artifact from the cache.
 /// </summary>
 public static class SymbolUpload
 {
     public static async Task<IResult> SaveAsync(
         Guid projectId, ServiceVersion? version, string? file, string content, ISymbolArtifactStore artifacts,
-        string? uploadedBy = null, CancellationToken ct = default)
+        string? uploadedBy = null, SourceMapCache? cache = null, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(artifacts);
         if (version is null || version.ProjectId != projectId)
@@ -69,7 +71,7 @@ public static class SymbolUpload
         var key = Key(file);
         if (key is null)
             return BadFile();
-        if (!SourceMapSymbolicator.IsValidSourceMap(content))
+        if (SourceMapSymbolicator.TryParseSourceMap(content) is not { } parsed)
             return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Bad request",
                 detail: "the body must be a Source Map v3 JSON document");
 
@@ -86,16 +88,21 @@ public static class SymbolUpload
             UploadedBy = string.IsNullOrWhiteSpace(uploadedBy) ? null : uploadedBy.Trim(),
         };
         await artifacts.SaveAsync(artifact, ct);
+        // Only now that the store has committed: a save that failed must not leave a parse behind. The key is the
+        // revision just stored (a replace keeps the id and stamps a new time), which supersedes any older parse.
+        cache?.Put(SourceMapCacheKey.For(artifact.Id, artifact.UploadedAtUtc), parsed);
         return Results.Ok(new SymbolArtifactView(
             artifact.Id, artifact.VersionId, artifact.GeneratedFile, artifact.Bytes, artifact.UploadedAtUtc, artifact.UploadedBy));
     }
 
     /// <summary>
     /// Deletes the map stored for one generated file of a release (TOBS-70). The file is normalised the same
-    /// way as on upload. 404 when the version is not in the project or no map is stored for the file.
+    /// way as on upload. 404 when the version is not in the project or no map is stored for the file. The deleted
+    /// artifact's parse is dropped from <paramref name="cache"/> (TOBS-231) rather than left to age out.
     /// </summary>
     public static async Task<IResult> DeleteAsync(
-        Guid projectId, ServiceVersion? version, string? file, ISymbolArtifactStore artifacts, CancellationToken ct = default)
+        Guid projectId, ServiceVersion? version, string? file, ISymbolArtifactStore artifacts, SourceMapCache? cache = null,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(artifacts);
         if (version is null || version.ProjectId != projectId)
@@ -103,9 +110,16 @@ public static class SymbolUpload
         var key = Key(file);
         if (key is null)
             return BadFile();
-        return await artifacts.DeleteAsync(projectId, version.ServiceId, version.Id, key, ct)
-            ? Results.NoContent()
-            : Results.NotFound();
+        // The artifact's id, from the content-free listing, so its parse can be dropped once the delete commits.
+        var stored = cache is null
+            ? null
+            : (await artifacts.ListAsync(projectId, version.Id, ct))
+                .FirstOrDefault(a => a.ServiceId == version.ServiceId && a.GeneratedFile == key);
+        if (!await artifacts.DeleteAsync(projectId, version.ServiceId, version.Id, key, ct))
+            return Results.NotFound();
+        if (stored is not null)
+            cache!.Invalidate(stored.Id);
+        return Results.NoContent();
     }
 
     /// <summary>

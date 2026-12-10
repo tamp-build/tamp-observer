@@ -1270,7 +1270,7 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/stacktrace", async 
 api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
         Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file,
         HttpContext http, IAllowedIdentityStore allow, SymbolUploadClients uploadClients, ISymbolUploadTargets targets,
-        ISymbolArtifactStore artifacts, SymbolLimits limits, CancellationToken ct) =>
+        ISymbolArtifactStore artifacts, SymbolLimits limits, Tamp.Observer.Symbolication.SourceMapCache cache, CancellationToken ct) =>
     {
         // Humans: the Editor capability, unchanged. CI machine identities (ADR 0019): only a mapped client id, and
         // only for a project its mapping lists. SaveAsync then refuses a version outside the route's project.
@@ -1283,7 +1283,7 @@ api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async
         if (error is not null)
             return error;
         var version = await targets.FindVersionAsync(versionId, ct);
-        return await SymbolUpload.SaveAsync(projectId, version, file, map!, artifacts, SymbolUpload.Uploader(http.User), ct);
+        return await SymbolUpload.SaveAsync(projectId, version, file, map!, artifacts, SymbolUpload.Uploader(http.User), cache, ct);
     })
     // The only endpoint that admits machine identities; every other /api route refuses them at admission.
     .AllowSymbolUploadClients()
@@ -1299,7 +1299,8 @@ api.MapPut("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async
 // Delete the map stored for one generated file of a release (TOBS-70). Same gating as upload (Editor+).
 api.MapDelete("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", async (
         Guid projectId, Guid versionId, [Microsoft.AspNetCore.Mvc.FromQuery] string file,
-        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, ISymbolArtifactStore artifacts, CancellationToken ct) =>
+        HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, ISymbolArtifactStore artifacts,
+        Tamp.Observer.Symbolication.SourceMapCache cache, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.EditCapturePolicy, ct);
         if (denied is not null)
@@ -1307,7 +1308,7 @@ api.MapDelete("/projects/{projectId:guid}/versions/{versionId:guid}/symbols", as
         ServiceVersion? version;
         await using (var session = docs.QuerySession())
             version = await session.LoadAsync<ServiceVersion>(versionId, ct);
-        return await SymbolUpload.DeleteAsync(projectId, version, file, artifacts, ct);
+        return await SymbolUpload.DeleteAsync(projectId, version, file, artifacts, cache, ct);
     })
     .WithName("DeleteSourceMap")
     .Produces(StatusCodes.Status204NoContent)

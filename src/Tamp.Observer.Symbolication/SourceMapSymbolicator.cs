@@ -7,7 +7,8 @@ namespace Tamp.Observer.Symbolication;
 /// depends only on <see cref="ISymbolArtifactStore"/>, so it is unit-testable with an in-memory store.
 /// Parsed maps are kept in a <see cref="SourceMapCache"/> keyed by artifact id and upload time (TOBS-80): a stack
 /// costs one metadata listing of the release's artifacts, and a map's content is loaded and decoded only when that
-/// revision of it is not already cached. Without a cache passed in, every call loads and parses afresh.
+/// revision of it is not already cached, once for all the stacks that ask for it at the same time (TOBS-231).
+/// Without a cache passed in, nothing is kept: every call loads and parses afresh, sharing only loads in flight.
 /// </summary>
 public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts, SourceMapCache? cache = null) : ISymbolicator
 {
@@ -49,24 +50,21 @@ public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts, Source
                 missing.Add(file);
                 continue;
             }
-            if (_cache.TryGet(SourceMapCacheKey.For(info.Id, info.UploadedAtUtc), out var cached))
-            {
-                maps[file] = cached;
-                present.Add(file);
-                continue;
-            }
-            var artifact = await artifacts.FindAsync(projectId, serviceId, versionId, file, ct);
-            if (artifact is null || artifact.Kind != SymbolKind.JavaScriptSourceMap)
+            // One load per revision however many stacks ask at once (TOBS-231); this caller's token only stops it
+            // waiting, never the load the others share.
+            var loaded = await _cache.GetOrLoadAsync(
+                SourceMapCacheKey.For(info.Id, info.UploadedAtUtc),
+                loadCt => LoadAsync(projectId, serviceId, versionId, file, loadCt),
+                ct);
+            if (loaded is null)
             {
                 // Deleted between the listing and the load: it is missing now.
                 missing.Add(file);
                 continue;
             }
             // A corrupt map yields no symbolication, never a crash. It is uploaded, so it is not "missing".
-            if (TryParse(artifact.Content) is not { } map)
+            if (loaded.Map is not { } map)
                 continue;
-            // Keyed by what was actually loaded, so a replace racing this read caches the new revision correctly.
-            _cache.Add(SourceMapCacheKey.For(artifact.Id, artifact.UploadedAtUtc), map);
             maps[file] = map;
             present.Add(file);
         }
@@ -75,8 +73,22 @@ public sealed class SourceMapSymbolicator(ISymbolArtifactStore artifacts, Source
         return new StackSymbolication(resolved, [.. present], [.. missing], uploaded.Count > 0);
     }
 
-    /// <summary>True when <paramref name="json"/> decodes as a Source Map v3 (the upload gate).</summary>
+    /// <summary>True when <paramref name="json"/> decodes as a Source Map v3.</summary>
     public static bool IsValidSourceMap(string json) => TryParse(json) is not null;
+
+    /// <summary>The parse of <paramref name="json"/> as a Source Map v3, or null when it does not decode (the upload
+    /// gate). The upload hands the parse to <see cref="SourceMapCache.Put"/> once the map is stored (TOBS-231).</summary>
+    public static ParsedSourceMap? TryParseSourceMap(string json) => TryParse(json) is { } map ? new ParsedSourceMap(map) : null;
+
+    /// <summary>Reads and decodes the stored map for one release file. Keyed by what was actually read, so a replace
+    /// racing this read caches the new revision correctly.</summary>
+    private async Task<SourceMapLoad?> LoadAsync(Guid projectId, Guid serviceId, Guid versionId, string file, CancellationToken ct)
+    {
+        var artifact = await artifacts.FindAsync(projectId, serviceId, versionId, file, ct);
+        if (artifact is null || artifact.Kind != SymbolKind.JavaScriptSourceMap)
+            return null;
+        return new SourceMapLoad(SourceMapCacheKey.For(artifact.Id, artifact.UploadedAtUtc), TryParse(artifact.Content));
+    }
 
     private static SourceMap? TryParse(string json)
     {
