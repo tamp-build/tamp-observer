@@ -259,8 +259,10 @@ and Issue counts are sums by design); and acknowledging before committing (it tu
 
 * The latency win from ADR 0003 holds: the hot path stays dumb, and all the expensive, stateful work is
   off it in .NET where the database and caches are.
-* The floor install needs nothing but Postgres: the default raw-bucket tier is in-process or a Postgres
-  pending table, and quarantine is a Postgres table. No Valkey until a site dials up.
+* The floor install needs nothing but Postgres and a local filesystem: the default raw-bucket tier is the file
+  spool of section 2 (`FileSpoolRawBucketReader`, `src/Tamp.Observer.RawBucket.FileSpool/`, fed by the collector's
+  `src/collector/rawfileexporter`), and quarantine is a Postgres table. No Valkey until a site dials up. (This line
+  once named an in-process channel or a Postgres pending table as the floor; neither was built.)
 * Untrusted input is handled honestly: nothing crashes the pipeline, and nothing is dropped silently.
 * Air-gapped sites stay investigable through queryable quarantine, which is the only debugging surface
   available when you cannot attach live.

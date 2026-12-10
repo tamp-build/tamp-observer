@@ -63,6 +63,23 @@ our endpoint"). We concentrate our own effort on the processing layer (the evalu
 OTLP exception data into grouped, symbolicated issues, plus a deep first-class .NET capture path. This keeps
 the protocol boundary at two doors while still differentiating on the error experience.
 
+> **Note (TOBS-244, where the pieces named above live in the code today):**
+>
+> * **The OTLP door** is the collector's `otlp` receiver (gRPC 4317, HTTP 4318) in `src/collector/config.yaml` and its
+>   variants. It lands into the raw bucket through `src/collector/rawfileexporter` (file spool) or
+>   `src/collector/valkeystreamexporter` (Valkey).
+> * **The session endpoint is not on the collector.** It is `POST /ingest/replay` on the API
+>   (`src/Tamp.Observer.Api/Program.cs`, with `ReplayIngest` in `src/Tamp.Observer.Api/ReplayIngest.cs`). It writes
+>   only the replay metadata and blob stores and never reaches the raw bucket or the evaluator (ADR 0024).
+> * **There is a third door**, `POST /ingest/client` on the API (`src/Tamp.Observer.Api/Program.cs`, conversion in
+>   `src/Tamp.Observer.Api/ClientTelemetry.cs`), which takes browser errors as JSON and relays them to the collector
+>   as OTLP. ADR 0026 records it and its place in this boundary.
+> * **Exception reconstruction is split.** The evaluator copies a span's OTel `exception` event onto its attributes
+>   (`ExceptionEventPromotion`, `src/Tamp.Observer.Evaluator/ExceptionEventPromotion.cs`) and groups occurrences into
+>   Issues (`IssueGrouping`, `src/Tamp.Observer.Evaluator/IssueGrouping.cs`). Parsing the `exception.stacktrace`
+>   string into frames and symbolicating them happen at read time in the API (`StackTraceParser` and
+>   `StackTraceSymbolication`, `src/Tamp.Observer.Api/StackTrace.cs`), not in the evaluator (ADR 0017).
+
 ## Consequences
 
 ### Positive

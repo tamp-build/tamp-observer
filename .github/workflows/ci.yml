@@ -1,13 +1,21 @@
 name: CI
 
-# Fast lane: build + unit tests on every push and PR. No containers, so no Docker needed.
+# Fast lane: build + unit tests on every push to main and every pull request. No containers, so no Docker needed.
 # Integration tests (Testcontainers) and the SonarCloud scan run in nightly.yml.
 on:
   push:
+    # main only: a branch with an open PR is covered by the pull_request run, so it gets one run per commit, not two.
     branches: [main]
+  # Any base branch, so a PR stacked on another PR's branch gets the lane too (TOBS-244).
   pull_request:
-    branches: [main]
   workflow_dispatch:
+
+# One group per pull request: a new push to a PR cancels that PR's older run and nothing else, so stacked PRs (each
+# its own number) never cancel each other. Pushes to main and manual runs each get a group of their own (the run id),
+# so every main commit is built to completion, as before.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

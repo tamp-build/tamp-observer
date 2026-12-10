@@ -65,6 +65,15 @@ body is bound whole into a `JsonElement`, then copied again by `GetRawText` and 
 written. The symbol upload already shows the per-request cap pattern (`IHttpMaxRequestBodySizeFeature`,
 `src/Tamp.Observer.Api/SymbolUpload.cs`).
 
+> **Note (TOBS-244, code named above that has since changed):** this section describes the code as of the ADR's
+> date. Since then `ReplayIngest.AcceptAsync` no longer reads with `FindAsync` and stores with `UpsertAsync`; it
+> advances the session through `IReplaySessionStore.AdvanceAsync`, which retries against a concurrent chunk of the
+> same session (TOBS-125; both in `src/Tamp.Observer.Storage.Abstractions/IReplayStore.cs`). `IReplayBlobStore`
+> gained `DeleteChunkAsync`, `DeleteChunksAsync` and `ListSessionsAsync` (TOBS-125, TOBS-126). `/ingest/replay` has a
+> body cap of its own, `OBSERVER_REPLAY_MAX_CHUNK_MB` (`IngestLimits`, `src/Tamp.Observer.Api/IngestLimits.cs`,
+> TOBS-125). The recorder sends chunks one at a time, retries a failed one with backoff and holds at most
+> `MAX_PENDING_CHUNKS` while delivery fails (`frontend/src/lib/replay/recorder.ts`, TOBS-125).
+
 ### Where that falls short
 
 Found by reading the code above; none of these was reproduced against a running stack.
