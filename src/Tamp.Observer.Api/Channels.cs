@@ -79,9 +79,17 @@ public static class ChannelMapper
         _ => type,
     };
 
+    /// <summary>
+    /// Whether a reachback channel may be used, or given somewhere to send, under <paramref name="mode"/>: the
+    /// <see cref="Loosening.ComponentReachback"/> loosening, asked at the enforcement gate like every other (ADR 0002).
+    /// Channels are instance-wide, so <paramref name="mode"/> is the instance's effective mode with no project.
+    /// </summary>
+    public static bool ReachbackAllowed(EnforcementMode mode) =>
+        new EnforcementGate(mode).Allows(Loosening.ComponentReachback, advisoryOverride: true);
+
     public static ChannelsView Build(ChannelSettings s, EnforcementMode mode)
     {
-        var reachbackAllowed = mode == EnforcementMode.Advisory;
+        var reachbackAllowed = ReachbackAllowed(mode);
 
         var channels = ChannelFactory.Types.Select(type =>
         {
@@ -174,6 +182,43 @@ public static class ChannelMapper
             var token = !string.IsNullOrWhiteSpace(tg.BotToken) || !string.IsNullOrWhiteSpace(current.Telegram.BotToken);
             if (tg.Enabled && !(token && !string.IsNullOrWhiteSpace(tg.ChatId)))
                 Fail("telegram.enabled", "Enter a bot token and chat id before enabling Telegram.");
+        }
+        return errors;
+    }
+
+    /// <summary>
+    /// <see cref="Validate(ChannelSettings, ChannelConfigUpdate)"/>, plus the enforcement refusal (ADR 0002, TOBS-215):
+    /// when <paramref name="mode"/> refuses <see cref="Loosening.ComponentReachback"/>, a write may not enable a
+    /// reachback channel that is disabled, nor give one a webhook URL, bot token or chat id other than the stored one.
+    /// Leaving a reachback channel as stored, disabling it, or blanking its chat id are not loosenings and pass, so the
+    /// admin form (which posts every channel back) still saves an SMTP change. A refused field replaces any format
+    /// error on the same key; messages never echo the submitted value.
+    /// </summary>
+    public static Dictionary<string, string[]> Validate(ChannelSettings current, ChannelConfigUpdate u, EnforcementMode mode)
+    {
+        var errors = Validate(current, u);
+        if (ReachbackAllowed(mode))
+            return errors;
+        var refused = $"Refused under {mode} mode: reachback channel.";
+        void Refuse(string key) => errors[key] = [refused];
+        static bool Changes(string? submitted, string? stored) =>
+            !string.IsNullOrWhiteSpace(submitted) && !string.Equals(submitted.Trim(), stored?.Trim(), StringComparison.Ordinal);
+
+        if (u.Slack is { } slack)
+        {
+            if (slack.Enabled && !current.Slack.Enabled)
+                Refuse("slack.enabled");
+            if (Changes(slack.WebhookUrl, current.Slack.WebhookUrl))
+                Refuse("slack.webhookUrl");
+        }
+        if (u.Telegram is { } tg)
+        {
+            if (tg.Enabled && !current.Telegram.Enabled)
+                Refuse("telegram.enabled");
+            if (Changes(tg.BotToken, current.Telegram.BotToken))
+                Refuse("telegram.botToken");
+            if (Changes(tg.ChatId, current.Telegram.ChatId))
+                Refuse("telegram.chatId");
         }
         return errors;
     }

@@ -32,7 +32,7 @@ public static class ManualHealthSend
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(alert);
         ArgumentNullException.ThrowIfNull(build);
-        if (ChannelFactory.IsReachback(type) && mode != EnforcementMode.Advisory)
+        if (ChannelFactory.IsReachback(type) && !ChannelMapper.ReachbackAllowed(mode))
             return (new ChannelDelivery(type, DeliveryOutcome.Skipped, RefusedReason(mode)), 0);
         if (!ChannelFactory.Configured(type, settings))
             return (new ChannelDelivery(type, DeliveryOutcome.Skipped, NotConfiguredReason), 0);
