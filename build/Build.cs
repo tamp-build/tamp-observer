@@ -485,7 +485,9 @@ partial class Build : TampBuild
             + "unless persistence is turned off, with Valkey and the evaluator one pod at a time (TOBS-132), and the "
             + "evaluator gets its Valkey reader settings with a fixed consumer name, the browser-telemetry relay follows "
             + "the collector's HTTP port, and imagePullSecrets and each workload's extraEnv reach every pod (TOBS-178), and "
-            + "every log-agent container gets K8S_NODE_NAME from spec.nodeName for its node-scoped pod watch (TOBS-196).")
+            + "every log-agent container gets K8S_NODE_NAME from spec.nodeName for its node-scoped pod watch (TOBS-196), and "
+            + "the api reads spans and logs from the tier the evaluator writes them to, with a mismatched or unconnected "
+            + "storage tier refused at render time (TOBS-208).")
         .Executes(() =>
         {
             foreach (var mode in HelmModes)
@@ -509,6 +511,7 @@ partial class Build : TampBuild
                 HelmCheckSelfTelemetryRelay(mode.Name, mode.Values);
                 HelmCheckPullSecretsAndExtraEnv(mode.Name, mode.Values);
                 HelmCheckLogAgentNodeName(mode.Name, mode.Values);
+                HelmCheckStorageTiers(mode.Name, mode.Values);
 
                 if (mode.IngressBodySize is not { } expected)
                     continue;
@@ -674,7 +677,56 @@ partial class Build : TampBuild
             ["logAgent.extraEnv[0].name"] = "K8S_NODE_NAME",
             ["logAgent.extraEnv[0].value"] = "lint-node",
         }),
+        // TOBS-208: the api must read spans and logs from the tier the evaluator writes them to. ClickHouse writes read
+        // from Postgres (directly or through DuckDB) are never shown, and a ClickHouse read of Postgres writes gets nothing new.
+        ("sink-clickhouse-store-duckdb", "api.store=duckdb does not match evaluator.sink=clickhouse", new()
+        {
+            ["evaluator.sink"] = "clickhouse",
+            ["api.store"] = "duckdb",
+            ["clickhouse.enabled"] = "true",
+            ["secrets.clickhouseConnectionString"] = HelmLintClickHouse,
+        }),
+        ("sink-clickhouse-store-postgres", "api.store=postgres does not match evaluator.sink=clickhouse", new()
+        {
+            ["evaluator.sink"] = "clickhouse",
+            ["api.store"] = "postgres",
+            ["clickhouse.enabled"] = "true",
+            ["secrets.clickhouseConnectionString"] = HelmLintClickHouse,
+        }),
+        ("sink-postgres-store-clickhouse", "api.store=clickhouse does not match evaluator.sink=postgres", new()
+        {
+            ["api.store"] = "clickhouse",
+            ["clickhouse.enabled"] = "true",
+            ["secrets.clickhouseConnectionString"] = HelmLintClickHouse,
+        }),
+        // The ClickHouse tier with no connection: neither pod would be given OBSERVER_CLICKHOUSE, and both refuse to start.
+        ("sink-clickhouse-not-enabled", "evaluator.sink=clickhouse needs clickhouse.enabled=true", new()
+        {
+            ["evaluator.sink"] = "clickhouse",
+        }),
+        ("clickhouse-tier-not-enabled", "evaluator.sink=clickhouse needs clickhouse.enabled=true", new()
+        {
+            ["evaluator.sink"] = "clickhouse",
+            ["api.store"] = "clickhouse",
+        }),
+        ("sink-clickhouse-no-connection", "evaluator.sink=clickhouse needs a ClickHouse connection string", new()
+        {
+            ["evaluator.sink"] = "clickhouse",
+            ["clickhouse.enabled"] = "true",
+        }),
+        // Tiers the hosts do not have; they would refuse to start with them, so the render says so first.
+        ("sink-unknown", "evaluator.sink must be postgres or clickhouse", new()
+        {
+            ["evaluator.sink"] = "duckdb",
+        }),
+        ("store-unknown", "api.store must be empty (follow evaluator.sink), postgres, duckdb or clickhouse", new()
+        {
+            ["api.store"] = "flatfile",
+        }),
     ];
+
+    // A ClickHouse connection string for the lint renders; nothing connects to it.
+    const string HelmLintClickHouse = "Host=lint-clickhouse;Port=8123;Database=observer";
 
     void HelmCheckRefusals()
     {
@@ -867,6 +919,40 @@ partial class Build : TampBuild
         Console.WriteLine($"  {mode}: browser-telemetry relay {(expected is null ? "unset (self-telemetry off)" : expected)}, as expected");
     }
 
+    // TOBS-208: the api reads spans and logs where the evaluator writes them. postgres and duckdb both read Postgres, so
+    // they pair with sink postgres; clickhouse pairs only with itself. An empty api.store follows the sink (duckdb on the
+    // floor), a set one is kept, and both render in lower case, as the hosts read them. On the ClickHouse tier both pods
+    // get the connection.
+    void HelmCheckStorageTiers(string mode, Dictionary<string, string> values)
+    {
+        var templates = Artifacts / "helm" / mode / "tamp-observer" / "templates";
+        var api = ReadRendered((templates / "api.yaml").Value);
+        var evaluator = ReadRendered((templates / "evaluator.yaml").Value);
+        var expectedSink = values.GetValueOrDefault("evaluator.sink", "postgres").Trim().ToLowerInvariant();
+        var setStore = values.GetValueOrDefault("api.store", "").Trim().ToLowerInvariant();
+        var expectedStore = setStore.Length > 0 ? setStore : expectedSink == "clickhouse" ? "clickhouse" : "duckdb";
+        var sink = HelmEnvValue(evaluator, "OBSERVER_SINK");
+        var store = HelmEnvValue(api, "OBSERVER_STORE");
+        var problems = new List<string>();
+        if (sink != expectedSink)
+            problems.Add($"the evaluator's OBSERVER_SINK is {(sink is null ? "not set" : $"'{sink}'")}, expected '{expectedSink}'");
+        if (store != expectedStore)
+            problems.Add($"the api's OBSERVER_STORE is {(store is null ? "not set" : $"'{store}'")}, expected '{expectedStore}'");
+        string[] readable = sink == "clickhouse" ? ["clickhouse"] : ["postgres", "duckdb"];
+        if (!readable.Contains(store))
+            problems.Add($"the api reads '{store}' but the evaluator writes '{sink}', so new spans and logs are not shown");
+        if (sink == "clickhouse" || store == "clickhouse")
+        {
+            if (!HelmHasEnv(evaluator, "OBSERVER_CLICKHOUSE"))
+                problems.Add("the ClickHouse tier is on but the evaluator has no OBSERVER_CLICKHOUSE");
+            if (!HelmHasEnv(api, "OBSERVER_CLICKHOUSE"))
+                problems.Add("the ClickHouse tier is on but the api has no OBSERVER_CLICKHOUSE");
+        }
+        if (problems.Count > 0)
+            throw new InvalidOperationException($"HelmLint: {mode}: storage tiers: {string.Join("; ", problems)}.");
+        Console.WriteLine($"  {mode}: evaluator writes {sink}, api reads {store}{(setStore.Length == 0 ? " (follows the sink)" : "")}");
+    }
+
     // Each workload's extraEnv values key, by component label. A workload added later must be listed here.
     static readonly Dictionary<string, string> HelmExtraEnvKeys = new()
     {
@@ -1029,6 +1115,27 @@ partial class Build : TampBuild
         {
             ["ingress.enabled"] = "true",
             ["ingress.className"] = "traefik",
+        }),
+        // TOBS-208: the floor read straight from Postgres instead of through DuckDB, a choice api.store keeps.
+        ("store-postgres", false, null, new()
+        {
+            ["api.store"] = "postgres",
+        }),
+        // TOBS-208: the ClickHouse tier. api.store left empty follows the sink, and both pods get the connection.
+        ("clickhouse-tier", false, null, new()
+        {
+            ["evaluator.sink"] = "clickhouse",
+            ["clickhouse.enabled"] = "true",
+            ["secrets.clickhouseConnectionString"] = HelmLintClickHouse,
+        }),
+        // The same tier spelled as the hosts also accept it (any case), api.store set to match, and the connection from
+        // an existing Secret, so no connection string is needed in the values.
+        ("clickhouse-tier-existing-secret", false, null, new()
+        {
+            ["evaluator.sink"] = "ClickHouse",
+            ["api.store"] = "clickhouse",
+            ["clickhouse.enabled"] = "true",
+            ["secrets.existingSecret"] = "lint-observer-secrets",
         }),
         // TOBS-132: Valkey persistence turned off renders a memory-only Valkey with no volume.
         ("valkey-persistence-off", false, null, new()

@@ -97,3 +97,52 @@ imagePullSecrets:
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Storage tiers (ADR 0005/0006, TOBS-208). The evaluator writes spans and logs where evaluator.sink says, and the api reads
+them where api.store says; the two are read in different pods, so the chart pairs them here, once, for every template.
+  evaluator.sink=postgres    -> api.store postgres or duckdb (both read Postgres; DuckDB in-process). Empty: duckdb.
+  evaluator.sink=clickhouse  -> api.store clickhouse (spans and logs are only in ClickHouse). Empty: clickhouse.
+Any other pairing renders an api that cannot see new spans and logs, so it fails the render with the reason. Values
+match case-insensitively, as the hosts read them (TOBS-137), and render in their canonical lower-case spelling. The
+ClickHouse tier needs clickhouse.enabled (which puts OBSERVER_CLICKHOUSE on both pods) and, when the chart creates the
+Secret, a connection string; without them both pods refuse to start.
+*/}}
+{{- define "tamp-observer.sink" -}}
+{{- $sink := .Values.evaluator.sink | default "postgres" | toString | trim | lower -}}
+{{- if not (has $sink (list "postgres" "clickhouse")) -}}
+{{- fail (printf "evaluator.sink must be postgres or clickhouse, got %q." (toString .Values.evaluator.sink)) -}}
+{{- end -}}
+{{- if eq $sink "clickhouse" -}}
+{{- include "tamp-observer.requireClickhouse" (dict "root" . "setting" "evaluator.sink=clickhouse") -}}
+{{- end -}}
+{{- $sink -}}
+{{- end -}}
+
+{{- define "tamp-observer.store" -}}
+{{- $sink := include "tamp-observer.sink" . -}}
+{{- $store := .Values.api.store | default "" | toString | trim | lower -}}
+{{- if and $store (not (has $store (list "postgres" "duckdb" "clickhouse"))) -}}
+{{- fail (printf "api.store must be empty (follow evaluator.sink), postgres, duckdb or clickhouse, got %q." (toString .Values.api.store)) -}}
+{{- end -}}
+{{- if not $store -}}
+{{- $store = ternary "clickhouse" "duckdb" (eq $sink "clickhouse") -}}
+{{- else if and (eq $sink "clickhouse") (ne $store "clickhouse") -}}
+{{- fail (printf "api.store=%s does not match evaluator.sink=clickhouse: the evaluator writes spans and logs to ClickHouse only, and the api would read them from Postgres, so new spans and logs would never be shown. Set api.store=clickhouse, or leave api.store empty and the chart uses clickhouse." $store) -}}
+{{- else if and (eq $sink "postgres") (eq $store "clickhouse") -}}
+{{- fail "api.store=clickhouse does not match evaluator.sink=postgres: the evaluator writes spans and logs to Postgres, and the api would read them from ClickHouse, which receives nothing new. Set evaluator.sink=clickhouse for the ClickHouse tier, or api.store to postgres or duckdb (or leave it empty for duckdb)." -}}
+{{- end -}}
+{{- if eq $store "clickhouse" -}}
+{{- include "tamp-observer.requireClickhouse" (dict "root" . "setting" "api.store=clickhouse") -}}
+{{- end -}}
+{{- $store -}}
+{{- end -}}
+
+{{/* The ClickHouse tier's connection: pass a dict {root, setting}. Renders nothing; fails when it is missing. */}}
+{{- define "tamp-observer.requireClickhouse" -}}
+{{- if not .root.Values.clickhouse.enabled -}}
+{{- fail (printf "%s needs clickhouse.enabled=true: without it neither pod is given OBSERVER_CLICKHOUSE and both refuse to start. Set clickhouse.enabled=true with secrets.clickhouseConnectionString (or the observer-clickhouse key in secrets.existingSecret)." .setting) -}}
+{{- else if and (not .root.Values.secrets.existingSecret) (not .root.Values.secrets.clickhouseConnectionString) -}}
+{{- fail (printf "%s needs a ClickHouse connection string: set secrets.clickhouseConnectionString, or provide the observer-clickhouse key in secrets.existingSecret." .setting) -}}
+{{- end -}}
+{{- end -}}

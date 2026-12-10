@@ -4,10 +4,10 @@ Components (all pods):
   - postgres   (system of record + what DuckDB reads){{ if not .Values.postgres.enabled }} [DISABLED]{{ end }}
   - valkey     (raw-bucket buffer; always deployed, the only raw bucket: there is no valkey.enabled)
   - collector  (OTLP in -> {{ include "tamp-observer.rawBucket" . }})
-  - evaluator  (drain -> admit -> sink: {{ .Values.evaluator.sink }})
-  - api        (read API + SPA; store: {{ .Values.api.store }}; DuckDB in-process)
+  - evaluator  (drain -> admit -> sink: {{ include "tamp-observer.sink" . }})
+  - api        (read API + SPA; store: {{ include "tamp-observer.store" . }}{{ if eq (include "tamp-observer.store" .) "duckdb" }}; DuckDB in-process{{ end }})
   - dex        (OIDC broker to GitHub){{ if not .Values.dex.enabled }} [DISABLED]{{ end }}
-  ClickHouse:  {{ if .Values.clickhouse.enabled }}ENABLED (external via connection string){{ else }}off (DuckDB is the analytical tier){{ end }}
+  ClickHouse:  {{ if .Values.clickhouse.enabled }}ENABLED (external via connection string){{ else }}off (spans and logs stay in Postgres){{ end }}
 
 Next steps:
   1. Create a trust-root project:
