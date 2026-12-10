@@ -87,6 +87,39 @@ public sealed class NonDotnetExceptionIngestTests(PostgresFixture pg) : IClassFi
         Assert.Equal(other.Fingerprint, Assert.Single(spans, s => s.Fingerprint != bug.Fingerprint).Fingerprint);
     }
 
+    // TOBS-245: a nested Java exception is OrderService.ShipmentRejected on its span and OrderService$ShipmentRejected
+    // from a log appender that wrote getName(); an anonymous one has no exception.type at all, and is typed by the
+    // class its stack names. Each lands on one Issue, span and log together.
+    [Fact]
+    public async Task Java_nested_and_anonymous_exceptions_land_span_and_log_on_one_issue()
+    {
+        await SeedProjectAsync("acme");
+        const string service = "orders-java";
+
+        LandSpan(service, NonDotnetExceptions.JavaNested());
+        LandLog(service, NonDotnetExceptions.JavaNested(binaryName: true));
+        LandSpan(service, NonDotnetExceptions.JavaAnonymous());
+        LandLog(service, NonDotnetExceptions.JavaAnonymous(classNumber: 2, line: 95, orderId: "77"));
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(4, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var issues = await q.Query<Issue>().ToListAsync();
+        Assert.Equal(2, issues.Count);
+        Assert.All(issues, i => Assert.Equal(2, i.Count));
+        var nested = Assert.Single(issues, i => i.ErrorType!.Contains("ShipmentRejected", StringComparison.Ordinal));
+        var anonymous = Assert.Single(issues, i => i != nested);
+        Assert.Matches(@"^com\.example\.orders\.OrderService[.$]ShipmentRejected in OrderService\$CarrierClient\.book$", nested.Title);
+        Assert.Matches(@"^com\.example\.orders\.OrderService\$[12] in OrderService\.ship$", anonymous.Title);
+
+        var spans = await q.Query<IngestedSpan>().ToListAsync();
+        var logs = await q.Query<IngestedLog>().ToListAsync();
+        var expected = new[] { anonymous.Fingerprint, nested.Fingerprint }.Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(expected, spans.Select(s => s.Fingerprint!).Order(StringComparer.Ordinal).ToArray());
+        Assert.Equal(expected, logs.Select(l => l.Fingerprint!).Order(StringComparer.Ordinal).ToArray());
+    }
+
     private void LandSpan(string service, ExceptionFixture exception)
     {
         var id = ++_spanId;
@@ -130,7 +163,8 @@ public sealed class NonDotnetExceptionIngestTests(PostgresFixture pg) : IClassFi
 
     private static IEnumerable<KeyValue> ExceptionAttributes(ExceptionFixture exception)
     {
-        yield return Attr(ResourceKeys.ExceptionType, exception.Type);
+        if (exception.Type is not null)
+            yield return Attr(ResourceKeys.ExceptionType, exception.Type);
         yield return Attr(ResourceKeys.ExceptionMessage, exception.Message);
         if (exception.Stacktrace is not null)
             yield return Attr(ResourceKeys.ExceptionStacktrace, exception.Stacktrace);

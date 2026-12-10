@@ -16,6 +16,10 @@ namespace Tamp.Observer.Domain;
 /// (<c>InvalidOperationException</c>) and the full name only at the head of <c>exception.stacktrace</c>.</item>
 /// <item>Frameworks that fail a span without recording an exception state the type in the OTel <c>error.type</c>
 /// attribute instead (a Blazor Server circuit's event span, ASP.NET Core's request span).</item>
+/// <item>The OTel Java SDK writes a nested class as its canonical name (<c>com.example.Outer.Inner</c>) and the Java log
+/// appenders, before they delegated to the SDK, as its binary name (<c>com.example.Outer$Inner</c>); an anonymous or
+/// local class has no canonical name, so the SDK writes no <c>exception.type</c> for it at all (TOBS-245,
+/// <see cref="JavaGroupingName"/>, <see cref="FromJavaStackTrace"/>).</item>
 /// </list>
 /// </summary>
 public static partial class ExceptionTypeName
@@ -40,6 +44,49 @@ public static partial class ExceptionTypeName
             return type[..bracket];
         return type;
     }
+
+    // A '$' that joins a member class to its enclosing class in a JVM binary name ("Outer$Inner"): between identifier
+    // characters, before a letter. Not one before a digit (an anonymous or local class, "Outer$1", "Outer$1Local"),
+    // and not one of a pair ("$$" in a generated proxy's name).
+    [GeneratedRegex(@"(?<=[\p{L}\p{Nd}_])\$(?=[\p{L}_])", RegexOptions.None, matchTimeoutMilliseconds: 100)]
+    private static partial Regex JavaMemberSeparator();
+
+    // The number the compiler gives an anonymous or local class ("Outer$1", "Outer$1Local"), which changes when another
+    // one is added above it in the same class.
+    [GeneratedRegex(@"(?<=[\p{L}\p{Nd}_])\$\d+", RegexOptions.None, matchTimeoutMilliseconds: 100)]
+    private static partial Regex JavaClassNumber();
+
+    /// <summary>
+    /// The grouping spelling of a JVM exception type (TOBS-245): a member class's binary name in canonical form
+    /// (<c>com.example.Outer$Inner</c> becomes <c>com.example.Outer.Inner</c>, the name <c>getCanonicalName</c> gives
+    /// and the OTel Java SDK records on a span), and an anonymous or local class's number replaced by <c>#</c>
+    /// (<c>com.example.Outer$1</c> becomes <c>com.example.Outer$#</c>), as a Java throw site's is. A top-level class's
+    /// name, which has no <c>$</c>, is returned unchanged. Only for a type whose stack trace is a JVM one: <c>$</c> is a
+    /// legal identifier character elsewhere too.
+    /// </summary>
+    public static string JavaGroupingName(string type)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        if (!type.Contains('$') || type.Length > MaxTypeNameLength)
+            return type;
+        try
+        {
+            return JavaClassNumber().Replace(JavaMemberSeparator().Replace(type, "."), "$$#");
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return type;
+        }
+    }
+
+    /// <summary>
+    /// The class named at the head of a JVM stack trace, or null when the first line does not start with a namespaced
+    /// type name (TOBS-245). The OTel Java SDK's <c>exception.stacktrace</c> starts with <c>Throwable.toString()</c>,
+    /// which is <c>getClass().getName()</c>, then <c>": "</c> and the message when there is one, so it names the class
+    /// even when <c>exception.type</c> is absent because the class is anonymous or local (<c>com.example.Outer$1</c>).
+    /// The caller decides the stack is a JVM one.
+    /// </summary>
+    public static string? FromJavaStackTrace(string? stacktrace) => FullNameFromStackTrace(stacktrace);
 
     /// <summary>
     /// The exception type an OTel <c>error.type</c> value names, in the form <see cref="Canonical"/> gives an

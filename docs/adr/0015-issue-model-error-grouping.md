@@ -168,6 +168,14 @@ error by its message:
   `|message:` and the message normalized as a log body is, and are titled by the message's first line, because
   the type rarely names the error and one recording site often records every error a service returns. With the
   SDK default of no stack, a Go error groups by type and message alone.
+* **Java type names** (TOBS-245) are keyed in canonical form: the SDK writes a span's `exception.type` with
+  `getCanonicalName()` (`Outer.Inner`), while the Log4j and Logback appenders through v2.20.0 wrote
+  `getName()` (`Outer$Inner`) unless the builder took `setException`, so a `$` joining a member class becomes
+  `.` in the key, and an anonymous or local class number (`Outer$1`, `Outer$1Local`) becomes `#`, as a Java
+  site's does. Such a class has no canonical name, so the SDK sets no `exception.type` at all; a Java stack's
+  first line (`Throwable.toString()`, which uses `getName()`) still names it, and that name types the
+  exception instead of the span-name or log-body fallback. The Issue's type and title keep the name as
+  recorded. Frames need nothing: `StackTraceElement` always gives the binary name.
 
 **.NET and browser exceptions keep grouping by type alone**, and their fingerprints are unchanged byte for
 byte: a .NET stack is never given a site (splitting every existing .NET Issue is not acceptable), and a
@@ -175,8 +183,8 @@ browser stack's frames are minified, so their names and file hashes change with 
 no frames keeps the type-only key too. Existing Issues of the four languages regroup once, as in section 7.
 
 Known gaps: the stack is where Go's `RecordError` was called, not where the error was made; a truncated stack
-(Go's 2048-byte buffer, a Java attribute length limit) is sited from whatever frames survive; a Java nested
-type is `Outer.Inner` on spans (`getCanonicalName`) and may be `Outer$Inner` from other senders.
+(Go's 2048-byte buffer, a Java attribute length limit) is sited from whatever frames survive. Existing Java
+Issues keyed by a `$` name regroup once, as in section 7.
 
 ## Consequences
 

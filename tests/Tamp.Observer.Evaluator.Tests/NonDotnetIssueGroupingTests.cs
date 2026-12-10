@@ -157,6 +157,83 @@ public sealed class NonDotnetIssueGroupingTests
         Assert.Equal(first, other);
     }
 
+    // ---- Java nested, anonymous and local classes (TOBS-245) ----
+
+    [Fact]
+    public void A_span_and_a_log_of_one_nested_java_exception_share_an_issue()
+    {
+        var span = SpanKey(NonDotnetExceptions.JavaNested()); // getCanonicalName: OrderService.ShipmentRejected
+        var log = LogKey(NonDotnetExceptions.JavaNested(binaryName: true)); // getName: OrderService$ShipmentRejected
+
+        Assert.Equal(Fingerprint(span), Fingerprint(log));
+        Assert.Equal("com.example.orders.OrderService.ShipmentRejected|frame:com.example.orders.OrderService$CarrierClient.book", span.GroupingKey);
+        // The Issue's type and title keep the name as the occurrence recorded it.
+        Assert.Equal("com.example.orders.OrderService.ShipmentRejected", span.ErrorType);
+        Assert.Equal("com.example.orders.OrderService$ShipmentRejected", log.ErrorType);
+        Assert.Equal("com.example.orders.OrderService.ShipmentRejected in OrderService$CarrierClient.book", span.Title);
+        Assert.Equal("com.example.orders.OrderService$ShipmentRejected in OrderService$CarrierClient.book", log.Title);
+    }
+
+    [Fact]
+    public void A_nested_java_exception_redeployed_keeps_its_fingerprint_in_either_spelling()
+    {
+        var first = Fingerprint(LogKey(NonDotnetExceptions.JavaNested(binaryName: true)));
+
+        Assert.Equal(first, Fingerprint(SpanKey(NonDotnetExceptions.JavaNested(line: 130, orderId: "77"))));
+        Assert.Equal(first, Fingerprint(SpanKey(NonDotnetExceptions.JavaNested(binaryName: true, line: 130, orderId: "77"))));
+    }
+
+    [Fact]
+    public void An_anonymous_java_exception_is_typed_by_the_class_its_stack_names()
+    {
+        var fixture = NonDotnetExceptions.JavaAnonymous();
+        Assert.Null(fixture.Type);
+
+        var span = SpanKey(fixture);
+
+        Assert.Equal("com.example.orders.OrderService$1", span.ErrorType);
+        Assert.Equal("com.example.orders.OrderService$1 in OrderService.ship", span.Title);
+        Assert.Equal("com.example.orders.OrderService$#|frame:com.example.orders.OrderService.ship", span.GroupingKey);
+        Assert.Equal(span, LogKey(fixture));
+    }
+
+    [Fact]
+    public void An_anonymous_java_exception_keeps_its_issue_when_its_class_number_or_line_changes()
+    {
+        var first = SpanKey(NonDotnetExceptions.JavaAnonymous());
+        var renumbered = SpanKey(NonDotnetExceptions.JavaAnonymous(classNumber: 2, line: 95, orderId: "77"));
+        // An appender that wrote getName() records the binary name as exception.type.
+        var typedLog = LogKey(NonDotnetExceptions.JavaAnonymous() with { Type = "com.example.orders.OrderService$1" });
+
+        Assert.Equal(Fingerprint(first), Fingerprint(renumbered));
+        Assert.Equal(Fingerprint(first), Fingerprint(typedLog));
+    }
+
+    [Fact]
+    public void A_java_stack_whose_first_line_names_no_class_keeps_the_span_name_key()
+    {
+        var fixture = NonDotnetExceptions.JavaAnonymous() with
+        {
+            Stacktrace = "order 1042 has no carrier\n\tat com.example.orders.OrderService.ship(OrderService.java:87)\n",
+        };
+
+        Assert.Equal(new IssueKey(null, "POST /orders/ship", "POST /orders/ship|"), SpanKey(fixture));
+    }
+
+    [Fact]
+    public void An_untyped_exception_from_another_language_keeps_its_span_name_or_log_body_key()
+    {
+        var dotnet = Thrown(new InvalidOperationException("the cart is empty")).ToString();
+        var python = NonDotnetExceptions.Python().Stacktrace!;
+        var node = NonDotnetExceptions.Node().Stacktrace!;
+
+        foreach (var stack in new[] { dotnet, python, node })
+        {
+            Assert.Equal(new IssueKey(null, "POST /orders/ship", "POST /orders/ship|"), IssueGrouping.ForSpan(Span(("exception.stacktrace", stack))));
+            Assert.Null(IssueGrouping.ForLog(Log(("exception.stacktrace", stack))).ErrorType);
+        }
+    }
+
     // ---- unchanged ----
 
     [Fact]
@@ -204,7 +281,9 @@ public sealed class NonDotnetIssueGroupingTests
 
     private static (string, string)[] Attributes(ExceptionFixture f)
     {
-        var attrs = new List<(string, string)> { ("exception.type", f.Type), ("exception.message", f.Message) };
+        var attrs = new List<(string, string)> { ("exception.message", f.Message) };
+        if (f.Type is not null)
+            attrs.Add(("exception.type", f.Type));
         if (f.Stacktrace is not null)
             attrs.Add(("exception.stacktrace", f.Stacktrace));
         return [.. attrs];

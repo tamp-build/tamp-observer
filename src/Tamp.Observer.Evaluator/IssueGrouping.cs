@@ -25,6 +25,10 @@ public readonly record struct IssueKey(string? ErrorType, string Title, string G
 /// and a Go error, whose type rarely names the error (<see cref="ExceptionTypeName.IsGoErrorType"/>), by its
 /// normalized message too (TOBS-243). A .NET or browser exception groups by type alone, as before: every existing .NET
 /// fingerprint is unchanged.</para>
+/// <para>A Java type is keyed in canonical form, so a nested exception's span (<c>Outer.Inner</c>) and its log from an
+/// appender that writes the binary name (<c>Outer$Inner</c>) share an Issue; and an anonymous or local Java exception,
+/// which the SDK records with no <c>exception.type</c>, is typed by the class its stack trace's first line names
+/// (TOBS-245). The Issue's type and title keep the name as recorded.</para>
 /// </remarks>
 public static class IssueGrouping
 {
@@ -32,10 +36,12 @@ public static class IssueGrouping
     public static IssueKey ForSpan(ParsedSpan span)
     {
         ArgumentNullException.ThrowIfNull(span);
+        var stack = Stack(span.Attributes);
         var type = ExceptionType(span.Attributes)
-                   ?? ExceptionTypeName.FromErrorType(span.Attributes.GetValueOrDefault(ResourceKeys.ErrorType));
+                   ?? ExceptionTypeName.FromErrorType(span.Attributes.GetValueOrDefault(ResourceKeys.ErrorType))
+                   ?? JavaStackType(stack, span.Attributes);
         return type is not null
-            ? Typed(type, span.Attributes)
+            ? Typed(type, stack, span.Attributes)
             : new IssueKey(null, span.Name, $"{span.Name}|{StatusKey(span.StatusMessage)}");
     }
 
@@ -51,11 +57,12 @@ public static class IssueGrouping
     public static IssueKey ForLog(ParsedLog log)
     {
         ArgumentNullException.ThrowIfNull(log);
-        var type = ExceptionType(log.Attributes);
+        var stack = Stack(log.Attributes);
+        var type = ExceptionType(log.Attributes) ?? JavaStackType(stack, log.Attributes);
         // Group by error CLASS: the fingerprint is over the category + the literal-parameterized message, so repeated
         // occurrences collapse into one Issue (TOBS-42). Title keeps a readable sample line.
         return type is not null
-            ? Typed(type, log.Attributes)
+            ? Typed(type, stack, log.Attributes)
             : new IssueKey(null, LogGrouping.Title(log.Body),
                 LogGrouping.Key(log.Body, log.Attributes.GetValueOrDefault(ResourceKeys.LogCategory)));
     }
@@ -72,16 +79,19 @@ public static class IssueGrouping
     /// one Go error type covers every <c>errors.New</c> and one recording site often covers every error a service
     /// returns.</item>
     /// </list>
+    /// A type from a Java stack is keyed by <see cref="ExceptionTypeName.JavaGroupingName"/> (TOBS-245); the Issue's
+    /// type and title keep <paramref name="type"/> as recorded.
     /// </summary>
-    private static IssueKey Typed(string type, IReadOnlyDictionary<string, string> attributes)
+    private static IssueKey Typed(string type, ParsedStack stack, IReadOnlyDictionary<string, string> attributes)
     {
-        var site = ExceptionStack.ThrowSiteOf(attributes.GetValueOrDefault(ResourceKeys.ExceptionStacktrace));
+        var site = ExceptionStack.ThrowSiteOf(stack);
         var message = ExceptionTypeName.IsGoErrorType(type) ? attributes.GetValueOrDefault(ResourceKeys.ExceptionMessage) : null;
         var byMessage = !string.IsNullOrWhiteSpace(message);
+        var keyType = stack.Format == StackFormat.Java ? ExceptionTypeName.JavaGroupingName(type) : type;
         if (site is null && !byMessage)
-            return new IssueKey(type, type, type);
+            return new IssueKey(type, type, keyType);
 
-        var key = type;
+        var key = keyType;
         if (site is not null)
             key += "|frame:" + site.Signature;
         if (byMessage)
@@ -96,6 +106,17 @@ public static class IssueGrouping
         var eol = trimmed.IndexOfAny(['\r', '\n']);
         return eol > 0 ? trimmed[..eol] : trimmed;
     }
+
+    private static ParsedStack Stack(IReadOnlyDictionary<string, string> attributes) =>
+        ExceptionStack.Parse(attributes.GetValueOrDefault(ResourceKeys.ExceptionStacktrace));
+
+    // The Java SDK sets no exception.type for an anonymous or local class, which has no canonical name, but its stack
+    // trace still starts with the class's binary name (TOBS-245). Only a Java stack is read this way: a typeless .NET,
+    // browser, Python, Node.js or Go exception keeps its span-name or log-body key.
+    private static string? JavaStackType(ParsedStack stack, IReadOnlyDictionary<string, string> attributes) =>
+        stack.Format == StackFormat.Java
+            ? ExceptionTypeName.FromJavaStackTrace(attributes.GetValueOrDefault(ResourceKeys.ExceptionStacktrace))
+            : null;
 
     private static string? ExceptionType(IReadOnlyDictionary<string, string> attributes) =>
         ExceptionTypeName.Canonical(

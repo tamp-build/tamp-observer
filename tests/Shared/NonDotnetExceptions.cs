@@ -2,9 +2,9 @@ namespace Tamp.Observer.Tests.Shared;
 
 /// <summary>
 /// One exception as an OTel SDK records it: the <c>exception.type</c>, <c>exception.message</c> and
-/// <c>exception.stacktrace</c> attribute values, with the frame the grouping should name as the throw site.
+/// <c>exception.stacktrace</c> attribute values. <see cref="Type"/> is null when the SDK sets no <c>exception.type</c>.
 /// </summary>
-public sealed record ExceptionFixture(string Language, string Type, string Message, string? Stacktrace);
+public sealed record ExceptionFixture(string Language, string? Type, string Message, string? Stacktrace);
 
 /// <summary>
 /// Realistic exceptions from the Java, Python, Node.js and Go OTel SDKs (TOBS-243), for a sample "orders" service.
@@ -47,6 +47,50 @@ public static class NonDotnetExceptions
             "\t... 9 more\n";
         return new("java", "java.lang.IllegalStateException", $"order {orderId} cannot be shipped", stack);
     }
+
+    /// <summary>
+    /// Java, an exception declared as a static nested class (TOBS-245), thrown from a method of another nested class.
+    /// On a span, opentelemetry-java's <c>DefaultExceptionAttributeResolver</c> (as above) records
+    /// <c>exception.type</c> as <c>getCanonicalName()</c>, <c>OrderService.ShipmentRejected</c>. A log record from
+    /// opentelemetry-java-instrumentation's Log4j (<c>log4j-appender-2.17</c>, <c>LogEventMapper.setThrowable</c>) or
+    /// Logback (<c>logback-appender-1.0</c>, <c>LoggingEventMapper.setThrowable</c>) appender, through v2.20.0 and
+    /// until #16423 replaced <c>setThrowable</c> with <c>LogRecordBuilder.setException</c>, records it as
+    /// <c>getClass().getName()</c>, the binary name <c>OrderService$ShipmentRejected</c>, whenever the builder is not
+    /// an <c>ExtendedLogRecordBuilder</c> (and always, through v2.10.0). Either way the stack trace is the same:
+    /// its first line is <c>Throwable.toString()</c>, which uses <c>getName()</c>, and its frames are
+    /// <c>StackTraceElement.toString()</c>, whose class name is the binary one too.
+    /// </summary>
+    public static ExceptionFixture JavaNested(bool binaryName = false, int line = 112, string orderId = "1042")
+    {
+        var stack =
+            $"com.example.orders.OrderService$ShipmentRejected: order {orderId} was rejected by the carrier\n" +
+            $"\tat com.example.orders.OrderService$CarrierClient.book(OrderService.java:{line})\n" +
+            "\tat com.example.orders.OrderService.ship(OrderService.java:87)\n" +
+            "\tat com.example.orders.OrderController.ship(OrderController.java:41)\n" +
+            "\tat java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)\n" +
+            "\tat java.base/java.lang.reflect.Method.invoke(Method.java:580)\n" +
+            "\tat org.springframework.web.method.support.InvocableHandlerMethod.doInvoke(InvocableHandlerMethod.java:255)\n" +
+            "\tat java.base/java.lang.Thread.run(Thread.java:1583)\n";
+        var type = binaryName ? "com.example.orders.OrderService$ShipmentRejected" : "com.example.orders.OrderService.ShipmentRejected";
+        return new("java", type, $"order {orderId} was rejected by the carrier", stack);
+    }
+
+    /// <summary>
+    /// Java, an anonymous exception class (<c>throw new IllegalStateException(...) {}</c>, TOBS-245). It has no
+    /// canonical name, so <c>DefaultExceptionAttributeResolver</c> (as above) skips <c>exception.type</c>
+    /// (<c>if (exceptionType != null)</c>), on spans and, through <c>LogRecordBuilder.setException</c>, on the
+    /// appenders' log records alike. The stack trace still names it: its first line is <c>Throwable.toString()</c>,
+    /// <c>getClass().getName()</c>, the binary name <c>OrderService$1</c>, numbered by the compiler in order of
+    /// appearance in the enclosing class.
+    /// </summary>
+    public static ExceptionFixture JavaAnonymous(int classNumber = 1, int line = 87, string orderId = "1042") => new(
+        "java", null, $"order {orderId} has no carrier",
+        $"com.example.orders.OrderService${classNumber}: order {orderId} has no carrier\n" +
+        $"\tat com.example.orders.OrderService.ship(OrderService.java:{line})\n" +
+        "\tat com.example.orders.OrderController.ship(OrderController.java:41)\n" +
+        "\tat java.base/java.lang.reflect.Method.invoke(Method.java:580)\n" +
+        "\tat org.springframework.web.method.support.InvocableHandlerMethod.doInvoke(InvocableHandlerMethod.java:255)\n" +
+        "\tat java.base/java.lang.Thread.run(Thread.java:1583)\n");
 
     /// <summary>
     /// Python. opentelemetry-python <c>Span.record_exception</c> (opentelemetry-sdk/src/opentelemetry/sdk/trace/
