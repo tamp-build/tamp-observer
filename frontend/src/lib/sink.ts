@@ -149,14 +149,26 @@ export async function installClientSink(): Promise<void> {
   void flush();
   timer = window.setInterval(() => void flush(), FLUSH_MS);
   // Flush on the way out so the last errors are not lost.
-  window.addEventListener("pagehide", () => void flush(true));
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") void flush(true);
-  });
+  window.addEventListener("pagehide", onPageHide);
+  document.addEventListener("visibilitychange", onVisibilityChange);
 }
 
-/** Stop the sink (used only in teardown/tests). */
+// Named so stopClientSink can remove them (TOBS-223): a stopped sink must not flush on hide, and installing again
+// must not add a second pair. addEventListener ignores a listener already registered, so a repeat install without a
+// stop still leaves one pair.
+function onPageHide(): void {
+  void flush(true);
+}
+
+function onVisibilityChange(): void {
+  if (document.visibilityState === "hidden") void flush(true);
+}
+
+/** Stop the sink (used only in teardown/tests): no timer, no hide-time flush, nothing forwarded. */
 export function stopClientSink(): void {
   if (timer !== null) window.clearInterval(timer);
+  timer = null;
+  window.removeEventListener("pagehide", onPageHide);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   errors.setSink(null);
 }

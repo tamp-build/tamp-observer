@@ -23,6 +23,24 @@ export function saveOutcome(failure: string | null, body: unknown): { errors: Fi
   return { errors: {}, notice: `Could not save (${failure}).` };
 }
 
+// Enforcement on the Telegram chat id (TOBS-223). Under a mode that refuses reachback, the server (ChannelMapper.Validate
+// with the mode, TOBS-215) refuses a chat id that would change the stored one, and passes a blank one (clearing it is a
+// tightening) or the stored value. The form decides the same way, so it can let the admin clear the chat id while still
+// stopping a new or changed one before it is sent.
+
+/** The message for a field the mode refuses, as the server words it. */
+export function refusedUnder(mode: string): string {
+  return `Refused under ${mode} mode: reachback channel.`;
+}
+
+/** Whether the mode refuses this chat id: reachback is refused and the value, trimmed, is neither blank nor the stored
+ *  one (trimmed, compared exactly). */
+export function chatIdRefused(reachbackAllowed: boolean, submitted: string, stored: string | null | undefined): boolean {
+  if (reachbackAllowed) return false;
+  const typed = submitted.trim();
+  return typed !== "" && typed !== (stored ?? "").trim();
+}
+
 // Routing save (TOBS-153). PUT /api/channels/routing refuses an alert kind or channel type the server does not know with
 // a 400 ValidationProblem naming it (keys `rows[i].kind`, `rows[i].channels`) and saves nothing; before, the unknown
 // name was dropped and the save reported success.
