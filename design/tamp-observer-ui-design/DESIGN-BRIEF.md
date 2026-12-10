@@ -35,7 +35,8 @@ dev default" up to "locked-down, audited, no-reachback."
 - **Typed API client generated from the backend's OpenAPI document** (`openapi-typescript` + `openapi-fetch`),
   so the UI cannot drift from the API without a type error.
 - **oidc-client-ts** for the browser OIDC login (authorization code + PKCE).
-- **rrweb** (record) + **rrweb-player** (playback) for session replay, wrapped as Svelte components.
+- **rrweb** for session replay: its recorder captures, and a Svelte player drives rrweb's `Replayer` directly with
+  its own controller (rrweb-player is not used).
 - **Runtime config**: the SPA fetches `/config.json` at startup for its OIDC settings, so one build runs in any
   deployment. No per-deploy rebuild.
 - Current theme is a **dark, dense developer-tool aesthetic**; the brand/visual system is open to design.
@@ -177,10 +178,10 @@ The browser archetype, and a flagship feature.
 - **Session list**: metadata only (duration, UA/device, start URL, event count, error count, user if identity
   is enabled) - this is the "which session is worth replaying?" index. Search/filter by those fields, by
   error presence, by environment. **[API built: list + per-session events]**
-- **Replay player**: the **rrweb player** reconstructs the DOM in a sandboxed iframe and plays the mutation +
+- **Replay player**: rrweb's **Replayer** reconstructs the DOM in a sandboxed iframe and plays the mutation +
   interaction stream on a **scrub timeline** - not video. Interleave **console and network breadcrumbs** on the
   same timeline. Design the scrub ergonomics, the timeline, breadcrumb markers, speed controls, and the
-  error-moment markers. **[built: basic player wrapper; needs real design]**
+  error-moment markers. **[built: custom player on rrweb's Replayer, see README 7.4]**
 - **Privacy is visible**: masking happens client-side at capture. Strict mode irreversibly obfuscates
   text/images; default mode masks inputs + regex PII. The UI should indicate the masking level of a session and
   never imply more fidelity than was captured. Under locked/enforcing, strict masking is mandatory.

@@ -10,7 +10,7 @@
   import { router, link } from "../router.svelte";
   import EventList from "./EventList.svelte";
   import { buildRows, fmtOffset, recordingProblem, serverErrorIssuePath, sessionStart, upcomingServerError, upcomingText, type RrEvent, type ServerError } from "./events";
-  import { activityHistogram, clampOffset, idleStretches, markersFromRows, nextErrorOffset, playOffset, replayerOffset, sliderKeyTarget, IDLE_THRESHOLD_MS } from "./timeline";
+  import { activityHistogram, clampOffset, idleStretches, markersFromRows, nextErrorOffset, playOffset, replayerOffset, sliderKeyTarget, IDLE_THRESHOLD_MS, SEEK_STEP_MS } from "./timeline";
 
   interface Props {
     projectId: string;
@@ -135,21 +135,20 @@
   function fullscreen() {
     frame?.requestFullscreen?.().catch(() => {});
   }
-  function onKey(e: KeyboardEvent) {
-    const t = e.target;
-    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return;
+  // The seek slider's keys, only while it has focus (WAI-ARIA slider pattern, TOBS-241, TOBS-242), so arrows, Page
+  // Up/Down, Home/End and Space typed into a field, a select or another control, or used to scroll the page, never
+  // seek the recording. sliderKeyTarget maps the steps (5 s arrows, 30 s Page keys, Home/End); Space plays or pauses.
+  // Keys with Alt, Ctrl or Meta stay the browser's (Alt+Left is Back). A step that reaches the end lands on the finished
+  // recording, paused, with its last event applied (goto hands the Replayer one millisecond past the end, TOBS-240);
+  // any other step keeps playing if it was.
+  function onSliderKey(e: KeyboardEvent) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === " ") {
       e.preventDefault();
       toggle();
-    } else if (e.key === "ArrowLeft") goto(current - 5000, playing);
-    else if (e.key === "ArrowRight") goto(current + 5000, playing);
-  }
-
-  // Home and End on the focused seek slider (WAI-ARIA slider pattern, TOBS-241). Only while the slider has focus, so the
-  // page keeps its own Home/End scrolling. Home keeps playing if it was; End lands on the finished recording, paused,
-  // with its last event applied (goto hands the Replayer one millisecond past the end, TOBS-240).
-  function onSliderKey(e: KeyboardEvent) {
-    const to = sliderKeyTarget(e.key, total);
+      return;
+    }
+    const to = sliderKeyTarget(e.key, current, total);
     if (to === null) return;
     e.preventDefault();
     goto(to, playing && to < total);
@@ -210,8 +209,6 @@
     }
   });
 </script>
-
-<svelte:window onkeydown={onKey} />
 
 {#if evs.length < 2}
   <p class="muted">Not enough events to replay this session yet.</p>
@@ -277,9 +274,9 @@
         </div>
 
         <div class="controls">
-          <button class="btn icon" onclick={() => goto(current - 5000, playing)} aria-label="Back 5 seconds">«</button>
+          <button class="btn icon" onclick={() => goto(current - SEEK_STEP_MS, playing)} aria-label="Back 5 seconds">«</button>
           <button class="btn pri icon" onclick={toggle} aria-label={playing ? "Pause" : "Play"}>{playing ? "❚❚" : "▶"}</button>
-          <button class="btn icon" onclick={() => goto(current + 5000, playing)} aria-label="Forward 5 seconds">»</button>
+          <button class="btn icon" onclick={() => goto(current + SEEK_STEP_MS, playing)} aria-label="Forward 5 seconds">»</button>
           <span class="time mono"><strong>{fmtOffset(current)}</strong> <span class="muted">/ {fmtOffset(total)}</span></span>
           <div class="seg speeds" role="group" aria-label="Playback speed">
             {#each SPEEDS as s (s)}<button class:on={speed === s} onclick={() => setSpeed(s)}>{s}×</button>{/each}

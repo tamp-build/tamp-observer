@@ -125,14 +125,14 @@ Route `/p/:projectId/traces/:traceId?span=:spanId`. **API: built** (`GET /api/pr
 - Data shapes: `spans`/`logs` in `source/Trace.dc.html`.
 
 ### 7.4 Session replay: `static/Replay.html`
-Routes `/p/:projectId/replay` (session list, not mocked yet; see section 9) and `/p/:projectId/replay/:sessionId?t=42000`. **API: built** (list + `/sessions/{id}/events` for rrweb). Player wraps **rrweb-player** (already built as a basic wrapper).
+Routes `/p/:projectId/replay` (session list, not mocked yet; see section 9) and `/p/:projectId/replay/:sessionId?t=42000`. **API: built** (list + `/sessions/{id}/events` for rrweb). **Player: built.** It drives rrweb's **Replayer** directly with its own controller; rrweb-player is not used.
 - Header: session id, env, app version, browser/OS, viewport, start URL, duration, event count. Pills: **Masking level** (with tooltip explaining what was obfuscated and that it's irreversible) and **Identity** mode. Links to the correlated issue and trace.
 - **Player frame:** rrweb iframe on a dark letterbox. Overlay label top-left: "reconstructed DOM, not video" + masking summary. Overlay top-right when the playhead is near a correlated server error: orange pill "Server error in 1.2 s · ISS-1042". The mockup's gray blocks show what a strict-masked session looks like; don't fake readable text.
-- **Timeline** (custom, replaces rrweb-player's default controller): 
+- **Timeline** (custom controller, built on rrweb's Replayer): 
   - marker row above the track: thin ticks per event, colored by kind (nav gray, click cyan, console warn yellow, failed request red, correlated server error orange and taller);
   - activity histogram track (bucketed event density), played portion tinted;
   - idle stretches drawn hatched with a label "34 s idle · skipped" when Skip idle is on;
-  - playhead line + draggable knob; click anywhere to seek; keyboard: Left/Right = 5 s, Space = play/pause.
+  - playhead line + draggable knob; click anywhere to seek. The track is a focusable WAI-ARIA slider, and its keys work only while it has focus (arrows typed in a field, used on another control or used to scroll the page never seek): Left/Down and Right/Up = 5 s, Page Down/Page Up = 30 s, Home/End = start/end, Space = play/pause.
 - Controls: back 5 s, play/pause (primary), forward 5 s, time `mm:ss.s / mm:ss`, speed 1× 2× 4× 8×, Skip idle checkbox, **Previous error / Next error** (orange outline), fullscreen.
 - **Event list** (right): filter chips All / Console / Network / Errors with counts; rows follow the playhead (current row highlighted, future rows dimmed); clicking a row seeks. Network rows show method+status, path, duration, and the trace id link when present.
 - Desktop-first. On phones, show session metadata and the event list, with a note that playback needs a larger screen.
@@ -186,7 +186,7 @@ Sections:
 
 ## 8. Suggested component inventory
 
-`AppShell`, `TopBar`, `ProjectSwitcher`, `CommandPalette`, `ModeBadge`, `UserMenu`, `SideNav`, `FilterBar` (`EnvSegmented`, `TimeWindowPicker`, `VersionPicker`), `StatusPill` (unresolved/regressed/resolved/muted), `Tag`, `Button` (default/primary/disabled), `Panel`, `SectionLabel`, `Sparkline`, `IssueTable`, `RegressionCallout`, `CorrelationWalk`, `OccurrenceChart`, `StackTrace` (+ `SymbolicationBadge`), `BreadcrumbList`, `VersionHistory`, `TraceWaterfall`, `SpanAttributes`, `LogList`, `ReplayPlayer` (wraps rrweb-player), `ReplayTimeline`, `ReplayEventList`, `MaskingPill`, `ChannelCard`, `RoutingMatrix`, `HealthBanner`, `ChangeBanner`, `NeedsAttentionList`, `ReleaseList`, `OperationsTable`, `StatTile`, `PipelineStrip`, `StreamTable`, `UsageBar`, `MiniLineChart`, `ComponentTable`, `HealthEventList`, `LockedReason`, `ScopeDenied`, `NotAdmitted`, `DemoBanner`, `EmptyState`, `LoadingState`, `ErrorState`.
+`AppShell`, `TopBar`, `ProjectSwitcher`, `CommandPalette`, `ModeBadge`, `UserMenu`, `SideNav`, `FilterBar` (`EnvSegmented`, `TimeWindowPicker`, `VersionPicker`), `StatusPill` (unresolved/regressed/resolved/muted), `Tag`, `Button` (default/primary/disabled), `Panel`, `SectionLabel`, `Sparkline`, `IssueTable`, `RegressionCallout`, `CorrelationWalk`, `OccurrenceChart`, `StackTrace` (+ `SymbolicationBadge`), `BreadcrumbList`, `VersionHistory`, `TraceWaterfall`, `SpanAttributes`, `LogList`, `ReplayPlayer` (drives rrweb's Replayer), `ReplayTimeline`, `ReplayEventList`, `MaskingPill`, `ChannelCard`, `RoutingMatrix`, `HealthBanner`, `ChangeBanner`, `NeedsAttentionList`, `ReleaseList`, `OperationsTable`, `StatTile`, `PipelineStrip`, `StreamTable`, `UsageBar`, `MiniLineChart`, `ComponentTable`, `HealthEventList`, `LockedReason`, `ScopeDenied`, `NotAdmitted`, `DemoBanner`, `EmptyState`, `LoadingState`, `ErrorState`.
 
 Every data surface needs four states: loading (skeleton rows matching the layout), empty (one line saying why plus the next action), error (message + retry), permission-denied (section 5).
 

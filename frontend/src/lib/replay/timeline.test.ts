@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activityHistogram, clampOffset, idleStretches, isUserActivity, markersFromRows, nextErrorOffset, playOffset, replayerOffset, sliderKeyTarget, END_NUDGE_MS, IDLE_THRESHOLD_MS } from "./timeline";
+import { activityHistogram, clampOffset, idleStretches, isUserActivity, markersFromRows, nextErrorOffset, playOffset, replayerOffset, sliderKeyTarget, END_NUDGE_MS, IDLE_THRESHOLD_MS, SEEK_PAGE_MS, SEEK_STEP_MS } from "./timeline";
 import type { EventRow, RrEvent } from "./events";
 
 function row(atMs: number, kind: EventRow["kind"], extra: Partial<EventRow> = {}): EventRow {
@@ -129,17 +129,36 @@ describe("seek offsets (TOBS-240)", () => {
   });
 });
 
-describe("seek slider keys (TOBS-241)", () => {
+describe("seek slider keys (TOBS-241, TOBS-242)", () => {
   it("sends Home to the start and End to the total length", () => {
-    expect(sliderKeyTarget("Home", 8000)).toBe(0);
-    expect(sliderKeyTarget("End", 8000)).toBe(8000);
+    expect(sliderKeyTarget("Home", 3000, 8000)).toBe(0);
+    expect(sliderKeyTarget("End", 3000, 8000)).toBe(8000);
   });
   it("hands the Replayer one millisecond past the end for End, so the last event is applied", () => {
-    expect(replayerOffset(sliderKeyTarget("End", 8000)!, 8000)).toBe(8000 + END_NUDGE_MS);
-    expect(replayerOffset(sliderKeyTarget("Home", 8000)!, 8000)).toBe(0);
+    expect(replayerOffset(sliderKeyTarget("End", 0, 8000)!, 8000)).toBe(8000 + END_NUDGE_MS);
+    expect(replayerOffset(sliderKeyTarget("Home", 8000, 8000)!, 8000)).toBe(0);
+  });
+  it("steps 5 s forward on Right and Up and back on Left and Down, as a horizontal slider does", () => {
+    expect(SEEK_STEP_MS).toBe(5000);
+    expect(sliderKeyTarget("ArrowRight", 60_000, 120_000)).toBe(65_000);
+    expect(sliderKeyTarget("ArrowUp", 60_000, 120_000)).toBe(65_000);
+    expect(sliderKeyTarget("ArrowLeft", 60_000, 120_000)).toBe(55_000);
+    expect(sliderKeyTarget("ArrowDown", 60_000, 120_000)).toBe(55_000);
+  });
+  it("steps a larger 30 s on PageUp and PageDown", () => {
+    expect(SEEK_PAGE_MS).toBe(30_000);
+    expect(SEEK_PAGE_MS).toBeGreaterThan(SEEK_STEP_MS);
+    expect(sliderKeyTarget("PageUp", 60_000, 120_000)).toBe(90_000);
+    expect(sliderKeyTarget("PageDown", 60_000, 120_000)).toBe(30_000);
+  });
+  it("keeps every step on the track", () => {
+    expect(sliderKeyTarget("ArrowLeft", 2000, 8000)).toBe(0);
+    expect(sliderKeyTarget("PageDown", 2000, 8000)).toBe(0);
+    expect(sliderKeyTarget("ArrowRight", 6000, 8000)).toBe(8000);
+    expect(sliderKeyTarget("PageUp", 6000, 8000)).toBe(8000);
   });
   it("leaves every other key alone", () => {
-    for (const key of ["ArrowLeft", "ArrowRight", "PageUp", "PageDown", " ", "a", "home", "end"])
-      expect(sliderKeyTarget(key, 8000)).toBeNull();
+    for (const key of [" ", "Enter", "Tab", "a", "home", "end", "arrowleft", "Left", "Right"])
+      expect(sliderKeyTarget(key, 3000, 8000)).toBeNull();
   });
 });
