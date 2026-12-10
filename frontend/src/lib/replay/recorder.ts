@@ -32,6 +32,28 @@ export const MAX_PENDING_CHUNKS = 24;
 export const RETRY_BASE_MS = 1000;
 export const RETRY_MAX_MS = 60000;
 
+// Surviving navigation (TOBS-220). A plain fetch still in flight when the page navigates away is aborted by the browser,
+// so the chunk is lost and its retry never runs. A keepalive fetch outlives the page, but browsers cap the bodies of all
+// keepalive requests a page has in flight at 64 KiB combined (the error relay's last batch shares that allowance), and
+// a request over the cap is refused outright. So every send goes keepalive whenever its body fits what is left of the
+// recorder's share, and plain otherwise. sendBeacon has the same cap and cannot set the project key header, so it is
+// not used. Some engines refuse a keepalive request that needs a CORS preflight (an embedder posting to another
+// origin): a keepalive send that fails at the network level is retried plain, and once a plain retry gets through the
+// regular sends stay plain for the session, so such a browser delivers exactly as before (only the hide flush keeps
+// trying keepalive, which is its only chance).
+/** The recorder's share of the page's keepalive allowance, in bytes of request body; the rest is left to the error relay. */
+export const KEEPALIVE_BUDGET_BYTES = 48 * 1024;
+
+/** One event as it appears in the chunk's events array (an unserializable value becomes null, as in an array). */
+function serialize(event: unknown): string {
+  return JSON.stringify(event) ?? "null";
+}
+
+const utf8 = new TextEncoder();
+function byteLength(s: string): number {
+  return utf8.encode(s).length;
+}
+
 type Delivery = { kind: "sent" } | { kind: "dropped" } | { kind: "refused" } | { kind: "retry"; afterMs: number };
 
 /** What to do with a chunk, given the front door's answer to it. */
@@ -126,25 +148,57 @@ export function startRecording(
   let failures = 0;
   let retryTimer: number | null = null;
   let droppedChunks = 0;
+  // Bytes of keepalive request bodies this recorder has in flight, against KEEPALIVE_BUDGET_BYTES.
+  let keepaliveBytes = 0;
+  // The last keepalive send failed at the network level; and, once a plain send then got through, keepalive is taken as
+  // refused here and the regular sends stay plain.
+  let keepaliveFailed = false;
+  let keepaliveRefused = false;
   let attributes: Record<string, string> = {};
   let maskPaths = false;
   let stopped = false;
   let teardown: (() => void) | null = null;
 
-  async function post(events: unknown[], keepalive: boolean): Promise<Response | undefined> {
-    const body = JSON.stringify({
+  /** The chunk body for `events` given already serialized, one JSON string per event: the envelope, then the array. */
+  function chunkBody(serialized: readonly string[]): string {
+    const envelope = JSON.stringify({
       sessionId,
       startUrl: scrubUrl(location.href, location.origin, maskPaths),
       userAgent: navigator.userAgent,
       attributes,
-      events,
     });
-    return fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": projectKey },
-      body,
-      keepalive,
-    });
+    return `${envelope.slice(0, -1)},"events":[${serialized.join(",")}]}`;
+  }
+
+  function fitsKeepalive(bytes: number): boolean {
+    return keepaliveBytes + bytes <= KEEPALIVE_BUDGET_BYTES;
+  }
+
+  /** Post one chunk body: keepalive when asked and it fits the recorder's share of the allowance, so it survives the
+   *  page navigating away mid-upload; plain otherwise. Never throws: a network failure (or an abort) is a retry. */
+  async function send(body: string, bytes = byteLength(body), preferKeepalive = true): Promise<Delivery> {
+    const keepalive = preferKeepalive && fitsKeepalive(bytes);
+    if (keepalive) keepaliveBytes += bytes;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": projectKey },
+        body,
+        keepalive,
+      });
+      if (keepalive) keepaliveFailed = false;
+      else if (keepaliveFailed) keepaliveRefused = true;
+      return delivery(res);
+    } catch {
+      if (keepalive) keepaliveFailed = true;
+      return { kind: "retry", afterMs: 0 }; // network failure, or the browser aborted it
+    } finally {
+      if (keepalive) keepaliveBytes -= bytes;
+    }
+  }
+
+  function encode(events: unknown[]): string {
+    return chunkBody(events.map(serialize));
   }
 
   /** Seal the captured events into a chunk and trim the backlog to its cap, dropping the oldest. */
@@ -164,55 +218,95 @@ export function startRecording(
     retryTimer = null;
   }
 
+  /** Act on the front door's answer to one chunk. False when delivery has to pause: a retry is waiting, or recording
+   *  stopped. */
+  function settle(events: unknown[], outcome: Delivery): boolean {
+    if (outcome.kind === "sent") {
+      failures = 0;
+      return true;
+    }
+    if (outcome.kind === "dropped") {
+      droppedChunks += 1;
+      return true;
+    }
+    if (outcome.kind === "refused") {
+      // 403: the project's posture refuses this masking level (it was raised after recording began). Every later
+      // chunk would be refused too, so stop recording rather than keep capturing what cannot be stored.
+      halt();
+      return false;
+    }
+    if (teardown === null) return false; // stopped meanwhile: nothing is left to retry it
+    pending.unshift(events);
+    seal();
+    failures += 1;
+    if (retryTimer === null) {
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void pump();
+      }, backoffMs(failures, outcome.afterMs));
+    }
+    return false;
+  }
+
   /** Deliver the backlog in order, one chunk at a time, until it is empty or a send has to wait for a retry. */
   async function pump(): Promise<void> {
     seal();
     if (sending || retryTimer !== null) return;
     sending = true;
     try {
-      while (pending.length > 0 && teardown !== null) {
+      while (pending.length > 0 && teardown !== null && retryTimer === null) {
         const events = pending.shift()!;
-        let outcome: Delivery;
-        try {
-          outcome = delivery(await post(events, false));
-        } catch {
-          outcome = { kind: "retry", afterMs: 0 }; // network failure
-        }
-        if (outcome.kind === "sent") {
-          failures = 0;
-        } else if (outcome.kind === "dropped") {
-          droppedChunks += 1;
-        } else if (outcome.kind === "refused") {
-          // 403: the project's posture refuses this masking level (it was raised after recording began). Every
-          // later chunk would be refused too, so stop recording rather than keep capturing what cannot be stored.
-          halt();
-          return;
-        } else {
-          pending.unshift(events);
-          seal();
-          failures += 1;
-          if (teardown !== null) {
-            retryTimer = window.setTimeout(() => {
-              retryTimer = null;
-              void pump();
-            }, backoffMs(failures, outcome.afterMs));
-          }
-          return;
-        }
+        const body = encode(events);
+        if (!settle(events, await send(body, byteLength(body), !keepaliveFailed && !keepaliveRefused))) return;
       }
     } finally {
       sending = false;
     }
   }
 
-  /** The last send, on unload or stop: everything captured and not yet delivered (except a chunk already in flight),
-   *  in one keepalive request. Best effort: nothing is left to retry it. */
+  /**
+   * The page was hidden, and may be about to go away (TOBS-220): send the backlog now, keepalive, rather than at the
+   * next tick, which may never come. Oldest first, for as much as fits the recorder's keepalive share; a chunk too big
+   * for what is left is split at an event boundary. What still does not fit stays in the backlog: the pump delivers it
+   * if the page lives on (a tab switch), and it is lost if the page unloads, which only an unusually large burst in
+   * the last seconds (a big DOM change) can cause. It is never skipped over, so a replay ends early rather than with a
+   * hole in it. Answers are handled as usual: a page that lives on retries what failed.
+   */
+  function flushOnHide(): void {
+    if (teardown === null) return;
+    seal();
+    while (pending.length > 0) {
+      const events = pending[0];
+      const serialized = events.map(serialize);
+      // The largest prefix whose body fits: the envelope plus each event and its separating comma.
+      let bytes = byteLength(chunkBody([]));
+      let take = 0;
+      while (take < serialized.length) {
+        const next = bytes + byteLength(serialized[take]) + (take > 0 ? 1 : 0);
+        if (!fitsKeepalive(next)) break;
+        bytes = next;
+        take += 1;
+      }
+      if (take === 0) return;
+      const part = take === events.length ? events : events.slice(0, take);
+      if (take === events.length) pending.shift();
+      else pending[0] = events.slice(take);
+      void send(chunkBody(serialized.slice(0, take)), bytes)
+        .then((outcome) => settle(part, outcome))
+        .catch(() => {});
+      if (take < events.length) return;
+    }
+  }
+
+  /** The last send, on stop: everything captured and not yet delivered (except a chunk already in flight), in one
+   *  request, keepalive when it fits. Best effort: nothing is left to retry it. */
   function flushFinal(): void {
     seal();
     const events = pending.flat();
     pending = [];
     if (events.length === 0) return;
-    void post(events, true).catch(() => {});
+    const body = encode(events);
+    void send(body, byteLength(body), !keepaliveRefused).catch(() => {});
   }
 
   function halt(): void {
@@ -256,13 +350,21 @@ export function startRecording(
     ];
 
     const timer = window.setInterval(() => void pump(), FLUSH_MS);
-    const onUnload = () => flushFinal();
-    window.addEventListener("beforeunload", onUnload);
+    // pagehide fires on every way out (navigation, close, bfcache); visibilitychange to hidden comes first on most,
+    // and is the only signal a mobile browser reliably gives before discarding a backgrounded tab.
+    const doc = globalThis.document as Document | undefined;
+    const onPageHide = () => flushOnHide();
+    const onVisibility = () => {
+      if (doc?.visibilityState === "hidden") flushOnHide();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    doc?.addEventListener("visibilitychange", onVisibility);
 
     teardown = () => {
       window.clearInterval(timer);
       cancelRetry();
-      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onPageHide);
+      doc?.removeEventListener("visibilitychange", onVisibility);
       for (const unhook of unhooks) unhook();
       stopRecord?.();
     };

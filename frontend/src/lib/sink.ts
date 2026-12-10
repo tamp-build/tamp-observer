@@ -2,6 +2,7 @@ import { errors, type AppError, type ErrorKind } from "./stores/errors.svelte";
 import { loadConfig } from "./config";
 import { currentSessionId } from "./replay/recorder";
 import { scrubUrl } from "./replay/capture";
+import { isOwnIngest } from "./observability";
 
 // The backend sink: forwards captured errors to tamp-observer itself via the /ingest/client relay, so the
 // platform observes its own frontend and the errors correlate to session replay (tamp.session.id) and the
@@ -99,7 +100,7 @@ async function flush(useKeepalive = false): Promise<void> {
 
 function enqueue(e: AppError): void {
   // Never forward our own relay/replay traffic failures: that would be a feedback loop.
-  if (e.url && (e.url.includes("/ingest/client") || e.url.includes("/ingest/replay"))) return;
+  if (e.url && isOwnIngest(e.url)) return;
   queue.push(toPayload(e));
   if (queue.length > MAX_QUEUE) queue = queue.slice(-MAX_QUEUE);
   if (queue.length >= MAX_BATCH) void flush();
