@@ -339,11 +339,11 @@ ORDER BY time_nano {order}, id {order}";
         await using var lease = await OpenAsync(ct);
         var conn = lease.Conn;
         // The whole poll runs inside Postgres (postgres_query): the cursor, the narrowing filters, the received order and
-        // the limit (TOBS-174). Postgres walks the floor's ReceivedAt index from the cursor and stops at the limit, so a
-        // poll copies at most a page of rows into DuckDB however old the cursor is; filtering, ordering and limiting here
-        // instead copied every row of the project received since the cursor, on every poll. The received time comes back
-        // as Postgres holds it, so the keys match the floor's exactly. Only the page is re-sorted here, since the rows of
-        // a table function carry no order.
+        // the limit (TOBS-174). Postgres walks the floor's (project, received) index from the cursor and stops at the
+        // limit (TOBS-205), so a poll copies at most a page of rows into DuckDB however old the cursor is; filtering,
+        // ordering and limiting here instead copied every row of the project received since the cursor, on every poll.
+        // The received time comes back as Postgres holds it, so the keys match the floor's exactly. Only the page is
+        // re-sorted here, since the rows of a table function carry no order.
         var sql = $@"
 SELECT {LogColumns}, epoch_us(received) AS received_us
 FROM {PostgresQuery(TailRemoteSql(query))}
@@ -365,7 +365,11 @@ ORDER BY received_us, id";
     /// by the explorer's filters, in received order and then id order, at most a page of them. The same predicates, order
     /// and limit as the floor's tail (MartenObservabilityStore.TailQuery), so both tiers serve the same rows. The project
     /// and the received bound and order go through the expressions the floor's (project, received) index is built over
-    /// (TOBS-188), so the poll is a walk along that index over this project's rows only, which stops at the limit.
+    /// (TOBS-188), so the poll is a walk along that index over this project's rows only, which stops at the limit. As on
+    /// the floor (TOBS-205), the project is a range from itself to itself rather than an equality, the position one row
+    /// comparison over (received, id), and the order leads with the project, so Postgres cannot serve the order from the
+    /// ReceivedAt index every project shares; with an equality it did, for a project holding a large share of the table
+    /// that had stopped sending, and walked every row received since its last.
     /// <para>postgres_query takes no parameters, so every value is written into the text: a Guid, a timestamp and a
     /// number are formatted here from typed values, and caller text (a trace id, category, session id or search) is
     /// sent hex-encoded and decoded by Postgres (<see cref="PgText"/>), so no character of it can end the literal.</para>
@@ -375,11 +379,12 @@ ORDER BY received_us, id";
     {
         var from = query.After.ReceivedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture);
         var after = $"'{from}+00'::timestamptz";
-        var where = $"{PgReceived} >= {after} AND ({PgReceived} > {after} OR id > {PgGuid(query.After.Id)})"
-                  + $" AND {PgProject} = {PgGuid(query.ProjectId)}"
+        var project = PgGuid(query.ProjectId);
+        var where = $"{PgProject} >= {project} AND {PgProject} <= {project}"
+                  + $" AND ({PgReceived}, id) > ({after}, {PgGuid(query.After.Id)})"
                   + PgNarrowLogs(query.Filters);
         return $"SELECT data::text AS data, {PgReceived} AS received FROM {schema}.{LogTable}"
-             + $" WHERE {where} ORDER BY {PgReceived}, id LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+             + $" WHERE {where} ORDER BY {PgProject}, {PgReceived}, id LIMIT {LogLimit(query.Limit).ToString(System.Globalization.CultureInfo.InvariantCulture)}";
     }
 
     /// <summary>

@@ -17,6 +17,8 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// planner may read them through it and sort them, which visits exactly those rows. A quiet project, a busy project with a
 /// backlog of pages and a long-lived project, polled near the end of its history and from its start, each visit about
 /// their page, never other projects' rows or the project's whole history.
+/// TOBS-205: a project holding a large share of the table that has stopped sending (<see cref="LogTailSkew"/>) polls along
+/// its own rows too, where the planner had taken the ReceivedAt index every project shares.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class LogProjectIndexTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -116,6 +118,63 @@ WHERE n.nspname = 'observer' AND c.relname = @name", conn);
                 failures.Add($"{read}: did not serve the project's next rows in received order");
         }
         Assert.True(failures.Count == 0, string.Join("\n\n", failures));
+    }
+
+    public static TheoryData<string> LargeProjectIds => [LogTailSkew.Lowest.ToString(), LogTailSkew.Highest.ToString()];
+
+    [Theory]
+    [MemberData(nameof(LargeProjectIds))]
+    public async Task A_project_holding_much_of_the_table_that_stopped_sending_polls_along_its_own_rows(string largeProject)
+    {
+        // TOBS-205: with the project compared by equality, the planner took the ReceivedAt index every project shares for
+        // this project's poll (it follows insert order, so it scored cheaper) and walked every row received since the
+        // project's last: 2515 rows visited to serve 10. Its own database, since the skew is the table's whole shape. The
+        // project's id sorts first, then last, among the projects: where it sorts must not change the plan.
+        var connectionString = await pg.CreateDatabaseAsync();
+        try
+        {
+            using var store = ObserverStore.For(connectionString);
+            await ObserverSchema.ApplyAsync(store, connectionString);
+            var data = LogTailSkew.Generate(Guid.Parse(largeProject));
+            await store.BulkInsertAsync(data.Rows);
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync();
+            await using (var analyze = new NpgsqlCommand($"ANALYZE observer.{TelemetryIndexes.LogTable}", conn))
+                await analyze.ExecuteNonQueryAsync();
+
+            var reads = new MartenObservabilityStore(store, connectionString);
+            var failures = new List<string>();
+            foreach (var (read, query, max) in LogTailSkew.Cases(data))
+            {
+                await using var session = store.QuerySession();
+                var command = MartenObservabilityStore.TailQuery(session, query).ToCommand();
+                var plan = await RawReadPlans.ExplainAsync(conn, command.CommandText, command.Parameters.Cast<NpgsqlParameter>());
+                if (!plan.Limited)
+                    failures.Add($"{read}: the plan is not limited:\n{plan}");
+                if (plan.Visited(TelemetryIndexes.LogTable) > max)
+                    failures.Add($"{read}: visits {plan.Visited(TelemetryIndexes.LogTable)} rows, at most {max} expected:\n{plan}");
+
+                // The rows and the cursor are the ones the poll served before: the project's next rows after the
+                // cursor in received order, a tie on the received instant broken on the id.
+                var page = await reads.TailLogsAsync(query);
+                if (!data.Expected(query).SequenceEqual(page.Logs.Select(l => l.Id)) || page.Last != data.ExpectedLast(query))
+                    failures.Add($"{read}: did not serve the project's next rows in received order");
+            }
+
+            // Walked a page at a time from before its first row, at page sizes that cut through its bursts, the tail
+            // serves every row of the project once, in received order.
+            foreach (var limit in new[] { 3, 7 })
+            {
+                var (logs, _) = await LogCursorCases.TailAll(reads, data.Large, LogTailSkew.BeforeAll, limit);
+                if (!data.LargeInOrder.Select(l => l.Id).SequenceEqual(logs.Select(l => l.Id)))
+                    failures.Add($"a walk {limit} rows at a time did not serve every row once in received order");
+            }
+            Assert.True(failures.Count == 0, string.Join("\n\n", failures));
+        }
+        finally
+        {
+            await pg.DropDatabaseAsync(connectionString);
+        }
     }
 
     [Fact]
