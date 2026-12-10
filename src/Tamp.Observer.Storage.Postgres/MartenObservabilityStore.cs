@@ -133,7 +133,10 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 BindSpanWindowScope(cmd, query);
             });
 
-    /// <summary>The SQL and parameters of <see cref="GetOperationIssuesAsync"/>. Exposed for the index test.</summary>
+    /// <summary>The SQL and parameters of <see cref="GetOperationIssuesAsync"/>. "Has a fingerprint" implies the condition of
+    /// the (project, fingerprint, start) index, and the statistics on the fingerprint expression (TelemetryIndexes,
+    /// TOBS-204) tell the planner how few spans it keeps, so an unnarrowed read goes through that index and visits the
+    /// window's error spans rather than all of them. Exposed for the index test.</summary>
     internal static (string Sql, Action<NpgsqlCommand> Bind) OperationIssuesQuery(SpanQuery query) =>
         ($"SELECT data ->> 'Name', data ->> 'Fingerprint', COUNT(*) FROM {SpanTable} WHERE {SpanWindowScope(query)} "
             + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' "
@@ -208,10 +211,11 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     /// The SQL and parameters of <see cref="GetEnvironmentFingerprintCountsAsync"/> on one telemetry table (unqualified).
     /// The project and the environments compare as uuid (TOBS-203), as Marten compares a Guid member, so the read is a
     /// range over one of the project-leading indexes (TelemetryIndexes, TOBS-201) and visits this project's rows only.
-    /// Compared as text, as they were, no project index matched. The (project, fingerprint, time) index, whose condition
-    /// ("has a fingerprint") this predicate implies, would visit only the project's error occurrences, but Postgres keeps
-    /// no statistics on the fingerprint expression alone and so costs it like the others. Every stored id is a Guid
-    /// Marten wrote, so the rows selected are the same. Exposed for the index test.
+    /// Compared as text, as they were, no project index matched. The predicate implies the condition ("has a
+    /// fingerprint") of the (project, fingerprint, time) index, and the statistics on the fingerprint expression
+    /// (TelemetryIndexes, TOBS-204) tell the planner how few rows that keeps, so it reads through that index and visits
+    /// only the project's error occurrences. Every stored id is a Guid Marten wrote, so the rows selected are the same.
+    /// Exposed for the index test.
     /// </summary>
     internal static (string Sql, Action<NpgsqlCommand> Bind) EnvironmentFingerprintCountsQuery(
         string table, Guid projectId, IReadOnlyCollection<Guid> environmentIds) =>

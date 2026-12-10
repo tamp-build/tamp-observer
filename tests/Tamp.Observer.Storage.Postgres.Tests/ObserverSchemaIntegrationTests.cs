@@ -135,6 +135,10 @@ WHERE n.nspname = 'observer' AND c.relkind IN ('r', 'p') ORDER BY c.relname", ho
         Assert.Contains(TelemetryIndexes.SpanTable, tables);
         foreach (var index in TelemetryIndexes.Names)
             Assert.True(await TableExistsAsync(index), $"{index} was not built");
+        // And the fingerprint statistics (TOBS-204), whose CREATE STATISTICS takes SHARE UPDATE EXCLUSIVE even when they
+        // exist.
+        Assert.Contains("stat:" + TelemetryIndexes.SpanFingerprintStatistics + ":", catalog, StringComparison.Ordinal);
+        Assert.Contains("stat:" + TelemetryIndexes.LogFingerprintStatistics + ":", catalog, StringComparison.Ordinal);
         foreach (var table in tables)
         {
             await using var lockCmd = new NpgsqlCommand(
@@ -224,8 +228,8 @@ WHERE table_schema = 'observer' AND (table_name, column_name) IN
         await cmd.ExecuteNonQueryAsync();
     }
 
-    /// <summary>Every observer relation, column and function with the transaction that last wrote its catalog row:
-    /// any DDL that touches one (a rewrite, an added column, a replaced function) changes it.</summary>
+    /// <summary>Every observer relation, column, function and statistics object with the transaction that last wrote its
+    /// catalog row: any DDL that touches one (a rewrite, an added column, a replaced function) changes it.</summary>
     private async Task<string> CatalogVersionsAsync()
     {
         await using var conn = new NpgsqlConnection(_conn);
@@ -240,7 +244,10 @@ SELECT string_agg(k, ',' ORDER BY k) FROM (
     WHERE n.nspname = 'observer' AND a.attnum > 0
     UNION ALL
     SELECT 'fn:' || p.oid::regprocedure::text || ':' || p.xmin::text
-    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'observer') x", conn);
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'observer'
+    UNION ALL
+    SELECT 'stat:' || s.stxname || ':' || s.xmin::text
+    FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace WHERE n.nspname = 'observer') x", conn);
         return (string)(await cmd.ExecuteScalarAsync())!;
     }
 

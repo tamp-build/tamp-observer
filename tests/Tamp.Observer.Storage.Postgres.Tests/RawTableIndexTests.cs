@@ -22,6 +22,9 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// TOBS-203: so do the issue environment breakdown, which then goes through the (project, fingerprint, time) indexes and
 /// visits only the Issue's occurrences in the window, and an environment's fingerprint counts, which then visit only the
 /// project's rows; both select what they did.
+/// TOBS-204: the startup schema apply creates statistics on each table's fingerprint expression, so once the table is
+/// analyzed the planner sees how few rows "has a fingerprint" keeps: the unnarrowed operation issues and the fingerprint
+/// counts go through the (project, fingerprint, ...) indexes and visit only the error occurrences.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -81,6 +84,18 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
                 Assert.Contains($"'{member}'::text) IS NOT NULL", where, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(TelemetryIndexes.SpanFingerprintStatistics, SpanTable)]
+    [InlineData(TelemetryIndexes.LogFingerprintStatistics, LogTable)]
+    public async Task The_schema_apply_creates_statistics_on_each_tables_fingerprint_expression(string statistics, string table)
+    {
+        // TOBS-204: over exactly the expression the reads compare, which is how Postgres matches statistics to a predicate.
+        await using var conn = new NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        Assert.Equal($"CREATE STATISTICS observer.{statistics} ON (data ->> 'Fingerprint'::text) FROM observer.{table}",
+            await StatisticsAsync(conn, statistics));
+    }
+
     [Fact]
     public async Task A_dropped_or_invalid_index_is_put_back_on_the_next_start()
     {
@@ -98,6 +113,9 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
                 await using var cmd = new NpgsqlCommand(sql, conn);
                 await cmd.ExecuteNonQueryAsync();
             }
+            // And an operator's DROP STATISTICS (TOBS-204).
+            await using var drop = new NpgsqlCommand($"DROP STATISTICS observer.{TelemetryIndexes.SpanFingerprintStatistics}", conn);
+            await drop.ExecuteNonQueryAsync();
         }
 
         using (var restarted = ObserverStore.For(_conn))
@@ -105,6 +123,20 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
 
         foreach (var name in names)
             Assert.True((await IndexAsync(name)).Valid, $"{name} was not put back valid");
+        await using var check = new NpgsqlConnection(_conn);
+        await check.OpenAsync();
+        foreach (var name in TelemetryIndexes.StatisticsNames)
+            Assert.NotNull(await StatisticsAsync(check, name));
+    }
+
+    /// <summary>The definition of the statistics object <paramref name="name"/> in the observer schema, or null.</summary>
+    private static async Task<string?> StatisticsAsync(NpgsqlConnection conn, string name)
+    {
+        await using var cmd = new NpgsqlCommand(@"
+SELECT pg_get_statisticsobjdef(s.oid) FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
+WHERE n.nspname = 'observer' AND s.stxname = @name", conn);
+        cmd.Parameters.AddWithValue("name", name);
+        return await cmd.ExecuteScalarAsync() as string;
     }
 
     [Fact]
@@ -122,6 +154,8 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
         var serviceRows = Rows(s => s.ServiceId == service);
         var versionRows = Rows(s => s.VersionId == version);
         var sessionRows = Rows(s => s.Attributes.GetValueOrDefault("tamp.session.id") == session);
+        var errorRows = Rows(s => s.Fingerprint is not null);
+        var windowErrorRows = Rows(s => s.Fingerprint is not null && InWindow(s.StartUnixNano));
         Bound[] Both(long max) => [new(SpanTable, max), new(LogTable, max)];
         string[] fingerprint = [TelemetryIndexes.SpanFingerprintIndex, TelemetryIndexes.LogFingerprintIndex];
         string[] sessions = [TelemetryIndexes.SpanSessionIndex, TelemetryIndexes.LogSessionIndex];
@@ -160,7 +194,9 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
                 Check(read, await ExplainAsync(conn, sql, parameters), bounds, indexes, failures);
         }
 
-        // The span reads that write their own SQL (TOBS-202): narrowed by service or release, through that index.
+        // The span reads that write their own SQL (TOBS-202): narrowed by service or release, through that index. The
+        // unnarrowed operation issues read the window's error spans only, through the (project, fingerprint, start)
+        // index, which the fingerprint statistics let the planner cost (TOBS-204).
         foreach (var (read, query, max, index) in new (string, SpanQuery, long, string)[]
                  {
                      ("span window", new SpanQuery(p, Window), windowRows, TelemetryIndexes.SpanProjectStartIndex),
@@ -168,15 +204,17 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
                      ("span window, by release", new SpanQuery(p, Window, VersionId: version), versionRows, versionIndex),
                  })
         {
-            foreach (var (name, (sql, bind)) in new[]
+            var unnarrowed = query.ServiceId is null && query.VersionId is null;
+            foreach (var (name, (sql, bind), bound, through) in new[]
                      {
-                         ("percentiles", MartenObservabilityStore.LatencyQuery(query)),
-                         ("operation issues", MartenObservabilityStore.OperationIssuesQuery(query)),
+                         ("percentiles", MartenObservabilityStore.LatencyQuery(query), max, index),
+                         ("operation issues", MartenObservabilityStore.OperationIssuesQuery(query),
+                             unnarrowed ? windowErrorRows : max, unnarrowed ? TelemetryIndexes.SpanFingerprintIndex : index),
                      })
             {
                 await using var cmd = new NpgsqlCommand(sql);
                 bind(cmd);
-                Check($"{name}, {read}", await ExplainAsync(conn, sql, cmd.Parameters), [new(SpanTable, max)], [index], failures);
+                Check($"{name}, {read}", await ExplainAsync(conn, sql, cmd.Parameters), [new(SpanTable, bound)], [through], failures);
             }
         }
 
@@ -184,9 +222,10 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
         // reads the Issue's occurrences in the window, one range over the (project, fingerprint, time) index of the table
         // it reads. The fingerprint counts read the project's error occurrences in any environment over all time: compared
         // as text they matched no project index and walked every project's rows; as uuid they visit only this project's.
-        // Postgres keeps no statistics on the fingerprint expression alone, so it cannot tell that "has a fingerprint"
-        // narrows, and costs the partial fingerprint index like the project's whole-table ones; which project index it
-        // takes is its choice, so the check is the rows visited.
+        // With the statistics on the fingerprint expression (TOBS-204) the planner knows "has a fingerprint" keeps the
+        // errors only, so the counts go through the (project, fingerprint, time) index too and visit the project's error
+        // occurrences; without them it costed that partial index like the whole-project ones and visited every row of
+        // the project.
         var issueRows = data.Spans.Count(s => s.ProjectId == p && s.Fingerprint == Fingerprint(p, 0) && InWindow(s.StartUnixNano));
         foreach (var table in new[] { SpanTable, LogTable })
         {
@@ -200,7 +239,7 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
             await using (var cmd = new NpgsqlCommand(sql))
             {
                 bind(cmd);
-                Check($"environment fingerprints, {table}", await ExplainAsync(conn, sql, cmd.Parameters), Both(projectRows), [], failures);
+                Check($"environment fingerprints, {table}", await ExplainAsync(conn, sql, cmd.Parameters), Both(errorRows), fingerprint, failures);
             }
         }
         Assert.True(failures.Count == 0, string.Join("\n\n", failures));
