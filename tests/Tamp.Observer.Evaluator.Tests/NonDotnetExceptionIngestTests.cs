@@ -1,0 +1,177 @@
+using System.Text.Json;
+using Google.Protobuf;
+using Marten;
+using Microsoft.Extensions.Logging.Abstractions;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Logs.V1;
+using OpenTelemetry.Proto.Resource.V1;
+using OpenTelemetry.Proto.Trace.V1;
+using Tamp.Observer.Domain;
+using Tamp.Observer.RawBucket.Abstractions;
+using Tamp.Observer.RawBucket.FileSpool;
+using Tamp.Observer.Storage.Postgres;
+using Tamp.Observer.Tests.Shared;
+using Xunit;
+
+namespace Tamp.Observer.Evaluator.Tests;
+
+/// <summary>
+/// TOBS-243 through the real pipeline: OTLP bytes landed on the spool, drained by the evaluator into Postgres. Per
+/// language, an exception recorded the SDK way (a span <c>exception</c> event), the same bug after a redeploy, and its
+/// log record land on one Issue, titled by type and throw site; the same type thrown elsewhere is a second Issue; and
+/// every stored occurrence carries its Issue's fingerprint.
+/// </summary>
+[Trait("Category", "Integration")]
+public sealed class NonDotnetExceptionIngestTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
+{
+    private string _conn = null!;
+    private IDocumentStore _store = null!;
+    private string _spoolDir = null!;
+    private int _spanId;
+
+    public async Task InitializeAsync()
+    {
+        _conn = await pg.CreateDatabaseAsync();
+        await RollupSchema.EnsureAsync(_conn);
+        _store = ObserverStore.For(_conn);
+        _spoolDir = Path.Combine(Path.GetTempPath(), "tobs-spool-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_spoolDir);
+    }
+
+    public async Task DisposeAsync()
+    {
+        _store.Dispose();
+        await pg.DropDatabaseAsync(_conn);
+        try { Directory.Delete(_spoolDir, recursive: true); } catch { /* best effort */ }
+    }
+
+    [Theory]
+    [InlineData("java", @"^java\.lang\.IllegalStateException in OrderService\.ship$")]
+    [InlineData("python", @"^orders\.service\.OrderNotFound in ship$")]
+    [InlineData("node", @"^TypeError in computeTotals$")]
+    // A Go error is titled by a sample message, from whichever occurrence the spool drained first.
+    [InlineData("go", @"^ship order (1042|77): load: sql: no rows in result set$")]
+    public async Task One_bug_is_one_issue_and_another_throw_site_is_another(string language, string titlePattern)
+    {
+        var (first, redeployed, otherSite) = language switch
+        {
+            "java" => (NonDotnetExceptions.Java(), NonDotnetExceptions.Java(shipLine: 93, orderId: "77"), NonDotnetExceptions.Java(otherSite: true)),
+            "python" => (NonDotnetExceptions.Python(), NonDotnetExceptions.Python(raiseLine: 52, orderId: "77"), NonDotnetExceptions.Python(otherSite: true)),
+            "node" => (NonDotnetExceptions.Node(), NonDotnetExceptions.Node(line: 26, property: "subtotal"), NonDotnetExceptions.Node(otherSite: true)),
+            _ => (NonDotnetExceptions.Go(), NonDotnetExceptions.Go(line: 61, orderId: "77"), NonDotnetExceptions.Go(otherSite: true)),
+        };
+        await SeedProjectAsync("acme");
+        var service = "orders-" + language;
+
+        LandSpan(service, first);
+        LandSpan(service, redeployed);
+        LandLog(service, first);
+        LandSpan(service, otherSite);
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(4, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var issues = await q.Query<Issue>().ToListAsync();
+        Assert.Equal(2, issues.Count);
+        Assert.All(issues, i => Assert.Equal(first.Type, i.ErrorType));
+        var bug = Assert.Single(issues, i => i.Count == 3);
+        var other = Assert.Single(issues, i => i.Count == 1);
+        Assert.Matches(titlePattern, bug.Title);
+        Assert.NotEqual(bug.Fingerprint, other.Fingerprint);
+
+        var spans = await q.Query<IngestedSpan>().ToListAsync();
+        var logs = await q.Query<IngestedLog>().ToListAsync();
+        Assert.Equal(2, spans.Count(s => s.Fingerprint == bug.Fingerprint));
+        Assert.Equal(bug.Fingerprint, Assert.Single(logs).Fingerprint);
+        Assert.Equal(other.Fingerprint, Assert.Single(spans, s => s.Fingerprint != bug.Fingerprint).Fingerprint);
+    }
+
+    private void LandSpan(string service, ExceptionFixture exception)
+    {
+        var id = ++_spanId;
+        var span = new Span
+        {
+            TraceId = ByteString.CopyFrom(Enumerable.Repeat((byte)id, 16).ToArray()),
+            SpanId = ByteString.CopyFrom(Enumerable.Repeat((byte)id, 8).ToArray()),
+            Name = "POST /orders/ship",
+            Kind = Span.Types.SpanKind.Server,
+            StartTimeUnixNano = (ulong)(1000 * id),
+            EndTimeUnixNano = (ulong)(1000 * id + 100),
+            Status = new Status { Code = Status.Types.StatusCode.Error, Message = exception.Message },
+        };
+        // Every SDK records an exception as a span event named "exception" (ADR 0015 section 6).
+        var e = new Span.Types.Event { Name = "exception", TimeUnixNano = (ulong)(1000 * id + 50) };
+        e.Attributes.AddRange(ExceptionAttributes(exception));
+        span.Events.Add(e);
+        var data = new TracesData
+        {
+            ResourceSpans = { new ResourceSpans { Resource = Resource(service), ScopeSpans = { new ScopeSpans { Spans = { span } } } } },
+        };
+        Land("traces", data.ToByteArray());
+    }
+
+    private void LandLog(string service, ExceptionFixture exception)
+    {
+        var record = new LogRecord
+        {
+            TimeUnixNano = 5000,
+            SeverityNumber = SeverityNumber.Error,
+            SeverityText = "ERROR",
+            Body = new AnyValue { StringValue = "request failed" },
+        };
+        record.Attributes.AddRange(ExceptionAttributes(exception));
+        var data = new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { Resource = Resource(service), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        };
+        Land("logs", data.ToByteArray());
+    }
+
+    private static IEnumerable<KeyValue> ExceptionAttributes(ExceptionFixture exception)
+    {
+        yield return Attr(ResourceKeys.ExceptionType, exception.Type);
+        yield return Attr(ResourceKeys.ExceptionMessage, exception.Message);
+        if (exception.Stacktrace is not null)
+            yield return Attr(ResourceKeys.ExceptionStacktrace, exception.Stacktrace);
+    }
+
+    private async Task SeedProjectAsync(string key)
+    {
+        await using var s = _store.LightweightSession();
+        s.Store(new Project { Key = key, Name = key, CreatedAtUtc = DateTimeOffset.UtcNow });
+        await s.SaveChangesAsync();
+    }
+
+    private static Resource Resource(string service)
+    {
+        var resource = new Resource();
+        resource.Attributes.Add(Attr(ResourceKeys.ProjectKey, "acme"));
+        resource.Attributes.Add(Attr(ResourceKeys.ServiceName, service));
+        resource.Attributes.Add(Attr(ResourceKeys.ServiceVersion, "v1"));
+        resource.Attributes.Add(Attr(ResourceKeys.DeploymentEnvironment, "prod"));
+        return resource;
+    }
+
+    private static KeyValue Attr(string key, string value) =>
+        new() { Key = key, Value = new AnyValue { StringValue = value } };
+
+    private void Land(string signal, byte[] payload)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var payloadName = $"{id}.{signal}.otlp";
+        File.WriteAllBytes(Path.Combine(_spoolDir, payloadName), payload);
+        var env = new RawEnvelope
+        {
+            ReceiptId = id,
+            ReceivedAt = DateTimeOffset.UtcNow,
+            Source = "otlp",
+            Signal = signal,
+            Format = "otlp-proto",
+            PayloadFile = payloadName,
+            PayloadBytes = payload.Length,
+        };
+        // Envelope last, mirroring the exporter's completeness ordering.
+        File.WriteAllBytes(Path.Combine(_spoolDir, $"{id}.{signal}.json"), JsonSerializer.SerializeToUtf8Bytes(env));
+    }
+}

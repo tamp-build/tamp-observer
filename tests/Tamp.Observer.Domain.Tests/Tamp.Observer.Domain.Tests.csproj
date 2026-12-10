@@ -18,4 +18,8 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\NonDotnetExceptions.cs" Link="Shared\NonDotnetExceptions.cs" />
+  </ItemGroup>
+
 </Project>

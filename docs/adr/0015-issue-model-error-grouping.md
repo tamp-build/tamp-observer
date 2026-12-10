@@ -55,7 +55,8 @@ folds that form into the attribute form on admit.
 
 The fingerprint is a stable hash over `ServiceId` plus a **grouping key**, chosen in priority order:
 
-1. `exception.type` (plus a normalized message / top frame when present), spelled one way per section 7, else
+1. `exception.type` (plus a normalized message / top frame when present, section 8), spelled one way per
+   section 7, else
 2. on a span, an `error.type` that names an exception type (section 7), else
 3. the span `Name` + status message, or the log's normalized body.
 
@@ -141,6 +142,41 @@ type name, while the old Issue keeps its history and stops receiving occurrences
 short .NET type name from the OTel log exporter, spans and logs keyed by a closed generic name from a
 non-connector sender, and error spans with a qualifying `error.type` and no `exception.type`, which were
 keyed by span name and status message. Types the connector states, and non-.NET short names, are unchanged.
+
+### 8. Throw site and message for Java, Python, Node.js and Go (TOBS-243)
+
+The type alone is too coarse outside .NET: a Node service throws `TypeError` from a hundred places, every Go
+`errors.New` error is `*errors.errorString`, and a Python `KeyError` says nothing about where. So a typed
+exception whose `exception.stacktrace` is one of these languages' also groups by its **throw site**, and a Go
+error by its message:
+
+* **Parsing** (`ExceptionStack`, shared with the stack-trace panel so both see the same frames) recognizes each
+  SDK's format: Java `Throwable.printStackTrace()` (`"\tat pkg.Class.method(File.java:42)"`, `Caused by:`,
+  `Suppressed:`, `... N more`), Python `traceback.format_exception()` (most recent call last, chained blocks
+  after "During handling of the above exception" or "The above exception was the direct cause"), Node.js
+  `err.stack` (V8 frames over local paths) and a Go goroutine dump (function line, then `\tfile.go:line +0x..`).
+* **The recorded exception's own frames** are the ones read: Java's before the first `Caused by:`, Python's last
+  block, Go's first goroutine below its last `panic(...)` frame, so a recovered panic is sited where it panicked.
+* **In-app** excludes each language's standard library and dependencies: `java.*`, `jdk.*`, JDK modules and
+  common framework packages; `site-packages`, `dist-packages`, `lib/pythonX` and `<frozen ...>`;
+  `node_modules` and `node:` internals; Go's standard library packages, the module cache (`/pkg/mod/`,
+  `module@vX`) and `vendor/`, which also drops the SDK's own `recordStackTrace` frames.
+* **The site** is the innermost in-app frame, else the innermost frame, **without its line**: the function for
+  Java (lambda and anonymous class numbers normalized) and Go (closure numbers normalized), file name and
+  function for Python and Node. The key is `type|frame:site`, and a new Issue is titled `type in function`.
+* **Go errors** (a type with a leading `*` or a `/`, which `typeStr` writes and no other language does) add
+  `|message:` and the message normalized as a log body is, and are titled by the message's first line, because
+  the type rarely names the error and one recording site often records every error a service returns. With the
+  SDK default of no stack, a Go error groups by type and message alone.
+
+**.NET and browser exceptions keep grouping by type alone**, and their fingerprints are unchanged byte for
+byte: a .NET stack is never given a site (splitting every existing .NET Issue is not acceptable), and a
+browser stack's frames are minified, so their names and file hashes change with every release. A stack with
+no frames keeps the type-only key too. Existing Issues of the four languages regroup once, as in section 7.
+
+Known gaps: the stack is where Go's `RecordError` was called, not where the error was made; a truncated stack
+(Go's 2048-byte buffer, a Java attribute length limit) is sited from whatever frames survive; a Java nested
+type is `Outer.Inner` on spans (`getCanonicalName`) and may be `Outer$Inner` from other senders.
 
 ## Consequences
 

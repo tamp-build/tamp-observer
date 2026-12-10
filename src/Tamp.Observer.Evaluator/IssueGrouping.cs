@@ -20,6 +20,11 @@ public readonly record struct IssueKey(string? ErrorType, string Title, string G
 /// <c>exception.type</c> attribute when present, else, on a span, an <c>error.type</c> that names an exception type.
 /// Without either, a span groups by name and normalized status message (TOBS-144) and a log by category and
 /// normalized body (TOBS-42).
+/// <para>A typed exception from a Java, Python, Go or Node.js sender also groups by its throw site, the innermost
+/// in-app frame of its <c>exception.stacktrace</c> without the line (<see cref="ExceptionStack.ThrowSiteOf(string?)"/>),
+/// and a Go error, whose type rarely names the error (<see cref="ExceptionTypeName.IsGoErrorType"/>), by its
+/// normalized message too (TOBS-243). A .NET or browser exception groups by type alone, as before: every existing .NET
+/// fingerprint is unchanged.</para>
 /// </remarks>
 public static class IssueGrouping
 {
@@ -29,7 +34,9 @@ public static class IssueGrouping
         ArgumentNullException.ThrowIfNull(span);
         var type = ExceptionType(span.Attributes)
                    ?? ExceptionTypeName.FromErrorType(span.Attributes.GetValueOrDefault(ResourceKeys.ErrorType));
-        return new IssueKey(type, type ?? span.Name, type ?? $"{span.Name}|{StatusKey(span.StatusMessage)}");
+        return type is not null
+            ? Typed(type, span.Attributes)
+            : new IssueKey(null, span.Name, $"{span.Name}|{StatusKey(span.StatusMessage)}");
     }
 
     /// <summary>
@@ -48,9 +55,46 @@ public static class IssueGrouping
         // Group by error CLASS: the fingerprint is over the category + the literal-parameterized message, so repeated
         // occurrences collapse into one Issue (TOBS-42). Title keeps a readable sample line.
         return type is not null
-            ? new IssueKey(type, type, type)
+            ? Typed(type, log.Attributes)
             : new IssueKey(null, LogGrouping.Title(log.Body),
                 LogGrouping.Key(log.Body, log.Attributes.GetValueOrDefault(ResourceKeys.LogCategory)));
+    }
+
+    /// <summary>The longest Issue title built from a type and a throw site.</summary>
+    internal const int MaxTitleLength = 200;
+
+    /// <summary>
+    /// The key of an exception of <paramref name="type"/>. The type alone, as it always was, unless the stack is a
+    /// Java, Python, Go or Node.js one with a throw site, or the type is a Go error type with a message:
+    /// <list type="bullet">
+    /// <item>key <c>type|frame:site</c>, title <c>type in function</c>, when there is a throw site;</item>
+    /// <item><c>|message:normalized message</c> appended for a Go error, titled by the message's first line, since
+    /// one Go error type covers every <c>errors.New</c> and one recording site often covers every error a service
+    /// returns.</item>
+    /// </list>
+    /// </summary>
+    private static IssueKey Typed(string type, IReadOnlyDictionary<string, string> attributes)
+    {
+        var site = ExceptionStack.ThrowSiteOf(attributes.GetValueOrDefault(ResourceKeys.ExceptionStacktrace));
+        var message = ExceptionTypeName.IsGoErrorType(type) ? attributes.GetValueOrDefault(ResourceKeys.ExceptionMessage) : null;
+        var byMessage = !string.IsNullOrWhiteSpace(message);
+        if (site is null && !byMessage)
+            return new IssueKey(type, type, type);
+
+        var key = type;
+        if (site is not null)
+            key += "|frame:" + site.Signature;
+        if (byMessage)
+            key += "|message:" + LogGrouping.Normalize(message);
+        var title = byMessage ? LogGrouping.Title(FirstLine(message!)) : $"{type} in {site!.Function}";
+        return new IssueKey(type, title.Length <= MaxTitleLength ? title : title[..MaxTitleLength], key);
+    }
+
+    private static string FirstLine(string text)
+    {
+        var trimmed = text.Trim();
+        var eol = trimmed.IndexOfAny(['\r', '\n']);
+        return eol > 0 ? trimmed[..eol] : trimmed;
     }
 
     private static string? ExceptionType(IReadOnlyDictionary<string, string> attributes) =>

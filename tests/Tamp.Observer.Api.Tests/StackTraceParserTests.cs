@@ -1,4 +1,5 @@
 using Tamp.Observer.Api;
+using Tamp.Observer.Tests.Shared;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -90,5 +91,44 @@ public sealed class StackTraceParserTests
     public void A_bare_at_with_nothing_after_it_is_not_a_frame()
     {
         Assert.Empty(StackTraceParser.Parse("   at "));
+    }
+
+    // TOBS-243: the panel reads the same frames Issue grouping does, for every language the OTel SDKs record.
+
+    [Fact]
+    public void A_java_trace_shows_function_file_and_line_with_library_frames_set_apart()
+    {
+        var frames = StackTraceParser.Parse(NonDotnetExceptions.Java().Stacktrace);
+
+        Assert.Equal(("com.example.orders.OrderService.ship", "OrderService.java", 87, true), (frames[0].Function, frames[0].File, frames[0].Line, frames[0].InApp));
+        Assert.Equal(("java.lang.Thread.run", "Thread.java", 1583, false), (frames[9].Function, frames[9].File, frames[9].Line, frames[9].InApp));
+    }
+
+    [Fact]
+    public void A_python_traceback_shows_function_file_and_line_with_library_frames_set_apart()
+    {
+        var frames = StackTraceParser.Parse(NonDotnetExceptions.Python().Stacktrace);
+
+        Assert.Equal(("wsgi_app", "app.py", 1473, false), (frames[2].Function, frames[2].File, frames[2].Line, frames[2].InApp));
+        Assert.Equal(("ship", "service.py", 37, true), (frames[5].Function, frames[5].File, frames[5].Line, frames[5].InApp));
+        Assert.All(frames, f => Assert.Null(f.Column));
+    }
+
+    [Fact]
+    public void A_go_stack_shows_function_file_and_line_with_library_frames_set_apart()
+    {
+        var frames = StackTraceParser.Parse(NonDotnetExceptions.Go().Stacktrace);
+
+        Assert.Equal(("go.opentelemetry.io/otel/sdk/trace.recordStackTrace", "span.go", 452, false), (frames[0].Function, frames[0].File, frames[0].Line, frames[0].InApp));
+        Assert.Equal(("example.com/orders/internal/service.(*OrderService).Ship", "orders.go", 57, true), (frames[2].Function, frames[2].File, frames[2].Line, frames[2].InApp));
+    }
+
+    [Fact]
+    public void A_node_stack_is_not_offered_for_source_maps()
+    {
+        var parsed = StackTraceParser.ParseFrames(NonDotnetExceptions.Node().Stacktrace);
+
+        Assert.Equal(("computeTotals", "totals.js", 18, 27), (parsed[0].View.Function, parsed[0].View.File, parsed[0].View.Line, parsed[0].View.Column));
+        Assert.DoesNotContain(parsed, p => p.Minifiable);
     }
 }

@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Marten;
 using Tamp.Observer.Domain;
 using Tamp.Observer.Storage.Abstractions;
@@ -6,9 +5,10 @@ using Tamp.Observer.Storage.Abstractions;
 namespace Tamp.Observer.Api;
 
 // Stack traces for the issue-detail panel (TOBS-27). StackTraceParser turns a raw exception.stacktrace string (as
-// captured on the occurrence: a .NET ToString(), a V8 Error.stack, or a Gecko/WebKit "fn@url:line:col" stack)
-// into structured frames. StackTraceSymbolication then de-minifies the browser frames against the source maps
-// uploaded for the release the occurrence came from (ADR 0017), adding source context where the map embeds it.
+// captured on the occurrence: a .NET ToString(), a V8 Error.stack, a Gecko/WebKit "fn@url:line:col" stack, or a
+// Java, Python or Go trace, TOBS-243) into structured frames. StackTraceSymbolication then de-minifies the browser
+// frames against the source maps uploaded for the release the occurrence came from (ADR 0017), adding source context
+// where the map embeds it.
 
 /// <summary>
 /// A parsed (and, where an artifact exists, symbolicated) stack trace. <see cref="Symbolicated"/> is true when
@@ -37,23 +37,8 @@ public sealed record SourceContextView(int StartLine, IReadOnlyList<string> Line
 /// <summary>The release an occurrence belongs to: the scope symbol artifacts are looked up in (ADR 0017).</summary>
 public sealed record ReleaseScope(Guid ProjectId, Guid ServiceId, Guid VersionId, string? Version);
 
-public static partial class StackTraceParser
+public static class StackTraceParser
 {
-    // .NET:  "   at Ns.Type.Method(ArgType a) in C:\path\File.cs:line 42"
-    [GeneratedRegex(@"^\s*at\s+(?<fn>.+?)(?:\s+in\s+(?<file>.+):line\s+(?<line>\d+))?\s*$")]
-    private static partial Regex DotNet();
-
-    // V8:  "    at fn (https://host/app.js:12:34)"  or  "    at https://host/app.js:12:34"
-    [GeneratedRegex(@"^\s*at\s+(?:(?<fn>.+?)\s+\()?(?<file>[^\s()]+?):(?<line>\d+):(?<col>\d+)\)?\s*$")]
-    private static partial Regex Js();
-
-    // Gecko / WebKit:  "fn@https://host/app.js:12:34"  or  "@https://host/app.js:12:34"
-    [GeneratedRegex(@"^\s*(?<fn>[^@]*)@(?<file>\S+?):(?<line>\d+):(?<col>\d+)\s*$")]
-    private static partial Regex Gecko();
-
-    private static readonly string[] Framework =
-        ["System.", "Microsoft.", "Npgsql.", "node:", "node_modules", "internal/", "anonymous"];
-
     /// <summary>
     /// A parsed frame plus whether it is a browser-loaded script frame a source map could apply to, and for those
     /// the origin ("https://host[:port]") the script was served from.
@@ -62,62 +47,20 @@ public static partial class StackTraceParser
 
     public static IReadOnlyList<StackFrameView> Parse(string? raw) => ParseFrames(raw).Select(p => p.View).ToList();
 
-    internal static IReadOnlyList<ParsedFrame> ParseFrames(string? raw)
+    // The frames come from the shared parser (ExceptionStack), which also reads Java, Python and Go traces (TOBS-243)
+    // and is what Issue grouping reads a throw site from, so the panel and the fingerprint see the same frames.
+    internal static IReadOnlyList<ParsedFrame> ParseFrames(string? raw) =>
+        ExceptionStack.Parse(raw).Frames.Select(ToParsedFrame).ToList();
+
+    private static ParsedFrame ToParsedFrame(StackFrameInfo f)
     {
-        if (string.IsNullOrWhiteSpace(raw))
-            return [];
-        var frames = new List<ParsedFrame>();
-        foreach (var line in raw.Split('\n'))
-        {
-            var text = line.TrimEnd('\r');
-            if (string.IsNullOrWhiteSpace(text))
-                continue;
-            if (ParseLine(text) is { } frame)
-                frames.Add(frame);
-        }
-        return frames;
-    }
-
-    private static ParsedFrame? ParseLine(string text)
-    {
-        if (!text.TrimStart().StartsWith("at ", StringComparison.Ordinal))
-        {
-            var gecko = Gecko().Match(text);
-            if (!gecko.Success)
-                return null;
-            var name = gecko.Groups["fn"].Value.Trim();
-            return Script(name.Length > 0 ? name : "(anonymous)", gecko);
-        }
-
-        // A V8 frame ends in ":line:column", which a .NET frame never does, so a scheme-less script path
-        // ("at foo (app.js:12:34)") is still a script frame.
-        var js = Js().Match(text);
-        if (js.Success)
-            return Script(js.Groups["fn"].Success ? js.Groups["fn"].Value : "(anonymous)", js);
-
-        var net = DotNet().Match(text);
-        if (!net.Success)
-            return null;
-        var fn = net.Groups["fn"].Value.Trim();
-        var path = net.Groups["file"].Success ? net.Groups["file"].Value : null;
-        int? ln = net.Groups["line"].Success && int.TryParse(net.Groups["line"].Value, out var l) ? l : null;
-        // Classify on the full path, before it is shortened for display.
-        return new ParsedFrame(new StackFrameView(fn, path is null ? null : FileKey(path), ln, IsInApp(fn, path), null, false, null, null), false);
-    }
-
-    private static ParsedFrame Script(string fn, Match m)
-    {
-        var raw = m.Groups["file"].Value;
-        var file = FileKey(raw);
-        int? ln = int.TryParse(m.Groups["line"].Value, out var l) ? l : null;
-        int? col = int.TryParse(m.Groups["col"].Value, out var c) ? c : null;
-        // In-app classification uses the full path (raw), before it is shortened for display. Only scripts a
-        // browser loaded over http(s) are candidates for a source map: node: internals and local file paths
-        // are not minified bundles, and reporting them as "missing a map" would be noise.
-        var minifiable = ln is not null && col is not null
-            && (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
-        return new ParsedFrame(
-            new StackFrameView(fn, file, ln, IsInApp(fn, raw), col, false, null, null), minifiable, minifiable ? Origin(raw) : null);
+        // In-app classification used the full path, before it is shortened for display here. Only scripts a browser
+        // loaded over http(s) are candidates for a source map: node: internals and local file paths are not minified
+        // bundles, and reporting them as "missing a map" would be noise.
+        var minifiable = f.Script && f.Line is not null && f.Column is not null
+            && (f.File!.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || f.File.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+        var view = new StackFrameView(f.Function, f.File is null ? null : FileKey(f.File), f.Line, f.InApp, f.Column, false, null, null);
+        return new ParsedFrame(view, minifiable, minifiable ? Origin(f.File!) : null);
     }
 
     /// <summary>The scheme, host and port of an http(s) script URL, normalised ("https://Host:443/a.js" -> "https://host").</summary>
@@ -127,9 +70,7 @@ public static partial class StackTraceParser
             : null;
 
     /// <summary>True unless the function or file looks like runtime/framework/vendor code.</summary>
-    public static bool IsInApp(string function, string? file) =>
-        !Framework.Any(p => function.StartsWith(p, StringComparison.OrdinalIgnoreCase)
-                            || (file?.Contains(p, StringComparison.OrdinalIgnoreCase) ?? false));
+    public static bool IsInApp(string function, string? file) => ExceptionStack.IsInApp(function, file);
 
     /// <summary>
     /// The generated-file key a frame and a symbol artifact are matched on: the last path/URL segment with any
