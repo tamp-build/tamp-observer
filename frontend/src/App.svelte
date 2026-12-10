@@ -83,11 +83,15 @@
       // masking policy. Strict keeps what debugging the UI needs (layout, navigation, clicks, network rows).
       // Only when the API names a project for the UI's own telemetry (TOBS-142): with none configured there is
       // nowhere to land, and recording anyway posted every chunk to a key that does not exist (401 on every load).
-      if (cfg.clientProjectKey) {
+      // And only when the deployment pre-approves it (ADR 0011 section 4, OBSERVER_SELF_REPLAY_CONSENT): the UI is its
+      // own host app and renders no consent prompt, so without that verdict nothing could ever be sent and there is
+      // nothing worth buffering. With it, the replay is buffered in memory and sent only once the server triggers this
+      // session, like any embedder's.
+      if (cfg.clientProjectKey && cfg.clientReplayPreapproved) {
         recording = startRecording(
           cfg.clientProjectKey,
           { environment: environmentFromServer() ? cfg.environment : null, version: __TAMP_WEB_VERSION__ },
-          { maskingLevel: "strict" },
+          { maskingLevel: "strict", consent: () => true },
         );
       }
       // Land the user back where they were before the IdP round-trip, if anywhere (TOBS-40).

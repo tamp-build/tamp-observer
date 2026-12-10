@@ -5,6 +5,8 @@ const browser = vi.hoisted(() => ({
   stop: vi.fn(),
   sessionId: vi.fn(() => "session-1234"),
   reportError: vi.fn(),
+  onRecordingRequested: vi.fn(),
+  replayState: vi.fn(() => null),
 }));
 vi.mock("./browser", () => browser);
 
@@ -66,5 +68,8 @@ describe("the Blazor JS initializer", () => {
     expect(g.stop).toBe(browser.stop);
     expect(g.sessionId).toBe(browser.sessionId);
     expect(g.reportError).toBe(browser.reportError);
+    // A host that asks its users for replay consent registers its handler here (ADR 0011).
+    expect(g.onRecordingRequested).toBe(browser.onRecordingRequested);
+    expect(g.replayState).toBe(browser.replayState);
   });
 });

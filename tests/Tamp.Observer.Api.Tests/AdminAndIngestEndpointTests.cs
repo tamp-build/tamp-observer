@@ -154,6 +154,21 @@ public sealed class AdminAndIngestEndpointTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    /// <summary>ADR 0011 section 3: the recorder asks for its directive by session id, a UUID it minted; anything else is
+    /// refused before any lookup.</summary>
+    [Fact]
+    public async Task A_replay_directive_for_a_session_that_is_not_a_uuid_is_a_bad_request()
+    {
+        using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(ProjectKeyHeader, "any-key");
+
+        var response = await client.GetAsync("/ingest/replay/policy?session=nope");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("session", await response.Content.ReadAsStringAsync());
+    }
+
     /// <summary>TOBS-192: a blank key names no project, so every front door refuses it before any lookup. Added
     /// without validation so the blank value reaches the API as sent.</summary>
     [Theory]

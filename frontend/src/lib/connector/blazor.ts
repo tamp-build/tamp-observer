@@ -11,10 +11,12 @@
 // through JS interop after its first render instead; start() is idempotent either way.
 //
 // The module also publishes `globalThis.TampObserver` for .NET interop: the WebAssembly logger forwards .NET
-// exceptions through TampObserver.reportError, and the HttpClient handler reads TampObserver.sessionId.
-import { reportError, sessionId, start, stop } from "./browser";
+// exceptions through TampObserver.reportError, and the HttpClient handler reads TampObserver.sessionId. A host that asks
+// its users for replay consent (ADR 0011) registers its handler with TampObserver.onRecordingRequested.
+import { onRecordingRequested, replayState, reportError, sessionId, start, stop } from "./browser";
 
-export { reportError, sessionId, start, stop } from "./browser";
+export { onRecordingRequested, replayState, reportError, sessionId, start, stop } from "./browser";
+export type { RecordingRequest, RecordingRequestHandler } from "./browser";
 
 /** The id of the JSON script element the component renders. */
 export const CONFIG_ELEMENT_ID = "tamp-observer-config";
@@ -56,6 +58,15 @@ export interface TampObserverGlobal {
   stop: typeof stop;
   sessionId: typeof sessionId;
   reportError: typeof reportError;
+  onRecordingRequested: typeof onRecordingRequested;
+  replayState: typeof replayState;
 }
 
-(globalThis as unknown as { TampObserver?: TampObserverGlobal }).TampObserver = { start, stop, sessionId, reportError };
+(globalThis as unknown as { TampObserver?: TampObserverGlobal }).TampObserver = {
+  start,
+  stop,
+  sessionId,
+  reportError,
+  onRecordingRequested,
+  replayState,
+};

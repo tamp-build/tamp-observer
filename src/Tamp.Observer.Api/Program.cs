@@ -129,6 +129,8 @@ builder.Services.AddSingleton(TimeProvider.System);
 var selfOtlp = Environment.GetEnvironmentVariable("OBSERVER_SELF_OTLP");
 // The project and environment it reports under; empty counts as unset (TOBS-184).
 var (selfProject, selfEnv) = SelfTelemetrySettings.From(Environment.GetEnvironmentVariable);
+// Whether the deployment pre-approves the UI's own replay (ADR 0011 section 4); an unknown value fails startup.
+var selfReplayPreapproved = SelfTelemetrySettings.ReplayPreapproved(Environment.GetEnvironmentVariable);
 // OTLP/HTTP endpoint for relaying browser telemetry (ADR 0018): browsers cannot carry the Access-gated OTLP
 // endpoint, so the API relays client events to the collector's HTTP receiver. Default: the gRPC collector host
 // on the HTTP port (collectors expose both), overridable explicitly. Empty counts as unset (TOBS-183).
@@ -315,7 +317,8 @@ app.MapGet("/config.json", () =>
             oidcClientId,
             // The project the SPA reports its own errors/replay under; empty disables the client sink (no relay).
             ClientProjectKey: selfOtlpHttp is not null ? selfProject : string.Empty,
-            Environment: selfEnv)))
+            Environment: selfEnv,
+            ClientReplayPreapproved: selfReplayPreapproved)))
     .AllowAnonymous()
     .WithName("SpaConfig");
 
@@ -324,7 +327,8 @@ app.MapOpenApi();
 
 // The session/replay front door (ADR 0009/0010): a separate ingestion path from OTLP, authed by the project
 // key the browser SDK holds (not an OIDC user token), accepting bursty rrweb event chunks over the session's
-// life. Metadata advances in the analytical store; the event firehose goes to the blob store.
+// life. Metadata advances in the analytical store; the event firehose goes to the blob store. A chunk is stored only
+// for a session the server flagged for recording, and only with the host's consent verdict (ADR 0011).
 app.MapPost("/ingest/replay", async (
         HttpContext http,
         IDocumentStore docs,
@@ -346,13 +350,17 @@ app.MapPost("/ingest/replay", async (
             return Results.BadRequest(invalid);
 
         await using var qs = docs.QuerySession();
-        if (await ReplayMaskingPolicy.ResolveAsync(qs, key, ct) is not { } front)
+        if (await ReplayFrontDoor.ResolveAsync(qs, key, body!.SessionId, ct) is not { } front)
             return Results.Unauthorized();
         // Masking below strict is a loosening (ADR 0002/0010, TOBS-107): under enforcing (or a locked floor) a chunk
         // that does not state strict is refused before anything is stored. 403, not 422: the chunk is well-formed and
         // the key is valid; the project's posture forbids it, and no edit of this payload can make its events strict.
         if (ReplayMaskingPolicy.Refusal(front.Gate, body!.Attributes) is { } refused)
             return Results.Problem(refused, statusCode: StatusCodes.Status403Forbidden, title: "Replay masking below strict is refused");
+        // Server-triggered, consented capture (ADR 0011): nothing is stored for a session the server did not flag, and
+        // nothing without the host's consent verdict. 403 for the same reason as above: the posture forbids it.
+        if (ReplayCapturePolicy.Refusal(front.Gate, front.Triggered, body.Attributes) is { } withheld)
+            return Results.Problem(withheld.Detail, statusCode: StatusCodes.Status403Forbidden, title: withheld.Title);
 
         try
         {
@@ -380,20 +388,26 @@ app.MapPost("/ingest/replay", async (
 // The replay masking floor for the project behind a front-door key (TOBS-107): the recorder asks before it records
 // and never records below it. Anonymous like the front door itself and keyed the same way; it reveals only whether
 // the project enforces strict masking, which any capture refused at the front door would learn anyway.
-app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs, CancellationToken ct) =>
+// It is also the recorder's pull channel (ADR 0011 section 3): asked with `?session=<its session id>` every few seconds
+// while it buffers, it answers `record: true` once the server has flagged that session. A session id is a UUID the
+// browser minted, so the answer tells nothing to anyone who does not already hold it.
+app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs, string? session, CancellationToken ct) =>
     {
         // Trimmed (TOBS-192): a padded key names the same project as the bare one.
         var key = Project.NormalizeKey(http.Request.Headers["X-Tamp-Project-Key"].ToString());
         if (key is null)
             return Results.Unauthorized();
+        if (session is not null && !Guid.TryParse(session, out _))
+            return Results.BadRequest("session must be a UUID");
         await using var qs = docs.QuerySession();
-        if (await ReplayMaskingPolicy.ResolveAsync(qs, key, ct) is not { } front)
+        if (await ReplayFrontDoor.ResolveAsync(qs, key, session, ct) is not { } front)
             return Results.Unauthorized();
-        return Results.Ok(ReplayMaskingPolicy.Describe(front.Gate));
+        return Results.Ok(ReplayCapturePolicy.Directive(ReplayMaskingPolicy.Describe(front.Gate), front.Triggered));
     })
     .AllowAnonymous()
     .WithName("ReplayPolicy")
     .Produces<ReplayPolicyResponse>()
+    .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status401Unauthorized);
 
 // Browser telemetry relay (ADR 0018): the SPA and the embedded connectors capture browser errors and ship them here;

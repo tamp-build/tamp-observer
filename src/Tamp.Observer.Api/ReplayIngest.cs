@@ -8,7 +8,7 @@ namespace Tamp.Observer.Api;
 
 /// <summary>
 /// The session attributes a capture may state about itself (TOBS-63): what masking it applied, which identity
-/// mode it ran under, and where it ran (the Service, Environment and Version). They drive the replay header's privacy pills and tags, so the front door
+/// mode it ran under, the host's consent verdict (ADR 0011), and where it ran (the Service, Environment and Version). They drive the replay header's privacy pills and tags, so the front door
 /// only keeps values it can vouch for the shape of. Anything else is dropped, and a key that is absent stays
 /// unknown: the server never fills in a privacy claim on the capture's behalf.
 /// </summary>
@@ -20,6 +20,12 @@ public static partial class ReplaySessionAttributes
     public const string Environment = "deployment.environment";
     public const string Version = "service.version";
     public const string Viewport = "browser.viewport";
+    /// <summary>The host's consent verdict for transmitting the session (ADR 0011 section 4).</summary>
+    public const string Consent = "tamp.replay.consent";
+
+    /// <summary>Consent verdicts a capture can state. Only an approval is ever sent: a session the host declined
+    /// transmits nothing.</summary>
+    public static readonly IReadOnlySet<string> ConsentVerdicts = new HashSet<string>(StringComparer.Ordinal) { "granted" };
 
     /// <summary>Masking levels a capture can claim (ADR 0010 section 5). "inputs" masks input values only.</summary>
     public static readonly IReadOnlySet<string> MaskingLevels = new HashSet<string>(StringComparer.Ordinal)
@@ -58,6 +64,7 @@ public static partial class ReplaySessionAttributes
             {
                 case Masking when MaskingLevels.Contains(v.ToLowerInvariant()):
                 case Identity when IdentityModes.Contains(v.ToLowerInvariant()):
+                case Consent when ConsentVerdicts.Contains(v.ToLowerInvariant()):
                     kept[key] = v.ToLowerInvariant();
                     break;
                 case Environment or Version when IsLabel(v):

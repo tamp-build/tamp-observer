@@ -1,5 +1,5 @@
 import { record } from "rrweb";
-import { captureAttributes, type CaptureContext } from "./session-attributes";
+import { captureAttributes, CONSENT_ATTRIBUTE, CONSENT_GRANTED, type CaptureContext } from "./session-attributes";
 import { CONSOLE_TAG, NETWORK_TAG, scrubUrl, hookConsole, hookFetch, type ConsoleTarget, type FetchHolder } from "./capture";
 import {
   consoleText,
@@ -10,16 +10,32 @@ import {
   type MaskingLevel,
 } from "./masking";
 import { byteLength, ingestDeadline, REPLAY_KEEPALIVE_BUDGET_BYTES } from "../ingestBudget";
+import { CaptureRing } from "./ring";
 
 // Client-side session recording (ADR 0010): rrweb captures the DOM as a structured event log, batched into
 // bursty chunks shipped to the session front door over the session's life (ADR 0010 section 2). Masking is
 // client-side at record time (section 5, TOBS-107): before recording starts, the recorder asks the front door for
 // the project's masking floor and records at the stricter of that and the level it was asked for (masking.ts), and
-// it states the level it actually applied on every chunk. Consent and smart-capture (ADR 0011) are a separate
-// concern and intentionally not here yet.
+// it states the level it actually applied on every chunk.
+//
+// When it transmits is server-triggered, consented capture (ADR 0011, TOBS-225). The recorder starts by buffering: it
+// records into a bounded memory-only ring (ring.ts, section 1) and sends nothing. Every tick it asks the front door
+// whether the server wants this session recorded (the pull channel, section 3: GET {policy}?session=<id>). Once the
+// answer is yes it asks the host for consent through the embedder's hook (section 4; the recorder renders nothing),
+// keeping the lead-up in the ring while the host decides. Approval flushes the ring, oldest first, and streams from
+// then on, every chunk stating the verdict; a refusal, or no hook at all, stops recording and discards the ring. The
+// front door refuses any chunk of an untriggered or unconsented session, so skipping these steps stores nothing.
 
 const ingestUrl = (import.meta.env.VITE_API_BASE ?? "") + "/ingest/replay";
+/** The recorder's tick: while streaming it delivers the backlog; while buffering it trims the ring and polls. */
 const FLUSH_MS = 5000;
+
+/** The lead-up the ring keeps while buffering, at least (ADR 0011 section 1): the last 30 s of capture. */
+export const BUFFER_WINDOW_MS = 30_000;
+/** The most the ring holds, in bytes of serialized events, whatever the window. */
+export const BUFFER_MAX_BYTES = 4 * 1024 * 1024;
+/** How often a buffering recorder asks whether its session was triggered (ADR 0011 section 3): every tick. */
+export const DIRECTIVE_POLL_MS = FLUSH_MS;
 
 // Delivery (TOBS-125). Each timer tick seals what was captured since the last one into a chunk; chunks are sent one
 // at a time, oldest first, so they arrive in capture order. A chunk the front door could not take right now (a
@@ -53,7 +69,8 @@ export const MAX_CHUNK_TIMEOUTS = 3;
 /** The recorder's share of the page's keepalive allowance, in bytes of request body; the rest is left to the error relay. */
 export const KEEPALIVE_BUDGET_BYTES = REPLAY_KEEPALIVE_BUDGET_BYTES;
 
-/** One event as it appears in the chunk's events array (an unserializable value becomes null, as in an array). */
+/** One event as it appears in the chunk's events array (an unserializable value becomes null, as in an array). Events
+ *  are serialized once, as they are captured: the ring measures them, and every send reuses the text. */
 function serialize(event: unknown): string {
   return JSON.stringify(event) ?? "null";
 }
@@ -103,9 +120,20 @@ function scrubMeta(event: unknown, maskSegments: boolean): unknown {
   return event;
 }
 
+/** Where a recording is (ADR 0011): waiting for the masking floor, buffering in memory, waiting for the host's
+ *  consent after the server triggered it, streaming to the front door, or stopped (by the host, a refusal from the
+ *  front door, or the host declining). */
+export type RecordingState = "starting" | "buffering" | "requested" | "streaming" | "stopped";
+
+/** The host's consent hook (ADR 0011 section 4), asked once the server has triggered the session: resolve true to
+ *  approve, false to decline. The recorder never renders anything itself. */
+export type ConsentHook = (sessionId: string) => Promise<boolean> | boolean;
+
 export interface Recording {
   sessionId: string;
   stop: () => void;
+  /** Where the recording is now. */
+  readonly state: RecordingState;
   /** Settles once the project's masking floor is known: the level recording started at, or null when the recording
    *  was stopped before it could start. Nothing is recorded before this settles. */
   ready: Promise<MaskingLevel | null>;
@@ -126,6 +154,12 @@ export interface RecorderOptions {
   unrecorded?: readonly string[];
   /** The masking level asked for (default "default"). A minimum, never a ceiling: the project's floor raises it. */
   maskingLevel?: MaskingLevel;
+  /** The host's consent hook (ADR 0011 section 4). Default: none, so a triggered session is never consented to and
+   *  nothing is ever transmitted. */
+  consent?: ConsentHook;
+  /** The ring's lead-up window and size cap (default BUFFER_WINDOW_MS, BUFFER_MAX_BYTES). */
+  bufferWindowMs?: number;
+  bufferMaxBytes?: number;
 }
 
 // The active session id, shared so the client error sink can stamp tamp.session.id on captured errors and tie
@@ -147,18 +181,26 @@ export function startRecording(
   const sessionId = options.sessionId ?? crypto.randomUUID();
   const url = options.ingestUrl ?? ingestUrl;
   const policyUrl = options.policyUrl ?? `${url}/policy`;
+  const directiveUrl = `${policyUrl}${policyUrl.includes("?") ? "&" : "?"}session=${encodeURIComponent(sessionId)}`;
   activeSessionId = sessionId;
-  // Events captured since the last tick, then sealed chunks waiting for delivery (oldest first, excluding the one
-  // in flight).
-  let buffer: unknown[] = [];
-  let pending: unknown[][] = [];
+  let state: RecordingState = "starting";
+  // Until the session is triggered and consented, everything captured goes to the ring and nothing is sent.
+  const ring = new CaptureRing({
+    windowMs: options.bufferWindowMs ?? BUFFER_WINDOW_MS,
+    maxBytes: options.bufferMaxBytes ?? BUFFER_MAX_BYTES,
+  });
+  let polling = false;
+  // While streaming: events captured since the last tick, then sealed chunks waiting for delivery (oldest first,
+  // excluding the one in flight). Each event is already serialized.
+  let buffer: string[] = [];
+  let pending: string[][] = [];
   let sending = false;
   let failures = 0;
   let retryTimer: number | null = null;
   let droppedChunks = 0;
   // How often each chunk has run past its deadline (TOBS-222). Keyed by the chunk itself: a retried chunk goes back
   // into the backlog as the same array.
-  const timeouts = new WeakMap<unknown[], number>();
+  const timeouts = new WeakMap<string[], number>();
   // Bytes of keepalive request bodies this recorder has in flight, against KEEPALIVE_BUDGET_BYTES.
   let keepaliveBytes = 0;
   // The last keepalive send failed at the network level; and, once a plain send then got through, keepalive is taken as
@@ -214,8 +256,8 @@ export function startRecording(
     }
   }
 
-  function encode(events: unknown[]): string {
-    return chunkBody(events.map(serialize));
+  function encode(events: string[]): string {
+    return chunkBody(events);
   }
 
   /** Seal the captured events into a chunk and trim the backlog to its cap, dropping the oldest. */
@@ -237,7 +279,7 @@ export function startRecording(
 
   /** Act on the front door's answer to one chunk. False when delivery has to pause: a retry is waiting, or recording
    *  stopped. */
-  function settle(events: unknown[], outcome: Delivery): boolean {
+  function settle(events: string[], outcome: Delivery): boolean {
     if (outcome.kind === "sent") {
       failures = 0;
       return true;
@@ -298,16 +340,16 @@ export function startRecording(
    * hole in it. Answers are handled as usual: a page that lives on retries what failed.
    */
   function flushOnHide(): void {
-    if (teardown === null) return;
+    // Only a streaming recorder sends anything: a buffering one has nothing it may send, and the ring dies with the page.
+    if (teardown === null || state !== "streaming") return;
     seal();
     while (pending.length > 0) {
       const events = pending[0];
-      const serialized = events.map(serialize);
       // The largest prefix whose body fits: the envelope plus each event and its separating comma.
       let bytes = byteLength(chunkBody([]));
       let take = 0;
-      while (take < serialized.length) {
-        const next = bytes + byteLength(serialized[take]) + (take > 0 ? 1 : 0);
+      while (take < events.length) {
+        const next = bytes + byteLength(events[take]) + (take > 0 ? 1 : 0);
         if (!fitsKeepalive(next)) break;
         bytes = next;
         take += 1;
@@ -316,7 +358,7 @@ export function startRecording(
       const part = take === events.length ? events : events.slice(0, take);
       if (take === events.length) pending.shift();
       else pending[0] = events.slice(take);
-      void send(chunkBody(serialized.slice(0, take)), bytes)
+      void send(chunkBody(events.slice(0, take)), bytes)
         .then((outcome) => settle(part, outcome))
         .catch(() => {});
       if (take < events.length) return;
@@ -337,8 +379,77 @@ export function startRecording(
   function halt(): void {
     teardown?.();
     teardown = null;
+    state = "stopped";
+    ring.clear();
     buffer = [];
     pending = [];
+  }
+
+  /** A full snapshot now, opening a fresh ring segment. rrweb's own periodic checkout is not used: it would keep
+   *  snapshotting while streaming, where nothing needs it. */
+  function checkout(): void {
+    try {
+      record.takeFullSnapshot?.(true);
+    } catch {
+      // Not recording any more; the next tick asks again, or nothing does.
+    }
+  }
+
+  /** The pull channel (ADR 0011 section 3): ask whether the server wants this session recorded. One question at a
+   *  time, bounded by a deadline; a failure is simply asked again on the next tick. */
+  async function poll(): Promise<void> {
+    if (polling || state !== "buffering") return;
+    polling = true;
+    const deadline = ingestDeadline(0);
+    try {
+      const res = await fetch(directiveUrl, { headers: { "X-Tamp-Project-Key": projectKey }, signal: deadline.signal });
+      if (!res.ok) return;
+      const directive = (await res.json()) as { record?: unknown } | null;
+      if (directive?.record === true) triggered();
+    } catch {
+      // Unreachable, aborted, unreadable: ask again on the next tick.
+    } finally {
+      deadline.clear();
+      polling = false;
+    }
+  }
+
+  /** The server flagged the session: keep the lead-up and ask the host. Asked once; the answer is final. */
+  function triggered(): void {
+    if (state !== "buffering") return;
+    state = "requested";
+    ring.anchorAt(Date.now());
+    const hook = options.consent;
+    const verdict = hook ? Promise.resolve().then(() => hook(sessionId)) : Promise.resolve(false);
+    verdict.then(
+      (granted) => (granted === true ? consented() : declined()),
+      () => declined(), // A hook that fails has not approved.
+    );
+  }
+
+  /** The host approved: state the verdict, flush the ring as the first chunks (the lead-up, oldest first) and stream. */
+  function consented(): void {
+    if (state !== "requested" || teardown === null) return;
+    state = "streaming";
+    attributes = { ...attributes, [CONSENT_ATTRIBUTE]: CONSENT_GRANTED };
+    for (const segment of ring.drain()) if (segment.length > 0) pending.push(segment);
+    void pump();
+  }
+
+  /** The host declined (or gave no answer it could): nothing of this session is ever sent. Recording stops. */
+  function declined(): void {
+    if (state !== "requested") return;
+    halt();
+  }
+
+  function tick(): void {
+    if (state === "streaming") {
+      void pump();
+      return;
+    }
+    if (ring.checkoutDue()) checkout();
+    ring.trim();
+    void poll();
   }
 
   function begin(level: MaskingLevel): void {
@@ -354,8 +465,10 @@ export function startRecording(
     maskPaths = level === "strict";
     const mask = createEventMasker(level);
     const stopRecord = record({
-      emit(event) {
-        buffer.push(mask(scrubMeta(event, maskPaths)));
+      emit(event, isCheckout) {
+        const serialized = serialize(mask(scrubMeta(event, maskPaths)));
+        if (state === "streaming") buffer.push(serialized);
+        else ring.push(serialized, isCheckout === true);
       },
       ...maskingOptions(level),
     });
@@ -366,7 +479,7 @@ export function startRecording(
       hookFetch(globalThis as unknown as FetchHolder, (r) => record.addCustomEvent(NETWORK_TAG, r), {
         origin: location.origin,
         base: location.href,
-        unrecorded: [url, ...(options.unrecorded ?? [])],
+        unrecorded: [url, policyUrl, ...(options.unrecorded ?? [])],
         maskPaths,
       }),
       hookConsole(console as unknown as ConsoleTarget, (lvl, message) =>
@@ -374,7 +487,7 @@ export function startRecording(
       ),
     ];
 
-    const timer = window.setInterval(() => void pump(), FLUSH_MS);
+    const timer = window.setInterval(tick, FLUSH_MS);
     // pagehide fires on every way out (navigation, close, bfcache); visibilitychange to hidden comes first on most,
     // and is the only signal a mobile browser reliably gives before discarding a backgrounded tab.
     const doc = globalThis.document as Document | undefined;
@@ -393,6 +506,9 @@ export function startRecording(
       for (const unhook of unhooks) unhook();
       stopRecord?.();
     };
+    state = "buffering";
+    // Ask at once rather than a tick from now: a page load inside a session the server already flagged resumes sooner.
+    void poll();
   }
 
   const ready = resolveMaskingLevel(options.maskingLevel ?? DEFAULT_MASKING_LEVEL, policyUrl, projectKey).then((level) => {
@@ -404,14 +520,21 @@ export function startRecording(
   return {
     sessionId,
     ready,
+    get state() {
+      return state;
+    },
     get droppedChunks() {
       return droppedChunks;
     },
     stop() {
       stopped = true;
+      const streaming = state === "streaming";
       teardown?.();
       teardown = null;
-      flushFinal();
+      state = "stopped";
+      // Only a streaming recorder has anything it may send; a buffering one discards its ring unsent.
+      if (streaming) flushFinal();
+      ring.clear();
       if (activeSessionId === sessionId) activeSessionId = null;
     },
   };

@@ -27,19 +27,67 @@ accept OTLP from another host, read [Ingest authentication](#ingest-authenticati
 
 ### Session replay (rrweb)
 
-The observer UI can record its own sessions with rrweb (at the strict masking level) and ship them to the replay
-front door, under the project named by `OBSERVER_SELF_PROJECT` (default `tamp-observer`). It records only when the
-API's own telemetry is turned on (`OBSERVER_SELF_OTLP`, or `OBSERVER_SELF_OTLP_HTTP` for the browser relay alone);
-otherwise the UI records nothing. To try it, create that project, set `OBSERVER_SELF_OTLP` for the api (in compose,
-`OBSERVER_SELF_OTLP=http://collector:4317` in `.env`; in the chart, `api.selfTelemetry.enabled`), then open the app,
-sign in, and use the **Session replay** panel to list and play sessions:
+A browser records its session with rrweb, but it does not send it as it goes: it keeps it in a bounded buffer in its
+own memory and sends it only when the server has triggered that session **and** the app hosting the recorder has
+consented (ADR 0011; see [Replay triggering and consent](#replay-triggering-and-consent)). Until both, nothing leaves
+the browser.
+
+The observer UI can record its own sessions this way (at the strict masking level), under the project named by
+`OBSERVER_SELF_PROJECT` (default `tamp-observer`). It records only when the API's own telemetry is turned on
+(`OBSERVER_SELF_OTLP`, or `OBSERVER_SELF_OTLP_HTTP` for the browser relay alone) **and** the deployment consents to
+it with `OBSERVER_SELF_REPLAY_CONSENT=preapproved`; otherwise the UI records nothing. The UI is its own host app and
+shows no consent prompt, so this setting is the host's verdict, given by policy. To try it, create that project, set
+both for the api (in compose, `OBSERVER_SELF_OTLP=http://collector:4317` and `OBSERVER_SELF_REPLAY_CONSENT=preapproved`
+in `.env`; in the chart, `api.selfTelemetry.enabled` and the consent variable through `api.extraEnv`), then open the
+app, sign in, and use the **Session replay** panel to list and play sessions:
 
 ```
 docker compose run --rm evaluator create-project tamp-observer "tamp-observer"
 ```
 
 Replay metadata lives in Postgres; the DOM-event firehose is stored as a blob under `OBSERVER_REPLAY_BLOB`
-(a filesystem path by default). Consent and smart-capture (ADR 0011) are not wired yet.
+(a filesystem path by default).
+
+#### Replay triggering and consent
+
+Capture is server-triggered and consented (ADR 0011). In the browser, the recorder (the observer UI's and the
+connectors') works like this:
+
+1. **Buffer.** It records into a ring in memory: at least the last 30 seconds of the session, at most about twice
+   that, and never more than 4 MiB of events. It takes a fresh full snapshot every 30 seconds so the buffer can always
+   be replayed from its start, and drops whole old stretches as it goes. Nothing is written to storage and nothing is
+   sent.
+2. **Ask.** Every 5 seconds (and once at start) it asks the front door whether the server wants this session:
+   `GET /ingest/replay/policy?session=<session id>`, keyed by `X-Tamp-Project-Key` like the rest of the front door.
+   The answer is the masking floor plus a directive:
+
+   ```json
+   { "minimumMaskingLevel": "inputs", "enforced": false, "record": true }
+   ```
+
+   `record` is true once the server has flagged that session (a `ReplayCaptureTrigger` record for the project and
+   session id). Without `?session=` the answer carries `record: false`. A `session` that is not a UUID gets `400`.
+3. **Consent.** Once `record` is true it stops asking and asks the host app instead, through the host's consent hook.
+   The recorder never renders anything: the app asks its user in its own UI, or answers by its own policy. While the
+   host decides, recording goes on and the 30 seconds before the trigger are kept.
+4. **Stream.** An approval sends the buffer first, oldest first, then streams in 5-second chunks as before; every
+   chunk states `tamp.replay.consent = granted`, which the session keeps as an attribute. A refusal, a hook that
+   fails, or no hook at all stops recording and discards the buffer: nothing of that session is ever sent.
+
+The front door enforces the same rules, so a client that skips them stores nothing. `POST /ingest/replay` answers
+`403` with a problem body, and stores nothing, for a chunk:
+
+* of a session the server has not flagged (title `Replay session not triggered`), in every enforcement mode;
+* that does not state `tamp.replay.consent = granted` (title `Replay consent missing`). Transmitting without consent is
+  the `SessionTransmitWithoutConsent` loosening (ADR 0002): under enforcing, or a locked enforcing floor, it is refused
+  at the mode boundary with no override consulted; under advisory the operator's override would decide, and none
+  exists yet, so advisory refuses it as well.
+
+The masking floor is checked first, as before (see [Replay masking and enforcement](#replay-masking-and-enforcement)).
+
+**What triggers a session is not built yet.** ADR 0011 puts the trigger in the evaluator (an error-rate anomaly
+against a per-Service and Version baseline), with thresholds that are operator capture policy under ADR 0012. Until
+that lands nothing in the product flags a session, so no replay is uploaded: recorders buffer, ask, and discard.
 
 #### Replay retention
 
@@ -168,7 +216,8 @@ instance floor a project cannot lower), otherwise `inputs` / `false`. The record
 records at the stricter of that and the level it was configured with; if it cannot read it, it records at strict.
 Under enforcement `POST /ingest/replay` also refuses, with `403` and a problem body, any chunk that does not state
 `tamp.masking.level = strict` (a lower level, an unknown one, or none), so a client that ignores the policy cannot
-store a weaker replay. Advisory accepts every chunk, as before.
+store a weaker replay. Advisory accepts every masking level, as before; the trigger and consent rules of
+[Replay triggering and consent](#replay-triggering-and-consent) apply in every mode.
 
 The observer UI records its own sessions at `strict` whatever the policy says: what it renders is other projects'
 telemetry, and a replay of it would copy that data into the UI's own project, outside the source project's access and
@@ -715,6 +764,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_SELF_OTLP_HTTP` | api | OTLP/HTTP URL                   | `OBSERVER_SELF_OTLP` with `:4317` made `:4318` | Where the browser-telemetry relay (`/ingest/client`) sends. Set but empty turns the relay off. Helm: `api.selfTelemetry.otlpHttp` (empty: this release's collector on `collector.service.httpPort`, while `.otlp` is empty too). |
 | `OBSERVER_SELF_PROJECT` | api   | a project key                   | `tamp-observer` | The project the API's own telemetry and recorded UI sessions are filed under. Empty counts as unset. Helm: `api.selfTelemetry.project`. |
 | `OBSERVER_SELF_ENV` | api       | an environment name             | `dev`      | The `deployment.environment` of the API's own telemetry, and of browser events that state none. Empty counts as unset. Helm: `api.selfTelemetry.environment` (empty: the release namespace). |
+| `OBSERVER_SELF_REPLAY_CONSENT` | api | `none` \| `preapproved` | `none` | The deployment's consent to the observer UI's own session replay (ADR 0011). `none` (or empty): the UI records no replay. `preapproved`: it buffers and uploads once the server triggers its session. Any other value fails startup. See "Replay triggering and consent". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_POD_NAMESPACE` | api  | a namespace                     | (unset)    | Kubernetes only: the namespace whose pods the Storage & health page reads CPU, memory and restarts for. Helm sets it from the downward API while `api.healthMetrics.enabled`. |
 | `OBSERVER_GATEWAY_OTLP` | log agent | `host:port`                 | (none)     | Where the edge log agent ships OTLP/gRPC. Helm: `logAgent.gatewayOtlp` (empty: this release's collector Service). |
 

@@ -19,11 +19,22 @@ const rr = vi.hoisted(() => {
 });
 vi.mock("rrweb", () => ({ record: rr.record }));
 
-import { normalizeConfig, reportError, sessionId, start, stop } from "./browser";
+import {
+  normalizeConfig,
+  onRecordingRequested,
+  replayState,
+  reportError,
+  sessionId,
+  start,
+  stop,
+  type RecordingRequest,
+} from "./browser";
 import { SESSION_COOKIE, SESSION_STORAGE_KEY } from "./session";
 
 const ENDPOINT = "https://observer.example";
 const CONFIG = { projectKey: "blazor", endpoint: `${ENDPOINT}/`, serviceName: "shop-web", environment: "test", version: "1.2.3" };
+/** The host consents by its own policy (ADR 0011): every triggered session streams. */
+const PREAPPROVED = { ...CONFIG, replayConsent: "preapproved" };
 
 interface Posted {
   url: string;
@@ -34,10 +45,13 @@ interface Posted {
 describe("the browser connector", () => {
   let posted: Posted[];
   let floor: string;
+  let triggered: boolean;
 
   beforeEach(() => {
     posted = [];
     floor = "inputs";
+    // The server has triggered every session unless a test says otherwise (ADR 0011).
+    triggered = true;
     sessionStorage.clear();
     document.cookie = `${SESSION_COOKIE}=; Path=/; Max-Age=0`;
     rr.state.starts = 0;
@@ -48,6 +62,11 @@ describe("the browser connector", () => {
         if (floor === "pending") return new Promise<Response>(() => {});
         return new Response(JSON.stringify({ minimumMaskingLevel: floor, enforced: floor === "strict" }), { status: 200 });
       }
+      // The recorder's directive poll (it passes through the recorder's network hook, so it arrives as a Request).
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith(`${ENDPOINT}/ingest/replay/policy?session=`)) {
+        return new Response(JSON.stringify({ minimumMaskingLevel: floor, enforced: floor === "strict", record: triggered }), { status: 200 });
+      }
       const req = input instanceof Request ? input : new Request(String(input), init);
       const text = await req.text();
       posted.push({ url: req.url, headers: req.headers, body: text ? JSON.parse(text) : {} });
@@ -57,6 +76,7 @@ describe("the browser connector", () => {
 
   afterEach(() => {
     stop();
+    onRecordingRequested(null);
     vi.useRealTimers();
   });
 
@@ -64,6 +84,7 @@ describe("the browser connector", () => {
   // rrweb starts once the project's masking floor is known, a few microtasks after start().
   const recording = (n = 1) => vi.waitFor(() => expect(rr.state.starts).toBe(n));
   const toClient = () => posted.filter((p) => p.url === `${ENDPOINT}/ingest/client`);
+  const inState = (state: string) => vi.waitFor(() => expect(replayState()).toBe(state));
 
   it.each([[null], [undefined], ["text"], [{}], [{ projectKey: " " , endpoint: "/" }], [{ projectKey: "k" }], [{ projectKey: "k", endpoint: 3 }]])(
     "does nothing for an unusable config: %j",
@@ -84,7 +105,13 @@ describe("the browser connector", () => {
       replay: false,
       errors: true,
       maskingLevel: "default",
+      replayConsent: "callback",
+      onRecordingRequested: null,
     });
+    // Only an explicit pre-approval skips the host's handler.
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", replayConsent: "preapproved" })?.replayConsent).toBe("preapproved");
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", replayConsent: "yes" })?.replayConsent).toBe("callback");
+    expect(normalizeConfig({ projectKey: "k", endpoint: "", replayConsent: true })?.replayConsent).toBe("callback");
     expect(normalizeConfig({ projectKey: "k", endpoint: "", maskingLevel: " Inputs " })?.maskingLevel).toBe("inputs");
     expect(normalizeConfig({ projectKey: "k", endpoint: "", maskingLevel: null })?.maskingLevel).toBe("default");
     // Present but unknown fails closed.
@@ -111,8 +138,9 @@ describe("the browser connector", () => {
   });
 
   it("ships replay chunks to the configured front door under the session", async () => {
-    const id = start(CONFIG);
+    const id = start(PREAPPROVED);
     await recording();
+    await inState("streaming");
     rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
     stop();
 
@@ -124,13 +152,14 @@ describe("the browser connector", () => {
       "tamp.masking.level": "default",
       "deployment.environment": "test",
       "service.version": "1.2.3",
+      "tamp.replay.consent": "granted",
     });
     expect(rr.state.stopped).toBe(1);
   });
 
   it("ships reported errors to the client relay, never recording its own posts as network rows", async () => {
     vi.useFakeTimers();
-    const id = start(CONFIG);
+    const id = start(PREAPPROVED);
     reportError({ kind: "dotnet", message: "System.Exception: boom", type: "System.Exception" });
     reportError(null as never);
 
@@ -187,8 +216,9 @@ describe("the browser connector", () => {
     stop();
 
     floor = "strict";
-    start({ ...CONFIG, maskingLevel: "inputs" });
+    start({ ...PREAPPROVED, maskingLevel: "inputs" });
     await recording(2);
+    await inState("streaming");
     expect(rr.state.options).toMatchObject({ maskTextSelector: "*", blockSelector: expect.any(String) });
     rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
     stop();
@@ -196,6 +226,87 @@ describe("the browser connector", () => {
     await vi.waitFor(() => expect(toReplay()).toHaveLength(1));
     expect(toReplay()[0].body.attributes).toMatchObject({ "tamp.masking.level": "strict" });
   });
+  // Consent is the host's (ADR 0011 section 4): the connector renders nothing, asks the host's handler, and sends
+  // nothing of a session the host has not approved.
+  describe("replay consent", () => {
+    const emitAndStop = async () => {
+      rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
+      stop();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+
+    it("by default waits for a handler and sends nothing", async () => {
+      start(CONFIG);
+      await recording();
+      await inState("requested");
+      await emitAndStop();
+      expect(toReplay()).toEqual([]);
+    });
+
+    it("sends nothing and asks nothing while the server has not triggered the session", async () => {
+      triggered = false;
+      const handler = vi.fn();
+      start({ ...PREAPPROVED, replayConsent: "callback", onRecordingRequested: handler });
+      await recording();
+      await inState("buffering");
+      await emitAndStop();
+      expect(handler).not.toHaveBeenCalled();
+      expect(toReplay()).toEqual([]);
+    });
+
+    it("asks the handler passed with the config, and an approval streams the session with its verdict", async () => {
+      const requests: RecordingRequest[] = [];
+      const id = start({ ...CONFIG, onRecordingRequested: (r: RecordingRequest) => requests.push(r) });
+      await recording();
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
+      expect(requests[0].sessionId).toBe(id);
+      rr.state.emit?.({ type: 3, timestamp: 1, data: { source: 2 } });
+      expect(toReplay()).toEqual([]);
+
+      requests[0].approve();
+      requests[0].deny(); // the first answer wins
+      await inState("streaming");
+      stop();
+      await vi.waitFor(() => expect(toReplay()).toHaveLength(1));
+      expect(toReplay()[0].body.attributes).toMatchObject({ "tamp.replay.consent": "granted" });
+    });
+
+    it("hands a waiting request to a handler registered later", async () => {
+      start(CONFIG);
+      await recording();
+      await inState("requested");
+
+      onRecordingRequested((r) => r.approve());
+      await inState("streaming");
+    });
+
+    it.each([
+      ["denies", (r: RecordingRequest) => r.deny()],
+      [
+        "throws",
+        () => {
+          throw new Error("host bug");
+        },
+      ],
+    ])("stops recording and sends nothing when the handler %s", async (_label, handler) => {
+      start({ ...CONFIG, onRecordingRequested: handler });
+      await recording();
+      await inState("stopped");
+      expect(rr.state.stopped).toBe(1);
+      await emitAndStop();
+      expect(toReplay()).toEqual([]);
+    });
+
+    it("needs no handler when the host pre-approves by policy", async () => {
+      const handler = vi.fn();
+      onRecordingRequested(handler);
+      start(PREAPPROVED);
+      await recording();
+      await inState("streaming");
+      expect(handler).not.toHaveBeenCalled();
+    });
+  });
+
   describe("error URLs follow the level the recorder resolved (TOBS-109)", () => {
     const errorUrls = () => toClient().flatMap((p) => (p.body.events as { url?: string }[]).map((e) => e.url));
     const reportAndStop = async () => {

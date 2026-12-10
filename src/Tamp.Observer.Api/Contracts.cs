@@ -135,9 +135,12 @@ public sealed record AlertsView(IReadOnlyList<AlertRuleView> Rules, IReadOnlyLis
 /// <summary>The latest alert recorded for one Issue (TOBS-99), or null when none was.</summary>
 public sealed record IssueLastAlertView(Guid IssueId, AlertEventView? Latest);
 
-/// <summary>Runtime OIDC settings the SPA fetches at startup (ADR 0014), so the image is deployment-portable.</summary>
+/// <summary>Runtime OIDC settings the SPA fetches at startup (ADR 0014), so the image is deployment-portable.
+/// <see cref="ClientReplayPreapproved"/> is the deployment's consent verdict for the SPA's own session replay (ADR 0011
+/// section 4, <c>OBSERVER_SELF_REPLAY_CONSENT</c>): without it the SPA records no replay at all.</summary>
 public sealed record SpaConfig(
-    string OidcAuthority, string OidcAudience, string OidcClientId, string ClientProjectKey, string Environment);
+    string OidcAuthority, string OidcAudience, string OidcClientId, string ClientProjectKey, string Environment,
+    bool ClientReplayPreapproved = false);
 
 /// <summary>One browser-captured event shipped to <c>/ingest/client</c>. <see cref="ExceptionType"/> is a .NET
 /// exception's full type name (the Blazor connector's WebAssembly forwarding) and becomes <c>exception.type</c> on an
@@ -169,8 +172,10 @@ public sealed record ReplayChunkRequest(
 /// <summary>The replay masking floor a project's recorder must honour (TOBS-107), from <c>GET /ingest/replay/policy</c>.
 /// <see cref="MinimumMaskingLevel"/> is <c>strict</c> when the project's effective enforcement mode refuses sub-strict
 /// masking (<see cref="Enforced"/> is then true, and the front door refuses any chunk not stated strict); otherwise
-/// <c>inputs</c>, the lowest level the recorder implements, and the recorder's own configured level decides.</summary>
-public sealed record ReplayPolicyResponse(string MinimumMaskingLevel, bool Enforced);
+/// <c>inputs</c>, the lowest level the recorder implements, and the recorder's own configured level decides.
+/// <see cref="Record"/> is the recorder's directive when it asks about its session (<c>?session=</c>, ADR 0011
+/// section 3): true once the server has flagged that session for recording, and always false without a session.</summary>
+public sealed record ReplayPolicyResponse(string MinimumMaskingLevel, bool Enforced, bool Record = false);
 
 /// <summary>
 /// Reads a JSON object of string values, dropping any entry whose value is not a string (a number, a boolean,

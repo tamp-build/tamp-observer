@@ -37,13 +37,22 @@ public sealed class ReplayMaskingEndpointTests(PostgresApiFixture fx)
         return browser;
     }
 
-    private static object Chunk(string sessionId, string? level) => new
+    // Every chunk is for a triggered session and states the host's consent (ADR 0011), so masking is the only thing
+    // that decides whether it is stored.
+    private static object Chunk(string sessionId, string? level)
     {
-        sessionId,
-        startUrl = "/start",
-        events = new object[] { new { n = 1 } },
-        attributes = level is null ? new Dictionary<string, string>() : new Dictionary<string, string> { ["tamp.masking.level"] = level },
-    };
+        var attributes = new Dictionary<string, string> { [PostgresApiFixture.ReplayConsent.Key] = PostgresApiFixture.ReplayConsent.Value };
+        if (level is not null)
+            attributes["tamp.masking.level"] = level;
+        return new { sessionId, startUrl = "/start", events = new object[] { new { n = 1 } }, attributes };
+    }
+
+    private async Task<HttpResponseMessage> PostAsync(HttpClient browser, Project project, string? level, string? sessionId = null)
+    {
+        sessionId ??= Guid.NewGuid().ToString();
+        await fx.TriggerReplayAsync(project.Id, sessionId);
+        return await browser.PostAsJsonAsync("/ingest/replay", Chunk(sessionId, level));
+    }
 
     private async Task WithInstanceAsync(InstanceSettings instance, Func<Task> body)
     {
@@ -123,7 +132,7 @@ public sealed class ReplayMaskingEndpointTests(PostgresApiFixture fx)
         var project = await ProjectAsync(null);
         using var browser = Browser(project);
 
-        var response = await browser.PostAsJsonAsync("/ingest/replay", Chunk(Guid.NewGuid().ToString(), level));
+        var response = await PostAsync(browser, project, level);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         Assert.Single(await SessionsAsync(project));
@@ -139,7 +148,7 @@ public sealed class ReplayMaskingEndpointTests(PostgresApiFixture fx)
         var project = await ProjectAsync(EnforcementMode.Enforcing);
         using var browser = Browser(project);
 
-        var response = await browser.PostAsJsonAsync("/ingest/replay", Chunk(Guid.NewGuid().ToString(), level));
+        var response = await PostAsync(browser, project, level);
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
@@ -154,7 +163,7 @@ public sealed class ReplayMaskingEndpointTests(PostgresApiFixture fx)
         using var browser = Browser(project);
         var sessionId = Guid.NewGuid().ToString();
 
-        var response = await browser.PostAsJsonAsync("/ingest/replay", Chunk(sessionId, "strict"));
+        var response = await PostAsync(browser, project, "strict", sessionId);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var row = Assert.Single(await SessionsAsync(project));
@@ -170,15 +179,15 @@ public sealed class ReplayMaskingEndpointTests(PostgresApiFixture fx)
 
         await WithInstanceAsync(new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing, Locked = true }, async () =>
         {
-            var refused = await browser.PostAsJsonAsync("/ingest/replay", Chunk(Guid.NewGuid().ToString(), "default"));
-            var accepted = await browser.PostAsJsonAsync("/ingest/replay", Chunk(Guid.NewGuid().ToString(), "strict"));
+            var refused = await PostAsync(browser, project, "default");
+            var accepted = await PostAsync(browser, project, "strict");
 
             Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
             Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
         });
 
         // Unlocked again, the project's own advisory override applies and a sub-strict chunk is accepted.
-        var relaxed = await browser.PostAsJsonAsync("/ingest/replay", Chunk(Guid.NewGuid().ToString(), "default"));
+        var relaxed = await PostAsync(browser, project, "default");
         Assert.Equal(HttpStatusCode.Accepted, relaxed.StatusCode);
         Assert.Equal(2, (await SessionsAsync(project)).Count);
     }

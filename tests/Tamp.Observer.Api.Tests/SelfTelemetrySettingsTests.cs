@@ -42,4 +42,37 @@ public sealed class SelfTelemetrySettingsTests
         Assert.Equal(new SelfTelemetrySettings("observer-self", "dev"), Read("observer-self", ""));
         Assert.Equal(new SelfTelemetrySettings("tamp-observer", "ci"), Read(" ", "ci"));
     }
+
+    private static bool Preapproved(string? value) =>
+        SelfTelemetrySettings.ReplayPreapproved(name => name == SelfTelemetrySettings.ReplayConsentKey ? value : null);
+
+    /// <summary>ADR 0011 section 4: the UI's own replay needs the deployment's consent, and the default withholds it.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("none")]
+    [InlineData(" NONE ")]
+    public void The_ui_replay_is_not_preapproved_by_default(string? value)
+    {
+        Assert.False(Preapproved(value));
+    }
+
+    [Theory]
+    [InlineData("preapproved")]
+    [InlineData(" Preapproved\n")]
+    public void The_deployment_can_preapprove_the_ui_replay(string value)
+    {
+        Assert.True(Preapproved(value));
+    }
+
+    [Theory]
+    [InlineData("yes")]
+    [InlineData("1")]
+    [InlineData("granted")]
+    public void An_unknown_consent_value_is_refused_rather_than_guessed(string value)
+    {
+        var refused = Assert.Throws<InvalidOperationException>(() => Preapproved(value));
+        Assert.Contains(SelfTelemetrySettings.ReplayConsentKey, refused.Message);
+    }
 }

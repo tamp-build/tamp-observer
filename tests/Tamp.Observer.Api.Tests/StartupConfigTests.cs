@@ -241,7 +241,8 @@ public sealed class StartupConfigTests
         using var env = new EnvScope(
             ("OBSERVER_OIDC_AUTHORITY", null), ("OBSERVER_OIDC_AUDIENCE", null),
             ("OBSERVER_OIDC_CLIENT_ID", null), ("OBSERVER_OIDC_ALLOW_HTTP", null),
-            ("OBSERVER_SELF_OTLP", null), ("OBSERVER_SELF_OTLP_HTTP", null), ("OBSERVER_SELF_ENV", null));
+            ("OBSERVER_SELF_OTLP", null), ("OBSERVER_SELF_OTLP_HTTP", null), ("OBSERVER_SELF_ENV", null),
+            ("OBSERVER_SELF_REPLAY_CONSENT", null));
         using var app = new BareFactory();
         using var client = app.CreateClient();
 

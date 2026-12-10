@@ -194,6 +194,26 @@ public sealed class SettingsTests
         Assert.True(root.GetProperty("replay").GetBoolean());
         Assert.True(root.GetProperty("errors").GetBoolean());
         Assert.Equal("default", root.GetProperty("maskingLevel").GetString());
+        Assert.Equal("callback", root.GetProperty("replayConsent").GetString());
+    }
+
+    /// <summary>ADR 0011 section 4: consent is the app's to give; the browser is told only how to ask for it.</summary>
+    [Theory]
+    [InlineData(ReplayConsentMode.Callback, "callback")]
+    [InlineData(ReplayConsentMode.PreApproved, "preapproved")]
+    [InlineData((ReplayConsentMode)7, "callback")]
+    public void The_replay_consent_mode_reaches_the_browser_config(ReplayConsentMode mode, string expected)
+    {
+        var settings = Resolve(o =>
+        {
+            o.ProjectKey = "shop";
+            o.IngestEndpoint = "/observer";
+            o.ReplayConsent = mode;
+        });
+
+        Assert.Equal(expected, settings.Client!.ReplayConsent);
+        using var doc = JsonDocument.Parse(settings.ClientJson());
+        Assert.Equal(expected, doc.RootElement.GetProperty("replayConsent").GetString());
     }
 
     [Theory]
@@ -235,5 +255,7 @@ public sealed class SettingsTests
         Assert.True(options.CaptureReplay);
         Assert.True(options.CaptureErrors);
         Assert.Equal(ReplayMaskingLevel.Default, options.MaskingLevel);
+        // Consent is never assumed: the default asks the app, and with no handler nothing is sent.
+        Assert.Equal(ReplayConsentMode.Callback, options.ReplayConsent);
     }
 }

@@ -600,6 +600,9 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     {
         var project = await fx.NewProjectAsync();
         var sessionId = Guid.NewGuid().ToString();
+        // Triggered and consented (ADR 0011): only such a session is stored.
+        await fx.TriggerReplayAsync(project.Id, sessionId);
+        var consent = new Dictionary<string, string> { [PostgresApiFixture.ReplayConsent.Key] = PostgresApiFixture.ReplayConsent.Value };
         using var browser = fx.Anonymous();
         browser.DefaultRequestHeaders.Add("X-Tamp-Project-Key", project.Key);
         using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
@@ -607,10 +610,11 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
         var first = await browser.PostAsJsonAsync("/ingest/replay", new
         {
             sessionId, startUrl = "/start", userAgent = "test-agent", events = new object[] { new { n = 1 }, new { n = 2 } },
+            attributes = consent,
         });
         var second = await browser.PostAsJsonAsync("/ingest/replay", new
         {
-            sessionId, startUrl = "/ignored", events = new object[] { new { n = 3 } },
+            sessionId, startUrl = "/ignored", events = new object[] { new { n = 3 } }, attributes = consent,
         });
         var sessions = await viewer.GetFromJsonAsync<List<ReplaySessionSummary>>($"/api/projects/{project.Id}/sessions");
         var events = await viewer.GetStringAsync($"/api/projects/{project.Id}/sessions/{sessionId}/events");
@@ -797,12 +801,18 @@ public sealed class PostgresEndpointTests(PostgresApiFixture fx)
     {
         var project = await fx.NewProjectAsync();
         var padded = $"  {project.Key}\t";
+        var sessionId = Guid.NewGuid().ToString();
+        await fx.TriggerReplayAsync(project.Id, sessionId);
 
         using var browser = fx.Anonymous();
         Assert.True(browser.DefaultRequestHeaders.TryAddWithoutValidation("X-Tamp-Project-Key", padded));
         var policy = await browser.GetAsync("/ingest/replay/policy");
-        var replay = await browser.PostAsJsonAsync("/ingest/replay",
-            new { sessionId = Guid.NewGuid().ToString(), events = new object[] { new { n = 1 } } });
+        var replay = await browser.PostAsJsonAsync("/ingest/replay", new
+        {
+            sessionId,
+            events = new object[] { new { n = 1 } },
+            attributes = new Dictionary<string, string> { [PostgresApiFixture.ReplayConsent.Key] = PostgresApiFixture.ReplayConsent.Value },
+        });
 
         await using var collector = await StubHttpEndpoint.StartAsync(200);
         await using var relay = fx.Boot(("OBSERVER_SELF_OTLP_HTTP", collector.BaseUrl));

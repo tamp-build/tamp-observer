@@ -16,7 +16,8 @@ internal sealed record BrowserClientConfig(
     bool Replay,
     bool Errors,
     string? ServiceName = null,
-    string MaskingLevel = "default");
+    string MaskingLevel = "default",
+    string ReplayConsent = "callback");
 
 /// <summary>
 /// The Blazor connector configuration after the environment fallback (explicit option first, environment second).
@@ -64,9 +65,15 @@ internal sealed class BlazorConnectorSettings
                 options.CaptureReplay,
                 options.CaptureErrors,
                 FirstNonBlank(options.ServiceName, configuration[ServiceNameKey], Get(resource, "service.name")),
-                MaskingLevelName(options.MaskingLevel)),
+                MaskingLevelName(options.MaskingLevel),
+                ReplayConsentName(options.ReplayConsent)),
         };
     }
+
+    /// <summary>The consent mode as the browser module spells it. Only an explicit pre-approval is passed as one: a value
+    /// outside the enum (a cast integer) asks the app's handler, so consent is never assumed.</summary>
+    internal static string ReplayConsentName(ReplayConsentMode mode) =>
+        mode == ReplayConsentMode.PreApproved ? "preapproved" : "callback";
 
     /// <summary>The level as the browser module and the front door spell it. A value outside the enum (a cast integer)
     /// fails closed to strict rather than to something weaker than the app asked for.</summary>

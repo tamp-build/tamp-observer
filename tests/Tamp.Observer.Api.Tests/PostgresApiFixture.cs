@@ -103,6 +103,20 @@ public sealed class PostgresApiFixture : IAsyncLifetime
         await session.SaveChangesAsync();
     }
 
+    /// <summary>The consent verdict a recorder states on every chunk once the host approved (ADR 0011 section 4).</summary>
+    public static KeyValuePair<string, string> ReplayConsent => new("tamp.replay.consent", "granted");
+
+    /// <summary>Flag a session for recording, the way the server-side capture trigger would (ADR 0011 section 2).</summary>
+    public Task TriggerReplayAsync(Guid projectId, string sessionId) =>
+        StoreAsync(new ReplayCaptureTrigger
+        {
+            Id = Guid.NewGuid(),
+            ProjectId = projectId,
+            SessionId = sessionId,
+            TriggeredAtUtc = DateTimeOffset.UtcNow,
+            Reason = "test",
+        });
+
     /// <summary>A fresh project with a unique key, so each test reads only what it wrote.</summary>
     public async Task<Project> NewProjectAsync(string? name = null)
     {

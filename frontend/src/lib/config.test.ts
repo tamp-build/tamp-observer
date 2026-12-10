@@ -29,3 +29,21 @@ describe("environmentFromServer", () => {
     expect(m.config()?.environment).toBe("dev");
   });
 });
+
+// ADR 0011 section 4: the SPA's own replay needs the deployment's consent, and only an explicit true gives it.
+describe("clientReplayPreapproved", () => {
+  it.each([
+    ["absent", {}, false],
+    ["false", { clientReplayPreapproved: false }, false],
+    ["a truthy string", { clientReplayPreapproved: "true" }, false],
+    ["true", { clientReplayPreapproved: true }, true],
+  ])("is %s -> %s", async (_label, body, expected) => {
+    const m = await fresh({ clientProjectKey: "k", ...body });
+    expect((await m.loadConfig()).clientReplayPreapproved).toBe(expected);
+  });
+
+  it("is withheld when config.json could not be loaded", async () => {
+    const m = await fresh({ clientReplayPreapproved: true }, false);
+    expect((await m.loadConfig()).clientReplayPreapproved).toBe(false);
+  });
+});
