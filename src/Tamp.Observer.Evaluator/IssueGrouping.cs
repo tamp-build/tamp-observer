@@ -29,6 +29,8 @@ public readonly record struct IssueKey(string? ErrorType, string Title, string G
 /// appender that writes the binary name (<c>Outer$Inner</c>) share an Issue; and an anonymous or local Java exception,
 /// which the SDK records with no <c>exception.type</c>, is typed by the class its stack trace's first line names
 /// (TOBS-245). The Issue's type and title keep the name as recorded.</para>
+/// <para>An error log with no <c>exception.*</c> attribute whose body is a Go runtime crash dump (<see cref="GoCrash"/>)
+/// is keyed as a Go exception of the type, message and stack the dump gives (TOBS-247).</para>
 /// </remarks>
 public static class IssueGrouping
 {
@@ -41,7 +43,7 @@ public static class IssueGrouping
                    ?? ExceptionTypeName.FromErrorType(span.Attributes.GetValueOrDefault(ResourceKeys.ErrorType))
                    ?? JavaStackType(stack, span.Attributes);
         return type is not null
-            ? Typed(type, stack, span.Attributes)
+            ? Typed(type, stack, GoErrorMessage(type, span.Attributes))
             : new IssueKey(null, span.Name, $"{span.Name}|{StatusKey(span.StatusMessage)}");
     }
 
@@ -59,13 +61,26 @@ public static class IssueGrouping
         ArgumentNullException.ThrowIfNull(log);
         var stack = Stack(log.Attributes);
         var type = ExceptionType(log.Attributes) ?? JavaStackType(stack, log.Attributes);
+        if (type is not null)
+            return Typed(type, stack, GoErrorMessage(type, log.Attributes));
+        // A Go program's crash collected from its stderr carries no exception.* attributes, only the runtime's
+        // "panic: ..." dump as its body, which is read for a type, message and stack (TOBS-247).
+        if (!HasExceptionAttributes(log.Attributes) && GoCrash.Parse(log.Body) is { } crash)
+            return Typed(crash.Type, ExceptionStack.Parse(crash.Stacktrace), crash.GroupingMessage);
         // Group by error CLASS: the fingerprint is over the category + the literal-parameterized message, so repeated
         // occurrences collapse into one Issue (TOBS-42). Title keeps a readable sample line.
-        return type is not null
-            ? Typed(type, stack, log.Attributes)
-            : new IssueKey(null, LogGrouping.Title(log.Body),
-                LogGrouping.Key(log.Body, log.Attributes.GetValueOrDefault(ResourceKeys.LogCategory)));
+        return new IssueKey(null, LogGrouping.Title(log.Body),
+            LogGrouping.Key(log.Body, log.Attributes.GetValueOrDefault(ResourceKeys.LogCategory)));
     }
+
+    private static bool HasExceptionAttributes(IReadOnlyDictionary<string, string> attributes) =>
+        attributes.ContainsKey(ResourceKeys.ExceptionType)
+        || attributes.ContainsKey(ResourceKeys.ExceptionMessage)
+        || attributes.ContainsKey(ResourceKeys.ExceptionStacktrace);
+
+    // A Go error type rarely names the error, so its message is part of the key (TOBS-243).
+    private static string? GoErrorMessage(string type, IReadOnlyDictionary<string, string> attributes) =>
+        ExceptionTypeName.IsGoErrorType(type) ? attributes.GetValueOrDefault(ResourceKeys.ExceptionMessage) : null;
 
     /// <summary>The longest Issue title built from a type and a throw site.</summary>
     internal const int MaxTitleLength = 200;
@@ -80,12 +95,12 @@ public static class IssueGrouping
     /// returns.</item>
     /// </list>
     /// A type from a Java stack is keyed by <see cref="ExceptionTypeName.JavaGroupingName"/> (TOBS-245); the Issue's
-    /// type and title keep <paramref name="type"/> as recorded.
+    /// type and title keep <paramref name="type"/> as recorded. <paramref name="message"/> is the message the key
+    /// groups by, null for any exception but a Go error or a Go crash's <see cref="GoCrash.PanicType"/>.
     /// </summary>
-    private static IssueKey Typed(string type, ParsedStack stack, IReadOnlyDictionary<string, string> attributes)
+    private static IssueKey Typed(string type, ParsedStack stack, string? message)
     {
         var site = ExceptionStack.ThrowSiteOf(stack);
-        var message = ExceptionTypeName.IsGoErrorType(type) ? attributes.GetValueOrDefault(ResourceKeys.ExceptionMessage) : null;
         var byMessage = !string.IsNullOrWhiteSpace(message);
         var keyType = stack.Format == StackFormat.Java ? ExceptionTypeName.JavaGroupingName(type) : type;
         if (site is null && !byMessage)

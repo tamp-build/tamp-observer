@@ -234,6 +234,81 @@ public sealed class NonDotnetIssueGroupingTests
         }
     }
 
+    // ---- Go crash dumps collected as a log body (TOBS-247) ----
+
+    [Fact]
+    public void An_unrecovered_go_panic_shares_the_issue_of_the_same_panic_recovered()
+    {
+        var crash = CrashKey(NonDotnetExceptions.GoCrashIndexOutOfRange());
+
+        Assert.Equal(new IssueKey("runtime.boundsError", "runtime.boundsError in pricing.Discount",
+            "runtime.boundsError|frame:example.com/orders/internal/pricing.Discount"), crash);
+        Assert.Equal(Fingerprint(SpanKey(NonDotnetExceptions.GoPanic())), Fingerprint(crash));
+    }
+
+    [Fact]
+    public void A_go_crash_redeployed_keeps_its_fingerprint()
+    {
+        Assert.Equal(Fingerprint(CrashKey(NonDotnetExceptions.GoCrashIndexOutOfRange())),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoCrashIndexOutOfRange(line: 48, index: 9, goRun: true))));
+        Assert.Equal(Fingerprint(CrashKey(NonDotnetExceptions.GoCrashNilDereference())),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoCrashNilDereference(line: 31, address: "0x0", pc: "0x7a01c2"))));
+        Assert.Equal(Fingerprint(CrashKey(NonDotnetExceptions.GoCrashPanicString())),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoCrashPanicString(line: 57, orderId: "77"))));
+    }
+
+    [Fact]
+    public void A_nil_dereference_crash_is_titled_by_its_runtime_type_and_site()
+    {
+        var key = CrashKey(NonDotnetExceptions.GoCrashNilDereference());
+
+        Assert.Equal("runtime.errorString", key.ErrorType);
+        Assert.Equal("runtime.errorString in store.(*Cache).Get", key.Title);
+        Assert.Equal("runtime.errorString|frame:example.com/orders/internal/store.(*Cache).Get", key.GroupingKey);
+    }
+
+    [Fact]
+    public void A_string_or_error_panic_groups_by_site_and_message_and_is_titled_by_its_message()
+    {
+        var text = CrashKey(NonDotnetExceptions.GoCrashPanicString());
+        var error = CrashKey(NonDotnetExceptions.GoCrashPanicError());
+
+        Assert.Equal(new IssueKey("panic", "order 1042 has no line items",
+            "panic|frame:example.com/orders/internal/importer.mustParse|message:order # has no line items"), text);
+        Assert.Equal("panic", error.ErrorType);
+        Assert.Equal("load config \"/etc/orders/config.yaml\": open /etc/orders/config.yaml: no such file or directory", error.Title);
+        Assert.NotEqual(Fingerprint(text), Fingerprint(error));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_chained_go_panic_groups_with_the_panic_it_started_from(bool repanicked)
+    {
+        Assert.Equal(CrashKey(NonDotnetExceptions.GoCrashIndexOutOfRange()), CrashKey(NonDotnetExceptions.GoCrashChained(repanicked)));
+    }
+
+    [Fact]
+    public void A_log_mentioning_a_panic_in_prose_keeps_its_body_key()
+    {
+        const string body = NonDotnetExceptions.GoPanicProse;
+
+        Assert.Equal(new IssueKey(null, LogGrouping.Title(body), LogGrouping.Key(body, null)), CrashKey(body));
+    }
+
+    [Fact]
+    public void A_crash_body_on_a_log_with_exception_attributes_is_not_read()
+    {
+        var body = NonDotnetExceptions.GoCrashPanicString();
+        var withMessage = IssueGrouping.ForLog(new ParsedLog(1000, 17, "Error", body, "t", "s",
+            new Dictionary<string, string> { ["exception.message"] = "order 1042 has no line items" }));
+        var typed = IssueGrouping.ForLog(new ParsedLog(1000, 17, "Error", body, "t", "s",
+            new Dictionary<string, string> { ["exception.type"] = "*errors.errorString", ["exception.message"] = "order 1042 has no line items" }));
+
+        Assert.Equal(new IssueKey(null, LogGrouping.Title(body), LogGrouping.Key(body, null)), withMessage);
+        Assert.Equal(LogKey(NonDotnetExceptions.GoNoStack("order 1042 has no line items")), typed);
+    }
+
     // ---- unchanged ----
 
     [Fact]
@@ -278,6 +353,9 @@ public sealed class NonDotnetIssueGroupingTests
     private static IssueKey SpanKey(ExceptionFixture f) => IssueGrouping.ForSpan(Span(Attributes(f)));
 
     private static IssueKey LogKey(ExceptionFixture f) => IssueGrouping.ForLog(Log(Attributes(f)));
+
+    private static IssueKey CrashKey(string body) =>
+        IssueGrouping.ForLog(new ParsedLog(1000, 17, "Error", body, "t", "s", new Dictionary<string, string>()));
 
     private static (string, string)[] Attributes(ExceptionFixture f)
     {

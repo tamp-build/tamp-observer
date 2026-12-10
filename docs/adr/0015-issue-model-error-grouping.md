@@ -58,7 +58,8 @@ The fingerprint is a stable hash over `ServiceId` plus a **grouping key**, chose
 1. `exception.type` (plus a normalized message / top frame when present, section 8), spelled one way per
    section 7, else
 2. on a span, an `error.type` that names an exception type (section 7), else
-3. the span `Name` + status message, or the log's normalized body.
+3. the span `Name` + status message, or the log's normalized body (unless the body is a Go runtime crash dump,
+   which is read as a Go exception, section 8).
 
 It is deterministic and language-agnostic (works on OTLP attributes, not per-language SDK internals).
 
@@ -176,6 +177,25 @@ error by its message:
   first line (`Throwable.toString()`, which uses `getName()`) still names it, and that name types the
   exception instead of the span-name or log-body fallback. The Issue's type and title keep the name as
   recorded. Frames need nothing: `StackTraceElement` always gives the binary name.
+* **Go crash dumps** (TOBS-247). An unrecovered Go panic is written by the runtime to stderr, and a log
+  collected from there has the dump as its body and no `exception.*` attribute. An error log with none of the
+  three attributes whose body is the whole shape the runtime prints (`runtime/panic.go` `printpanics` and
+  `dopanic_m`, `runtime/error.go` `printpanicval`, `runtime/traceback.go`) is keyed as a Go exception: one
+  `panic: value` line per active panic, oldest first and later ones tab-indented, with ` [recovered]` or (Go
+  1.25) ` [recovered, repanicked]`; an optional `[signal ...]` line; then a blank line and the panicking
+  goroutine's header and frames, unless `GOTRACEBACK=none`; and an optional `exit status N` from `go run`. It
+  must start with `panic: ` and have more than that one line, so an application log that says "panic:" in prose,
+  or a lone `panic: ...` line, keeps its body key; a multi-line value from before Go 1.23, which did not indent
+  its later lines, does not qualify either. The **oldest panic is the root cause** (later ones were raised while
+  it unwound) and gives the type and message, and the stack is the panicking goroutine's block, sited as above
+  below its last `panic(...)` frame, which is where that oldest panic was raised. The runtime prints an `error`
+  as its `Error()` and a `Stringer` as its `String()`, so the value's type is gone: a `runtime.Error` is named by
+  its message, with the type the SDK's `typeStr` records when the same panic is recovered (`runtime.boundsError`
+  for index, slice and conversion bounds, `runtime.errorString` for every other `runtime error: `, nil
+  dereference and divide by zero included, `*runtime.TypeAssertionError` for `interface conversion: `,
+  `runtime.plainError` for the runtime's unprefixed messages such as `assignment to entry in nil map`), so a
+  crash and a recovered panic at one site share an Issue; any other value, `panic(string)` and `panic(err)`
+  alike, is of type `panic` and, like a Go error, also groups by its normalized message and is titled by it.
 
 **.NET and browser exceptions keep grouping by type alone**, and their fingerprints are unchanged byte for
 byte: a .NET stack is never given a site (splitting every existing .NET Issue is not acceptable), and a
@@ -184,7 +204,10 @@ no frames keeps the type-only key too. Existing Issues of the four languages reg
 
 Known gaps: the stack is where Go's `RecordError` was called, not where the error was made; a truncated stack
 (Go's 2048-byte buffer, a Java attribute length limit) is sited from whatever frames survive. Existing Java
-Issues keyed by a `$` name regroup once, as in section 7.
+Issues keyed by a `$` name regroup once, as in section 7. A Go crash dump is only read when it is the whole log
+body from its first line: a collector that splits it into one record per line, or prefixes it with other output,
+leaves each record keyed by its body; and the runtime's `fatal error:` throws (deadlock, concurrent map writes)
+are not panics and are not read. Existing Issues keyed by a crash dump's body regroup once, as in section 7.
 
 ## Consequences
 

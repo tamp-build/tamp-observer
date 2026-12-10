@@ -120,6 +120,39 @@ public sealed class NonDotnetExceptionIngestTests(PostgresFixture pg) : IClassFi
         Assert.Equal(expected, logs.Select(l => l.Fingerprint!).Order(StringComparer.Ordinal).ToArray());
     }
 
+    // TOBS-247: a Go program's crash collected from its stderr is a log whose body is the runtime's dump, with no
+    // exception.* attributes. Two crashes of one bug land on the Issue the same panic recovered and recorded on a span
+    // does; a panic(string) crash is an Issue of its own, titled by its message.
+    [Fact]
+    public async Task Go_crash_dumps_in_log_bodies_land_on_issues_by_type_site_and_message()
+    {
+        await SeedProjectAsync("acme");
+        const string service = "orders-go";
+
+        LandSpan(service, NonDotnetExceptions.GoPanic());
+        LandCrashLog(service, NonDotnetExceptions.GoCrashIndexOutOfRange());
+        LandCrashLog(service, NonDotnetExceptions.GoCrashIndexOutOfRange(line: 48, index: 9, goRun: true));
+        LandCrashLog(service, NonDotnetExceptions.GoCrashPanicString());
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(4, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var issues = await q.Query<Issue>().ToListAsync();
+        Assert.Equal(2, issues.Count);
+        var bounds = Assert.Single(issues, i => i.ErrorType == "runtime.boundsError");
+        var panic = Assert.Single(issues, i => i.ErrorType == "panic");
+        Assert.Equal(3, bounds.Count);
+        Assert.Equal("runtime.boundsError in pricing.Discount", bounds.Title);
+        Assert.Equal(1, panic.Count);
+        Assert.Equal("order 1042 has no line items", panic.Title);
+
+        var logs = await q.Query<IngestedLog>().ToListAsync();
+        Assert.Equal(2, logs.Count(l => l.Fingerprint == bounds.Fingerprint));
+        Assert.Equal(1, logs.Count(l => l.Fingerprint == panic.Fingerprint));
+        Assert.Equal(bounds.Fingerprint, Assert.Single(await q.Query<IngestedSpan>().ToListAsync()).Fingerprint);
+    }
+
     private void LandSpan(string service, ExceptionFixture exception)
     {
         var id = ++_spanId;
@@ -154,6 +187,23 @@ public sealed class NonDotnetExceptionIngestTests(PostgresFixture pg) : IClassFi
             Body = new AnyValue { StringValue = "request failed" },
         };
         record.Attributes.AddRange(ExceptionAttributes(exception));
+        var data = new LogsData
+        {
+            ResourceLogs = { new ResourceLogs { Resource = Resource(service), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
+        };
+        Land("logs", data.ToByteArray());
+    }
+
+    // A log collected from stderr: the crash dump is the body, and there are no exception.* attributes.
+    private void LandCrashLog(string service, string body)
+    {
+        var record = new LogRecord
+        {
+            TimeUnixNano = 5000,
+            SeverityNumber = SeverityNumber.Error,
+            SeverityText = "ERROR",
+            Body = new AnyValue { StringValue = body },
+        };
         var data = new LogsData
         {
             ResourceLogs = { new ResourceLogs { Resource = Resource(service), ScopeLogs = { new ScopeLogs { LogRecords = { record } } } } },
