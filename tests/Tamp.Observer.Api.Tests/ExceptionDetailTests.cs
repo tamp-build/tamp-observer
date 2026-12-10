@@ -1,4 +1,5 @@
 using Tamp.Observer.Storage.Abstractions;
+using Tamp.Observer.Tests.Shared;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -42,6 +43,40 @@ public sealed class ExceptionDetailTests
     {
         Assert.Null(new ExceptionDetail(null, "m", ExporterStack).Type);
         Assert.Equal(new ExceptionDetail(null, null, null), new ExceptionDetail(null, null, null));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void An_anonymous_Java_class_with_no_type_reads_as_the_binary_name_its_stack_trace_states(int classNumber)
+    {
+        var java = NonDotnetExceptions.JavaAnonymous(classNumber);
+        Assert.Null(java.Type);
+
+        var detail = new ExceptionDetail(java.Type, java.Message, java.Stacktrace);
+
+        Assert.Equal($"com.example.orders.OrderService${classNumber}", detail.Type);
+        Assert.Equal(java.Stacktrace, detail.Stacktrace);
+    }
+
+    [Fact]
+    public void A_recorded_Java_type_is_shown_as_recorded_not_as_the_stack_names_it()
+    {
+        var nested = NonDotnetExceptions.JavaNested();
+
+        Assert.Equal("com.example.orders.OrderService.ShipmentRejected", new ExceptionDetail(nested.Type, nested.Message, nested.Stacktrace).Type);
+    }
+
+    [Fact]
+    public void A_typeless_exception_from_any_other_stack_stays_typeless()
+    {
+        foreach (var fixture in new[]
+                 {
+                     NonDotnetExceptions.Python(), NonDotnetExceptions.Node(), NonDotnetExceptions.Go(),
+                     NonDotnetExceptions.GoPanic(),
+                 })
+            Assert.Null(new ExceptionDetail(null, fixture.Message, fixture.Stacktrace).Type);
+        Assert.Null(new ExceptionDetail(null, "m", "com.example.orders.OrderService$1: not a stack").Type);
     }
 
     [Fact]

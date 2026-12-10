@@ -201,14 +201,24 @@ public sealed record MetricBucket(long StartUnixNano, double? Value);
 /// in is reduced with <see cref="ExceptionTypeName.Canonical"/> against <see cref="Stacktrace"/>, the same spelling
 /// the Issue was grouped by (TOBS-114). So a log from the OTel log exporter, which stores the short
 /// <c>BoomException</c>, reads as <c>App.Errors.BoomException</c>, and a closed generic reads as its open form.
+/// An anonymous or local Java class has no <c>exception.type</c> at all (TOBS-245), so when none was recorded and the
+/// stack trace is a Java one, the type is the class its first line names, as written there: the binary name
+/// <c>com.example.Outer$1</c>, which is what grouping read the Issue's type from (TOBS-246).
 /// Applied here, at construction, so every storage tier returns the same name; stored data is unchanged.
 /// </remarks>
 public sealed record ExceptionDetail(
     string? Type, string? Message, string? Stacktrace, Guid? ServiceId = null, Guid? VersionId = null)
 {
     /// <summary>The exception's full type name as grouping spells it (<see cref="ExceptionTypeName.Canonical"/>), or
-    /// the stored value unchanged when the stack trace does not name it.</summary>
-    public string? Type { get; init; } = ExceptionTypeName.Canonical(Type, Stacktrace);
+    /// the stored value unchanged when the stack trace does not name it. With no stored value, the class a Java stack
+    /// trace's first line names, else null.</summary>
+    public string? Type { get; init; } = ExceptionTypeName.Canonical(Type, Stacktrace) ?? JavaStackType(Stacktrace);
+
+    // Only a Java stack is read for a missing type: a typeless .NET, browser, Python, Node.js or Go exception has none.
+    private static string? JavaStackType(string? stacktrace) =>
+        !string.IsNullOrEmpty(stacktrace) && ExceptionStack.Parse(stacktrace).Format == StackFormat.Java
+            ? ExceptionTypeName.FromJavaStackTrace(stacktrace)
+            : null;
 }
 
 /// <summary>How many occurrences of an Issue landed in one Environment over a window (TOBS-26 environment breakdown).
