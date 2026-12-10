@@ -6,6 +6,8 @@ using Tamp;
 /// TOBS-216: ADR 0014 chose Svelte over Blazor WASM because locked-down browsers may block WebAssembly and the
 /// product targets modest air-gapped hardware. <see cref="FrontendBundleCheck"/> holds the built SPA to both claims:
 /// no WebAssembly anywhere in frontend/dist, and a gzip size budget on what the index page loads up front.
+/// TOBS-218: it also holds the built HTML to the API's Content-Security-Policy, whose <c>script-src 'self'</c> has no
+/// <c>'unsafe-inline'</c>: no inline script, no inline event handler and no <c>javascript:</c> URL in any built page.
 /// </summary>
 partial class Build
 {
@@ -36,7 +38,7 @@ partial class Build
         .DependsOn(nameof(FrontendBuild))
         .Description("Check the built SPA against ADR 0014: no .wasm file and no WebAssembly reference in any emitted JS "
             + "or HTML (lazy chunks included), and the gzip size of the JS and CSS the index page loads stays within "
-            + "budget (TOBS-216).")
+            + "budget (TOBS-216), and no built page carries inline script the Content-Security-Policy would refuse (TOBS-218).")
         .Executes(() =>
         {
             var dist = FrontendDist.Value;
@@ -47,11 +49,12 @@ partial class Build
             var problems = new List<string>();
             CheckNoWasm(dist, problems);
             CheckInitialSize(dist, index, problems);
+            CheckNoInlineScript(dist, problems);
             if (problems.Count > 0)
                 throw new InvalidOperationException(
                     $"FrontendBundleCheck: the built SPA breaks ADR 0014:{Environment.NewLine}  - "
                     + string.Join($"{Environment.NewLine}  - ", problems));
-            Console.WriteLine("  built SPA carries no WebAssembly and its initial JS and CSS are within budget");
+            Console.WriteLine("  built SPA carries no WebAssembly or inline script, and its initial JS and CSS are within budget");
         });
 
     void CheckNoWasm(string dist, List<string> problems)
@@ -76,6 +79,34 @@ partial class Build
             }
         }
         Console.WriteLine($"  scanned {scanned} JS/HTML file(s) and {files.Length} file(s) in total for WebAssembly");
+    }
+
+    // Script the API's Content-Security-Policy refuses (script-src 'self', no 'unsafe-inline'; TOBS-218). Vite emits the
+    // entry as <script type="module" src>, with its module preload polyfill inside that chunk, so none of these should
+    // ever appear; a plugin or an index.html edit that adds one would leave the app dead under the policy.
+    static readonly (string What, Regex Pattern)[] InlineScriptMarkers =
+    [
+        ("an inline <script> (one with no src)", new Regex(@"<script\b(?![^>]*\bsrc\s*=)[^>]*>", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("an inline event handler attribute", new Regex(@"<[a-z][^>]*\son[a-z]+\s*=", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("a javascript: URL", new Regex(@"\b(?:href|src|action|formaction)\s*=\s*[""']?\s*javascript:", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+    ];
+
+    void CheckNoInlineScript(string dist, List<string> problems)
+    {
+        var pages = System.IO.Directory.GetFiles(dist, "*.html", System.IO.SearchOption.AllDirectories)
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .ToArray();
+        foreach (var page in pages)
+        {
+            var html = System.IO.File.ReadAllText(page);
+            foreach (var (what, pattern) in InlineScriptMarkers)
+            {
+                var hit = pattern.Match(html);
+                if (hit.Success)
+                    problems.Add($"{DistRelative(dist, page)} carries {what}, which the Content-Security-Policy refuses: ...{Snippet(html, hit.Index)}...");
+            }
+        }
+        Console.WriteLine($"  checked {pages.Length} HTML page(s) for inline script");
     }
 
     static bool IsExecutableAsset(string file) =>

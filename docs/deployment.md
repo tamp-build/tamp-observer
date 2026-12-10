@@ -695,6 +695,8 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_OIDC_CLIENT_ID` | api | client id                | `tamp-observer` | The SPA's public PKCE client at the IdP, served to the browser; CI upload clients may not reuse it. Helm: `api.oidc.clientId`. |
 | `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
 | `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
+| `OBSERVER_CSP_CONNECT_ORIGINS` | api | origins, space or comma separated | (unset) | Origins the SPA may call besides its own and `OBSERVER_OIDC_AUTHORITY`'s, added to its Content-Security-Policy `connect-src`. A value that is not an http(s) or ws(s) origin fails startup. See "The SPA's Content-Security-Policy". Helm: no value (`api.extraEnv`). |
+| `OBSERVER_CSP_REPLAY_ORIGINS` | api | origins, space or comma separated | (unset) | Origins a replay may load a recorded page's images, fonts, media and stylesheets from. A value that is not an http(s) origin fails startup. See "The SPA's Content-Security-Policy". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). Helm: `api.symbolUploadClients`. |
 | `OBSERVER_SYMBOLS_MAX_UPLOAD_MB` | api | MB (1 to 256)            | `20`       | Largest source map accepted on upload; larger gets 413. See "Source-map limits". Helm: `api.symbols.maxUploadMb`. |
 | `OBSERVER_SYMBOLS_CACHE_MB`      | api | MB (0 to 16384)          | `128`      | Memory budget for parsed maps cached between stack-trace views; 0 turns it off. Helm: `api.symbols.cacheMb`. |
@@ -1190,12 +1192,58 @@ Point the API at your IdP and drop the bundled one:
   instance will not start with it).
 * Check that your IdP puts `email_verified: true` in the tokens it issues (see "Admission requires a verified
   email"); if it never sends the claim, decide deliberately whether `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` is safe.
-* For the SPA, set `VITE_OIDC_AUTHORITY` and `VITE_OIDC_CLIENT_ID` at build time to match.
+* For the SPA, set `VITE_OIDC_AUTHORITY` and `VITE_OIDC_CLIENT_ID` at build time to match. If a build-time
+  authority is on a different origin from `OBSERVER_OIDC_AUTHORITY`, add its origin to
+  `OBSERVER_CSP_CONNECT_ORIGINS` (see "The SPA's Content-Security-Policy").
 * Remove the `dex` service from the compose (and its CORS `allowedOrigins` concern disappears with it).
 
 Examples: GitHub OIDC for connected dev; a definable in-enclave OIDC such as Keycloak or AD FS for air-gapped
 or accredited sites (ADR 0013 treats in-enclave OIDC as load-bearing for the air-gapped ceiling). The bundled
 Dex is also the working reference for how that wiring looks.
+
+### The SPA's Content-Security-Policy
+
+Every response the API serves for the SPA (the index page, its client-side routes and its static assets) carries a
+`Content-Security-Policy` header. API, ingest, OpenAPI, `/health` and `/config.json` responses do not. With the
+authority `https://auth.your-domain/dex` and nothing else set, it is:
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
+font-src 'self' data:; media-src 'self'; connect-src 'self' https://auth.your-domain; frame-src 'none';
+object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+```
+
+(one line in the header). What it allows, and why:
+
+* **Scripts** only from the API's own origin: no inline script, no `eval`, and no `wasm-unsafe-eval`, so the browser
+  refuses WebAssembly outright (ADR 0014). The build check `FrontendBundleCheck` fails if a built page gains an inline
+  script, an inline event handler or a `javascript:` URL.
+* **Styles** from the API's origin and inline. The replay player rebuilds a recorded page inside a frame that inherits
+  this policy, and that page is recorded `style` attributes and `<style>` elements with whatever the recorded app had,
+  which no hash or nonce can cover. Inline styles cannot run script.
+* **Images and fonts** from the API's origin and `data:` URIs, which is what strict replay masking turns every CSS URL
+  into.
+* **Calls** (`fetch`, XHR) to the API's own origin and to the origin of `OBSERVER_OIDC_AUTHORITY`, where the browser
+  fetches the IdP's discovery document and exchanges the sign-in code for tokens. Sign-in itself is a top-level
+  redirect, which the policy does not restrict.
+* **Frames**: none. The replay frame is `about:blank`, which the policy does not block, and the app cannot be framed
+  by another site (`frame-ancestors 'none'`).
+
+Two settings widen it, each a list of origins (`https://host` or `https://host:8443`; a path is ignored) separated by
+spaces or commas. Anything that is not an origin, including CSP keywords such as `'unsafe-inline'` or `*`, fails
+startup naming the setting.
+
+* `OBSERVER_CSP_CONNECT_ORIGINS`: more origins the browser may call. Set it when the IdP's token endpoint is on a
+  different origin from its issuer, when the SPA was built with a `VITE_OIDC_AUTHORITY` on another origin, or when it
+  was built with a `VITE_API_BASE` pointing at an API on another origin.
+* `OBSERVER_CSP_REPLAY_ORIGINS`: origins a replay may load a recorded page's images, fonts, media and stylesheets
+  from. A page recorded at strict masking names none (see "Replay masking and enforcement"). One recorded at `default`
+  or `inputs` keeps its images and other assets on the recorded app's origin, and by default the viewer does not fetch
+  them: the replay shows them missing and the browser console reports the refusals. List an app's origin here to show
+  them; viewing such a replay then makes requests to that app from the viewer's browser.
+
+A browser that refuses something under this policy logs it in its developer console as a Content-Security-Policy
+violation, naming the directive; that is the place to look when a deployment-specific call fails.
 
 ### CI source-map uploads (machine identity)
 

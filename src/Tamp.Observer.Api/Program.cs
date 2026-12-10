@@ -65,6 +65,10 @@ var oidcClientId = Environment.GetEnvironmentVariable("OBSERVER_OIDC_CLIENT_ID")
 // Plain-HTTP IdP metadata is a development convenience, refused at startup on an enforcing or locked instance (TOBS-129).
 var allowHttpMetadata = OidcHttpMetadata.Allowed(Environment.GetEnvironmentVariable(OidcHttpMetadata.AllowHttpKey));
 var requireHttps = !allowHttpMetadata;
+// The Content-Security-Policy on the SPA's responses (TOBS-218): connect-src takes the authority's origin, since the
+// browser fetches the IdP's discovery document and token endpoint, plus OBSERVER_CSP_CONNECT_ORIGINS; replays may load
+// recorded assets from OBSERVER_CSP_REPLAY_ORIGINS. A malformed origin setting fails startup.
+var spaCsp = SpaContentSecurityPolicy.From(authority, key => builder.Configuration[key]);
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
@@ -261,6 +265,10 @@ if (args.Length >= 1 && args[0] == "selftest-store")
     Console.WriteLine($"store selftest ok: engine={storeTier} project={projectId} span_count={result.Count}");
     return;
 }
+
+// The SPA's responses (index.html, its fallback for client-side routes, and its static assets) carry the
+// Content-Security-Policy (TOBS-218). API, ingest, OpenAPI, health and runtime-config responses do not.
+app.Use(spaCsp.Middleware);
 
 // Serve the built Svelte SPA (ADR 0014) from wwwroot so one host serves UI and API (the single-host floor,
 // ADR 0001). In dev there is no wwwroot and these are no-ops; the Vite dev server proxies to the API instead.
