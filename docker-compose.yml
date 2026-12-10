@@ -243,6 +243,8 @@ services:
       OBSERVER_SELF_OTLP: "${OBSERVER_SELF_OTLP:-}"
       OBSERVER_SELF_PROJECT: "${OBSERVER_SELF_PROJECT:-tamp-observer}"
       OBSERVER_SELF_ENV: "${OBSERVER_SELF_ENV:-dev}"
+      # The deployment's consent to the UI's own session replay (ADR 0011): none (the default) or preapproved.
+      OBSERVER_SELF_REPLAY_CONSENT: "${OBSERVER_SELF_REPLAY_CONSENT:-none}"
     volumes:
       - observer-replay:/data/replay
     extra_hosts:

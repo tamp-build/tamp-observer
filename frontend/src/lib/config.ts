@@ -6,6 +6,9 @@ export interface AppConfig {
   oidcClientId: string;
   clientProjectKey: string;
   environment: string;
+  /** The deployment's consent verdict for the SPA's own replay (ADR 0011 section 4, OBSERVER_SELF_REPLAY_CONSENT).
+   *  Without it the SPA records no replay. */
+  clientReplayPreapproved: boolean;
 }
 
 const DEFAULTS: AppConfig = {
@@ -13,6 +16,7 @@ const DEFAULTS: AppConfig = {
   oidcClientId: "tamp-observer",
   clientProjectKey: "",
   environment: "dev",
+  clientReplayPreapproved: false,
 };
 
 let cached: AppConfig | null = null;
@@ -25,7 +29,8 @@ export async function loadConfig(): Promise<AppConfig> {
     const res = await fetch("/config.json", { cache: "no-store" });
     if (res.ok) {
       const raw = (await res.json()) as Partial<AppConfig>;
-      cached = { ...DEFAULTS, ...raw };
+      // Consent is only ever an explicit true: anything else in the document withholds it.
+      cached = { ...DEFAULTS, ...raw, clientReplayPreapproved: raw.clientReplayPreapproved === true };
       fromServer = typeof raw.environment === "string" && raw.environment.length > 0;
       return cached;
     }

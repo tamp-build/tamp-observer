@@ -1,4 +1,3 @@
-using Marten;
 using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Api;
@@ -50,24 +49,5 @@ public static class ReplayMaskingPolicy
         return stated is null
             ? "This project enforces strict replay masking (tamp.masking.level = strict); the chunk states no masking level."
             : $"This project enforces strict replay masking (tamp.masking.level = strict); the chunk states '{stated}'.";
-    }
-
-    /// <summary>
-    /// The project behind a front-door key and its enforcement gate, in one database round trip (the project lookup
-    /// the front door already makes, batched with the instance settings). Null when no project has the key.
-    /// </summary>
-    public static async Task<(Project Project, IEnforcementGate Gate)?> ResolveAsync(IQuerySession session, string key, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        var batch = session.CreateBatchQuery();
-        var projectTask = batch.Query<Project>().Where(p => p.Key == key).FirstOrDefault();
-        var instanceTask = batch.Load<InstanceSettings>(InstanceSettings.SingletonId);
-        await batch.Execute(ct);
-
-        var project = await projectTask;
-        if (project is null)
-            return null;
-        var instance = await instanceTask ?? new InstanceSettings();
-        return (project, EnforcementGate.Resolve(instance, project.EnforcementMode));
     }
 }

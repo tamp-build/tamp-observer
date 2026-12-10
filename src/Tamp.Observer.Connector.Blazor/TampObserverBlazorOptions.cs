@@ -47,8 +47,21 @@ public sealed class TampObserverBlazorOptions
     /// </summary>
     public string? DeploymentEnvironment { get; set; }
 
-    /// <summary>Record a session replay (rrweb, masked in the browser at <see cref="MaskingLevel"/>). On by default.</summary>
+    /// <summary>
+    /// Record a session replay (rrweb, masked in the browser at <see cref="MaskingLevel"/>). On by default. The replay
+    /// is buffered in the browser's memory and sent only when tamp-observer triggers the session and the app consents
+    /// (ADR 0011, see <see cref="ReplayConsent"/>); until then nothing leaves the browser.
+    /// </summary>
     public bool CaptureReplay { get; set; } = true;
+
+    /// <summary>
+    /// How the app consents to sending a triggered session's replay (ADR 0011 section 4). Default
+    /// <see cref="ReplayConsentMode.Callback"/>: the browser asks the handler the app registers with
+    /// <c>TampObserver.onRecordingRequested</c>, and with no handler registered nothing is ever sent.
+    /// <see cref="ReplayConsentMode.PreApproved"/> is the app's policy saying yes to every triggered session, for apps
+    /// where consent is given by employment or policy.
+    /// </summary>
+    public ReplayConsentMode ReplayConsent { get; set; } = ReplayConsentMode.Callback;
 
     /// <summary>
     /// How much of the page the replay masks in the browser, before anything is sent (ADR 0010 section 5). Default
@@ -63,6 +76,18 @@ public sealed class TampObserverBlazorOptions
     /// WebAssembly, .NET exceptions logged at Error or above. On by default.
     /// </summary>
     public bool CaptureErrors { get; set; } = true;
+}
+
+/// <summary>How the app gives its consent to sending a replay the server triggered (ADR 0011 section 4). The connector
+/// never renders a consent prompt: the app asks in its own UI, or consents by policy.</summary>
+public enum ReplayConsentMode
+{
+    /// <summary>Ask the app's handler (<c>TampObserver.onRecordingRequested</c> in the browser), which calls
+    /// <c>approve()</c> or <c>deny()</c>. With no handler, nothing is sent.</summary>
+    Callback = 0,
+
+    /// <summary>The app's policy consents to every triggered session; no handler is asked.</summary>
+    PreApproved = 1,
 }
 
 /// <summary>

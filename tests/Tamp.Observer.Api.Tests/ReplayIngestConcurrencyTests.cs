@@ -32,7 +32,11 @@ public sealed class ReplayIngestConcurrencyTests(PostgresApiFixture fx)
         sessionId,
         startUrl = "/start",
         events = Enumerable.Range(0, i + 1).Select(n => new { type = 3, chunk = i, n }).ToArray(),
-        attributes = new Dictionary<string, string> { ["tamp.masking.level"] = "strict" },
+        attributes = new Dictionary<string, string>
+        {
+            ["tamp.masking.level"] = "strict",
+            [PostgresApiFixture.ReplayConsent.Key] = PostgresApiFixture.ReplayConsent.Value,
+        },
     };
 
     private static int EventsIn(IEnumerable<int> chunks) => chunks.Sum(i => i + 1);
@@ -66,6 +70,7 @@ public sealed class ReplayIngestConcurrencyTests(PostgresApiFixture fx)
         var project = await fx.NewProjectAsync();
         using var browser = Browser(project);
         var sessionId = Guid.NewGuid().ToString();
+        await fx.TriggerReplayAsync(project.Id, sessionId);
         var chunks = Enumerable.Range(0, Concurrent).ToArray();
 
         var statuses = await SendConcurrentlyAsync(browser, sessionId, chunks);
@@ -84,6 +89,7 @@ public sealed class ReplayIngestConcurrencyTests(PostgresApiFixture fx)
         var project = await fx.NewProjectAsync();
         using var browser = Browser(project);
         var sessionId = Guid.NewGuid().ToString();
+        await fx.TriggerReplayAsync(project.Id, sessionId);
         Assert.Equal(HttpStatusCode.Accepted, (await browser.PostAsJsonAsync("/ingest/replay", Chunk(sessionId, 0))).StatusCode);
         var later = Enumerable.Range(1, Concurrent).ToArray();
 

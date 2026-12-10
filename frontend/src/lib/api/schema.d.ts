@@ -1557,6 +1557,8 @@ export interface components {
         ReplayPolicyResponse: {
             minimumMaskingLevel: string;
             enforced: boolean;
+            /** @default false */
+            record: boolean;
         };
         RetentionRow: {
             type: string;
@@ -1948,7 +1950,9 @@ export interface operations {
     };
     ReplayPolicy: {
         parameters: {
-            query?: never;
+            query?: {
+                session?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1963,6 +1967,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ReplayPolicyResponse"];
                 };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {

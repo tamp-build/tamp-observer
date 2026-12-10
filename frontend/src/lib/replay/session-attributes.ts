@@ -8,6 +8,11 @@ import type { MaskingLevel } from "./masking";
 /** The recorder never attaches a user identity to a session: only the opaque session id. */
 export const IDENTITY_MODE = "off";
 
+/** The host's consent verdict (ADR 0011 section 4), stated on every chunk sent after the host approved. The front door
+ *  refuses a chunk without it. Only an approval is ever stated: a session the host declined sends nothing. */
+export const CONSENT_ATTRIBUTE = "tamp.replay.consent";
+export const CONSENT_GRANTED = "granted";
+
 export interface CaptureContext {
   /** The masking level rrweb was actually configured with (masking.ts): the stated claim must match it. */
   maskingLevel: MaskingLevel;

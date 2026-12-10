@@ -6,7 +6,8 @@ WebAssembly, and static SSR pages):
 - **Session replay**: the same rrweb recorder the tamp-observer UI records itself with. The DOM is captured as a
   structured event log, masked in the browser before anything is sent (see "Privacy and masking levels"), and
   console and network breadcrumbs (method, path, status, duration; never bodies, headers or query strings) are
-  interleaved.
+  interleaved. The replay is buffered in the browser's memory and sent only when tamp-observer triggers the session
+  and your app consents (see "Replay consent"); by default nothing is sent.
 - **Error capture**: uncaught script errors, failed resource loads and unhandled promise rejections, plus, in
   WebAssembly, .NET exceptions logged at Error or above (which never reach `window.onerror`). Messages and stacks are
   scrubbed of secret-shaped values, emails and query strings.
@@ -153,7 +154,8 @@ Every option is optional in code; the environment (or, in WebAssembly, `wwwroot/
 | `ServiceName` | `service.name` the browser's errors are filed under, if the project already has that service. | `OTEL_SERVICE_NAME`, then `service.name` in `OTEL_RESOURCE_ATTRIBUTES` | none (the observer's default web service) |
 | `ServiceVersion` | `service.version` stated on each session, and on each browser error if that service already has the version. | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | none |
 | `DeploymentEnvironment` | `deployment.environment` stated on each session, and on each browser error if the project already has the environment. | `deployment.environment` or `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES` | none (the observer's own environment) |
-| `CaptureReplay` | Record a session replay. | none | `true` |
+| `CaptureReplay` | Record a session replay (buffered in memory; sent only when triggered and consented, see "Replay consent"). | none | `true` |
+| `ReplayConsent` | How your app consents to sending a triggered session: `ReplayConsentMode.Callback` asks the handler you register in the browser; `PreApproved` is your app's policy saying yes to every triggered session. | none | `Callback` (with no handler registered, nothing is sent) |
 | `MaskingLevel` | How much of the page the replay masks in the browser: `ReplayMaskingLevel.Strict`, `Default` or `Inputs` (see "Privacy and masking levels"). A minimum: the project's enforcement can raise it, never lower it. | none | `Default` |
 | `CaptureErrors` | Capture browser errors, and .NET exceptions in WebAssembly. | none | `true` |
 
@@ -199,13 +201,58 @@ is safe to leave the component in place and switch the connector on by configura
 `IngestEndpoint` must be on your app's own origin: a path (e.g. `/observer`) that your reverse proxy forwards to the
 tamp-observer API, or an absolute URL with the same scheme, host and port as the app. The browser posts to
 `{IngestEndpoint}/ingest/replay` and `{IngestEndpoint}/ingest/client` with an `X-Tamp-Project-Key` header and a JSON
-body, and reads `{IngestEndpoint}/ingest/replay/policy` the same way before recording.
+body, and reads `{IngestEndpoint}/ingest/replay/policy` the same way before recording and, while it buffers, every 5
+seconds with `?session=<id>` (see "Replay consent").
 
 **A cross-origin endpoint does not work today.** Those requests carry a custom header, so the browser sends a CORS
 preflight first, and the tamp-observer API does not answer CORS: the browser blocks every request and nothing is
 recorded. Cross-origin browser ingest is a proposed design (ADR 0025), not yet built. Keep the endpoint same-origin.
 That is also the better setup when it is supported: your own origin keeps the project key and the observer's address
 out of third-party request logs, and your proxy can rate-limit and size-cap what reaches the observer.
+
+## Replay consent
+
+The connector does not stream a replay from the moment the page loads (ADR 0011). It records into a bounded buffer in
+the browser's memory (at least the last 30 seconds, never more than 4 MiB) and sends nothing. Every 5 seconds it asks
+the observer whether this session is wanted (`GET {IngestEndpoint}/ingest/replay/policy?session=<id>`). When the
+observer triggers the session, the connector asks **your app** for consent; it never renders a prompt of its own. If
+your app approves, the buffered lead-up is sent first and the session streams from then on. If your app declines, or
+gives no answer, recording stops and the buffer is discarded: nothing of that session is ever sent. The observer
+refuses (`403`) any chunk of a session it did not trigger, or one that does not carry your app's approval, so the rule
+holds even for a client that skips it.
+
+**The default is no consent.** With `ReplayConsent = Callback` (the default) the connector asks the handler your app
+registers, and until one is registered a triggered session simply waits. Register it from JavaScript, once your own
+UI can show a prompt; a request already waiting is handed to it at once:
+
+```js
+TampObserver.onRecordingRequested((request) => {
+  // request.sessionId: the session the observer wants recorded.
+  showMyConsentDialog().then((ok) => (ok ? request.approve() : request.deny()));
+});
+```
+
+Call exactly one of `approve()` or `deny()`; the first call wins. A handler that throws counts as a refusal.
+`TampObserver.onRecordingRequested(null)` removes the handler. `TampObserver.replayState()` tells you where the replay
+is: `buffering`, `requested` (waiting for your answer), `streaming`, `stopped`, or `null` when replay is off.
+
+**Consent by policy.** Where consent is given by employment or policy (internal tools), skip the prompt:
+
+```csharp
+builder.AddTampObserverBlazor(o =>
+{
+    o.ProjectKey = "my-project";
+    o.IngestEndpoint = "/observer";
+    o.ReplayConsent = ReplayConsentMode.PreApproved;
+});
+```
+
+Each chunk sent after an approval states `tamp.replay.consent = granted`, and the session keeps it as an attribute.
+A full page load starts a new recorder, which asks again.
+
+**What triggers a session is not built yet.** In tamp-observer the trigger belongs to the server (an error-rate anomaly
+against a baseline, configured as capture policy). Until it exists no session is triggered, so the connector buffers
+and never sends a replay. Error capture and the session correlation are unaffected.
 
 ## Privacy and masking levels
 

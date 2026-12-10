@@ -3,16 +3,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // rrweb needs a DOM; the recorder's wiring (attributes on every chunk, console/network breadcrumbs, unhook on
 // stop) does not, so rrweb is replaced by a recorder double.
 const rr = vi.hoisted(() => {
-  const state = { emit: null as null | ((e: unknown) => void), options: null as unknown, stopped: false };
+  const state = { emit: null as null | ((e: unknown, isCheckout?: boolean) => void), options: null as unknown, stopped: false };
   const record = Object.assign(
-    vi.fn((opts: { emit: (e: unknown) => void }) => {
+    vi.fn((opts: { emit: (e: unknown, isCheckout?: boolean) => void }) => {
       state.emit = opts.emit;
       state.options = opts;
       return () => {
         state.stopped = true;
       };
     }),
-    { addCustomEvent: vi.fn((tag: string, payload: unknown) => state.emit?.({ type: 5, data: { tag, payload } })) },
+    {
+      addCustomEvent: vi.fn((tag: string, payload: unknown) => state.emit?.({ type: 5, data: { tag, payload } })),
+      // A checkout: rrweb emits a Meta event flagged as such, then the full snapshot.
+      takeFullSnapshot: vi.fn((isCheckout?: boolean) => {
+        state.emit?.({ type: 4, timestamp: Date.now(), data: { href: "https://observer.example/", width: 1, height: 1 } }, isCheckout);
+        state.emit?.({ type: 2, timestamp: Date.now(), data: { node: { type: 0, childNodes: [] } } });
+      }),
+    },
   );
   return { state, record };
 });
@@ -20,19 +27,39 @@ vi.mock("rrweb", () => ({ record: rr.record }));
 
 const ORIGIN = "https://observer.example";
 
+/** A recording the server triggers and the host approves at once (ADR 0011): from then on it streams, as every recording
+ *  did before TOBS-225. */
+async function loadApproving() {
+  const m = await import("./recorder");
+  const startRecording: typeof m.startRecording = (key, context = {}, options = {}) =>
+    m.startRecording(key, context, { consent: () => true, ...options });
+  return { ...m, startRecording };
+}
+
+/** Wait until a recording streams: the directive answered and the host approved. */
+async function streaming(rec: { state: string }): Promise<void> {
+  await vi.waitFor(() => expect(rec.state).toBe("streaming"));
+}
+
 describe("startRecording", () => {
   let posted: { url: string; body: Record<string, unknown> }[];
   let sent: Request[];
   let policyAsks: { url: string; key: string | null }[];
+  let directiveAsks: { url: string; key: string | null }[];
   let policy: { status: number; body: unknown };
+  let directive: { record: boolean };
   let consoleWarn: typeof console.warn;
 
   beforeEach(() => {
     posted = [];
     sent = [];
     policyAsks = [];
+    directiveAsks = [];
     policy = { status: 200, body: { minimumMaskingLevel: "inputs", enforced: false } };
+    // The server has triggered every session unless a test says otherwise; consent is up to each test.
+    directive = { record: true };
     rr.record.mockClear();
+    rr.record.takeFullSnapshot.mockClear();
     rr.state.stopped = false;
     rr.state.options = null;
     consoleWarn = console.warn;
@@ -52,9 +79,15 @@ describe("startRecording", () => {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       // The final flush runs after stop() has unhooked, so it arrives as a plain url + init.
       const url = input instanceof Request ? input.url : String(input);
-      if (url.endsWith("/ingest/replay/policy")) {
-        policyAsks.push({ url, key: new Headers(init?.headers).get("X-Tamp-Project-Key") });
-        return new Response(JSON.stringify(policy.body), { status: policy.status, headers: { "Content-Type": "application/json" } });
+      if (url.includes("/ingest/replay/policy")) {
+        // The floor read before recording, or the directive poll (ADR 0011 section 3), which names the session.
+        // While recording, the recorder's own requests pass through its network hook and arrive as a Request.
+        const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+        const ask = { url, key: headers.get("X-Tamp-Project-Key") };
+        const isDirective = url.includes("?session=");
+        (isDirective ? directiveAsks : policyAsks).push(ask);
+        const body = isDirective ? { ...(policy.body as object), ...directive } : policy.body;
+        return new Response(JSON.stringify(body), { status: policy.status, headers: { "Content-Type": "application/json" } });
       }
       const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
       if (url.endsWith("/ingest/replay")) posted.push({ url, body: JSON.parse(text) });
@@ -70,12 +103,13 @@ describe("startRecording", () => {
   });
 
   it("masks at the default level, states its attributes and records console and network until stopped", async () => {
-    const { startRecording, currentSessionId } = await import("./recorder");
+    const { startRecording, currentSessionId } = await loadApproving();
     const rec = startRecording("key", { environment: "prod", version: "0.1.0" });
 
     expect(currentSessionId()).toBe(rec.sessionId);
     expect(await rec.ready).toBe("default");
     expect(policyAsks).toEqual([{ url: "/ingest/replay/policy", key: "key" }]);
+    await streaming(rec);
     expect(rr.state.options).toMatchObject({ maskAllInputs: true, maskTextSelector: "*", recordCanvas: false });
 
     console.warn("cache stale for", "someone@example.com");
@@ -91,6 +125,7 @@ describe("startRecording", () => {
     expect(body.attributes).toEqual({
       "tamp.masking.level": "default",
       "tamp.identity.mode": "off",
+      "tamp.replay.consent": "granted",
       "deployment.environment": "prod",
       "service.version": "0.1.0",
       "browser.viewport": "1280x720",
@@ -109,11 +144,13 @@ describe("startRecording", () => {
     const other = "https://collector.example";
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
+      // The directive says record; the floor read gets an empty body, which is no floor at all.
+      if (url.includes("?session=")) return new Response(JSON.stringify({ record: true }), { status: 200 });
       const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
       if (url.startsWith(other)) posted.push({ url, body: JSON.parse(text) });
       return new Response("{}", { status: 200 });
     });
-    const { startRecording, currentSessionId } = await import("./recorder");
+    const { startRecording, currentSessionId } = await loadApproving();
     const rec = startRecording("key", {}, {
       sessionId: "tab-session-1",
       ingestUrl: `${other}/ingest/replay`,
@@ -124,6 +161,7 @@ describe("startRecording", () => {
     expect(currentSessionId()).toBe("tab-session-1");
     // This stub cannot answer the policy fetch (it parses every body as JSON): the recorder fails closed to strict.
     expect(await rec.ready).toBe("strict");
+    await streaming(rec);
     await fetch(`${other}/ingest/client`, { method: "POST", body: "{}" });
     await fetch(`${other}/ingest/replay`, { method: "POST", body: "{}" });
     await fetch(`${ORIGIN}/api/me`);
@@ -138,9 +176,10 @@ describe("startRecording", () => {
 
   it("scrubs the query string from startUrl and rrweb Meta hrefs", async () => {
     vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues?token=abc#frag`, origin: ORIGIN });
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const rec = startRecording("key");
     await rec.ready;
+    await streaming(rec);
     rr.state.emit?.({ type: 4, timestamp: 1, data: { href: `${ORIGIN}/p/x/issues?token=abc`, width: 1, height: 1 } });
     rr.state.emit?.({ type: 3, timestamp: 2, data: { source: 2 } });
     rec.stop();
@@ -158,9 +197,10 @@ describe("startRecording", () => {
     // load, long before recording starts, so this pins that it still goes through the recording wrapper.
     vi.stubEnv("VITE_API_BASE", ORIGIN);
     const { api } = await import("../api/client");
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const rec = startRecording("key");
     await rec.ready;
+    await streaming(rec);
 
     const { response } = await api.GET("/api/me");
     rec.stop();
@@ -181,10 +221,11 @@ describe("startRecording", () => {
 
   it("never records below the project's floor and states the level it applied", async () => {
     policy = { status: 200, body: { minimumMaskingLevel: "strict", enforced: true } };
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const rec = startRecording("key", {}, { maskingLevel: "inputs" });
 
     expect(await rec.ready).toBe("strict");
+    await streaming(rec);
     expect(rr.state.options).toMatchObject({ maskTextSelector: "*", blockSelector: expect.stringContaining("img") });
     // Strict also masks text-bearing attributes and console text before they are buffered.
     rr.state.emit?.({ type: 2, timestamp: 1, data: { node: { type: 2, tagName: "img", attributes: { alt: "Jane" }, childNodes: [] } } });
@@ -201,9 +242,10 @@ describe("startRecording", () => {
 
   it("under strict masks every path it records and keeps link state across events (TOBS-108)", async () => {
     vi.stubGlobal("location", { href: `${ORIGIN}/customers/jane-doe?tab=1`, origin: ORIGIN });
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const rec = startRecording("key", {}, { maskingLevel: "strict" });
     expect(await rec.ready).toBe("strict");
+    await streaming(rec);
 
     rr.state.emit?.({ type: 4, timestamp: 1, data: { href: `${ORIGIN}/customers/jane-doe?tab=1`, width: 1, height: 1 } });
     rr.state.emit?.({
@@ -237,7 +279,7 @@ describe("startRecording", () => {
   });
 
   it("keeps the level asked for when the floor is lower, and asks nothing when strict was asked for", async () => {
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const inputs = startRecording("key", {}, { maskingLevel: "inputs" });
     expect(await inputs.ready).toBe("inputs");
     expect(rr.state.options).not.toHaveProperty("maskTextSelector");
@@ -251,7 +293,7 @@ describe("startRecording", () => {
 
   it("fails closed to strict when the policy cannot be read", async () => {
     policy = { status: 404, body: {} };
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const rec = startRecording("key", {}, { policyUrl: "/elsewhere/ingest/replay/policy" });
 
     expect(await rec.ready).toBe("strict");
@@ -260,7 +302,7 @@ describe("startRecording", () => {
   });
 
   it("records nothing when stopped before the policy answered", async () => {
-    const { startRecording, currentSessionId } = await import("./recorder");
+    const { startRecording, currentSessionId } = await loadApproving();
     const rec = startRecording("key");
     rec.stop();
 
@@ -272,9 +314,10 @@ describe("startRecording", () => {
   });
 
   it("stops recording when the front door refuses its masking level", async () => {
-    const { startRecording } = await import("./recorder");
+    const { startRecording } = await loadApproving();
     const rec = startRecording("key");
     await rec.ready;
+    await streaming(rec);
     vi.stubGlobal("fetch", async () => new Response("{}", { status: 403 }));
     const interval = (window.setInterval as unknown as { mock: { calls: [() => void][] } }).mock.calls[0][0];
 
@@ -282,6 +325,7 @@ describe("startRecording", () => {
     interval();
     await vi.waitFor(() => expect(rr.state.stopped).toBe(true));
     expect(window.clearInterval).toHaveBeenCalled();
+    expect(rec.state).toBe("stopped");
     rec.stop();
   });
   // Delivery (TOBS-125): a chunk the front door could not take is retried with capped backoff, never one it refused
@@ -300,9 +344,10 @@ describe("startRecording", () => {
     }
 
     async function started() {
-      const { startRecording, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS } = await import("./recorder");
+      const { startRecording, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS } = await loadApproving();
       const rec = startRecording("key", {}, { maskingLevel: "strict" });
       await rec.ready;
+      await streaming(rec);
       replayPosts = [];
       keepalives = [];
       // Every post from here on (the recorder's own fetch goes through the network hook, so it may be a Request).
@@ -314,7 +359,7 @@ describe("startRecording", () => {
         keepalives.push(keepalive);
         return answer(keepalive);
       });
-      const { KEEPALIVE_BUDGET_BYTES } = await import("./recorder");
+      const { KEEPALIVE_BUDGET_BYTES } = await loadApproving();
       return { rec, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS, KEEPALIVE_BUDGET_BYTES };
     }
 
@@ -652,7 +697,7 @@ describe("startRecording", () => {
 
       it("drops a chunk that misses its deadline MAX_CHUNK_TIMEOUTS times, backing off between tries", async () => {
         const { rec, RETRY_BASE_MS } = await started();
-        const { MAX_CHUNK_TIMEOUTS } = await import("./recorder");
+        const { MAX_CHUNK_TIMEOUTS } = await loadApproving();
         const { INGEST_TIMEOUT_CEILING_MS } = await import("../ingestBudget");
         hang();
 
@@ -683,7 +728,7 @@ describe("startRecording", () => {
 
       it("starts the count afresh for each chunk", async () => {
         const { rec } = await started();
-        const { MAX_CHUNK_TIMEOUTS } = await import("./recorder");
+        const { MAX_CHUNK_TIMEOUTS } = await loadApproving();
         const { INGEST_TIMEOUT_CEILING_MS } = await import("../ingestBudget");
         hang();
 
@@ -717,6 +762,217 @@ describe("startRecording", () => {
       const removed = (window.removeEventListener as unknown as Mock).mock.calls.map((c) => c[0]);
       expect(removed).toContain("pagehide");
       expect((document.removeEventListener as unknown as Mock).mock.calls.map((c) => c[0])).toContain("visibilitychange");
+    });
+  });
+  // Server-triggered, consented capture (ADR 0011, TOBS-225): the recorder buffers in memory and sends nothing until
+  // the server triggers its session and the host consents; then it sends the lead-up first and streams.
+  describe("consented capture", () => {
+    type Mock = { mock: { calls: unknown[][] } };
+    const tick = () => ((window.setInterval as unknown as Mock).mock.calls[0][0] as () => void)();
+    const event = (n: number) => rr.state.emit?.({ type: 3, timestamp: n, data: { source: 2, n } });
+    const ns = (chunk: { body: Record<string, unknown> }) =>
+      (chunk.body.events as { type: number; data: { n?: number } }[]).map((e) => (e.type === 3 ? e.data.n : `t${e.type}`));
+    const settle = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+    // One poll at a time: let the one in flight (reading its answer is real I/O) finish before the next tick asks.
+    const idle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    it("asks for its directive by session id, with the project key, at once and on every tick", async () => {
+      directive = { record: false };
+      const { startRecording } = await import("./recorder");
+      const rec = startRecording("key", {}, { consent: () => true });
+      await rec.ready;
+      await vi.waitFor(() => expect(directiveAsks).toHaveLength(1));
+      await idle();
+      tick();
+      await vi.waitFor(() => expect(directiveAsks).toHaveLength(2));
+
+      expect(directiveAsks[0]).toEqual({ url: `${ORIGIN}/ingest/replay/policy?session=${rec.sessionId}`, key: "key" });
+      rec.stop();
+    });
+
+    it("sends nothing while the server has not triggered the session, even with consent, and discards it on stop", async () => {
+      directive = { record: false };
+      const { startRecording } = await import("./recorder");
+      const rec = startRecording("key", {}, { consent: () => true });
+      await rec.ready;
+
+      for (let n = 1; n <= 20; n++) {
+        event(n);
+        tick();
+        await settle();
+      }
+      expect(rec.state).toBe("buffering");
+      rec.stop();
+      await settle();
+
+      expect(posted).toEqual([]);
+      expect(directiveAsks.length).toBeGreaterThanOrEqual(20);
+    });
+
+    it("sends nothing without consent: with no hook a triggered session stops recording", async () => {
+      const { startRecording } = await import("./recorder");
+      const rec = startRecording("key");
+      await rec.ready;
+      event(1);
+
+      await vi.waitFor(() => expect(rec.state).toBe("stopped"));
+      expect(rr.state.stopped).toBe(true);
+      event(2);
+      rec.stop();
+      await settle();
+      expect(posted).toEqual([]);
+    });
+
+    it.each([
+      ["declines", () => false],
+      ["fails", () => Promise.reject(new Error("modal crashed"))],
+      ["throws", () => {
+        throw new Error("no");
+      }],
+    ])("sends nothing when the host %s, and stops recording", async (_label, consent) => {
+      const { startRecording } = await import("./recorder");
+      const rec = startRecording("key", {}, { consent: consent as () => boolean });
+      await rec.ready;
+      event(1);
+
+      await vi.waitFor(() => expect(rec.state).toBe("stopped"));
+      tick();
+      rec.stop();
+      await settle();
+      expect(posted).toEqual([]);
+    });
+
+    it("sends nothing while the host decides, then the lead-up first, oldest first, stating the verdict", async () => {
+      directive = { record: false };
+      let approve: (granted: boolean) => void = () => {};
+      const asked: string[] = [];
+      const { startRecording } = await import("./recorder");
+      const rec = startRecording("key", {}, {
+        consent: (sessionId) => {
+          asked.push(sessionId);
+          return new Promise<boolean>((resolve) => (approve = resolve));
+        },
+      });
+      await rec.ready;
+
+      // The lead-up: rrweb's first snapshot, then activity, all before anything triggered.
+      rr.record.takeFullSnapshot(false);
+      event(1);
+      event(2);
+      directive = { record: true };
+      await idle();
+      tick();
+      await vi.waitFor(() => expect(rec.state).toBe("requested"));
+      expect(asked).toEqual([rec.sessionId]);
+
+      // Capture goes on while the host decides; nothing is sent, and the directive is not asked again.
+      event(3);
+      const asksBefore = directiveAsks.length;
+      tick();
+      tick();
+      await settle();
+      expect(posted).toEqual([]);
+      expect(directiveAsks).toHaveLength(asksBefore);
+
+      approve(true);
+      await vi.waitFor(() => expect(posted).toHaveLength(1));
+      expect(rec.state).toBe("streaming");
+      expect(ns(posted[0])).toEqual(["t4", "t2", 1, 2, 3]);
+      expect((posted[0].body.attributes as Record<string, string>)["tamp.replay.consent"]).toBe("granted");
+
+      // From then on it streams.
+      event(4);
+      tick();
+      await vi.waitFor(() => expect(posted).toHaveLength(2));
+      expect(ns(posted[1])).toEqual([4]);
+      expect((posted[1].body.attributes as Record<string, string>)["tamp.replay.consent"]).toBe("granted");
+      rec.stop();
+    });
+
+    it("keeps no more than its window while buffering: a checkout every window, and older segments dropped", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(0);
+        directive = { record: false };
+        const { startRecording, BUFFER_WINDOW_MS } = await import("./recorder");
+        let approve: (granted: boolean) => void = () => {};
+        const rec = startRecording("key", {}, { consent: () => new Promise<boolean>((r) => (approve = r)) });
+        await rec.ready;
+
+        rr.record.takeFullSnapshot(false);
+        event(1);
+        // Three windows of buffering, one event per window, each tick a window apart.
+        for (let w = 1; w <= 3; w++) {
+          vi.setSystemTime(w * BUFFER_WINDOW_MS);
+          tick();
+          event(1 + w);
+        }
+        expect(rr.record.takeFullSnapshot.mock.calls.filter(([c]) => c === true)).toHaveLength(3);
+
+        directive = { record: true };
+        await idle();
+        tick();
+        await vi.waitFor(() => expect(rec.state).toBe("requested"));
+        approve(true);
+        await vi.waitFor(() => expect(posted.length).toBeGreaterThan(0));
+
+        // The first two windows are gone, whole segments at a time. Left: the segment that began a window before the
+        // trigger (still needed to cover the window) and the newest, each opening with its checkout.
+        expect(posted.flatMap(ns)).toEqual(["t4", "t2", 3, "t4", "t2", 4]);
+        rec.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("holds the lead-up within its byte cap while buffering", async () => {
+      directive = { record: false };
+      const { startRecording } = await import("./recorder");
+      let approve: (granted: boolean) => void = () => {};
+      const rec = startRecording("key", {}, {
+        consent: () => new Promise<boolean>((r) => (approve = r)),
+        bufferMaxBytes: 4_000,
+      });
+      await rec.ready;
+
+      for (let n = 1; n <= 40; n++) {
+        // A checkout every five events, each event a few hundred bytes: far more than the cap in all.
+        if (n % 5 === 1) rr.record.takeFullSnapshot(true);
+        rr.state.emit?.({ type: 3, timestamp: n, data: { source: 2, n, pad: "x".repeat(300) } });
+      }
+      directive = { record: true };
+      await idle();
+      tick();
+      await vi.waitFor(() => expect(rec.state).toBe("requested"));
+      approve(true);
+      await vi.waitFor(() => expect(posted.length).toBeGreaterThan(0));
+
+      const sentBytes = posted.reduce(
+        (n, p) => n + (p.body.events as unknown[]).reduce<number>((m, e) => m + JSON.stringify(e).length, 0),
+        0,
+      );
+      expect(sentBytes).toBeLessThanOrEqual(4_000);
+      // The newest capture survives, starting at a checkout so it can be replayed.
+      const flat = posted.flatMap(ns);
+      expect(flat[0]).toBe("t4");
+      expect(flat[flat.length - 1]).toBe(40);
+      rec.stop();
+    });
+
+    it("never sends on page hide while buffering", async () => {
+      directive = { record: false };
+      const { startRecording } = await import("./recorder");
+      const rec = startRecording("key", {}, { consent: () => true });
+      await rec.ready;
+      event(1);
+      const pagehide = ((window.addEventListener as unknown as Mock).mock.calls as [string, () => void][]).find(([t]) => t === "pagehide")![1];
+
+      pagehide();
+      await settle();
+      expect(posted).toEqual([]);
+      rec.stop();
     });
   });
 });
