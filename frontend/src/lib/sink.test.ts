@@ -334,6 +334,40 @@ describe("installClientSink", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("does not finish an install that was stopped while its config was loading (TOBS-224)", async () => {
+    const pending = sink.installClientSink();
+    sink.stopClientSink();
+    await pending;
+
+    capture("after a stop during load");
+    window.dispatchEvent(new Event("pagehide"));
+    await vi.advanceTimersByTimeAsync(20000);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a single flush timer when installed twice without a stop (TOBS-224)", async () => {
+    const live = new Set<number>();
+    const set = window.setInterval.bind(window);
+    const clear = window.clearInterval.bind(window);
+    vi.spyOn(window, "setInterval").mockImplementation(((handler: TimerHandler, ms?: number) => {
+      const id = set(handler, ms);
+      live.add(id);
+      return id;
+    }) as typeof window.setInterval);
+    vi.spyOn(window, "clearInterval").mockImplementation(((id?: number) => {
+      if (id !== undefined) live.delete(id);
+      clear(id);
+    }) as typeof window.clearInterval);
+
+    await sink.installClientSink();
+    await sink.installClientSink();
+    expect(live.size).toBe(1);
+
+    sink.stopClientSink();
+    expect(live.size).toBe(0);
+  });
+
   it("leaves exactly one pagehide and one visibilitychange listener after start, stop, start (TOBS-223)", async () => {
     // Tracks what is registered right now, by the same rules as the DOM: one entry per (type, listener) pair.
     const live = new Map<string, Set<unknown>>();
