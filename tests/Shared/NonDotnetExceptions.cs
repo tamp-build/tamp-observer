@@ -351,6 +351,153 @@ public static class NonDotnetExceptions
         "created by example.com/orders/internal/worker.Start in goroutine 1\n" +
         "\t/src/internal/worker/worker.go:22 +0x9d\n";
 
+    // ---- Go fatal errors written by the runtime to stderr and collected as a log body (TOBS-248) ----
+    // Shapes from the Go runtime, release-branch.go1.25, checked against go1.25.5 linux/amd64 output: runtime/panic.go
+    // throw and fatal print "fatal error: " and the message (printindented), then fatalthrow -> dopanic_m prints the
+    // "[signal ...]" line, then "\n" + goroutineheader + traceback for the crashing goroutine, or "\nruntime stack:\n"
+    // and the system stack's frames when the throw ran there, then tracebackothers (every goroutine, since
+    // gotraceback sets all for any fatal error). A throw (throwTypeRuntime) is traced at level 2 whatever GOTRACEBACK
+    // says (runtime1.go gotraceback), so its header carries "gp= m= mp=" and its locations " fp= sp= pc="
+    // (traceback.go goroutineheader, traceback2), and runtime frames show; a fatal (throwTypeUser) is traced at the
+    // GOTRACEBACK level, by default single, which hides runtime frames other than the linkname'd fatal callers.
+
+    /// <summary>
+    /// <c>fatal("all goroutines are asleep - deadlock!")</c> from <c>runtime/proc.go</c> <c>checkdead</c>, raised on the
+    /// scheduler's system stack, so with no crashing user goroutine: at the default level no runtime stack is printed
+    /// and <c>tracebackothers</c> prints every goroutine, the main one first. <c>(*Pipeline).Wait</c> was inlined.
+    /// </summary>
+    public static string GoFatalDeadlock(int line = 31, bool goRun = false) =>
+        "fatal error: all goroutines are asleep - deadlock!\n" +
+        "\n" +
+        "goroutine 1 [chan receive]:\n" +
+        "example.com/orders/internal/importer.(*Pipeline).Wait(...)\n" +
+        $"\t/src/internal/importer/pipeline.go:{line}\n" +
+        "main.main()\n" +
+        "\t/src/cmd/importer/main.go:22 +0xdf\n" +
+        "\n" +
+        "goroutine 18 [chan send]:\n" +
+        "example.com/orders/internal/importer.(*Pipeline).parse(0xc0000a4000, {0xc0000b2000, 0x3, 0x4})\n" +
+        "\t/src/internal/importer/pipeline.go:58 +0x9c\n" +
+        "created by example.com/orders/internal/importer.(*Pipeline).Start in goroutine 1\n" +
+        "\t/src/internal/importer/pipeline.go:24 +0x7a\n" +
+        (goRun ? "exit status 2\n" : "");
+
+    /// <summary>
+    /// <c>fatal("concurrent map writes")</c> from <c>internal/runtime/maps</c> (linked to <c>runtime.fatal</c>, whose
+    /// caller frame <c>internal/runtime/maps.fatal</c> is shown), on the writing goroutine, then the others.
+    /// <c>(*Prices).Put</c> was inlined into the worker loop.
+    /// </summary>
+    public static string GoFatalConcurrentMapWrites(int line = 64, string message = "concurrent map writes") =>
+        $"fatal error: {message}\n" +
+        "\n" +
+        "goroutine 23 [running]:\n" +
+        "internal/runtime/maps.fatal({0x8a1f3c?, 0x0?})\n" +
+        "\t/usr/local/go/src/runtime/panic.go:1046 +0x18\n" +
+        "example.com/orders/internal/cache.(*Prices).Put(...)\n" +
+        $"\t/src/internal/cache/prices.go:{line}\n" +
+        "example.com/orders/internal/worker.(*Repricer).run(0xc0000b6000)\n" +
+        "\t/src/internal/worker/repricer.go:58 +0x1c5\n" +
+        "created by example.com/orders/internal/worker.Start in goroutine 1\n" +
+        "\t/src/internal/worker/worker.go:22 +0x9d\n" +
+        "\n" +
+        "goroutine 1 [sync.WaitGroup.Wait]:\n" +
+        "sync.runtime_SemacquireWaitGroup(0xc0000100f0?, 0x80?)\n" +
+        "\t/usr/local/go/src/runtime/sema.go:114 +0x2e\n" +
+        "sync.(*WaitGroup).Wait(0xc000012060)\n" +
+        "\t/usr/local/go/src/sync/waitgroup.go:206 +0x85\n" +
+        "main.main()\n" +
+        "\t/src/cmd/orders/main.go:30 +0x58\n";
+
+    /// <summary>
+    /// <c>throw("stack overflow")</c> from <c>runtime/stack.go</c> <c>newstack</c>, which first prints the two
+    /// <c>"runtime: "</c> lines; it runs on the system stack (morestack), so <c>"runtime stack:"</c> comes first, then the
+    /// overflowing goroutine at level 2, its middle elided (<c>"...N frames elided..."</c>, traceback.go traceback1).
+    /// The addresses change from run to run.
+    /// </summary>
+    public static string GoFatalStackOverflow(int line = 17, string sp = "0xc020161410", string fp = "0xc020161420") =>
+        "runtime: goroutine stack exceeds 1000000000-byte limit\n" +
+        $"runtime: sp={sp} stack=[0xc020160000, 0xc040160000]\n" +
+        "fatal error: stack overflow\n" +
+        "\n" +
+        "runtime stack:\n" +
+        "runtime.throw({0x4a9682?, 0x200000008?})\n" +
+        "\t/usr/local/go/src/runtime/panic.go:1094 +0x4d fp=0x7ffd2c1e57f0 sp=0x7ffd2c1e57c0 pc=0x46964d\n" +
+        "runtime.newstack()\n" +
+        "\t/usr/local/go/src/runtime/stack.go:1159 +0x5cc fp=0x7ffd2c1e5920 sp=0x7ffd2c1e57f0 pc=0x450fcc\n" +
+        "runtime.morestack()\n" +
+        "\t/usr/local/go/src/runtime/asm_amd64.s:620 +0x7c fp=0x7ffd2c1e5928 sp=0x7ffd2c1e5920 pc=0x46e03c\n" +
+        "\n" +
+        "goroutine 1 gp=0xc0000021c0 m=0 mp=0x5c3a20 [running]:\n" +
+        "example.com/orders/internal/catalog.(*Node).depth(0xc000120000?)\n" +
+        $"\t/src/internal/catalog/tree.go:{line} +0x110 fp={fp} sp={sp} pc=0x4a6ff0\n" +
+        "example.com/orders/internal/catalog.(*Node).depth(...)\n" +
+        $"\t/src/internal/catalog/tree.go:{line + 3}\n" +
+        "...1973675 frames elided...\n" +
+        "main.main()\n" +
+        "\t/src/cmd/orders/main.go:53 +0x95 fp=0xc04015ff50 sp=0xc04015fec0 pc=0x4a70d5\n" +
+        "runtime.main()\n" +
+        "\t/usr/local/go/src/runtime/proc.go:285 +0x27d fp=0xc04015ffe0 sp=0xc04015ff50 pc=0x43be7d\n" +
+        "runtime.goexit({})\n" +
+        "\t/usr/local/go/src/runtime/asm_amd64.s:1693 +0x1 fp=0xc04015ffe8 sp=0xc04015ffe0 pc=0x46ff21\n" +
+        "\n" +
+        "goroutine 2 gp=0xc0000028c0 m=nil [force gc (idle)]:\n" +
+        "runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)\n" +
+        "\t/usr/local/go/src/runtime/proc.go:460 +0xce fp=0xc00008dfa8 sp=0xc00008df88 pc=0x46972e\n" +
+        "runtime.goexit({})\n" +
+        "\t/usr/local/go/src/runtime/asm_amd64.s:1693 +0x1 fp=0xc00008dfe8 sp=0xc00008dfe0 pc=0x46ff21\n" +
+        "created by runtime.init.7 in goroutine 1\n" +
+        "\t/usr/local/go/src/runtime/proc.go:361 +0x1a\n";
+
+    /// <summary>
+    /// <c>throw("out of memory")</c> from <c>runtime/mcache.go</c> <c>allocLarge</c> after <c>mheap.go</c> printed the
+    /// <c>"runtime: out of memory: cannot allocate"</c> line, on the allocating goroutine at level 2.
+    /// <c>(*Writer).buffer</c> was inlined.
+    /// </summary>
+    public static string GoFatalOutOfMemory(int line = 88, long bytes = 2147483648) =>
+        $"runtime: out of memory: cannot allocate {bytes}-byte block (3833856 in use)\n" +
+        "fatal error: out of memory\n" +
+        "\n" +
+        "goroutine 1 gp=0xc000002380 m=0 mp=0x538b40 [running]:\n" +
+        "runtime.throw({0x49f278?, 0x557800?})\n" +
+        "\t/usr/local/go/src/runtime/panic.go:1094 +0x48 fp=0xc000196dc0 sp=0xc000196d90 pc=0x46bcc8\n" +
+        "runtime.(*mcache).allocLarge(0x47ebcf?, 0x80000000, 0x1)\n" +
+        "\t/usr/local/go/src/runtime/mcache.go:238 +0x17c fp=0xc000196e10 sp=0xc000196dc0 pc=0x416bfc\n" +
+        "runtime.mallocgcLarge(0x41c3d6?, 0x488760, 0x1)\n" +
+        "\t/usr/local/go/src/runtime/malloc.go:1552 +0x79 fp=0xc000196e68 sp=0xc000196e10 pc=0x413ed9\n" +
+        "runtime.mallocgc(0x80000000, 0x488760, 0x1)\n" +
+        "\t/usr/local/go/src/runtime/malloc.go:1072 +0xcc fp=0xc000196e98 sp=0xc000196e68 pc=0x46a96c\n" +
+        "runtime.makeslice(0x538b40?, 0xc00018c000?, 0xc00005e700?)\n" +
+        "\t/usr/local/go/src/runtime/slice.go:116 +0x49 fp=0xc000196ec0 sp=0xc000196e98 pc=0x46d069\n" +
+        "example.com/orders/internal/export.(*Writer).buffer(...)\n" +
+        $"\t/src/internal/export/writer.go:{line}\n" +
+        "main.main()\n" +
+        "\t/src/cmd/orders/main.go:57 +0x11c fp=0xc000196f50 sp=0xc000196ec0 pc=0x47f1fc\n" +
+        "runtime.main()\n" +
+        "\t/usr/local/go/src/runtime/proc.go:285 +0x29d fp=0xc000196fe0 sp=0xc000196f50 pc=0x43c77d\n" +
+        "runtime.goexit({})\n" +
+        "\t/usr/local/go/src/runtime/asm_amd64.s:1693 +0x1 fp=0xc000196fe8 sp=0xc000196fe0 pc=0x471f01\n";
+
+    /// <summary>
+    /// <c>sync.fatal("sync: unlock of unlocked mutex")</c> (<c>internal/sync/mutex.go</c>, linked to
+    /// <c>runtime.fatal</c>), on the main goroutine at the default level.
+    /// </summary>
+    public static string GoFatalUnlockOfUnlockedMutex(int line = 36) =>
+        "fatal error: sync: unlock of unlocked mutex\n" +
+        "\n" +
+        "goroutine 1 [running]:\n" +
+        "internal/sync.fatal({0x4bd3df?, 0x4a9d80?})\n" +
+        "\t/usr/local/go/src/runtime/panic.go:1056 +0x18\n" +
+        "internal/sync.(*Mutex).unlockSlow(0xc00010c060, 0xffffffff)\n" +
+        "\t/usr/local/go/src/internal/sync/mutex.go:204 +0x35\n" +
+        "internal/sync.(*Mutex).Unlock(...)\n" +
+        "\t/usr/local/go/src/internal/sync/mutex.go:198\n" +
+        "sync.(*Mutex).Unlock(...)\n" +
+        "\t/usr/local/go/src/sync/mutex.go:65\n" +
+        "example.com/orders/internal/ledger.(*Book).Close(0xc000014090)\n" +
+        $"\t/src/internal/ledger/book.go:{line} +0x2e\n" +
+        "main.main()\n" +
+        "\t/src/cmd/orders/main.go:55 +0xb2\n";
+
     /// <summary>An application's own error log that mentions a panic in prose: not a runtime crash dump.</summary>
     public const string GoPanicProse = "worker 3 recovered from panic: order 1042 has no line items, restarting";
 }

@@ -583,10 +583,12 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         var fromSpan = spanAt >= logAt;
         var attrs = fromSpan ? span?.Attributes : log?.Attributes;
         if (attrs is null) return null;
-        return new ExceptionDetail(
+        // A log's body is read too, for a Go crash dump (TOBS-248).
+        return ExceptionDetail.Of(
             attrs.GetValueOrDefault("exception.type"),
             attrs.GetValueOrDefault("exception.message"),
             attrs.GetValueOrDefault("exception.stacktrace"),
+            fromSpan ? null : log!.Body,
             fromSpan ? span!.ServiceId : log!.ServiceId,
             fromSpan ? span!.VersionId : log!.VersionId);
     }

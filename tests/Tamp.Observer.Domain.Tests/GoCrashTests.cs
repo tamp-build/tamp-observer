@@ -7,7 +7,7 @@ namespace Tamp.Observer.Domain.Tests;
 /// <summary>
 /// TOBS-247: an unrecovered Go panic as the runtime writes it to stderr, read from a log body for its type, message and
 /// panicking goroutine's stack; and anything that is not the whole shape, prose mentioning a panic included, read as
-/// nothing. Fast lane.
+/// nothing. TOBS-248: the runtime's fatal errors the same way, typed by message class. Fast lane.
 /// </summary>
 public sealed class GoCrashTests
 {
@@ -127,6 +127,173 @@ public sealed class GoCrashTests
         var body = "\r\n" + NonDotnetExceptions.GoCrashNilDereference().Replace("\n", "\r\n");
 
         Assert.Equal("runtime.errorString", GoCrash.Parse(body)!.Type);
+    }
+
+    [Fact]
+    public void A_deep_panic_stack_with_elided_frames_is_read()
+    {
+        var crash = GoCrash.Parse(
+            "panic: order 1042 has no line items\n\n" +
+            "goroutine 1 [running]:\n" +
+            "example.com/orders/internal/importer.walk(0xc000014090)\n\t/src/internal/importer/walk.go:12 +0x1b4\n" +
+            "...1204 frames elided...\n" +
+            "main.main()\n\t/src/cmd/importer/main.go:18 +0x45\n");
+
+        Assert.Equal("importer.walk", ExceptionStack.ThrowSiteOf(crash!.Stacktrace)!.Function);
+        Assert.Contains("...1204 frames elided...\n", crash.Stacktrace, StringComparison.Ordinal);
+    }
+
+    // ---- fatal errors (TOBS-248) ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_deadlock_is_typed_by_its_class_and_sited_in_the_first_goroutine(bool goRun)
+    {
+        var crash = GoCrash.Parse(NonDotnetExceptions.GoFatalDeadlock(goRun: goRun));
+
+        Assert.NotNull(crash);
+        Assert.Equal("fatal error: deadlock", crash.Type);
+        Assert.Equal("all goroutines are asleep - deadlock!", crash.Message);
+        Assert.Null(crash.GroupingMessage);
+        Assert.StartsWith("goroutine 1 [chan receive]:\n", crash.Stacktrace);
+        Assert.DoesNotContain("goroutine 18", crash.Stacktrace, StringComparison.Ordinal);
+        Assert.Equal(new ThrowSite("example.com/orders/internal/importer.(*Pipeline).Wait", "importer.(*Pipeline).Wait"),
+            ExceptionStack.ThrowSiteOf(crash.Stacktrace));
+    }
+
+    [Theory]
+    [InlineData("concurrent map writes")]
+    [InlineData("concurrent map read and map write")]
+    [InlineData("concurrent map iteration and map write")]
+    public void A_concurrent_map_access_is_one_class_sited_past_the_runtime_s_frame(string message)
+    {
+        var crash = GoCrash.Parse(NonDotnetExceptions.GoFatalConcurrentMapWrites(message: message));
+
+        Assert.Equal("fatal error: concurrent map access", crash!.Type);
+        Assert.Equal(message, crash.Message);
+        Assert.Null(crash.GroupingMessage);
+        Assert.Equal("cache.(*Prices).Put", ExceptionStack.ThrowSiteOf(crash.Stacktrace)!.Function);
+    }
+
+    [Fact]
+    public void A_stack_overflow_reads_past_its_diagnostics_and_runtime_stack_to_the_overflowing_goroutine()
+    {
+        var crash = GoCrash.Parse(NonDotnetExceptions.GoFatalStackOverflow());
+
+        Assert.NotNull(crash);
+        Assert.Equal("fatal error: stack overflow", crash.Type);
+        Assert.Equal("stack overflow", crash.Message);
+        Assert.StartsWith("goroutine 1 gp=0xc0000021c0 m=0 mp=0x5c3a20 [running]:\n", crash.Stacktrace);
+        Assert.DoesNotContain(" fp=", crash.Stacktrace, StringComparison.Ordinal);
+        Assert.DoesNotContain("goroutine 2 ", crash.Stacktrace, StringComparison.Ordinal);
+        Assert.Equal("catalog.(*Node).depth", ExceptionStack.ThrowSiteOf(crash.Stacktrace)!.Function);
+    }
+
+    [Fact]
+    public void An_out_of_memory_throw_is_sited_in_the_app_frame_below_the_allocator()
+    {
+        var crash = GoCrash.Parse(NonDotnetExceptions.GoFatalOutOfMemory());
+
+        Assert.Equal("fatal error: out of memory", crash!.Type);
+        Assert.Equal("out of memory", crash.Message);
+        Assert.Equal("export.(*Writer).buffer", ExceptionStack.ThrowSiteOf(crash.Stacktrace)!.Function);
+    }
+
+    [Fact]
+    public void An_unlock_of_an_unlocked_mutex_is_sited_in_the_caller_of_unlock()
+    {
+        var crash = GoCrash.Parse(NonDotnetExceptions.GoFatalUnlockOfUnlockedMutex());
+
+        Assert.Equal("fatal error: unlock of unlocked mutex", crash!.Type);
+        Assert.Equal("sync: unlock of unlocked mutex", crash.Message);
+        Assert.Equal("ledger.(*Book).Close", ExceptionStack.ThrowSiteOf(crash.Stacktrace)!.Function);
+    }
+
+    [Theory]
+    [InlineData("all goroutines are asleep - deadlock!", "fatal error: deadlock")]
+    [InlineData("no goroutines (main called runtime.Goexit) - deadlock!", "fatal error: deadlock")]
+    [InlineData("concurrent map writes", "fatal error: concurrent map access")]
+    [InlineData("concurrent map clone and map write", "fatal error: concurrent map access")]
+    [InlineData("small map with no empty slot (concurrent map writes?)", "fatal error: concurrent map access")]
+    [InlineData("out of memory", "fatal error: out of memory")]
+    [InlineData("runtime: out of memory", "fatal error: out of memory")]
+    [InlineData("runtime: cannot allocate memory", "fatal error: out of memory")]
+    [InlineData("out of memory allocating heap arena map", "fatal error: out of memory")]
+    [InlineData("stack overflow", "fatal error: stack overflow")]
+    [InlineData("unexpected signal during runtime execution", "fatal error: unexpected signal")]
+    [InlineData("sync: unlock of unlocked mutex", "fatal error: unlock of unlocked mutex")]
+    [InlineData("sync: RUnlock of unlocked RWMutex", "fatal error: unlock of unlocked mutex")]
+    [InlineData("sync: Unlock of unlocked RWMutex", "fatal error: unlock of unlocked mutex")]
+    [InlineData("checkptr: pointer arithmetic result points to invalid allocation", GoCrash.FatalErrorType)]
+    [InlineData("go of nil func value", GoCrash.FatalErrorType)]
+    [InlineData("Stack overflow", GoCrash.FatalErrorType)]
+    public void A_fatal_error_message_names_its_class(string message, string type)
+    {
+        Assert.Equal(type, GoCrash.TypeOfFatal(message));
+    }
+
+    [Fact]
+    public void An_unclassified_fatal_error_groups_by_its_message()
+    {
+        var crash = GoCrash.Parse("fatal error: go of nil func value\n\ngoroutine 1 [running]:\nmain.main()\n\t/src/main.go:9 +0x2b\nexit status 2\n");
+
+        Assert.Equal(GoCrash.FatalErrorType, crash!.Type);
+        Assert.Equal("go of nil func value", crash.GroupingMessage);
+    }
+
+    [Fact]
+    public void An_unexpected_signal_qualifies_by_its_signal_line_and_a_fatal_with_no_traceback_by_its_exit_status()
+    {
+        var signal = GoCrash.Parse(
+            "fatal error: unexpected signal during runtime execution\n" +
+            "[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x45e2a1]\n\n" +
+            "goroutine 1 gp=0xc000002380 m=0 mp=0x5c3a20 [syscall]:\n" +
+            "runtime.cgocall(0x4a1b20, 0xc000067f20)\n\t/usr/local/go/src/runtime/cgocall.go:167 +0x4b fp=0xc000067ef8 sp=0xc000067ec0 pc=0x40c38b\n" +
+            "example.com/orders/internal/codec._Cfunc_decode(0x0)\n\t_cgo_gotypes.go:61 +0x47 fp=0xc000067f20 sp=0xc000067ef8 pc=0x4a1a27\n");
+        var exit = GoCrash.Parse("fatal error: all goroutines are asleep - deadlock!\nexit status 2\n");
+
+        Assert.Equal("fatal error: unexpected signal", signal!.Type);
+        Assert.Equal("codec._Cfunc_decode", ExceptionStack.ThrowSiteOf(signal.Stacktrace)!.Function);
+        Assert.Equal("fatal error: deadlock", exit!.Type);
+        Assert.Null(exit.Stacktrace);
+    }
+
+    [Fact]
+    public void A_throw_with_only_a_runtime_stack_is_sited_by_it()
+    {
+        var crash = GoCrash.Parse(
+            "fatal error: runtime: cannot allocate memory\n\n" +
+            "runtime stack:\n" +
+            "runtime.throw({0x4b8d0c?, 0x0?})\n\t/usr/local/go/src/runtime/panic.go:1094 +0x48 fp=0x7ffd2c1e57f0 sp=0x7ffd2c1e57c0 pc=0x46964d\n" +
+            "runtime.persistentalloc1(0x4000, 0x0, 0x5c4f28)\n\t/usr/local/go/src/runtime/malloc.go:1969 +0x2a5 fp=0x7ffd2c1e5850 sp=0x7ffd2c1e57f0 pc=0x41a2c5\n");
+
+        Assert.Equal("fatal error: out of memory", crash!.Type);
+        Assert.StartsWith("runtime stack:\n", crash.Stacktrace);
+        Assert.Equal("runtime.throw", ExceptionStack.ThrowSiteOf(crash.Stacktrace)!.Function);
+    }
+
+    [Fact]
+    public void A_multi_line_fatal_message_is_joined_without_its_indent()
+    {
+        var crash = GoCrash.Parse("fatal error: first line\n\tsecond line\nexit status 2\n");
+
+        Assert.Equal("first line\nsecond line", crash!.Message);
+    }
+
+    [Theory]
+    [InlineData("fatal error: all goroutines are asleep - deadlock!")] // GOTRACEBACK=none: one line, nothing else
+    [InlineData("fatal error: concurrent map writes\nretrying in 5s")]
+    [InlineData("runtime: goroutine stack exceeds 1000000000-byte limit\nfatal error: stack overflow")]
+    [InlineData("runtime: goroutine stack exceeds 1000000000-byte limit\n\ngoroutine 1 [running]:\nmain.main()\n\t/src/main.go:9 +0x2b\n")]
+    [InlineData("runtime: started\nlevel=info msg=ready\nfatal error: stack overflow\nexit status 2\n")]
+    [InlineData("level=error msg=\"worker died\"\nfatal error: concurrent map writes\n\ngoroutine 1 [running]:\nmain.main()\n\t/src/main.go:9 +0x2b\n")]
+    [InlineData("fatal error: stack overflow\n\nruntime stack:\nnot a frame\n")]
+    [InlineData("fatal error: \nexit status 2\n")]
+    [InlineData("the importer hit a fatal error: disk full")]
+    public void Anything_but_the_whole_fatal_error_shape_is_not_a_crash(string body)
+    {
+        Assert.Null(GoCrash.Parse(body));
     }
 
     [Theory]

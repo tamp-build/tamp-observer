@@ -309,6 +309,59 @@ public sealed class NonDotnetIssueGroupingTests
         Assert.Equal(LogKey(NonDotnetExceptions.GoNoStack("order 1042 has no line items")), typed);
     }
 
+    // ---- Go fatal errors collected as a log body (TOBS-248) ----
+
+    [Fact]
+    public void A_deadlock_is_keyed_and_titled_by_its_class_and_site()
+    {
+        Assert.Equal(new IssueKey("fatal error: deadlock", "fatal error: deadlock in importer.(*Pipeline).Wait",
+                "fatal error: deadlock|frame:example.com/orders/internal/importer.(*Pipeline).Wait"),
+            CrashKey(NonDotnetExceptions.GoFatalDeadlock()));
+    }
+
+    [Fact]
+    public void A_fatal_error_redeployed_or_rerun_keeps_its_fingerprint()
+    {
+        Assert.Equal(Fingerprint(CrashKey(NonDotnetExceptions.GoFatalDeadlock())),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoFatalDeadlock(line: 35, goRun: true))));
+        Assert.Equal(Fingerprint(CrashKey(NonDotnetExceptions.GoFatalStackOverflow())),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoFatalStackOverflow(line: 21, sp: "0xc0201a7d28", fp: "0xc0201a7d38"))));
+        Assert.Equal(Fingerprint(CrashKey(NonDotnetExceptions.GoFatalOutOfMemory())),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoFatalOutOfMemory(line: 91, bytes: 4294967296))));
+    }
+
+    [Fact]
+    public void Every_concurrent_map_access_at_one_site_is_one_issue()
+    {
+        var writes = CrashKey(NonDotnetExceptions.GoFatalConcurrentMapWrites());
+
+        Assert.Equal("fatal error: concurrent map access in cache.(*Prices).Put", writes.Title);
+        Assert.Equal(Fingerprint(writes),
+            Fingerprint(CrashKey(NonDotnetExceptions.GoFatalConcurrentMapWrites(line: 70, message: "concurrent map read and map write"))));
+    }
+
+    [Fact]
+    public void Each_fatal_error_class_is_an_issue_of_its_own()
+    {
+        var keys = new[]
+        {
+            CrashKey(NonDotnetExceptions.GoFatalDeadlock()), CrashKey(NonDotnetExceptions.GoFatalConcurrentMapWrites()),
+            CrashKey(NonDotnetExceptions.GoFatalStackOverflow()), CrashKey(NonDotnetExceptions.GoFatalOutOfMemory()),
+            CrashKey(NonDotnetExceptions.GoFatalUnlockOfUnlockedMutex()),
+        };
+
+        Assert.All(keys, k => Assert.StartsWith("fatal error: ", k.ErrorType));
+        Assert.Equal(keys.Length, keys.Select(Fingerprint).Distinct().Count());
+    }
+
+    [Fact]
+    public void An_unclassified_fatal_error_groups_by_site_and_message_and_is_titled_by_its_message()
+    {
+        var key = CrashKey("fatal error: go of nil func value\n\ngoroutine 1 [running]:\nmain.main()\n\t/src/main.go:9 +0x2b\n");
+
+        Assert.Equal(new IssueKey("fatal error", "go of nil func value", "fatal error|frame:main.main|message:go of nil func value"), key);
+    }
+
     // ---- unchanged ----
 
     [Fact]

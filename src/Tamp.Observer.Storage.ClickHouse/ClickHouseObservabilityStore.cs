@@ -606,19 +606,21 @@ FROM (
         ClampBucket((t - start) / width, buckets);
 
     /// <summary>The exception.* attributes of the Issue's latest occurrence (TOBS-27), span or log, or null when
-    /// the fingerprint has no stored occurrence. Attributes the occurrence does not carry come back null.</summary>
+    /// the fingerprint has no stored occurrence. Attributes the occurrence does not carry come back null; a log's body
+    /// is read too, for a Go crash dump (<see cref="ExceptionDetail.Of"/>, TOBS-248).</summary>
     public async Task<ExceptionDetail?> GetLatestExceptionAsync(Guid projectId, string fingerprint, CancellationToken ct = default)
     {
         await using var conn = new ClickHouseConnection(connectionString);
         await conn.OpenAsync(ct);
         await using var cmd = (ClickHouseCommand)conn.CreateCommand();
         cmd.CommandText = $@"
-SELECT src, at_nano, attributes, service_id, version_id FROM (
-    (SELECT 'span' AS src, start_unix_nano AS at_nano, attributes, service_id, version_id FROM {ClickHouseSchema.SpansTable}
+SELECT src, at_nano, attributes, body, service_id, version_id FROM (
+    (SELECT 'span' AS src, start_unix_nano AS at_nano, attributes, CAST(NULL AS Nullable(String)) AS body, service_id, version_id
+     FROM {ClickHouseSchema.SpansTable}
      WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
      ORDER BY at_nano DESC LIMIT 1)
     UNION ALL
-    (SELECT 'log' AS src, time_unix_nano AS at_nano, attributes, service_id, version_id FROM {ClickHouseSchema.LogsTable}
+    (SELECT 'log' AS src, time_unix_nano AS at_nano, attributes, body, service_id, version_id FROM {ClickHouseSchema.LogsTable}
      WHERE project_id = {{projectId:UUID}} AND fingerprint = {{fingerprint:String}}
      ORDER BY at_nano DESC LIMIT 1)
 )
@@ -629,10 +631,11 @@ ORDER BY at_nano DESC, src DESC LIMIT 1";
         if (!await reader.ReadAsync(ct))
             return null;
         var attrs = ParseAttributes(NullableString(reader, "attributes"));
-        return new ExceptionDetail(
+        return ExceptionDetail.Of(
             attrs.GetValueOrDefault("exception.type"),
             attrs.GetValueOrDefault("exception.message"),
             attrs.GetValueOrDefault("exception.stacktrace"),
+            NullableString(reader, "body"),
             (Guid)reader["service_id"],
             (Guid)reader["version_id"]);
     }

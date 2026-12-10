@@ -150,6 +150,28 @@ public sealed class DuckDbIssueReadTests(DuckDbPostgresFixture db) : IClassFixtu
             Core(await Reads.GetLatestExceptionAsync(project, "ex-generic")));
     }
 
+    [Fact]
+    public async Task Latest_exception_reads_a_go_crash_dump_from_a_log_body_with_no_exception_attributes()
+    {
+        // TOBS-248: a Go program's crash collected from stderr is a log whose body is the runtime's dump; the detail's
+        // type, message and stack are the dump's, as on the floor. A recorded attribute, or a span, is read as stored.
+        var project = Guid.NewGuid();
+        var svc = Guid.NewGuid();
+        const string body = "fatal error: all goroutines are asleep - deadlock!\n\n" +
+                            "goroutine 1 [chan receive]:\nmain.main()\n\t/src/cmd/importer/main.go:22 +0xdf\n";
+        await db.Save(
+            Log(project, svc, 100, body, severity: 17, fingerprint: "ex-go-crash"),
+            Log(project, svc, 100, body, severity: 17, fingerprint: "ex-go-crash-attr", attrs: new() { ["exception.message"] = "m" }),
+            Log(project, svc, 100, body, severity: 17, fingerprint: "ex-go-crash-span"),
+            Span(project, svc, "op", 200, 1, fingerprint: "ex-go-crash-span"));
+
+        Assert.Equal(("fatal error: deadlock", "all goroutines are asleep - deadlock!",
+                "goroutine 1 [chan receive]:\nmain.main()\n\t/src/cmd/importer/main.go:22 +0xdf\n", (Guid?)svc),
+            Core(await Reads.GetLatestExceptionAsync(project, "ex-go-crash")));
+        Assert.Equal(((string?)null, "m", (string?)null, (Guid?)svc), Core(await Reads.GetLatestExceptionAsync(project, "ex-go-crash-attr")));
+        Assert.Equal(((string?)null, (string?)null, (string?)null, (Guid?)svc), Core(await Reads.GetLatestExceptionAsync(project, "ex-go-crash-span")));
+    }
+
     // The type, message and stack of the newest occurrence, plus the service it came from (TOBS-27 added the
     // release ids to ExceptionDetail; the version is whatever the fixture stamped).
     private static (string?, string?, string?, Guid?)? Core(ExceptionDetail? d) =>

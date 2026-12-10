@@ -205,6 +205,9 @@ public sealed record MetricBucket(long StartUnixNano, double? Value);
 /// stack trace is a Java one, the type is the class its first line names, as written there: the binary name
 /// <c>com.example.Outer$1</c>, which is what grouping read the Issue's type from (TOBS-246).
 /// Applied here, at construction, so every storage tier returns the same name; stored data is unchanged.
+/// A Go program's crash collected from its stderr is a log with no <c>exception.*</c> attribute at all, only the
+/// runtime's dump as its body, which grouping reads for the Issue's type, message and stack (TOBS-247, TOBS-248); every
+/// tier builds the detail with <see cref="Of"/>, which reads them from that body the same way (TOBS-248).
 /// </remarks>
 public sealed record ExceptionDetail(
     string? Type, string? Message, string? Stacktrace, Guid? ServiceId = null, Guid? VersionId = null)
@@ -213,6 +216,19 @@ public sealed record ExceptionDetail(
     /// the stored value unchanged when the stack trace does not name it. With no stored value, the class a Java stack
     /// trace's first line names, else null.</summary>
     public string? Type { get; init; } = ExceptionTypeName.Canonical(Type, Stacktrace) ?? JavaStackType(Stacktrace);
+
+    /// <summary>
+    /// The detail of an occurrence from its stored <c>exception.type</c>, <c>exception.message</c> and
+    /// <c>exception.stacktrace</c> attributes and, for a log, its body (null for a span). When none of the three
+    /// attributes was recorded and the body is a Go runtime crash dump (<see cref="GoCrash"/>), the type, message and
+    /// stack are the dump's, as grouping read them: the stack is the crashing goroutine's block. Otherwise the
+    /// attributes as stored.
+    /// </summary>
+    public static ExceptionDetail Of(
+        string? type, string? message, string? stacktrace, string? logBody, Guid? serviceId = null, Guid? versionId = null) =>
+        type is null && message is null && stacktrace is null && GoCrash.Parse(logBody) is { } crash
+            ? new ExceptionDetail(crash.Type, crash.Message, crash.Stacktrace, serviceId, versionId)
+            : new ExceptionDetail(type, message, stacktrace, serviceId, versionId);
 
     // Only a Java stack is read for a missing type: a typeless .NET, browser, Python, Node.js or Go exception has none.
     private static string? JavaStackType(string? stacktrace) =>

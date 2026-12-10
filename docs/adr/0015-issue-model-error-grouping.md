@@ -196,6 +196,44 @@ error by its message:
   `runtime.plainError` for the runtime's unprefixed messages such as `assignment to entry in nil map`), so a
   crash and a recovered panic at one site share an Issue; any other value, `panic(string)` and `panic(err)`
   alike, is of type `panic` and, like a Go error, also groups by its normalized message and is titled by it.
+  A frame location's `+0x` offset is never part of the key, and neither is a block elided as
+  `...N frames elided...` (TOBS-248).
+* **Go fatal errors** (TOBS-248). The runtime's unrecoverable failures are not panics: `throw` (the runtime's
+  own) and `fatal` (ones user code causes) in `runtime/panic.go` print `fatal error: ` and the message
+  (`printindented`, so a newline in it is followed by a tab), then `fatalthrow` prints through the same
+  `dopanic_m`: the optional `[signal ...]` line, then a blank line and the crashing goroutine, or, when the throw
+  ran on the system stack, `runtime stack:` and its frames first, then every other goroutine. Some throws print
+  `runtime: ` diagnostic lines just before (`stack.go` `newstack` before a stack overflow, `mheap.go` before an
+  out of memory), which belong to the shape. A body that is that shape from its first line, with more than the one
+  `fatal error:` line (a stack, a signal line or an `exit status`), is keyed as a Go exception the same way; its
+  stack is the first goroutine's block (the crashing one, or for a deadlock, which has none, the main goroutine),
+  else the runtime stack. A throw is always traced as at `GOTRACEBACK=system` (`runtime1.go` `gotraceback`), so its
+  header carries `gp= m= mp=` and its locations ` fp= sp= pc=`, addresses that change from run to run and are
+  dropped. A fatal error's value is a constant string, so its **type is its message class**, a stable name that is
+  part of the fingerprint and is never renamed, and it groups by type and site alone:
+
+  | Type | Messages (Go source, release-branch.go1.25) |
+  |---|---|
+  | `fatal error: deadlock` | `all goroutines are asleep - deadlock!`, `no goroutines (main called runtime.Goexit) - deadlock!` (`proc.go` `checkdead`) |
+  | `fatal error: concurrent map access` | every `concurrent map ...` (writes; read and map write; iteration and map write; clone and map write) and `small map with no empty slot (concurrent map writes?)` (`internal/runtime/maps`, before Go 1.24 `runtime/map*.go`) |
+  | `fatal error: out of memory` | `out of memory`, `runtime: out of memory`, `runtime: cannot allocate memory`, every `out of memory allocating ...` (`mcache.go`, `arena.go`, `mem_*.go`, `malloc.go`, `mheap.go`, `mprof.go`) |
+  | `fatal error: stack overflow` | `stack overflow` (`stack.go` `newstack`) |
+  | `fatal error: unexpected signal` | `unexpected signal during runtime execution` (`signal_unix.go`, `signal_windows.go`) |
+  | `fatal error: unlock of unlocked mutex` | `sync: unlock of unlocked mutex`, `sync: RUnlock of unlocked RWMutex`, `sync: Unlock of unlocked RWMutex` (`internal/sync/mutex.go`, `sync/rwmutex.go`) |
+  | `fatal error` | any other message; groups by its normalized message too and is titled by it, as `panic` does |
+
+  A classified Issue is titled `type in function`, for example `fatal error: concurrent map access in
+  cache.(*Prices).Put`.
+* **The Issue detail of a crash dump** (TOBS-248). The stack-trace panel reads the latest occurrence's
+  `exception.*` attributes, which a crash dump has none of. When none of the three was recorded and the
+  occurrence is a log whose body is a crash dump, the detail's type, message and stack are read from the body
+  exactly as grouping reads them (`ExceptionDetail.Of`, applied by every storage tier): the stack is the crashing
+  goroutine's block with the frame addresses dropped. Nothing is stored; the API contract is unchanged.
+* **`GOTRACEBACK=system` stacks** (TOBS-248). The stack parser also accepts the `gp= m= mp=` goroutine header and
+  the ` fp= sp= pc=` location suffix, reading the same frames as the default form, so a stack recorded by
+  `runtime.Stack` in a program run at that level is sited, and split into goroutines, like any other. Every
+  existing fingerprint test, the pinned literals included, is unchanged; only Issues keyed from such a stack
+  before, which read just its inlined frames, regroup once, as in section 7.
 
 **.NET and browser exceptions keep grouping by type alone**, and their fingerprints are unchanged byte for
 byte: a .NET stack is never given a site (splitting every existing .NET Issue is not acceptable), and a
@@ -206,8 +244,10 @@ Known gaps: the stack is where Go's `RecordError` was called, not where the erro
 (Go's 2048-byte buffer, a Java attribute length limit) is sited from whatever frames survive. Existing Java
 Issues keyed by a `$` name regroup once, as in section 7. A Go crash dump is only read when it is the whole log
 body from its first line: a collector that splits it into one record per line, or prefixes it with other output,
-leaves each record keyed by its body; and the runtime's `fatal error:` throws (deadlock, concurrent map writes)
-are not panics and are not read. Existing Issues keyed by a crash dump's body regroup once, as in section 7.
+leaves each record keyed by its body. A fatal error the runtime prints after other diagnostics that do not start
+with `runtime: ` (a Windows exception record, a bad pointer's object dump) is not read either, and a fatal error
+with no traceback (`GOTRACEBACK=none` and not under `go run`) is one line and keeps its body key, as a lone
+`panic:` line does. Existing Issues keyed by a crash dump's body regroup once, as in section 7.
 
 ## Consequences
 

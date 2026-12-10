@@ -217,6 +217,56 @@ public sealed class ExceptionStackTests
         Assert.Equal(a!.Signature, b!.Signature);
     }
 
+    // TOBS-248: GOTRACEBACK=system (and any runtime throw) adds "gp= m= mp=" to a goroutine header and
+    // " fp= sp= pc=" to a non-inlined frame's location (runtime/traceback.go goroutineheader, traceback2); a
+    // "created by" location has none (printcreatedby1).
+    private static string SystemTraceback(string stack)
+    {
+        var lines = stack.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("goroutine ", StringComparison.Ordinal))
+                lines[i] = lines[i].Replace(" [", i == 0 ? " gp=0xc000102380 m=3 mp=0xc000080008 [" : " gp=0xc0000028c0 m=nil [", StringComparison.Ordinal);
+            else if (lines[i].StartsWith('\t') && lines[i].Contains(" +0x", StringComparison.Ordinal) && !lines[i - 1].StartsWith("created by ", StringComparison.Ordinal))
+                lines[i] += $" fp=0xc0001a{i:x2}f0 sp=0xc0001a{i:x2}c0 pc=0x4a{i:x2}1b";
+        }
+        return string.Join('\n', lines);
+    }
+
+    [Fact]
+    public void A_gotraceback_system_go_stack_parses_as_the_default_one_does()
+    {
+        foreach (var raw in new[] { NonDotnetExceptions.Go().Stacktrace!, NonDotnetExceptions.GoPanic().Stacktrace! })
+        {
+            var system = SystemTraceback(raw);
+            Assert.Contains(" fp=0x", system, StringComparison.Ordinal);
+            Assert.Contains(" gp=0x", system, StringComparison.Ordinal);
+
+            var expected = ExceptionStack.Parse(raw);
+            var actual = ExceptionStack.Parse(system);
+
+            Assert.Equal(StackFormat.Go, actual.Format);
+            Assert.Equal(expected.Frames, actual.Frames);
+            Assert.Equal(expected.Thrown, actual.Thrown);
+            Assert.Equal(ExceptionStack.ThrowSiteOf(raw), ExceptionStack.ThrowSiteOf(system));
+        }
+    }
+
+    [Fact]
+    public void A_gotraceback_system_header_starts_a_new_goroutine()
+    {
+        const string raw = "goroutine 1 gp=0xc000002380 m=0 mp=0x5c3a20 [running]:\n" +
+                           "main.run()\n\t/app/main.go:9 +0x1d fp=0xc000067f20 sp=0xc000067e70 pc=0x46d8e8\n" +
+                           "\n" +
+                           "goroutine 2 gp=0xc0000028c0 m=nil [force gc (idle)]:\n" +
+                           "main.other()\n\t/app/other.go:4 +0xce fp=0xc00008dfa8 sp=0xc00008df88 pc=0x46972e\n";
+
+        var stack = ExceptionStack.Parse(raw);
+
+        Assert.Equal(["main.run", "main.other"], stack.Frames.Select(f => f.Function));
+        Assert.Equal(("main.run", "/app/main.go", 9), Fl(Assert.Single(stack.Thrown)));
+    }
+
     [Fact]
     public void Trimpath_and_vendored_go_dependencies_are_not_in_app()
     {
