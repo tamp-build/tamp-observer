@@ -84,4 +84,10 @@ public interface IEventSink
     /// <see cref="AdmittedBatch.IssueVersions"/>, and <see cref="BatchAlreadyAdmittedException"/>, having written
     /// nothing, when the admission ledger already holds <see cref="AdmittedBatch.BatchId"/> (TOBS-134).</summary>
     Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default);
+
+    /// <summary>True when this sink writes telemetry to a separate tier after the system of record commits, and so
+    /// can finish an <see cref="AdmittedBatch.TelemetryOnly"/> batch (TOBS-134). A sink without one writes nothing for
+    /// such a batch, so the evaluator does not hand it one: a receipt still owing a telemetry tier write when the tier
+    /// is switched off is quarantined instead (TOBS-206).</summary>
+    bool WritesTelemetryTier => false;
 }

@@ -1082,4 +1082,72 @@ public sealed class HealthLogicTests
         Assert.Equal(("critical", "Postgres is unreachable."),
             HealthLogic.WithOpenEvents(("critical", "Postgres is unreachable."), [Event(1, "crit")]));
     }
+
+    // ----- what the evaluator reports of its tiers (TOBS-206) -----
+
+    private static RetentionStatus EvaluatorReport(string? sink, string? rawBucket = "file", long? owed = 0) => new()
+    {
+        TelemetryRetentionDays = 30, RollupRetentionDays = 90, IntervalMinutes = 60, LastRunAt = Now.AddMinutes(-5),
+        Sink = sink, RawBucket = rawBucket, TelemetryWritesOwed = owed,
+    };
+
+    [Fact]
+    public void An_evaluator_that_does_not_report_its_tiers_reports_none()
+    {
+        Assert.Null(HealthLogic.Evaluator(null, false, "postgres"));
+        Assert.Null(HealthLogic.Evaluator(EvaluatorReport(sink: null), false, "postgres"));
+        Assert.Null(HealthLogic.Tiers(false, "postgres", false, EvaluatorReport(sink: null)).Evaluator);
+    }
+
+    [Fact]
+    public void The_evaluator_tiers_ride_on_the_tier_record()
+    {
+        var e = HealthLogic.Tiers(false, "postgres", false, EvaluatorReport("postgres")).Evaluator!;
+        Assert.Equal(("postgres", "file", 0L, Now.AddMinutes(-5), "ok", (string?)null),
+            (e.Sink, e.RawBucket, e.TelemetryWritesOwed, e.ReportedAt, e.Status, e.Note));
+        Assert.Empty(e.Warnings);
+    }
+
+    [Fact]
+    public void Telemetry_owed_to_a_tier_the_evaluator_no_longer_runs_is_reported_as_abandoned()
+    {
+        var e = HealthLogic.Evaluator(EvaluatorReport("postgres", owed: 3), false, "postgres")!;
+        Assert.Equal("warn", e.Status);
+        Assert.Equal([HealthLogic.AbandonedTelemetryWarning(3)], e.Warnings);
+        Assert.StartsWith("3 admitted items still owed a ClickHouse write", e.Warnings[0]);
+        Assert.Contains("abandoned", e.Warnings[0], StringComparison.Ordinal);
+        Assert.StartsWith("1 admitted item still owed", HealthLogic.AbandonedTelemetryWarning(1));
+        Assert.Null(e.Note);
+    }
+
+    [Fact]
+    public void Writes_owed_while_the_evaluator_runs_the_tier_are_noted_not_warned()
+    {
+        var e = HealthLogic.Evaluator(EvaluatorReport("clickhouse", owed: 2), false, "clickhouse")!;
+        Assert.Equal(("ok", 2L), (e.Status, e.TelemetryWritesOwed));
+        Assert.Empty(e.Warnings);
+        Assert.Equal("Waiting for their ClickHouse write: 2 admitted items (in flight, or retried until ClickHouse takes it).", e.Note);
+    }
+
+    [Theory]
+    [InlineData("clickhouse", "postgres", "The evaluator writes spans and logs to ClickHouse, but the API reads postgres")]
+    [InlineData("clickhouse", "duckdb", "The evaluator writes spans and logs to ClickHouse, but the API reads duckdb")]
+    [InlineData("postgres", "clickhouse", "The API reads ClickHouse, but the evaluator writes Postgres only")]
+    public void A_sink_the_api_does_not_read_is_a_warning(string sink, string store, string warning)
+    {
+        var e = HealthLogic.Evaluator(EvaluatorReport(sink), false, store)!;
+        Assert.Equal("warn", e.Status);
+        Assert.StartsWith(warning, Assert.Single(e.Warnings));
+    }
+
+    [Theory]
+    [InlineData("valkey", false, "The evaluator drains Valkey, but the API has no Valkey configured")]
+    [InlineData("file", true, "The API reports on Valkey streams, but the evaluator drains the file spool")]
+    public void A_raw_bucket_the_api_does_not_report_on_is_a_warning(string rawBucket, bool apiValkey, string warning)
+    {
+        var e = HealthLogic.Evaluator(EvaluatorReport("postgres", rawBucket), apiValkey, "postgres")!;
+        Assert.Equal("warn", e.Status);
+        Assert.StartsWith(warning, Assert.Single(e.Warnings));
+        Assert.Equal("ok", HealthLogic.Evaluator(EvaluatorReport("postgres", rawBucket), !apiValkey, "postgres")!.Status);
+    }
 }

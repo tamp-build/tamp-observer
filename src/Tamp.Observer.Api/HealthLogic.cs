@@ -47,9 +47,58 @@ public static class HealthLogic
         !configured ? "off" : valkey is null ? "crit" : valkey.LaggingCount > 0 ? "warn" : "ok";
 
     /// <summary>The storage tiers this instance runs (TOBS-147), from the startup selection: the one source the
-    /// pipeline, the tier cards and the components derive from.</summary>
-    public static StorageTiers Tiers(bool valkeyConfigured, string storeTier, bool clickHouse) =>
-        new(valkeyConfigured, storeTier, storeTier == "duckdb", clickHouse || storeTier == "clickhouse");
+    /// pipeline, the tier cards and the components derive from. With <paramref name="retention"/>, the evaluator's own
+    /// report of its tiers rides along (<see cref="Evaluator"/>, TOBS-206).</summary>
+    public static StorageTiers Tiers(bool valkeyConfigured, string storeTier, bool clickHouse, RetentionStatus? retention = null) =>
+        new(valkeyConfigured, storeTier, storeTier == "duckdb", clickHouse || storeTier == "clickhouse",
+            Evaluator(retention, valkeyConfigured, storeTier));
+
+    /// <summary>
+    /// What the evaluator reports it runs with (TOBS-206), judged against what the API is configured for. Null when the
+    /// report does not say (no pass yet, or an evaluator from before it reported its tiers). Warns when:
+    /// <list type="bullet">
+    /// <item>it writes Postgres only while admitted receipts still owe a ClickHouse write: the tier was switched off with
+    /// writes owed, and that telemetry is abandoned (tier moves are upward only, ADR 0005), each item the raw bucket still
+    /// holds quarantined with its bytes as it is delivered again;</item>
+    /// <item>it writes spans and logs to one store while the API reads them from another (TOBS-137): what it admits is
+    /// not shown;</item>
+    /// <item>it drains a different raw bucket from the one the API reports on.</item>
+    /// </list>
+    /// Writes owed while it does run the tier are only noted: they are in flight or being retried.
+    /// </summary>
+    public static EvaluatorTiers? Evaluator(RetentionStatus? retention, bool valkeyConfigured, string storeTier)
+    {
+        if (retention?.Sink is not { Length: > 0 } sink)
+            return null;
+        var rawBucket = retention.RawBucket is { Length: > 0 } rb ? rb : "file";
+        var owed = retention.TelemetryWritesOwed;
+        var tier = sink == "clickhouse";
+        var warnings = new List<string>();
+        string? note = null;
+        if (owed is > 0 && !tier)
+            warnings.Add(AbandonedTelemetryWarning(owed.Value));
+        else if (owed is > 0)
+            note = $"Waiting for their ClickHouse write: {Items(owed.Value)} (in flight, or retried until ClickHouse takes it).";
+        if (tier && storeTier != "clickhouse")
+            warnings.Add($"The evaluator writes spans and logs to ClickHouse, but the API reads {storeTier}: spans and logs admitted now are not shown.");
+        else if (!tier && storeTier == "clickhouse")
+            warnings.Add("The API reads ClickHouse, but the evaluator writes Postgres only: ClickHouse receives no new spans or logs.");
+        if ((rawBucket == "valkey") != valkeyConfigured)
+            warnings.Add(rawBucket == "valkey"
+                ? "The evaluator drains Valkey, but the API has no Valkey configured, so the raw-bucket panels do not show it."
+                : "The API reports on Valkey streams, but the evaluator drains the file spool.");
+        return new EvaluatorTiers(sink, rawBucket, owed, retention.LastRunAt, warnings.Count > 0 ? "warn" : "ok", warnings, note);
+    }
+
+    /// <summary>The warning for telemetry owed to a tier the evaluator no longer runs (TOBS-206).</summary>
+    public static string AbandonedTelemetryWarning(long owed) =>
+        $"{Items(owed)} still owed a ClickHouse write at the last retention pass, and the evaluator runs without the "
+        + "telemetry tier (OBSERVER_SINK=postgres): that telemetry is abandoned, not written to Postgres (tier moves are "
+        + "upward only). Each item the raw bucket still holds is quarantined with its bytes as it is delivered again; a "
+        + "receipt whose item is gone stays counted until the admission ledger forgets it.";
+
+    private static string Items(long n) =>
+        n == 1 ? "1 admitted item" : $"{n.ToString("N0", CultureInfo.InvariantCulture)} admitted items";
 
     /// <summary>
     /// The overall banner status and its one-sentence message (null when healthy). An unconfigured Valkey is not a

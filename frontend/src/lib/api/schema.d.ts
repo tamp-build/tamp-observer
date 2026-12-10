@@ -1100,6 +1100,17 @@ export interface components {
             id: string;
             name: string;
         };
+        EvaluatorTiers: {
+            sink: string;
+            rawBucket: string;
+            /** Format: int64 */
+            telemetryWritesOwed: null | number | string;
+            /** Format: date-time */
+            reportedAt: null | string;
+            status: string;
+            warnings: string[];
+            note: null | string;
+        };
         HealthEventAlertView: {
             /** Format: int64 */
             id: number | string;
@@ -1711,6 +1722,7 @@ export interface components {
             readStore: string;
             duckDb: boolean;
             clickHouse: boolean;
+            evaluator?: null | components["schemas"]["EvaluatorTiers"];
         };
         StreamStat: {
             name: string;

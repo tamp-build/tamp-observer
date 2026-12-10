@@ -166,7 +166,8 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
 
         Assert.Equal(limit, failures);
         Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), last);
-        Assert.Equal(counted, await SnapshotAsync());
+        // The receipt no longer owes the tier anything (TOBS-206): its telemetry is in quarantine now.
+        Assert.Equal(counted with { Pending = 0 }, await SnapshotAsync());
         await using var q = _store.QuerySession();
         var record = await q.Query<QuarantinedEvent>().SingleAsync();
         Assert.Equal(0, record.ResourceIndex);
@@ -174,6 +175,71 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
         Assert.Equal(3, record.RecordCount);
         Assert.Equal("acme", record.ClaimedProjectKey);
         Assert.Equal(0, await RemainingAsync(kind));
+    }
+
+    /// <summary>
+    /// TOBS-206: the telemetry tier is switched off (the evaluator restarts with the Postgres floor sink) while an item
+    /// still owes its tier write. The item is not acknowledged as if its telemetry had landed: its spans are not written
+    /// to Postgres either (tier moves are upward only, and the Issues and rollup already counted them), and its one
+    /// resource is quarantined with its bytes, saying why. The receipt then owes nothing, and a further delivery of the
+    /// item is acknowledged and nothing else.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Buckets))]
+    public async Task Telemetry_owed_to_a_tier_that_was_switched_off_is_quarantined_with_its_bytes(string kind)
+    {
+        await LandAsync(kind, "traces", Traces());
+        var counted = new Snapshot(Spans: 0, Logs: 0, IssueCount: 1, Issues: 1, SignalEvents: 3, Operations: 3, IssueRollup: 1, Alerts: 1, Ledger: 1, Pending: 1);
+
+        // With the tier: the Postgres part commits, then the tier refuses the write for now.
+        await using (var tiered = Reader(kind))
+        {
+            var sink = new CompositeTieredEventSink(new MartenEventSink(_store), new FlakyTelemetrySink(failures: 1), new PostgresAdmissionLedger(_store));
+            await Assert.ThrowsAsync<TransientStoreException>(() => NewEvaluator(tiered.Reader, sink).DrainAsync());
+        }
+        Assert.Equal(counted, await SnapshotAsync());
+        Assert.Equal(1, await AdmissionLedgerSchema.CountTelemetryOwedAsync(_conn));
+
+        // Restarted without the tier.
+        await using (var floor = Reader(kind))
+            Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 1), await NewEvaluator(floor.Reader, new MartenEventSink(_store)).DrainAsync());
+
+        Assert.Equal(counted with { Pending = 0 }, await SnapshotAsync());
+        Assert.Equal(0, await AdmissionLedgerSchema.CountTelemetryOwedAsync(_conn));
+        await using (var q = _store.QuerySession())
+        {
+            var record = await q.Query<QuarantinedEvent>().SingleAsync();
+            Assert.Equal(0, record.ResourceIndex);
+            Assert.Equal(
+                "admitted to the system of record, but its telemetry never reached the telemetry tier: " + IngestEvaluator.TierSwitchedOffReason,
+                record.Reason);
+            Assert.Equal(3, record.RecordCount);
+            Assert.Equal("acme", record.ClaimedProjectKey);
+            var kept = await QuarantinePayloads.ReadAsync(_conn, record.Id);
+            Assert.NotNull(kept);
+            Assert.Equal("traces", kept.Signal);
+        }
+        Assert.Equal(0, await RemainingAsync(kind));
+
+        // Delivered once more (a lost acknowledgement): acknowledged, nothing quarantined or counted again.
+        var envelope = new RawEnvelope { ReceiptId = (await LedgerReceiptsAsync()).Single(), ReceivedAt = DateTimeOffset.UtcNow, Signal = "traces" };
+        Assert.Equal(new DrainStats(Admitted: 0, Quarantined: 0, AlreadyAdmitted: 1),
+            await NewEvaluator(new ListBucket(new RawBucketItem(envelope, Traces(), "again")), new MartenEventSink(_store)).DrainAsync());
+        Assert.Equal(counted with { Pending = 0 }, await SnapshotAsync());
+        await using (var q = _store.QuerySession())
+            Assert.Equal(1, await q.Query<QuarantinedEvent>().CountAsync());
+    }
+
+    private async Task<List<string>> LedgerReceiptsAsync()
+    {
+        await using var conn = new NpgsqlConnection(_conn);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand($"SELECT receipt_id FROM observer.{AdmissionLedgerSchema.Table}", conn);
+        await using var r = await cmd.ExecuteReaderAsync();
+        var ids = new List<string>();
+        while (await r.ReadAsync())
+            ids.Add(r.GetString(0));
+        return ids;
     }
 
     /// <summary>TOBS-195: a resource admitted under a padded project key (trimmed on admit, TOBS-192) whose telemetry
@@ -310,6 +376,9 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
             inner.FindAsync(receiptIds, ct);
 
         public Task TelemetryWrittenAsync(string receiptId, CancellationToken ct = default) => throw new SimulatedCrash();
+
+        public Task TelemetryAbandonedAsync(string receiptId, CancellationToken ct = default) =>
+            inner.TelemetryAbandonedAsync(receiptId, ct);
     }
 
     // The telemetry tier refusing every write with an error that is not transient (the same every time).

@@ -26,6 +26,9 @@ public sealed class CompositeTieredEventSink(IEventSink entitySink, IEventSink t
     private readonly IEventSink _telemetrySink = telemetrySink;
     private readonly IAdmissionLedger? _ledger = ledger;
 
+    /// <summary>The telemetry goes to <paramref name="telemetrySink"/> after the system of record commits.</summary>
+    public bool WritesTelemetryTier => true;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
         if (batch.IsEmpty)

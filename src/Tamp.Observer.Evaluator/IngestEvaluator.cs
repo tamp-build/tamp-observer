@@ -91,6 +91,11 @@ public sealed partial class IngestEvaluator(
         Message = "receipt {ReceiptId} was admitted but its telemetry tier write was not confirmed; writing only the telemetry")]
     private partial void LogTelemetryPending(string receiptId);
 
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "receipt {ReceiptId} still owed its telemetry tier write, and this evaluator runs without the tier; "
+            + "its telemetry is quarantined with its bytes instead (tier moves are upward only, so it is not written to the system of record)")]
+    private partial void LogTelemetryAbandoned(string receiptId);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "quarantined receipt {ReceiptId}: {Reason}")]
     private partial void LogQuarantined(string receiptId, string reason);
 
@@ -215,7 +220,7 @@ public sealed partial class IngestEvaluator(
         if (item.QuarantineReason is { } givenUp)
         {
             if (state == AdmissionState.TelemetryPending)
-                return new ItemOutcome(Admitted: false, Quarantined: await QuarantineUnlandedTelemetryAsync(item, givenUp, ct));
+                return new ItemOutcome(Admitted: false, Quarantined: await AbandonTelemetryAsync(item, givenUp, ct));
             await QuarantineItemAsync(item, givenUp, CountRecords(item), ct);
             return new ItemOutcome(Admitted: false, Quarantined: 1);
         }
@@ -226,7 +231,7 @@ public sealed partial class IngestEvaluator(
             try
             {
                 outcome = state == AdmissionState.TelemetryPending
-                    ? await CompleteTelemetryAsync(item, ct)
+                    ? await FinishOwedTelemetryAsync(item, ct)
                     : await EvaluateAsync(item, ct);
             }
             catch (BatchAlreadyAdmittedException)
@@ -241,7 +246,7 @@ public sealed partial class IngestEvaluator(
                 }
                 else
                 {
-                    outcome = await CompleteTelemetryAsync(item, ct);
+                    outcome = await FinishOwedTelemetryAsync(item, ct);
                 }
             }
             if (receipt.Length > 0)
@@ -295,6 +300,38 @@ public sealed partial class IngestEvaluator(
                 LogIssueWriteConflict(item.Envelope.ReceiptId, failedAttempt);
                 return WriteConflictRetry.JitteredPause(failedAttempt, token);
             });
+    }
+
+    /// <summary>
+    /// What an item still owing its telemetry tier write comes to (TOBS-134, TOBS-206): with the tier, that write is
+    /// made now (<see cref="CompleteTelemetryAsync"/>). Without it (the tier was switched off while the item owed it),
+    /// the telemetry is abandoned explicitly rather than acknowledged as if it had landed: tier moves are upward only
+    /// (ADR 0005), so it is not written to the system of record, whose Issues and rollup already counted it, and each
+    /// admitted resource is quarantined with its bytes, as when the tier gives up on an item (ADR 0004 section 8).
+    /// </summary>
+    private async Task<ItemOutcome> FinishOwedTelemetryAsync(RawBucketItem item, CancellationToken ct)
+    {
+        if (_sink.WritesTelemetryTier)
+            return await CompleteTelemetryAsync(item, ct);
+        LogTelemetryAbandoned(item.Envelope.ReceiptId);
+        return new ItemOutcome(Admitted: false, Quarantined: await AbandonTelemetryAsync(item, TierSwitchedOffReason, ct));
+    }
+
+    /// <summary>Why the telemetry of an item that owed the tier is quarantined when the evaluator runs without it
+    /// (TOBS-206).</summary>
+    public const string TierSwitchedOffReason =
+        "the evaluator now runs without the telemetry tier (OBSERVER_SINK=postgres), and tier moves are upward only";
+
+    /// <summary>Quarantine the telemetry an item owed the tier (<see cref="QuarantineUnlandedTelemetryAsync"/>), then
+    /// clear the receipt's mark (TOBS-206), so it no longer counts as owing and a later redelivery is acknowledged and
+    /// nothing else. A crash in between delivers the item again, which quarantines nothing twice (the records are
+    /// keyed by the receipt and resource) and clears the mark.</summary>
+    private async Task<int> AbandonTelemetryAsync(RawBucketItem item, string why, CancellationToken ct)
+    {
+        var quarantined = await QuarantineUnlandedTelemetryAsync(item, why, ct);
+        if (item.Envelope.ReceiptId.Length > 0)
+            await _ledger.TelemetryAbandonedAsync(item.Envelope.ReceiptId, ct);
+        return quarantined;
     }
 
     /// <summary>

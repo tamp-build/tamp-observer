@@ -137,9 +137,15 @@ if (args.Length >= 2 && args[0] == "allow-user")
 
 // Admin one-shot (TOBS-66 / TOBS-74): backfill the TOBS-25 rollup from stored spans/logs so historical windows are
 // not blank before the rollup started being maintained on admit. Both tiers fold through the evaluator's own
-// RollupAccumulator into the rollup's backfill twins, never into the live rollup, so the run is idempotent: each
-// run rebuilds the twins from scratch and never refolds what the live rollup already counted, so it is safe to
-// re-run at any time, including while the evaluator is admitting. It does not take the writer lock, so its ClickHouse
+// RollupAccumulator into the rollup's backfill twins, never into the live rollup. Each run rebuilds the twins from
+// scratch and writes only what the live rollup has not counted, so running it again never adds to what an earlier run
+// wrote, and it may run while the evaluator is admitting. A re-run is still not free of effects (docs/deployment.md,
+// "Backfilling the rollup"): it rebuilds from the raw spans/logs still stored, so history whose raw rows retention has
+// pruned since drops out of the twins. On the Postgres floor two more limits apply (TOBS-170): a minute holding both
+// an event an evaluator from before TOBS-156 counted at the agent's own time and an event stored before the rollup
+// existed, from the same service, keeps the right total but can show each in the other's minute, so one minute reads
+// low; and live counts made under narrower clock-skew bounds are not reconciled after the bounds are widened, so a run
+// over history admitted before the widening counts those events again. It does not take the writer lock, so its ClickHouse
 // schema ensure is not the sole writer: it never drops a rollup view, only alters one in place (TOBS-171), and leaves
 // one the server will not alter to the evaluator. Events older than the rollup retention
 // (OBSERVER_ROLLUP_RETENTION_DAYS) are skipped. Usage: rollup-backfill (Postgres floor), or
@@ -220,17 +226,27 @@ if (sinkTier == "clickhouse")
 // on that tier (TOBS-171), and the Issue short
 // numbers (TOBS-65), which the evaluator assigns as it creates Issues, so it owns the counter and ledger. The backfill
 // numbers any Issue written before numbering existed: existing Issues take the low numbers in first-seen order, and new
-// ones continue after them.
+// ones continue after them. Without the telemetry tier, it also says how many admitted receipts still owe a ClickHouse
+// write from when the tier was on (TOBS-206): that telemetry is abandoned, never written to Postgres (tier moves are
+// upward only, ADR 0005), and each such item the raw bucket still holds is quarantined with its bytes as it is
+// delivered again (IngestEvaluator). The retention pass reports the count to the Storage and health page.
 builder.Services.AddHostedService(sp => new EvaluatorWriterLock(
     connectionString,
     async ct =>
     {
+        var log = sp.GetRequiredService<ILogger<EvaluatorWriterLock>>();
         await RollupSchema.EnsureDimensionKeysAsync(connectionString, ct: ct);
         if (ensureClickHouse is not null)
             await ensureClickHouse(ct);
+        else if (await AdmissionLedgerSchema.CountTelemetryOwedAsync(connectionString, ct) is var owed and > 0)
+            log.LogWarning(
+                "{Count} admitted receipt(s) still owe their telemetry tier write, and this evaluator runs without the tier "
+                + "({Variable}={Sink}): that telemetry is abandoned, not written to Postgres (tier moves are upward only). Each item "
+                + "the raw bucket still holds is quarantined with its bytes as it is delivered again",
+                owed, TierDials.SinkVariable, sinkTier);
         var backfilled = await IssueShortIds.BackfillAsync(sp.GetRequiredService<IDocumentStore>(), connectionString, ct);
         if (backfilled > 0)
-            sp.GetRequiredService<ILogger<EvaluatorWriterLock>>().LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
+            log.LogInformation("issue short ids: numbered {Count} existing issue(s)", backfilled);
     },
     sp.GetRequiredService<IHostApplicationLifetime>(),
     sp.GetRequiredService<ILogger<EvaluatorWriterLock>>()));
@@ -309,7 +325,8 @@ builder.Services.AddHostedService<SpoolIngestWorker>();
 // quarantined bytes + TOBS-154 quarantine records + TOBS-134 admitted receipts), pruned hourly. Windows are configured
 // at the top; raw spans/logs/metrics default to 30 days, the rollup to 90, closed health events, the alert history and
 // quarantined bytes to 30 (the bytes also to 1024 MB in total), the quarantine records to 90, admitted receipts to 7.
-// Issues/entities/auth are never pruned.
+// Issues/entities/auth are never pruned. Each pass also reports the sink and raw-bucket tiers this evaluator runs with,
+// and the receipts still owing a telemetry tier write, for the Storage and health page (TOBS-206).
 builder.Services.AddHostedService(sp => new RetentionService(
     connectionString, sp.GetRequiredService<IDocumentStore>(),
     new RetentionPolicy(TimeSpan.FromDays(telemetryRetentionDays), TimeSpan.FromDays(rollupRetentionDays), TimeSpan.FromHours(1),
@@ -317,7 +334,8 @@ builder.Services.AddHostedService(sp => new RetentionService(
         QuarantinePayloads: TimeSpan.FromDays(quarantinePayloadRetentionDays),
         QuarantinePayloadMaxBytes: quarantinePayloadMaxMb * 1024L * 1024L,
         Quarantine: TimeSpan.FromDays(quarantineRetentionDays),
-        AdmissionLedger: TimeSpan.FromDays(admissionLedgerRetentionDays))));
+        AdmissionLedger: TimeSpan.FromDays(admissionLedgerRetentionDays),
+        Sink: sinkTier, RawBucket: rawBucketTier)));
 
 var host = builder.Build();
 
