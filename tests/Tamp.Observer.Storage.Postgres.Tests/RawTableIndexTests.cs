@@ -19,6 +19,9 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// the session issue counts read the rollup on this tier, not the raw tables.
 /// TOBS-202: the percentiles and the operation issues compare their scope as uuid, so a read narrowed by service or
 /// release goes through the ServiceId or VersionId index, and selects what it did.
+/// TOBS-203: so do the issue environment breakdown, which then goes through the (project, fingerprint, time) indexes and
+/// visits only the Issue's occurrences in the window, and an environment's fingerprint counts, which then visit only the
+/// project's rows; both select what they did.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -176,7 +179,51 @@ public sealed class RawTableIndexTests(PostgresFixture pg) : IClassFixture<Postg
                 Check($"{name}, {read}", await ExplainAsync(conn, sql, cmd.Parameters), [new(SpanTable, max)], [index], failures);
             }
         }
+
+        // The issue environment reads that write their own SQL (TOBS-203), the project compared as uuid. The breakdown
+        // reads the Issue's occurrences in the window, one range over the (project, fingerprint, time) index of the table
+        // it reads. The fingerprint counts read the project's error occurrences in any environment over all time: compared
+        // as text they matched no project index and walked every project's rows; as uuid they visit only this project's.
+        // Postgres keeps no statistics on the fingerprint expression alone, so it cannot tell that "has a fingerprint"
+        // narrows, and costs the partial fingerprint index like the project's whole-table ones; which project index it
+        // takes is its choice, so the check is the rows visited.
+        var issueRows = data.Spans.Count(s => s.ProjectId == p && s.Fingerprint == Fingerprint(p, 0) && InWindow(s.StartUnixNano));
+        foreach (var table in new[] { SpanTable, LogTable })
+        {
+            var (sql, bind) = MartenObservabilityStore.IssueEnvironmentCountsQuery(table, p, Fingerprint(p, 0), Window);
+            await using (var cmd = new NpgsqlCommand(sql))
+            {
+                bind(cmd);
+                Check($"issue environments, {table}", await ExplainAsync(conn, sql, cmd.Parameters), Both(issueRows), fingerprint, failures);
+            }
+            (sql, bind) = MartenObservabilityStore.EnvironmentFingerprintCountsQuery(table, p, [data.Environments[p][0]]);
+            await using (var cmd = new NpgsqlCommand(sql))
+            {
+                bind(cmd);
+                Check($"environment fingerprints, {table}", await ExplainAsync(conn, sql, cmd.Parameters), Both(projectRows), [], failures);
+            }
+        }
         Assert.True(failures.Count == 0, string.Join("\n\n", failures));
+    }
+
+    [Fact]
+    public async Task The_issue_environment_reads_select_what_they_name()
+    {
+        // TOBS-203: comparing the project and the environments as uuid rather than text selects the same occurrences: an
+        // Issue's in the window per environment (an unattributed one as no environment), and a project's environments'
+        // fingerprints, none for an Issue or an environment of another project.
+        var data = await SeedAsync();
+        var reads = new MartenObservabilityStore(_store, _conn);
+        var p = data.Projects[11];
+        var other = data.Projects[12];
+        foreach (var fingerprint in new[] { Fingerprint(p, 0), Fingerprint(p, 2), RareFingerprint(p), Fingerprint(other, 0) })
+            foreach (var window in new[] { Window, new TimeWindow(HistoryStart, Window.EndUnixNano) })
+                Assert.Equal(IssueEnvironmentCounts(data, p, fingerprint, window), await reads.GetIssueEnvironmentCountsAsync(p, fingerprint, window));
+        Assert.Contains(IssueEnvironmentCounts(data, p, Fingerprint(p, 2), Window), c => c.EnvironmentId is null);
+        Assert.Equal(2, IssueEnvironmentCounts(data, p, Fingerprint(p, 0), Window).Count);
+        foreach (var envs in EnvironmentScopes(data, p))
+            Assert.Equal(EnvironmentFingerprintCounts(data, p, envs), await reads.GetEnvironmentFingerprintCountsAsync(p, envs));
+        Assert.Equal(3, EnvironmentFingerprintCounts(data, p, data.Environments[p]).Count);
     }
 
     [Fact]

@@ -74,7 +74,8 @@ public static class RawReadPlans
     /// <summary>
     /// <see cref="Projects"/> projects, each with <see cref="RowsPerProject"/> spans and as many logs over the history
     /// (<see cref="At"/>), interleaved in time with the other projects' rows. Row i of a project: service i % 8, release
-    /// i % 24, environment i % 2; every even row carries a session (one of ten); every fourth row (i % 4 == 2) is an
+    /// i % 24, environment i / 4 % 2 (so each environment has errors) except none on every twelfth row (i % 12 == 10, an
+    /// error with fingerprint 2); every even row carries a session (one of ten); every fourth row (i % 4 == 2) is an
     /// error with one of three fingerprints; row 0, the oldest, is an error with the rare fingerprint and the rare
     /// session. Received two seconds after it happened.
     /// </summary>
@@ -93,6 +94,7 @@ public static class RawReadPlans
                 var at = At(i, k);
                 var received = DateTimeOffset.FromUnixTimeMilliseconds(at / 1_000_000 + 2_000);
                 var fingerprint = i == 0 ? RareFingerprint(p) : i % 4 == 2 ? Fingerprint(p, i / 4 % 3) : null;
+                Guid? environment = i % 12 == 10 ? null : environments[p][i / 4 % 2];
                 var attributes = new Dictionary<string, string>();
                 if (i == 0)
                     attributes["tamp.session.id"] = RareSession(p);
@@ -103,7 +105,7 @@ public static class RawReadPlans
                 spans.Add(new IngestedSpan
                 {
                     Id = Guid.NewGuid(), ProjectId = p, ServiceId = services[p][i % ServicesPerProject],
-                    EnvironmentId = environments[p][i % 2], VersionId = versions[p][i % VersionsPerProject],
+                    EnvironmentId = environment, VersionId = versions[p][i % VersionsPerProject],
                     TraceId = Trace(p, i), SpanId = $"{i:D16}", Name = $"op-{i % 5}", Kind = 2,
                     StartUnixNano = at, EndUnixNano = at + 1_000 + i, DurationNano = 1_000 + i,
                     StatusCode = fingerprint is null ? 0 : 2, Attributes = new(attributes), Fingerprint = fingerprint,
@@ -112,7 +114,7 @@ public static class RawReadPlans
                 logs.Add(new IngestedLog
                 {
                     Id = Guid.NewGuid(), ProjectId = p, ServiceId = services[p][i % ServicesPerProject],
-                    EnvironmentId = environments[p][i % 2], VersionId = versions[p][i % VersionsPerProject],
+                    EnvironmentId = environment, VersionId = versions[p][i % VersionsPerProject],
                     TraceId = Trace(p, i), SpanId = $"{i:D16}", TimeUnixNano = at,
                     SeverityNumber = fingerprint is null ? 9 : 17, SeverityText = fingerprint is null ? "INFO" : "ERROR",
                     Body = $"line {i}", Attributes = new(attributes), Fingerprint = fingerprint,
@@ -254,6 +256,43 @@ public static class RawReadPlans
         yield return new SpanQuery(p, Window, service, env, version);
         yield return new SpanQuery(p, Window, ServiceId: data.Services[other][2]);
         yield return new SpanQuery(p, Window, VersionId: data.Versions[other][2]);
+    }
+
+    /// <summary>Each of the dataset's rows (span and log) as (project, environment, fingerprint, time).</summary>
+    private static IEnumerable<(Guid Project, Guid? Environment, string? Fingerprint, long At)> Occurrences(Dataset data) =>
+        data.Spans.Select(s => (s.ProjectId, s.EnvironmentId, s.Fingerprint, s.StartUnixNano))
+            .Concat(data.Logs.Select(l => (l.ProjectId, l.EnvironmentId, l.Fingerprint, l.TimeUnixNano)));
+
+    /// <summary>The reference issue environment breakdown (TOBS-26): the Issue's span and log occurrences in the window,
+    /// counted per environment, largest first, the unattributed ones last as a null environment.</summary>
+    public static IReadOnlyList<EnvironmentCount> IssueEnvironmentCounts(Dataset data, Guid project, string fingerprint, TimeWindow window) =>
+        Occurrences(data)
+            .Where(o => o.Project == project && o.Fingerprint == fingerprint && o.At >= window.StartUnixNano && o.At < window.EndUnixNano)
+            .GroupBy(o => o.Environment)
+            .Select(g => new EnvironmentCount(g.Key, g.LongCount()))
+            .OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId)
+            .ToList();
+
+    /// <summary>The reference fingerprint counts of a project's environments: its span and log occurrences with a
+    /// fingerprint, in any of the environments, counted per fingerprint.</summary>
+    public static EnvironmentFingerprintCounts EnvironmentFingerprintCounts(Dataset data, Guid project, IReadOnlyCollection<Guid> environments)
+    {
+        var counts = new EnvironmentFingerprintCounts();
+        foreach (var o in Occurrences(data))
+            if (o.Project == project && o.Environment is Guid env && environments.Contains(env) && !string.IsNullOrEmpty(o.Fingerprint))
+                counts.Tally(o.Fingerprint, 1);
+        return counts;
+    }
+
+    /// <summary>The environment scopes the TOBS-203 checks compare: each of the project's environments, both, and
+    /// another project's, which selects nothing.</summary>
+    public static IEnumerable<Guid[]> EnvironmentScopes(Dataset data, Guid p)
+    {
+        var (envs, other) = (data.Environments[p], data.Environments[data.Projects.First(q => q != p)]);
+        yield return [envs[0]];
+        yield return [envs[1]];
+        yield return envs;
+        yield return [other[0]];
     }
 
     /// <summary>The dataset's spans a span query selects, as every tier must: the project's spans that started in the
