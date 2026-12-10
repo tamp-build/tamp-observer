@@ -31,6 +31,12 @@ public interface IAdmissionLedger
     /// <summary>Record that the telemetry tier write of <paramref name="receiptId"/> landed, so a later redelivery of it
     /// writes nothing at all.</summary>
     Task TelemetryWrittenAsync(string receiptId, CancellationToken ct = default);
+
+    /// <summary>Record that the telemetry tier write <paramref name="receiptId"/> owed will never be made (TOBS-206):
+    /// its telemetry was quarantined with its bytes instead, because the tier gave up on it or the evaluator now runs
+    /// without the tier. The receipt then reads as <see cref="AdmissionState.Admitted"/>, so a later redelivery is
+    /// acknowledged and nothing else, and it no longer counts as owing.</summary>
+    Task TelemetryAbandonedAsync(string receiptId, CancellationToken ct = default);
 }
 
 /// <summary>

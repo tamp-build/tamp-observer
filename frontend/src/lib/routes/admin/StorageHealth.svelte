@@ -16,7 +16,7 @@
   import DeliveryList from "../../components/alerts/DeliveryList.svelte";
   import { healthAlertLabel, healthAlertTitle } from "../../alerts";
   import { bytes, int64, timeAgo } from "../../format";
-  import { age, bannerLink, clickHouseCard, componentLabel, duckDbCard, eventDuration, eventStatus, eventTime, keep, kpiTiles, mixedStores, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, storeName, until } from "../../health";
+  import { age, bannerLink, clickHouseCard, componentLabel, duckDbCard, evaluatorCard, eventDuration, eventStatus, eventTime, keep, kpiTiles, mixedStores, num, rate, seconds, sendableChannels, severityName, stageClass, stageLabel, storeName, until } from "../../health";
 
   type Health = components["schemas"]["HealthView"];
   type HealthEvents = components["schemas"]["HealthEventsView"];
@@ -129,6 +129,8 @@
   const tiles = $derived(data ? kpiTiles(data.kpis, data.tiers, data.history?.freshnessTargetSec ?? 10) : []);
   const duck = $derived(data ? duckDbCard(data.tiers) : null);
   const clickHouse = $derived(data ? clickHouseCard(data.tiers) : null);
+  // What the evaluator itself reports it writes to and drains (TOBS-206), which can differ from the API's own dials.
+  const evaluator = $derived(data ? evaluatorCard(data.tiers) : null);
   const link = $derived(data ? bannerLink(data.tiers, int64(data.valkey?.laggingCount ?? 0)) : null);
   function perSec(v: number | string | null | undefined): string {
     return `${rate(v)}/s`;
@@ -305,6 +307,18 @@
         {:else}
           <p class="dim">{duck.note}</p>
         {/if}
+      </div>
+      {/if}
+      {#if evaluator}
+      <div class="panel pad" data-tier="evaluator">
+        <div class="tier-head"><strong>Evaluator</strong><span class="tag">what it writes to · reported by the evaluator</span><span class="pill {evaluator.pill}" style="margin-left:auto">{evaluator.label}</span></div>
+        <div class="kvs">
+          <div class="kv"><span class="muted">Writes to</span><span class="mono" data-kv="writes">{evaluator.writes}</span></div>
+          <div class="kv"><span class="muted">Raw bucket</span><span class="mono" data-kv="raw-bucket">{evaluator.rawBucket}</span></div>
+          {#if evaluator.reportedAt}<div class="kv"><span class="muted">Reported</span><span class="mono">{timeAgo(evaluator.reportedAt)}</span></div>{/if}
+        </div>
+        {#each evaluator.warnings as w (w)}<p class="small warntext" data-evaluator-warning>{w}</p>{/each}
+        {#if evaluator.note}<p class="muted small">{evaluator.note}</p>{/if}
       </div>
       {/if}
       {#if clickHouse}

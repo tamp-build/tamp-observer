@@ -155,6 +155,25 @@ public sealed class HealthEventLogicTests
         Assert.Empty(HealthRules.Evaluate(view, Retention(T0.AddMinutes(-10)), Thresholds, new RestartTracker(TimeSpan.FromMinutes(10)), T0));
     }
 
+    /// <summary>TOBS-206: what the evaluator reports of its tiers raises one condition when the tier section warns, with
+    /// the same words.</summary>
+    [Fact]
+    public void Rules_raise_the_evaluator_tier_warnings()
+    {
+        var report = Retention(T0.AddMinutes(-10));
+        report.Sink = "postgres";
+        report.RawBucket = "file";
+        report.TelemetryWritesOwed = 4;
+        var view = View() with { Tiers = HealthLogic.Tiers(false, "postgres", false, report) };
+
+        var c = Assert.Single(HealthRules.Evaluate(view, report, Thresholds, new RestartTracker(TimeSpan.FromMinutes(10)), T0));
+        Assert.Equal(new HealthCondition("Evaluator", HealthRuleKeys.EvaluatorTiers, "warn", HealthLogic.AbandonedTelemetryWarning(4)), c);
+
+        report.TelemetryWritesOwed = 0;
+        view = View() with { Tiers = HealthLogic.Tiers(false, "postgres", false, report) };
+        Assert.Empty(HealthRules.Evaluate(view, report, Thresholds, new RestartTracker(TimeSpan.FromMinutes(10)), T0));
+    }
+
     [Fact]
     public void Rules_raise_component_status_with_severity_and_readiness()
     {

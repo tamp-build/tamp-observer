@@ -97,6 +97,49 @@ public sealed class AdmissionLedgerTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(0, await AdmissionLedgerSchema.PruneAsync(_conn, DateTimeOffset.UtcNow));
     }
 
+    /// <summary>TOBS-206: the receipts still owing their telemetry tier write are counted, and abandoning one (its
+    /// telemetry went to quarantine instead) clears it the way a confirmed write does.</summary>
+    [Fact]
+    public async Task Owed_receipts_are_counted_and_an_abandoned_one_no_longer_owes()
+    {
+        Assert.Equal(0, await AdmissionLedgerSchema.CountTelemetryOwedAsync(_conn));
+        var sink = new MartenEventSink(_store);
+        var ledger = new PostgresAdmissionLedger(_store);
+        await sink.WriteAsync(new AdmittedBatch([], [], [], [], [], [], OneSignal(), BatchId: "a", TelemetryFollows: true));
+        await sink.WriteAsync(new AdmittedBatch([], [], [], [], [], [], OneSignal(), BatchId: "b", TelemetryFollows: true));
+        await sink.WriteAsync(new AdmittedBatch([], [], [], [], [], [], OneSignal(), BatchId: "c"));
+        Assert.Equal(2, await AdmissionLedgerSchema.CountTelemetryOwedAsync(_conn));
+        Assert.Equal(1L, await ScalarAsync(
+            $"SELECT count(*) FROM pg_indexes WHERE schemaname = 'observer' AND indexname = '{AdmissionLedgerSchema.Table}_owed'"));
+
+        await ledger.TelemetryAbandonedAsync("a");
+
+        Assert.Equal(1, await AdmissionLedgerSchema.CountTelemetryOwedAsync(_conn));
+        var found = await ledger.FindAsync(["a", "b"]);
+        Assert.Equal(AdmissionState.Admitted, found["a"]);
+        Assert.Equal(AdmissionState.TelemetryPending, found["b"]);
+    }
+
+    /// <summary>TOBS-206: each retention pass reports the tiers the evaluator runs with and how many receipts still owe
+    /// their telemetry tier write, for the Storage and health page.</summary>
+    [Fact]
+    public async Task The_retention_pass_reports_the_evaluator_tiers_and_the_writes_still_owed()
+    {
+        await new MartenEventSink(_store).WriteAsync(
+            new AdmittedBatch([], [], [], [], [], [], OneSignal(), BatchId: "owing", TelemetryFollows: true));
+
+        var status = await RetentionRunner.RunOnceAsync(_conn, _store,
+            new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(90), TimeSpan.FromHours(1), AdmissionLedger: TimeSpan.FromDays(7),
+                Sink: "postgres", RawBucket: "file"),
+            DateTimeOffset.UtcNow);
+
+        Assert.Null(status.LastError);
+        Assert.Equal(("postgres", "file", 1L), (status.Sink, status.RawBucket, status.TelemetryWritesOwed));
+        await using var q = _store.QuerySession();
+        var stored = await q.LoadAsync<RetentionStatus>(RetentionStatus.SingletonId);
+        Assert.Equal(("postgres", "file", 1L), (stored!.Sink, stored.RawBucket, stored.TelemetryWritesOwed));
+    }
+
     private async Task<long> ScalarAsync(string sql)
     {
         await using var conn = new NpgsqlConnection(_conn);

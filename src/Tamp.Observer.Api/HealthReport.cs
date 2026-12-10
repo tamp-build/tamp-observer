@@ -108,8 +108,22 @@ public sealed record TableSize(string Name, long Bytes);
 /// configured. <see cref="ReadStore"/> is the read dial (postgres, duckdb or clickhouse); <see cref="DuckDb"/> is
 /// true when DuckDB is that read store; <see cref="ClickHouse"/> when ClickHouse is configured; <see cref="Valkey"/>
 /// when the raw bucket is Valkey rather than the file spool. Postgres is always the write store.
+/// <see cref="Evaluator"/> is what the evaluator itself reports it runs with (TOBS-206), which can differ from what the
+/// API is configured for; null until an evaluator that reports it has run a retention pass.
 /// </summary>
-public sealed record StorageTiers(bool Valkey, string ReadStore, bool DuckDb, bool ClickHouse);
+public sealed record StorageTiers(bool Valkey, string ReadStore, bool DuckDb, bool ClickHouse, EvaluatorTiers? Evaluator = null);
+
+/// <summary>
+/// The tiers the evaluator reports it runs with (TOBS-206), from its last retention pass (<see cref="ReportedAt"/>).
+/// <see cref="Sink"/> is where it writes (postgres, or clickhouse for spans and logs) and <see cref="RawBucket"/> what
+/// it drains (file or valkey). <see cref="TelemetryWritesOwed"/> is how many admitted receipts still owed their
+/// telemetry tier write then (null: not reported). <see cref="Status"/> is warn when <see cref="Warnings"/> has
+/// anything: telemetry abandoned because the evaluator runs without the tier it was owed to, or the evaluator and the
+/// API disagree about a tier. <see cref="Note"/> is information that is not a fault (writes waiting for the tier).
+/// </summary>
+public sealed record EvaluatorTiers(
+    string Sink, string RawBucket, long? TelemetryWritesOwed, DateTimeOffset? ReportedAt, string Status,
+    IReadOnlyList<string> Warnings, string? Note);
 public sealed record ComponentHealth(
     string Name, string Subtitle, string Status, string? RunningDesired,
     double? CpuMillicores, long? MemoryBytes, int? Restarts, string? Uptime)
@@ -189,8 +203,9 @@ public static class HealthReport
             historyWindow, thresholds);
         // With ClickHouse configured, the evaluator writes spans and logs there instead of Postgres, and keeps a copy of
         // the rollup there (TOBS-173): its rows are read from ClickHouse itself, alongside what Postgres still holds.
+        var retentionStatus = await RetentionStatusAsync(docs, ct);
         var retention = HealthLogic.Retention(
-            await InventoryAsync(pgConn, ct), await RetentionStatusAsync(docs, ct), now, await ReplayRetentionStatusAsync(docs, ct),
+            await InventoryAsync(pgConn, ct), retentionStatus, now, await ReplayRetentionStatusAsync(docs, ct),
             clickHouseTier: clickHouse, clickHouse: clickHouse ? await ClickHouseInventoryAsync(clickHouseConn!, ct) : null);
 
         var kpis = new HealthKpis(
@@ -199,7 +214,7 @@ public static class HealthReport
             Rejected24h: rejected24h, DeadLetters: quarantineTotal, RejectedRecords24h: rejectedRecords24h);
 
         var pgOk = pg is not null;
-        var tiers = HealthLogic.Tiers(valkeyConfigured, storeTier, clickHouse);
+        var tiers = HealthLogic.Tiers(valkeyConfigured, storeTier, clickHouse, retentionStatus);
         var pipeline = HealthLogic.Pipeline(valkey, valkeyConfigured, pgOk, storeTier, clickHouse, quarantineTotal, rawBucket);
         var (overall, overallMsg) = HealthLogic.Overall(
             valkey, valkeyConfigured, pgOk, rawBucket, freshnessP95Sec, thresholds.FreshnessTargetSec);

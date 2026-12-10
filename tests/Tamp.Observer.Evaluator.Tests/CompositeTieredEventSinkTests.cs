@@ -128,6 +128,16 @@ public sealed class CompositeTieredEventSinkTests
     }
 
     [Fact]
+    public void Only_the_tiered_sink_says_it_writes_a_telemetry_tier()
+    {
+        // TOBS-206: the evaluator finishes a receipt's owed telemetry write only through a sink that has the tier.
+        IEventSink tiered = new CompositeTieredEventSink(new CapturingSink(), new CapturingSink());
+        IEventSink plain = new CapturingSink();
+        Assert.True(tiered.WritesTelemetryTier);
+        Assert.False(plain.WritesTelemetryTier);
+    }
+
+    [Fact]
     public async Task Empty_batch_touches_neither_tier()
     {
         var record = new CapturingSink();
@@ -151,6 +161,9 @@ public sealed class CompositeTieredEventSinkTests
             TelemetryWritten.Add(receiptId);
             return Task.CompletedTask;
         }
+
+        public Task TelemetryAbandonedAsync(string receiptId, CancellationToken ct = default) =>
+            throw new InvalidOperationException("the tiered sink never abandons a write");
     }
 
     private sealed class FailingSink : IEventSink

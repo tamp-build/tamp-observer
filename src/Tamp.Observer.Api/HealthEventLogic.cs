@@ -29,6 +29,7 @@ public static class HealthRuleKeys
     public const string Restarts = "restarts";
     public const string RetentionFailed = "retention-failed";
     public const string RetentionMissed = "retention-missed";
+    public const string EvaluatorTiers = "evaluator-tiers";
     public const string Purge = RetentionRunner.PurgeRule;
 
     /// <summary>A human label for a rule key; unknown keys read as themselves.</summary>
@@ -41,6 +42,7 @@ public static class HealthRuleKeys
         Restarts => "Restarts",
         RetentionFailed => "Retention pass failed",
         RetentionMissed => "Retention pass missed",
+        EvaluatorTiers => "Evaluator tiers need attention",
         Purge => "Retention purge",
         _ => rule,
     };
@@ -146,8 +148,9 @@ public static class HealthRules
 
     /// <summary>
     /// Evaluate every rule the health report already derives: each component's status (warn or crit), freshness
-    /// p95 against its target, the raw-bucket wait against the lag threshold, recent restarts, and a retention
-    /// pass that failed or was missed. Unknown inputs (no rollup, no pod metrics, no retention report) never raise
+    /// p95 against its target, the raw-bucket wait against the lag threshold, recent restarts, a retention
+    /// pass that failed or was missed, and what the evaluator reports of its tiers (TOBS-206): telemetry it abandoned
+    /// because it runs without the tier it was owed to, or a tier it disagrees with the API about. Unknown inputs (no rollup, no pod metrics, no retention report) never raise
     /// a condition. Restart counters are fed into <paramref name="restarts"/> as a side effect.
     /// </summary>
     public static IReadOnlyList<HealthCondition> Evaluate(
@@ -193,6 +196,11 @@ public static class HealthRules
         if (rawBucketFault is { } fault)
             conditions.Add(new HealthCondition("Raw bucket", HealthRuleKeys.RawBucketFault,
                 HealthLogic.RawBucketFaultStatus(rawBucket), fault));
+
+        // The evaluator's tiers (TOBS-206): the same warnings the Storage tiers section shows.
+        if (view.Tiers.Evaluator is { Status: "warn" } evaluator)
+            conditions.Add(new HealthCondition("Evaluator", HealthRuleKeys.EvaluatorTiers, "warn",
+                string.Join(" ", evaluator.Warnings)));
 
         switch (HealthLogic.SchedulerState(retention, now))
         {

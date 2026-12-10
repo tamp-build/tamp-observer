@@ -69,6 +69,21 @@ public class RetentionStatus
     /// <summary>Quarantine records the last pass removed (TOBS-154).</summary>
     public long LastQuarantineRemoved { get; set; }
 
+    /// <summary>Where the evaluator writes admitted telemetry (<c>OBSERVER_SINK</c>, TOBS-206): postgres (everything in
+    /// the system of record) or clickhouse (spans and logs to the ClickHouse telemetry tier, everything else in
+    /// Postgres). Null when the evaluator that wrote this report did not say.</summary>
+    public string? Sink { get; set; }
+
+    /// <summary>The raw bucket the evaluator drains (<c>OBSERVER_RAWBUCKET</c>, TOBS-206): file or valkey. Null when the
+    /// evaluator that wrote this report did not say.</summary>
+    public string? RawBucket { get; set; }
+
+    /// <summary>Admitted receipts that still owed their telemetry tier write when the pass ran (TOBS-206). With the
+    /// tier, writes in flight or being retried; without it, telemetry that will never reach the tier: each such item
+    /// the raw bucket still holds is quarantined with its bytes as it is delivered again, and a receipt whose item is
+    /// gone stays counted until the admission ledger forgets it. Null when not reported.</summary>
+    public long? TelemetryWritesOwed { get; set; }
+
     /// <summary>Why the last pass failed, or null when it succeeded.</summary>
     public string? LastError { get; set; }
 

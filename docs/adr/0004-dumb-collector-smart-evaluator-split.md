@@ -216,6 +216,14 @@ So admission is made idempotent by receipt, with a processed-receipt ledger in t
   way up to the poison limit (section 7) and the item is then not quarantined whole, which would record its rejected
   resources twice and claim its admitted ones were never stored: each admitted resource gets one quarantine record,
   with its bytes, saying its telemetry never reached the tier.
+* **A tier switched off with writes owed abandons them, the same way (TOBS-206).** The mark means something only while
+  the raw bucket can deliver the item again, and the ledger row holds no bytes, so the owed writes are not kept for a
+  tier that may return (that would leave the items in the raw bucket, which is transient, not custody, and the ledger
+  forgets them after its window anyway). Nor is the telemetry written to Postgres instead: that is the downward move
+  ADR 0005 refuses, and the item's Issues and rollup already counted it. An evaluator without the tier logs how many
+  receipts owe a write as it starts, quarantines each such item's admitted resources with their bytes as the raw
+  bucket delivers it again, and clears the mark; the count of receipts still owing is reported to the Storage and
+  health page with every retention pass, which warns while any remain on an evaluator without the tier.
 * **It is pruned by the retention pass**, by admission time, after `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS`
   (default 7). That window has to outlast every way an admitted item can be delivered again: the next drain after a
   failed acknowledgement takes seconds; a spool file the evaluator cannot delete is held and retried in process

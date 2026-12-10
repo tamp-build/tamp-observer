@@ -187,6 +187,57 @@ export interface StorageTiers {
   readStore: string;
   duckDb: boolean;
   clickHouse: boolean;
+  /** What the evaluator itself reports it runs with (TOBS-206); absent until an evaluator that reports it has run a
+   *  retention pass. */
+  evaluator?: EvaluatorTiersLike | null;
+}
+
+/** The evaluator's own report of its tiers (TOBS-206), from its last retention pass. */
+export interface EvaluatorTiersLike {
+  sink: string;
+  rawBucket: string;
+  telemetryWritesOwed?: Num;
+  reportedAt?: string | null;
+  status: string;
+  warnings: string[];
+  note?: string | null;
+}
+
+/** The evaluator card: what it writes to and drains, and anything the API judged wrong with that. */
+export interface EvaluatorCard {
+  pill: "ok" | "warn" | "off";
+  label: string;
+  writes: string;
+  rawBucket: string;
+  reportedAt: string | null;
+  warnings: string[];
+  note: string | null;
+}
+
+/** The evaluator card (TOBS-206): the sink and raw bucket the evaluator reports, never what the API assumes. An evaluator
+ *  that has not reported them reads as not reported, not as the floor. */
+export function evaluatorCard(t: StorageTiers): EvaluatorCard {
+  const e = t.evaluator;
+  if (!e)
+    return {
+      pill: "off",
+      label: "Not reported",
+      writes: "not reported",
+      rawBucket: "not reported",
+      reportedAt: null,
+      warnings: [],
+      note: "The evaluator reports the tiers it runs with on each retention pass; none has reported them yet.",
+    };
+  const warn = e.status === "warn" && e.warnings.length > 0;
+  return {
+    pill: warn ? "warn" : "ok",
+    label: warn ? "Attention" : "Reported",
+    writes: e.sink === "clickhouse" ? "Postgres, spans and logs to ClickHouse" : "Postgres only",
+    rawBucket: e.rawBucket === "valkey" ? "Valkey streams" : "file spool",
+    reportedAt: e.reportedAt ?? null,
+    warnings: e.warnings,
+    note: e.note ?? null,
+  };
 }
 
 /** Which store serves the queries, as a sentence. */

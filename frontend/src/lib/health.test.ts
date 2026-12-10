@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, mixedStores, storeName, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, servingSentence, duckDbCard, clickHouseCard, kpiTiles, bannerLink, type StorageTiers } from "./health";
+import { age, mixedStores, storeName, bucketAt, bucketStartMs, chartMax, componentLabel, eventDuration, eventStatus, eventTime, hasValues, keep, latest, num, rate, seconds, segments, sendableChannels, severityName, stageClass, stageLabel, thresholdY, until, servingSentence, duckDbCard, clickHouseCard, evaluatorCard, kpiTiles, bannerLink, type StorageTiers } from "./health";
 
 // The Storage & health shaping (TOBS-33). The honest-gap rule is the one that matters most: a bucket the API
 // sends as null has no samples, and drawing it as zero would chart a fake "perfect freshness" dip.
@@ -242,6 +242,31 @@ describe("storage tiers (TOBS-147)", () => {
     expect(clickHouseCard(duck).note).toBe("Not needed at this volume. DuckDB is serving every query, reading Postgres in-process.");
     expect(clickHouseCard(click)).toMatchObject({ pill: "ok", label: "Configured", note: "ClickHouse is serving every query." });
     expect(clickHouseCard({ ...floor, clickHouse: true }).note).toBe("Configured, but not the read store. Postgres is serving every query.");
+  });
+
+  it("states the evaluator's own tiers, and never assumes the floor when it has not reported them (TOBS-206)", () => {
+    expect(evaluatorCard(floor)).toMatchObject({ pill: "off", label: "Not reported", writes: "not reported", warnings: [] });
+    expect(evaluatorCard({ ...floor, evaluator: null }).label).toBe("Not reported");
+
+    const reported = { sink: "clickhouse", rawBucket: "valkey", telemetryWritesOwed: "0", reportedAt: "2026-12-09T10:00:00Z", status: "ok", warnings: [], note: null };
+    expect(evaluatorCard({ ...click, evaluator: reported })).toEqual({
+      pill: "ok",
+      label: "Reported",
+      writes: "Postgres, spans and logs to ClickHouse",
+      rawBucket: "Valkey streams",
+      reportedAt: "2026-12-09T10:00:00Z",
+      warnings: [],
+      note: null,
+    });
+
+    const abandoned = { ...reported, sink: "postgres", rawBucket: "file", telemetryWritesOwed: 3, status: "warn", warnings: ["3 admitted items still owed a ClickHouse write"] };
+    expect(evaluatorCard({ ...floor, evaluator: abandoned })).toMatchObject({
+      pill: "warn",
+      label: "Attention",
+      writes: "Postgres only",
+      rawBucket: "file spool",
+      warnings: ["3 admitted items still owed a ClickHouse write"],
+    });
   });
 
   it("shows the Valkey tile only with Valkey, and defines rejected and quarantined with no dropped figure", () => {

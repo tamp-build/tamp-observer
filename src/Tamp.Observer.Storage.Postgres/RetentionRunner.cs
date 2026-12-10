@@ -11,11 +11,14 @@ namespace Tamp.Observer.Storage.Postgres;
 /// the most they may hold (TOBS-133); null window leaves them unpruned. <paramref name="Quarantine"/> is the keep window
 /// of the quarantine records themselves (TOBS-154), never under <see cref="MinQuarantine"/>; null keeps them
 /// forever. <paramref name="AdmissionLedger"/> is how long an admitted receipt is remembered (TOBS-134), by admission
-/// time; null leaves the ledger unpruned.</summary>
+/// time; null leaves the ledger unpruned. <paramref name="Sink"/> and <paramref name="RawBucket"/> are the tier dials the
+/// evaluator runs with (<c>OBSERVER_SINK</c>, <c>OBSERVER_RAWBUCKET</c>), reported with every pass so the Storage and
+/// health page can say what the evaluator writes to (TOBS-206); null reports nothing.</summary>
 public sealed record RetentionPolicy(
     TimeSpan Telemetry, TimeSpan Rollup, TimeSpan Interval, TimeSpan? HealthEvents = null, TimeSpan? Alerts = null,
     ClockSkewTolerance? ClockSkew = null, TimeSpan? QuarantinePayloads = null,
-    long QuarantinePayloadMaxBytes = long.MaxValue, TimeSpan? Quarantine = null, TimeSpan? AdmissionLedger = null)
+    long QuarantinePayloadMaxBytes = long.MaxValue, TimeSpan? Quarantine = null, TimeSpan? AdmissionLedger = null,
+    string? Sink = null, string? RawBucket = null)
 {
     /// <summary>The shortest quarantine record window: the Storage and health page counts the last 24 hours'
     /// quarantine records as Rejected, so none of them may be pruned.</summary>
@@ -37,7 +40,8 @@ public sealed record RetentionPolicy(
 /// <summary>
 /// One retention pass (TOBS-24): prune raw telemetry, the rollup, the health-event log, the alert history and
 /// quarantine (its kept bytes, TOBS-133, and its records, TOBS-154) past their windows, clear Areas left under
-/// projects that do not exist (<see cref="OrphanAreas"/>, TOBS-153), then record what was done
+/// projects that do not exist (<see cref="OrphanAreas"/>, TOBS-153), then record what was done, with the tiers the
+/// evaluator runs with and how many admitted receipts still owe their telemetry tier write (TOBS-206),
 /// as the <see cref="RetentionStatus"/> singleton so the Storage and health page can show the schedule (TOBS-33).
 /// Best-effort throughout: a failed prune is captured in the status rather than thrown, and a failed status write
 /// is swallowed, so a pass never takes the evaluator down.
@@ -59,6 +63,8 @@ public static class RetentionRunner
             QuarantinePayloadRetentionDays = policy.QuarantinePayloads is { } qp ? (int)qp.TotalDays : 0,
             QuarantinePayloadMaxBytes = policy.QuarantinePayloads is not null && policy.QuarantinePayloadMaxBytes < long.MaxValue
                 ? policy.QuarantinePayloadMaxBytes : 0,
+            Sink = policy.Sink,
+            RawBucket = policy.RawBucket,
         };
         var previous = await PreviousAsync(store, ct);
         var errors = new List<string>();
@@ -161,6 +167,16 @@ public static class RetentionRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             errors.Add($"orphan area cleanup failed: {ex.Message}");
+        }
+        try
+        {
+            // Admitted receipts still owing their telemetry tier write (TOBS-206). A report, not a prune: a failed count
+            // leaves it unreported rather than failing the pass.
+            status.TelemetryWritesOwed = await AdmissionLedgerSchema.CountTelemetryOwedAsync(connectionString, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            status.TelemetryWritesOwed = null;
         }
         status.LastRunAt = now;
         status.LastError = errors.Count == 0 ? null : string.Join("; ", errors);

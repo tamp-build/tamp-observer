@@ -4567,6 +4567,57 @@
           }
         }
       },
+      "EvaluatorTiers": {
+        "required": [
+          "sink",
+          "rawBucket",
+          "telemetryWritesOwed",
+          "reportedAt",
+          "status",
+          "warnings",
+          "note"
+        ],
+        "type": "object",
+        "properties": {
+          "sink": {
+            "type": "string"
+          },
+          "rawBucket": {
+            "type": "string"
+          },
+          "telemetryWritesOwed": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int64"
+          },
+          "reportedAt": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
       "HealthEventAlertView": {
         "required": [
           "id",
@@ -7150,6 +7201,16 @@
           },
           "clickHouse": {
             "type": "boolean"
+          },
+          "evaluator": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EvaluatorTiers"
+              }
+            ]
           }
         }
       },

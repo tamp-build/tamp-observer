@@ -540,6 +540,17 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   never reached the telemetry tier` (a resource rejected on the first attempt keeps the record it got then). Those
   bytes are for putting the telemetry into ClickHouse; resending them to the collector would count their Issues and
   rollup a second time.
+* Switching the telemetry tier off (an evaluator restarted without `OBSERVER_SINK=clickhouse`) while items still owe
+  their ClickHouse write abandons that telemetry, explicitly (TOBS-206). It is not written to Postgres instead: tier
+  moves are upward only (ADR 0005), and the item's Issues and Postgres rollup already counted it. At start the
+  evaluator logs `... admitted receipt(s) still owe their telemetry tier write, and this evaluator runs without the
+  tier` with the count. Each such item the raw bucket still holds is quarantined as it is delivered again, one record
+  per admitted resource, with its bytes, whose reason ends `the evaluator now runs without the telemetry tier
+  (OBSERVER_SINK=postgres), and tier moves are upward only`; the receipt then owes nothing. Every retention pass reports
+  how many receipts still owe a write, and the Storage & health page's Evaluator card (and a health event) warns while
+  any do on an evaluator without the tier. A receipt whose item is gone from the raw bucket has no bytes left to
+  quarantine; it stays counted until the ledger forgets it (below). Turning the tier back on later does not bring that
+  telemetry back.
 * The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted
   (`evaluator.retention.admissionLedgerDays` in the chart).
   An item delivered again after that is admitted again. The only path that can take that long is a spool file the
@@ -714,6 +725,15 @@ Absent (or blank) env selects the floor: Postgres for `OBSERVER_SINK` and `OBSER
 or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail loud at startup with the valid values rather than silently
 falling back, on the evaluator as on the API.
 
+The evaluator and the API read their dials separately, so the evaluator reports its own (TOBS-206): every retention
+pass records its `OBSERVER_SINK` and `OBSERVER_RAWBUCKET`, and the Storage & health page's Evaluator card states what it
+writes to and drains, as of that pass. It warns, and the health watcher opens an event, when the evaluator writes spans
+and logs to one store while the API reads another (`OBSERVER_SINK=clickhouse` with `OBSERVER_STORE` other than
+`clickhouse`, or the reverse), when it drains a raw bucket the API does not report on, or when it runs without the
+telemetry tier while admitted items still owe a ClickHouse write (see
+[Redelivery and the admission ledger](#redelivery-and-the-admission-ledger)). Until an evaluator of this release has
+run a pass, the card says the tiers are not reported.
+
 The two health thresholds are the exception: they only position the dashed target and threshold lines on the
 Storage & health charts, so a missing, non-numeric, zero or negative value falls back to the default instead of
 failing startup. With the Helm chart, set them as `api.health.freshnessTargetSec` and `api.health.lagThresholdSec`:
@@ -739,8 +759,9 @@ It prints the selected engine and a span count (for DuckDB this exercises the po
 The API runs a health watcher (TOBS-33) that evaluates the Storage & health rules on an interval and keeps a
 persisted log of health warnings and their resolutions in Postgres (`observer.observer_health_event`), whatever the
 telemetry tier. The rules are the ones the Storage & health page shows: a component degraded or down, freshness
-p95 over its target, raw-bucket wait over the lag threshold, a component restart, and a retention pass that
-failed or was missed. An optional component that is not configured (Valkey on the floor tier, the DuckDB or
+p95 over its target, raw-bucket wait over the lag threshold, a component restart, a retention pass that
+failed or was missed, and the evaluator's tiers (telemetry abandoned with the tier switched off, or a tier the
+evaluator and the API disagree about, TOBS-206). An optional component that is not configured (Valkey on the floor tier, the DuckDB or
 ClickHouse read tiers) reads as "not configured", never as down, so it never opens an event. One API replica writes at a time (a Postgres advisory lock; the others skip their tick). A
 warning opens only after it has held for the open delay and closes only after it has been clear for the close
 delay, one event per component and rule, and open events survive an API restart. Opening and resolving an event

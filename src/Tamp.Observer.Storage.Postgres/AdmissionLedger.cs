@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
 
     private static readonly string CreateAtIndex = $"CREATE INDEX IF NOT EXISTS {AtIndex} ON {Qualified} (admitted_at);";
 
+    // The receipts still owing their telemetry tier write (TOBS-206), counted by every retention pass. Partial, so it
+    // holds only the few receipts whose write is in flight or failing, never the whole window.
+    private const string OwedIndex = $"{Table}_owed";
+
+    private static readonly string CreateOwedIndex =
+        $"CREATE INDEX IF NOT EXISTS {OwedIndex} ON {Qualified} (admitted_at) WHERE telemetry_pending;";
+
     /// <summary>Record one receipt as admitted. Marten positional parameters: receipt id, telemetry pending. A plain
     /// insert, not ON CONFLICT DO NOTHING: a receipt already there fails the whole transaction, so nothing of a second
     /// admission commits.</summary>
@@ -61,7 +68,7 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
     /// <summary>Create the table on an open connection (the writers' lazy ensure).</summary>
     public static Task EnsureAsync(NpgsqlConnection conn, CancellationToken ct = default) =>
         SchemaCatalog.EnsureAsync(conn, DdlLockKey, plan =>
-            plan.EnsureSchema().Table(Table, CreateTable).Index(AtIndex, CreateAtIndex), ct);
+            plan.EnsureSchema().Table(Table, CreateTable).Index(AtIndex, CreateAtIndex).Index(OwedIndex, CreateOwedIndex), ct);
 
     /// <summary>Queue the ledger row of <paramref name="receiptId"/> into <paramref name="session"/>, so it commits with
     /// the rest of the admission or not at all. The caller ensures the table first.</summary>
@@ -80,6 +87,23 @@ CREATE TABLE IF NOT EXISTS {Qualified} (
         AggregateException agg => agg.InnerExceptions.Any(IsDuplicate),
         _ => IsDuplicate(ex.InnerException),
     };
+
+    /// <summary>How many admitted receipts still owe their telemetry tier write (TOBS-206): on the ClickHouse tier, the
+    /// items whose write is in flight or being retried; without the tier, telemetry that will never reach it. 0 when
+    /// the table does not exist yet.</summary>
+    public static async Task<long> CountTelemetryOwedAsync(string connectionString, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using (var exists = new NpgsqlCommand("SELECT to_regclass(@t) IS NOT NULL", conn))
+        {
+            exists.Parameters.AddWithValue("t", Qualified);
+            if (await exists.ExecuteScalarAsync(ct) is not true)
+                return 0;
+        }
+        await using var count = new NpgsqlCommand($"SELECT count(*) FROM {Qualified} WHERE telemetry_pending", conn);
+        return Convert.ToInt64(await count.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture);
+    }
 
     /// <summary>Remove receipts admitted before <paramref name="cutoff"/>. Returns the rows removed; 0 when the table
     /// does not exist yet. A receipt delivered again after its row is gone is admitted again, so the window must
@@ -128,7 +152,12 @@ public sealed class PostgresAdmissionLedger(IDocumentStore store) : IAdmissionLe
         return found;
     }
 
-    public async Task TelemetryWrittenAsync(string receiptId, CancellationToken ct = default)
+    public Task TelemetryWrittenAsync(string receiptId, CancellationToken ct = default) => ClearOwedAsync(receiptId, ct);
+
+    // The same update: either way the receipt no longer owes the tier anything (TOBS-206).
+    public Task TelemetryAbandonedAsync(string receiptId, CancellationToken ct = default) => ClearOwedAsync(receiptId, ct);
+
+    private async Task ClearOwedAsync(string receiptId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(receiptId);
         await using var conn = await OpenAsync(ct);

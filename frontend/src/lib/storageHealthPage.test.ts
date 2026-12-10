@@ -9,7 +9,8 @@ import { flushSync, mount, unmount } from "svelte";
 const { GET, POST } = vi.hoisted(() => ({ GET: vi.fn(), POST: vi.fn() }));
 vi.mock("./api/client", () => ({ api: { GET, POST } }));
 
-type Tiers = { valkey: boolean; readStore: string; duckDb: boolean; clickHouse: boolean };
+type EvaluatorTiers = { sink: string; rawBucket: string; telemetryWritesOwed: number | null; reportedAt: string | null; status: string; warnings: string[]; note: string | null };
+type Tiers = { valkey: boolean; readStore: string; duckDb: boolean; clickHouse: boolean; evaluator?: EvaluatorTiers | null };
 
 function overview(tiers: Tiers, overallStatus = "healthy", overallMessage: string | null = null) {
   return {
@@ -103,6 +104,33 @@ describe("Storage & health page tiers", () => {
     expect(text(page.querySelector('[data-tier="duckdb"] .pill'))).toBe("Healthy");
     expect(text(page.querySelector('[data-tier="clickhouse"]'))).toContain("DuckDB is serving every query");
     expect(page.querySelector('[data-kpi="buffered"]')).not.toBeNull();
+  });
+
+  it("states what the evaluator reports it writes to, and its abandoned telemetry (TOBS-206)", async () => {
+    const warning = "2 admitted items still owed a ClickHouse write at the last retention pass, and the evaluator runs without the telemetry tier.";
+    backend(
+      overview({
+        valkey: false, readStore: "postgres", duckDb: false, clickHouse: false,
+        evaluator: { sink: "postgres", rawBucket: "file", telemetryWritesOwed: 2, reportedAt: new Date().toISOString(), status: "warn", warnings: [warning], note: null },
+      }),
+    );
+    const page = await render();
+
+    const card = page.querySelector('[data-tier="evaluator"]');
+    expect(text(card?.querySelector(".pill") ?? null)).toBe("Attention");
+    expect(text(card?.querySelector('[data-kv="writes"]') ?? null)).toBe("Postgres only");
+    expect(text(card?.querySelector('[data-kv="raw-bucket"]') ?? null)).toBe("file spool");
+    expect([...(card?.querySelectorAll("[data-evaluator-warning]") ?? [])].map((w) => text(w))).toEqual([warning]);
+  });
+
+  it("says when the evaluator has not reported its tiers", async () => {
+    backend(overview({ valkey: false, readStore: "postgres", duckDb: false, clickHouse: false }));
+    const page = await render();
+
+    const card = page.querySelector('[data-tier="evaluator"]');
+    expect(text(card?.querySelector(".pill") ?? null)).toBe("Not reported");
+    expect(text(card)).toContain("none has reported them yet");
+    expect(card?.querySelector("[data-evaluator-warning]")).toBeNull();
   });
 
   it("shows the API's overall status, not 'All systems healthy', while a warning is open", async () => {
