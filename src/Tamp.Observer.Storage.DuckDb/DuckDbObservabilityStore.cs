@@ -695,7 +695,7 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
         + $"SELECT data, rank() OVER (PARTITION BY data ->> 'Name', {PgMetricSeries} ORDER BY {PgMetricTime} DESC) AS r"
         + $" FROM {PgMetricTable}"
         + $" WHERE {PgProject} = '{projectId:D}'::uuid AND {PgMetricTime} >= {PgBigint(window.StartUnixNano)}"
-        + $" AND {PgMetricTime} < {PgBigint(window.EndUnixNano)}{PgMetricScope(environmentId, versionId)}"
+        + $" AND {PgMetricTime} < {PgBigint(window.EndUnixNano)}{PgDimensions(environmentId, versionId)}"
         + ") latest WHERE r = 1";
 
     /// <summary>
@@ -719,16 +719,9 @@ SELECT b, {HistogramBucketSql("d")} AS h, count(*) AS c, count(*) FILTER (WHERE 
              + $" WHERE {PgProject} = '{projectId:D}'::uuid AND data ->> 'Name' = {PgText(name)}"
              + $" AND {PgMetricTime} >= {PgBigint(window.StartUnixNano - MetricReadings.StalenessNano)}"
              + $" AND {PgMetricTime} < {PgBigint(window.EndUnixNano)} AND jsonb_typeof(data -> 'Value') = 'number'"
-             + $"{service}{PgMetricScope(environmentId, versionId)}"
+             + $"{service}{PgDimensions(environmentId, versionId)}"
              + ") latest WHERE r = 1";
     }
-
-    // The Environment / Version narrowing of a metric read (TOBS-141), as the floor writes it (MetricScopeSql): text
-    // compared with the stored ids. No index on the metric table is built over either member, so the comparison only has
-    // to select the same rows; the service filter, which the ServiceId index serves, compares as uuid like the floor's.
-    private static string PgMetricScope(Guid? environmentId, Guid? versionId) =>
-        (environmentId is Guid env ? $" AND data ->> 'EnvironmentId' = '{env:D}'" : "")
-        + (versionId is Guid ver ? $" AND data ->> 'VersionId' = '{ver:D}'" : "");
 
     // Run a metric selection in Postgres and hand each selected row to `row`, its columns read out of the document here.
     // Value is read as text and parsed invariantly (ParseDouble). A metric table Marten has not created yet (no metric
@@ -983,8 +976,9 @@ FROM {Remote(table, where, fields, $" ORDER BY {PgTime(timeField)} DESC LIMIT 1"
         return latest?.Detail;
     }
 
-    // The Environment and Version narrowing of a raw issue read (TOBS-161), for the rollup tiers' keyed issue rollup,
-    // compared as uuid as Marten compares a Guid member (and builds its VersionId index).
+    // The Environment and Version narrowing of a raw span, log or metric read (TOBS-141, TOBS-161), compared as uuid as
+    // Marten compares a Guid member (and builds its VersionId index), with the expressions the floor writes (its
+    // RawDimensionScope, TOBS-203).
     private static string PgDimensions(Guid? environmentId, Guid? versionId) =>
         (environmentId is Guid env ? $" AND {PgUuid("EnvironmentId")} = {PgGuid(env)}" : "")
         + (versionId is Guid ver ? $" AND {PgUuid("VersionId")} = {PgGuid(ver)}" : "");

@@ -11,6 +11,8 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// TOBS-167: both metric reads (latest and series) select one project's points in a time window, so the startup schema
 /// apply builds a (project, time) index over the exact expressions their SQL uses, and the plan for one project's read
 /// is a range over it rather than a walk over every project's points in the window.
+/// TOBS-203: narrowed by environment and version, compared as uuid as Marten compares a Guid member, the reads stay a
+/// range over that index (no index is built over either member on the metric table) and select the same points.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class MetricProjectIndexTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -22,6 +24,8 @@ public sealed class MetricProjectIndexTests(PostgresFixture pg) : IClassFixture<
     private IDocumentStore _store = null!;
     private string _conn = null!;
     private Guid[] _projects = [];
+    private readonly Guid _environment = Guid.NewGuid();
+    private readonly Dictionary<(Guid Project, int Point), Guid> _versions = [];
 
     public async Task InitializeAsync()
     {
@@ -36,7 +40,8 @@ public sealed class MetricProjectIndexTests(PostgresFixture pg) : IClassFixture<
         var step = (Window.EndUnixNano - Window.StartUnixNano) / PointsPerProject;
         var points = _projects.SelectMany(p => Enumerable.Range(0, PointsPerProject).Select(i => new IngestedMetric
         {
-            Id = Guid.NewGuid(), ProjectId = p, ServiceId = service, VersionId = Guid.NewGuid(), Name = "load",
+            Id = Guid.NewGuid(), ProjectId = p, ServiceId = service, EnvironmentId = _environment,
+            VersionId = _versions[(p, i)] = Guid.NewGuid(), Name = "load",
             Value = i, TimeUnixNano = Window.StartUnixNano + i * step, ReceiptId = "r-index",
         })).ToList();
         await _store.BulkInsertAsync(points);
@@ -84,6 +89,34 @@ WHERE n.nspname = 'observer' AND c.relname = @name", conn);
     {
         var (sql, bind) = MartenObservabilityStore.MetricSeriesQuery(_projects[7], "load", Window, buckets: 12);
         Assert.Contains(TelemetryIndexes.MetricProjectTimeIndex, await ExplainAsync(sql, bind), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_reads_narrowed_by_environment_and_version_are_a_range_over_the_project_index()
+    {
+        var (p, version) = (_projects[7], _versions[(_projects[7], 42)]);
+        foreach (var (sql, bind) in new[]
+                 {
+                     MartenObservabilityStore.LatestMetricQuery(p, Window, _environment, version),
+                     MartenObservabilityStore.MetricSeriesQuery(p, "load", Window, buckets: 12, environmentId: _environment, versionId: version),
+                 })
+            Assert.Contains(TelemetryIndexes.MetricProjectTimeIndex, await ExplainAsync(sql, bind), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_reads_narrowed_by_environment_and_version_select_the_points_they_name()
+    {
+        // TOBS-203: compared as uuid rather than text, the narrowing selects the same points: the environment every point
+        // is in, the one point of a release, and nothing for an environment or a release no point of the project has.
+        var reads = new MartenObservabilityStore(_store, _conn);
+        var p = _projects[3];
+        Assert.Equal((double)(PointsPerProject - 1), Assert.Single(await reads.LatestMetricPointsAsync(p, Window, _environment)).Value);
+        Assert.Equal(42.0, Assert.Single(await reads.LatestMetricPointsAsync(p, Window, versionId: _versions[(p, 42)])).Value);
+        Assert.Equal(42.0, Assert.Single(await reads.LatestMetricPointsAsync(p, Window, _environment, _versions[(p, 42)])).Value);
+        Assert.Empty(await reads.LatestMetricPointsAsync(p, Window, Guid.NewGuid()));
+        Assert.Empty(await reads.LatestMetricPointsAsync(p, Window, versionId: _versions[(_projects[4], 42)]));
+        var series = await reads.MetricSeriesPointsAsync(p, "load", Window, 10, environmentId: _environment, versionId: _versions[(p, 42)]);
+        Assert.Equal(42.0, Assert.Single(series).Value);
     }
 
     [Fact]

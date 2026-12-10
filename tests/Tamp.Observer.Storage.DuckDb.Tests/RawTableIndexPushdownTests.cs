@@ -16,6 +16,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// rollup.
 /// TOBS-202: the pushed-down percentiles and operation issues compare their scope with the floor's expressions, so a
 /// read narrowed by service or release goes through the ServiceId or VersionId index, and both tiers select the same.
+/// TOBS-203: an environment's fingerprint counts visit only the project's rows, and both tiers' issue environment reads,
+/// which compare the project and the environments as uuid, select the same.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -74,6 +76,9 @@ public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClas
             ("latest by rare fingerprint", () => reads.GetLatestOccurrenceAsync(p, RareFingerprint(p)), Both(1), fingerprint),
             ("latest exception", () => reads.GetLatestExceptionAsync(p, RareFingerprint(p)), Both(1), fingerprint),
             ("issue environments", () => reads.GetIssueEnvironmentCountsAsync(p, Fingerprint(p, 0), Window), Both(fingerprintRows), fingerprint),
+            // The project's error occurrences in any environment over all time: Postgres keeps no statistics on the
+            // fingerprint expression, so it may take any project index rather than the partial fingerprint one.
+            ("environment fingerprints", () => reads.GetEnvironmentFingerprintCountsAsync(p, [env]), Both(projectRows), []),
             ("latest by session", () => reads.GetLatestOccurrenceBySessionAsync(p, RareSession(p)), Both(1), sessions),
             ("occurrences by session", () => reads.GetOccurrencesBySessionAsync(p, session), Both(sessionRows), sessions),
             ("session issue counts", () => reads.GetSessionIssueCountsAsync(p, listed), Both(listedRows), sessions),
@@ -113,6 +118,20 @@ public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClas
             Assert.Equal(await floor.GetLatencyPercentilesAsync(query), await reads.GetLatencyPercentilesAsync(query));
             Assert.Equal(OperationIssues(selected), await reads.GetOperationIssuesAsync(query));
             Assert.Equal(await floor.GetOperationIssuesAsync(query), await reads.GetOperationIssuesAsync(query));
+        }
+
+        // TOBS-203: both tiers' issue environment reads select what they name, through the same expressions.
+        var other = data.Projects.First(q => q != p);
+        foreach (var fp in new[] { Fingerprint(p, 0), Fingerprint(p, 2), RareFingerprint(p), Fingerprint(other, 0) })
+            foreach (var w in new[] { Window, new TimeWindow(HistoryStart, Window.EndUnixNano) })
+            {
+                Assert.Equal(IssueEnvironmentCounts(data, p, fp, w), await reads.GetIssueEnvironmentCountsAsync(p, fp, w));
+                Assert.Equal(await floor.GetIssueEnvironmentCountsAsync(p, fp, w), await reads.GetIssueEnvironmentCountsAsync(p, fp, w));
+            }
+        foreach (var envs in EnvironmentScopes(data, p))
+        {
+            Assert.Equal(EnvironmentFingerprintCounts(data, p, envs), await reads.GetEnvironmentFingerprintCountsAsync(p, envs));
+            Assert.Equal(await floor.GetEnvironmentFingerprintCountsAsync(p, envs), await reads.GetEnvironmentFingerprintCountsAsync(p, envs));
         }
     }
 }

@@ -154,8 +154,18 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
     private static string SpanWindowScope(SpanQuery q) =>
         $"{TelemetryIndexes.SpanStart} >= @s AND {TelemetryIndexes.SpanStart} < @e AND {TelemetryIndexes.Project} = @p"
         + (q.ServiceId is not null ? $" AND {TelemetryIndexes.Uuid("ServiceId")} = @svc" : "")
-        + (q.EnvironmentId is not null ? $" AND {TelemetryIndexes.Uuid("EnvironmentId")} = @env" : "")
-        + (q.VersionId is not null ? $" AND {TelemetryIndexes.Uuid("VersionId")} = @ver" : "");
+        + RawDimensionScope(q.EnvironmentId, q.VersionId);
+
+    /// <summary>
+    /// The Environment and Version narrowing of a raw span, log or metric read (TOBS-141, TOBS-161), bound by
+    /// <see cref="AddDimensions"/>: each compared as uuid (TOBS-202, TOBS-203), the expression Marten writes for a Guid
+    /// member and builds its VersionId index over. Compared as text, no index built over the member could match. Every
+    /// stored id is a Guid Marten wrote (or null, which neither comparison selects), so the rows selected are the same.
+    /// The DuckDB pushdown writes the same expressions (its PgDimensions).
+    /// </summary>
+    private static string RawDimensionScope(Guid? environmentId, Guid? versionId) =>
+        (environmentId is not null ? $" AND {TelemetryIndexes.Uuid("EnvironmentId")} = @env" : "")
+        + (versionId is not null ? $" AND {TelemetryIndexes.Uuid("VersionId")} = @ver" : "");
 
     private static void BindSpanWindowScope(NpgsqlCommand cmd, SpanQuery q)
     {
@@ -175,16 +185,13 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         // empty fingerprint belongs to no Issue (TOBS-76/77).
         var counts = new EnvironmentFingerprintCounts();
         await using var conn = await OpenAsync(ct);
-        foreach (var table in new[] { "mt_doc_ingestedspan", "mt_doc_ingestedlog" })
+        foreach (var table in new[] { TelemetryIndexes.SpanTable, TelemetryIndexes.LogTable })
         {
-            var sql = $"SELECT data ->> 'Fingerprint', COUNT(*) FROM {ObserverStoreConfiguration.SchemaName}.{table} "
-                + "WHERE data ->> 'ProjectId' = @p AND data ->> 'EnvironmentId' = ANY(@envs) "
-                + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' GROUP BY 1";
+            var (sql, bind) = EnvironmentFingerprintCountsQuery(table, projectId, environmentIds);
             try
             {
                 await using var cmd = new NpgsqlCommand(sql, conn);
-                cmd.Parameters.AddWithValue("p", projectId.ToString());
-                cmd.Parameters.AddWithValue("envs", environmentIds.Select(e => e.ToString()).ToArray());
+                bind(cmd);
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
                     counts.Tally(reader.GetString(0), reader.GetInt64(1));
@@ -196,6 +203,26 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         }
         return counts;
     }
+
+    /// <summary>
+    /// The SQL and parameters of <see cref="GetEnvironmentFingerprintCountsAsync"/> on one telemetry table (unqualified).
+    /// The project and the environments compare as uuid (TOBS-203), as Marten compares a Guid member, so the read is a
+    /// range over one of the project-leading indexes (TelemetryIndexes, TOBS-201) and visits this project's rows only.
+    /// Compared as text, as they were, no project index matched. The (project, fingerprint, time) index, whose condition
+    /// ("has a fingerprint") this predicate implies, would visit only the project's error occurrences, but Postgres keeps
+    /// no statistics on the fingerprint expression alone and so costs it like the others. Every stored id is a Guid
+    /// Marten wrote, so the rows selected are the same. Exposed for the index test.
+    /// </summary>
+    internal static (string Sql, Action<NpgsqlCommand> Bind) EnvironmentFingerprintCountsQuery(
+        string table, Guid projectId, IReadOnlyCollection<Guid> environmentIds) =>
+        ($"SELECT data ->> 'Fingerprint', COUNT(*) FROM {ObserverStoreConfiguration.SchemaName}.{table} "
+            + $"WHERE {TelemetryIndexes.Project} = @p AND {TelemetryIndexes.Uuid("EnvironmentId")} = ANY(@envs) "
+            + "AND data ->> 'Fingerprint' IS NOT NULL AND data ->> 'Fingerprint' <> '' GROUP BY 1",
+            cmd =>
+            {
+                cmd.Parameters.AddWithValue("p", projectId);
+                cmd.Parameters.AddWithValue("envs", environmentIds.ToArray());
+            });
 
     public async Task<TraceView> GetTraceAsync(Guid projectId, string traceId, CancellationToken ct = default)
     {
@@ -545,24 +572,17 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         Guid projectId, string fingerprint, TimeWindow window, CancellationToken ct = default)
     {
         // Pushed down as a GROUP BY over the span and log documents (an issue can have many occurrences, so they are
-        // never materialized here). The time predicate is written exactly as Marten's computed index on the time
-        // field is, so the window narrows through that index before the fingerprint is compared.
+        // never materialized here).
         var byEnv = new Dictionary<Guid, long>();
         long unassigned = 0;
         await using var conn = await OpenAsync(ct);
-        foreach (var (table, timeField) in new[] { ("mt_doc_ingestedspan", "StartUnixNano"), ("mt_doc_ingestedlog", "TimeUnixNano") })
+        foreach (var table in new[] { TelemetryIndexes.SpanTable, TelemetryIndexes.LogTable })
         {
-            var sql = $"SELECT data ->> 'EnvironmentId', COUNT(*) FROM {ObserverStoreConfiguration.SchemaName}.{table} "
-                + $"WHERE CAST(data ->> '{timeField}' as bigint) >= @s AND CAST(data ->> '{timeField}' as bigint) < @e "
-                + "AND data ->> 'ProjectId' = @p AND data ->> 'Fingerprint' = @fp "
-                + "GROUP BY 1";
+            var (sql, bind) = IssueEnvironmentCountsQuery(table, projectId, fingerprint, window);
             try
             {
                 await using var cmd = new NpgsqlCommand(sql, conn);
-                cmd.Parameters.AddWithValue("p", projectId.ToString());
-                cmd.Parameters.AddWithValue("fp", fingerprint);
-                cmd.Parameters.AddWithValue("s", window.StartUnixNano);
-                cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+                bind(cmd);
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
                 {
@@ -583,6 +603,31 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         if (unassigned > 0)
             result.Add(new EnvironmentCount(null, unassigned));
         return result.OrderByDescending(c => c.Count).ThenBy(c => c.EnvironmentId is null).ThenBy(c => c.EnvironmentId).ToList();
+    }
+
+    /// <summary>
+    /// The SQL and parameters of <see cref="GetIssueEnvironmentCountsAsync"/> on one telemetry table (unqualified): the
+    /// Issue's occurrences in the window, by the row's own event time. The project compares as uuid (TOBS-203) and the
+    /// time as the bigint Marten's time index is built over, the expressions of the (project, fingerprint, time) index
+    /// (TelemetryIndexes, TOBS-201), so the read is one range over it: the Issue's occurrences in the window and no
+    /// other rows. Compared as text, as it was, the project matched no index, and the read walked every project's rows
+    /// in the window. Every stored id is a Guid Marten wrote, so the rows selected are the same. Exposed for the index
+    /// test.
+    /// </summary>
+    internal static (string Sql, Action<NpgsqlCommand> Bind) IssueEnvironmentCountsQuery(
+        string table, Guid projectId, string fingerprint, TimeWindow window)
+    {
+        var time = table == TelemetryIndexes.SpanTable ? TelemetryIndexes.SpanStart : TelemetryIndexes.LogTime;
+        return ($"SELECT data ->> 'EnvironmentId', COUNT(*) FROM {ObserverStoreConfiguration.SchemaName}.{table} "
+            + $"WHERE {TelemetryIndexes.Project} = @p AND data ->> 'Fingerprint' = @fp AND {time} >= @s AND {time} < @e "
+            + "GROUP BY 1",
+            cmd =>
+            {
+                cmd.Parameters.AddWithValue("p", projectId);
+                cmd.Parameters.AddWithValue("fp", fingerprint);
+                cmd.Parameters.AddWithValue("s", window.StartUnixNano);
+                cmd.Parameters.AddWithValue("e", window.EndUnixNano);
+            });
     }
 
     public async Task<IReadOnlyList<string>?> GetExceptionStacktracesAsync(Guid projectId, Guid versionId, int limit = 200, CancellationToken ct = default)
@@ -641,17 +686,6 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         MetricReadings.Series(
             await MetricSeriesPointsAsync(projectId, name, window, buckets, serviceId, environmentId, versionId, ct), window, buckets);
 
-    // The Environment and Version narrowing of a metric read (TOBS-141), as text compared with the stored ids.
-    private static string MetricScopeSql(Guid? environmentId, Guid? versionId) =>
-        (environmentId is null ? "" : " AND data ->> 'EnvironmentId' = @env")
-        + (versionId is null ? "" : " AND data ->> 'VersionId' = @ver");
-
-    private static void BindMetricScope(NpgsqlCommand cmd, Guid? environmentId, Guid? versionId)
-    {
-        if (environmentId is Guid env) cmd.Parameters.AddWithValue("env", env.ToString());
-        if (versionId is Guid ver) cmd.Parameters.AddWithValue("ver", ver.ToString());
-    }
-
     // The metric table, and the project, time and series of a row. The project and time are the expressions the
     // (project, time) index is built over (TelemetryIndexes, TOBS-167), so both reads below are a range over it rather
     // than a walk over every project's points in the window.
@@ -676,7 +710,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
             SELECT data FROM (
                 SELECT data, rank() OVER (PARTITION BY data ->> 'Name', {MetricSeries} ORDER BY {MetricTime} DESC) AS r
                 FROM {MetricTable}
-                WHERE {MetricProject} = @p AND {MetricTime} >= @s AND {MetricTime} < @e{MetricScopeSql(environmentId, versionId)}
+                WHERE {MetricProject} = @p AND {MetricTime} >= @s AND {MetricTime} < @e{RawDimensionScope(environmentId, versionId)}
             ) latest WHERE r = 1
             """,
             cmd =>
@@ -684,7 +718,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 cmd.Parameters.AddWithValue("p", projectId);
                 cmd.Parameters.AddWithValue("s", window.StartUnixNano);
                 cmd.Parameters.AddWithValue("e", window.EndUnixNano);
-                BindMetricScope(cmd, environmentId, versionId);
+                AddDimensions(cmd, environmentId, versionId);
             });
 
     /// <summary>The rows <see cref="GetMetricSeriesAsync"/> reduces: per series, the finite points at its newest finite
@@ -712,7 +746,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 FROM {MetricTable}
                 WHERE {MetricProject} = @p AND data ->> 'Name' = @name
                   AND {MetricTime} >= @from AND {MetricTime} < @e AND jsonb_typeof(data -> 'Value') = 'number'
-                  {(serviceId is null ? "" : "AND CAST(data ->> 'ServiceId' as uuid) = @svc")}{MetricScopeSql(environmentId, versionId)}
+                  {(serviceId is null ? "" : "AND CAST(data ->> 'ServiceId' as uuid) = @svc")}{RawDimensionScope(environmentId, versionId)}
             ) latest WHERE r = 1
             """,
             cmd =>
@@ -725,7 +759,7 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
                 cmd.Parameters.AddWithValue("w", width);
                 cmd.Parameters.AddWithValue("last", (long)count - 1);
                 if (serviceId is Guid svc) cmd.Parameters.AddWithValue("svc", svc);
-                BindMetricScope(cmd, environmentId, versionId);
+                AddDimensions(cmd, environmentId, versionId);
             });
     }
 
