@@ -139,6 +139,36 @@ public sealed class ExceptionTypeNameTests
         Assert.Equal("App.Ok", ExceptionTypeName.FromErrorType("App.Ok"));
     }
 
+    [Theory]
+    [InlineData("java.lang.IllegalStateException", "java.lang.IllegalStateException")]
+    [InlineData("com.example.Outer.Inner", "com.example.Outer.Inner")]           // getCanonicalName
+    [InlineData("com.example.Outer$Inner", "com.example.Outer.Inner")]           // getName
+    [InlineData("com.example.Outer$Middle$Inner", "com.example.Outer.Middle.Inner")]
+    [InlineData("com.example.Outer$1", "com.example.Outer$#")]                   // anonymous
+    [InlineData("com.example.Outer$12", "com.example.Outer$#")]
+    [InlineData("com.example.Outer$1Rejected", "com.example.Outer$#Rejected")]   // local
+    [InlineData("com.example.Outer$1$Inner", "com.example.Outer$#.Inner")]       // nested in an anonymous class
+    [InlineData("com.example.Proxy$$Generated$$5f2a", "com.example.Proxy$$Generated$$5f2a")]
+    [InlineData("com.example.Holder$", "com.example.Holder$")]                   // a Scala object
+    public void A_java_type_is_keyed_in_canonical_form_with_class_numbers_normalized(string type, string expected) =>
+        Assert.Equal(expected, ExceptionTypeName.JavaGroupingName(type));
+
+    [Fact]
+    public void An_overlong_java_type_is_keyed_as_sent()
+    {
+        var longName = "com.example.Outer$" + new string('A', ExceptionTypeName.MaxTypeNameLength);
+
+        Assert.Equal(longName, ExceptionTypeName.JavaGroupingName(longName));
+    }
+
+    [Theory]
+    [InlineData("com.example.Outer$1: order 1042 has no carrier\n\tat com.example.Outer.ship(Outer.java:87)", "com.example.Outer$1")]
+    [InlineData("com.example.Outer$Inner\n\tat com.example.Outer.ship(Outer.java:87)", "com.example.Outer$Inner")] // no message
+    [InlineData("order 1042 has no carrier\n\tat com.example.Outer.ship(Outer.java:87)", null)]                       // a custom toString()
+    [InlineData(null, null)]
+    public void A_java_stack_names_its_class_on_its_first_line(string? stacktrace, string? expected) =>
+        Assert.Equal(expected, ExceptionTypeName.FromJavaStackTrace(stacktrace));
+
     private static class Nested
     {
         public sealed class Inner : Exception;
