@@ -31,6 +31,7 @@
     <Compile Include="..\Shared\LogCursorCases.cs" Link="Shared\LogCursorCases.cs" />
     <Compile Include="..\Shared\MetricReadVolume.cs" Link="Shared\MetricReadVolume.cs" />
     <Compile Include="..\Shared\RawReadPlans.cs" Link="Shared\RawReadPlans.cs" />
+    <Compile Include="..\Shared\LogTailSkew.cs" Link="Shared\LogTailSkew.cs" />
   </ItemGroup>
 
   <ItemGroup>

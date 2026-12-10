@@ -286,19 +286,38 @@ public sealed class MartenObservabilityStore(IDocumentStore store, string connec
         return new LogTailPage(logs, new LogReceipt((received.Ticks - DateTime.UnixEpoch.Ticks) / 10, last.Id));
     }
 
-    /// <summary>The live-tail read (TOBS-150): received strictly after the position, in received order. Marten compares
-    /// a Guid member as a uuid cast and compares and sorts a <see cref="DateTimeOffset"/> member as timestamptz, the
-    /// expressions the (project, received) index is built over (TelemetryIndexes, TOBS-188), so a poll is a walk along
-    /// that index over this project's rows only, not along the ReceivedAt index every project shares. Exposed for the
-    /// index test.</summary>
+    /// <summary>
+    /// The live-tail read (TOBS-150): the project's logs received strictly after the position, in received order, then
+    /// id order. Over the expressions the (project, received) index is built over (TelemetryIndexes, TOBS-188), so a poll
+    /// is a walk along that index over this project's rows only, not along the ReceivedAt index every project shares.
+    /// Exposed for the index test.
+    /// <para>TOBS-205: the project is bounded as a range from itself to itself (<see cref="TailAfterSql"/>) rather than
+    /// by an equality, and the rows are ordered by project, received and id. That selects and orders exactly what "this
+    /// project, by received then id" does, and Postgres estimates the range as it estimates the equality, but it no
+    /// longer treats the project as a constant. With an equality it dropped the project from the order, the ReceivedAt
+    /// index then served the order as well as the project index did, and since that index follows insert order it scored
+    /// cheaper: a project holding a large share of the table that had stopped sending walked every row received since its
+    /// last (2515 rows visited to serve 10, LogTailSkew). Ordered by the project first, only an index leading with the
+    /// project serves the order; the ReceivedAt index would have to read and sort every row received since the cursor,
+    /// and is costed so. The position is one row comparison over (received, id), which the (project, received) index
+    /// starts its walk at.</para>
+    /// <para>Not a row comparison over (project, received, id): Postgres estimates a row comparison by its first column
+    /// alone, here "project greater than this one", which is near nothing for the project with the greatest id, and the
+    /// plans then flipped with where a project's id happened to sort (measured: a whole-project read instead of a page).</para>
+    /// </summary>
     internal static IQueryable<IngestedLog> TailQuery(IQuerySession session, LogTailQuery query)
     {
         var (from, id) = (query.After.ReceivedAt, query.After.Id);
-        var q = Narrow(session.Query<IngestedLog>().Where(l => l.ProjectId == query.ProjectId && l.ReceivedAt >= from),
-            query.Filters);
-        q = q.Where(l => l.ReceivedAt > from || l.MatchesSql("d.id > ?", id));
-        return q.OrderBy(l => l.ReceivedAt).ThenBy(l => l.Id).Take(query.Limit <= 0 ? 200 : query.Limit);
+        var q = Narrow(session.Query<IngestedLog>()
+            .Where(l => l.MatchesSql(TailAfterSql, query.ProjectId, query.ProjectId, from, id)), query.Filters);
+        return q.OrderBySql(TelemetryIndexes.Project).ThenBySql(TelemetryIndexes.LogReceived).ThenBySql("d.id")
+            .Take(query.Limit <= 0 ? 200 : query.Limit);
     }
+
+    /// <summary>A tail poll's project and position (<see cref="TailQuery"/>): the project as a range from itself to
+    /// itself, and after (received, id). The id compares as uuid, which orders as its lowercase text does (TOBS-143).</summary>
+    private const string TailAfterSql =
+        $"{TelemetryIndexes.Project} >= ? AND {TelemetryIndexes.Project} <= ? AND ({TelemetryIndexes.LogReceived}, d.id) > (?, ?)";
 
     // The explorer's narrowing filters, shared by the window read and the tail.
     private static IQueryable<IngestedLog> Narrow(IQueryable<IngestedLog> q, LogQuery query)

@@ -10,7 +10,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// TOBS-150 on the DuckDB tier, held to the same <see cref="LogCursorCases"/> as the Postgres floor: "load older" over
 /// (time, id) and live tail in received order, with ties at every page boundary and a late arrival. The whole tail poll
 /// (cursor, filters, order and limit) runs inside Postgres, where the floor's index serves it, so a poll copies at most a
-/// page into DuckDB however old its cursor (TOBS-174), and walks only its own project's rows (TOBS-188).
+/// page into DuckDB however old its cursor (TOBS-174), and walks only its own project's rows (TOBS-188), also for a
+/// project holding a large share of the table that has stopped sending (TOBS-205).
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -103,6 +104,53 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
         var expected = (await floor.TailLogsAsync(new LogTailQuery(quiet[0].ProjectId, from))).Logs.Select(l => l.Id).ToList();
         Assert.Equal(quiet.Select(l => l.Id).Order(), expected.Order());
         Assert.Equal(expected, (await db.Reads.TailLogsAsync(new LogTailQuery(quiet[0].ProjectId, from))).Logs.Select(l => l.Id));
+    }
+
+    [Fact]
+    public async Task A_project_holding_much_of_the_table_that_stopped_sending_polls_along_its_own_rows_as_the_floor_does()
+    {
+        // TOBS-205: the pushed-down poll compared the project by equality, as the floor did, and Postgres served it from the
+        // ReceivedAt index every project shares, walking every row received since the project's last. Both tiers now
+        // bound the project as a range from itself to itself and order by the project first. The project's id sorts after
+        // every other project's in the fixture's database, where a row comparison led by the project misestimated most.
+        var data = LogTailSkew.Generate(LogTailSkew.Highest);
+        await db.Store.BulkInsertAsync(data.Rows);
+        await using var conn = new NpgsqlConnection(db.ConnectionString);
+        await conn.OpenAsync();
+        await using (var analyze = new NpgsqlCommand("ANALYZE observer.mt_doc_ingestedlog", conn))
+            await analyze.ExecuteNonQueryAsync();
+
+        var floor = new Postgres.MartenObservabilityStore(db.Store, db.ConnectionString);
+        var failures = new List<string>();
+        foreach (var (read, query, max) in LogTailSkew.Cases(data))
+        {
+            var plan = await RawReadPlans.ExplainAsync(conn, db.Reads.TailRemoteSql(query));
+            if (!plan.Limited)
+                failures.Add($"{read}: the plan is not limited:\n{plan}");
+            if (plan.Visited(Postgres.TelemetryIndexes.LogTable) > max)
+                failures.Add($"{read}: visits {plan.Visited(Postgres.TelemetryIndexes.LogTable)} rows, at most {max} expected:\n{plan}");
+
+            // The same rows, in the same order, ending at the same cursor, as the floor serves and as before.
+            var expected = await floor.TailLogsAsync(query);
+            var actual = await db.Reads.TailLogsAsync(query);
+            if (!data.Expected(query).SequenceEqual(expected.Logs.Select(l => l.Id)) || expected.Last != data.ExpectedLast(query))
+                failures.Add($"{read}: the floor did not serve the project's next rows in received order");
+            if (!expected.Logs.Select(l => l.Id).SequenceEqual(actual.Logs.Select(l => l.Id)) || expected.Last != actual.Last)
+                failures.Add($"{read}: DuckDB served {actual.Logs.Count} rows to {actual.Last}, the floor {expected.Logs.Count} to {expected.Last}");
+        }
+
+        // Walked a page at a time at sizes that cut through the bursts, so the id breaks the tie at page boundaries, both
+        // tiers serve every row of the project once, in received order.
+        foreach (var limit in new[] { 7, 13 })
+        {
+            var (onFloor, _) = await LogCursorCases.TailAll(floor, data.Large, LogTailSkew.BeforeAll, limit);
+            var (onDuckDb, _) = await LogCursorCases.TailAll(db.Reads, data.Large, LogTailSkew.BeforeAll, limit);
+            if (!data.LargeInOrder.Select(l => l.Id).SequenceEqual(onFloor.Select(l => l.Id)))
+                failures.Add($"the floor's walk {limit} rows at a time did not serve every row once in received order");
+            if (!onFloor.Select(l => l.Id).SequenceEqual(onDuckDb.Select(l => l.Id)))
+                failures.Add($"DuckDB's walk {limit} rows at a time did not serve the floor's rows");
+        }
+        Assert.True(failures.Count == 0, string.Join("\n\n", failures));
     }
 
     [Fact]
