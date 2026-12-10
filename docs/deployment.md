@@ -718,10 +718,31 @@ log body (`login failed with eyJhbGciOi...`) or a string attribute under an ordi
 
 Set `OBSERVER_CREDENTIAL_SCAN_ENABLED=1` on the evaluator (`true`, `on` and `yes` work too; unset, blank, `0`,
 `false`, `off` and `no` leave it off; any other value fails startup, so a typo cannot leave it silently off). With the
-Helm chart, set it through `evaluator.extraEnv`. When it is on, the evaluator scans every log record's string body and
-every string attribute value of spans, log records and metric points whose key is not itself sensitive (those are
-gated whole, as before), and replaces each credential-shaped substring with `[tamp:not-captured]`, keeping the text
-around it. It masks:
+Helm chart, set it through `evaluator.extraEnv`. When it is on, the evaluator scans the free-text fields in the table
+below, and replaces each credential-shaped substring with `[tamp:not-captured]`, keeping the text around it. A value
+under a key that is itself sensitive is not scanned: it is gated whole, as before.
+
+| Field | Admitted telemetry | Quarantined bytes |
+|-------|--------------------|-------------------|
+| Log record body (string) | scanned | scanned |
+| Log record, span and metric point attribute values (string) | scanned | scanned, at any depth in key-value lists and arrays |
+| Span name | scanned (TOBS-227) | scanned (TOBS-227) |
+| Span status message | scanned (TOBS-227) | scanned (TOBS-227) |
+| Span event name | not stored | scanned (TOBS-227) |
+| Span event attribute values (string) | an `exception` event's values are copied onto the span's attributes and scanned there; no event is stored | scanned |
+| Span link attribute values (string) | not stored | scanned |
+| Instrumentation scope attribute values, exemplar attributes, metric metadata (string) | not stored | scanned |
+| Resource attribute values (string), except the identity keys below | scanned (TOBS-227); not stored, but counted on every record under the resource | scanned |
+| Resource identity keys: `tamp.project.key`, `service.name`, `service.namespace`, `service.version`, `deployment.environment`, `service.instance.id` | **not scanned** | **not scanned** |
+
+The identity keys are exempt on purpose. The evaluator resolves the Project, Service, Environment, Version and instance
+from them and stores each as that entity's name, so masking one would change where telemetry lands: two services whose
+`service.name` held different tokens would merge into one Service named `[tamp:not-captured]`, and a masked project key
+would name no Project and send the resource to quarantine. They are configuration the operator controls rather than
+free text a request writes, so a credential there is a deployment mistake to fix at the sender. The quarantined bytes
+keep them as sent for the same reason: a replay resolves the same entities the original would have.
+
+It masks:
 
 | Pattern | What is masked | Example (masked part in brackets) |
 |---------|----------------|-----------------------------------|
@@ -733,14 +754,16 @@ around it. It masks:
 | URL credentials | the `user:password` of `scheme://user:password@host` (the password runs to the last `@` before the host; the user may be empty, as in `redis://:pw@host`) | `postgres://[app:s3cr3t]@db:5432/app` |
 
 Overlapping finds (a JWT that is also the value of `token=`) become one mask. A record that had anything masked carries
-the attribute `tamp.redaction.masked` with the number of substrings masked; search for it to find them. Masking runs
-before the record is read for anything else, so an Issue created from an error log or a span's exception message is
-titled and grouped from the masked text. Turning the scan on can therefore start new Issues for errors whose message
-carried a credential, and group occurrences that differed only by the credential into one. The bytes kept for a
-quarantined resource or item are scanned the same way (string log bodies, and string values at any depth in every
-attribute list), so a replay admits what the original would have stored. A span's name and status message, resource
-attributes as used to resolve the project and service, and anything already stored before the scan was turned on are
-not scanned.
+the attribute `tamp.redaction.masked` with the number of substrings masked, its own plus its resource's (a resource has
+no record of its own, so what was masked in its attributes is counted on every span, log record and metric point under
+it, as `tamp.sanitized.chars` is); search for it to find them. Masking runs before the record is read for anything
+else, so an Issue created from an error log, or from a span's name, status message or exception message, is titled,
+grouped and fingerprinted from the masked text. Turning the scan on can therefore start new Issues for errors whose
+message carried a credential, and group occurrences that differed only by the credential into one. Masked span names
+are also what the per-operation rollup counts. The bytes kept for a quarantined resource or item are scanned the same
+way (the right-hand column above), so a replay admits what the original would have stored. Fields the evaluator's
+OTLP schema does not model (a span's or link's `trace_state`, a scope's name and version, `schema_url`) are kept in
+the quarantined bytes as sent, and anything already stored before the scan was turned on is not scanned.
 
 What it deliberately does not do:
 
@@ -804,7 +827,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
 | `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
 | `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. Helm: `clockSkew.futureMinutes`. |
-| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | evaluator | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies and string attribute values. Any other value fails startup. See "Masking credentials in free text". Helm: no value (`evaluator.extraEnv`). |
+| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | evaluator | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies, span names and status messages, and string attribute values (resource identity keys excepted). Any other value fails startup. See "Masking credentials in free text". Helm: no value (`evaluator.extraEnv`). |
 | `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` | evaluator | characters (1024 to 16777216) | `1048576` | Most characters of one value the credential scan reads; the rest is kept as sent and counted in `tamp.redaction.unscanned.chars`. Helm: no value (`evaluator.extraEnv`). |
 | `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. Helm: no value (`api.extraEnv`). |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page. Helm: `api.health.freshnessTargetSec`. |

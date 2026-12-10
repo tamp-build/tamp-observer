@@ -15,6 +15,17 @@ public static class ResourceKeys
     public const string DeploymentEnvironment = "deployment.environment";
     public const string ServiceInstanceId = "service.instance.id";
 
+    /// <summary>
+    /// The resource keys the evaluator resolves entities from: the Project (<see cref="ProjectKey"/>), the Service
+    /// (<see cref="ServiceName"/>, <see cref="ServiceNamespace"/>), the Environment (<see cref="DeploymentEnvironment"/>),
+    /// the Version (<see cref="ServiceVersion"/>) and the instance bucket (<see cref="ServiceInstanceId"/>). The credential
+    /// scan leaves their values as sent (TOBS-227): masking one would change which entity telemetry resolves to (every
+    /// masked service.name would become one Service, a masked project key would name no Project), and each is stored as
+    /// the entity's own name, which the operator controls, rather than as free text.
+    /// </summary>
+    public static bool IsIdentity(string key) => key is ProjectKey or ServiceName or ServiceNamespace or ServiceVersion
+        or DeploymentEnvironment or ServiceInstanceId;
+
     /// <summary>OTLP exception attribute; the preferred Issue fingerprint source (ADR 0015).</summary>
     public const string ExceptionType = "exception.type";
 
@@ -42,8 +53,9 @@ public static class ResourceKeys
     public const string SanitizedChars = "tamp.sanitized.chars";
 
     /// <summary>Stamped by the evaluator, when the credential scan is on, on a span, log record or metric point that
-    /// had credential-shaped text masked in its body or string attribute values: the number of substrings replaced
-    /// with <see cref="Domain.AttributeRedaction.NotCaptured"/> (TOBS-213).</summary>
+    /// had credential-shaped text masked in its own strings (a log body, a span's name or status message, string
+    /// attribute values) or its resource's string attribute values: the number of substrings replaced with
+    /// <see cref="Domain.AttributeRedaction.NotCaptured"/> (TOBS-213, TOBS-227).</summary>
     public const string MaskedValues = "tamp.redaction.masked";
 
     /// <summary>Stamped beside <see cref="MaskedValues"/> on a record with a value longer than the scan's per-value
