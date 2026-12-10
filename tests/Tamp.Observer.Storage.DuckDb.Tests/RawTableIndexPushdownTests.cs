@@ -18,6 +18,8 @@ namespace Tamp.Observer.Storage.DuckDb.Tests;
 /// read narrowed by service or release goes through the ServiceId or VersionId index, and both tiers select the same.
 /// TOBS-203: an environment's fingerprint counts visit only the project's rows, and both tiers' issue environment reads,
 /// which compare the project and the environments as uuid, select the same.
+/// TOBS-204: with the floor's statistics on the fingerprint expression, analyzed, the unnarrowed operation issues and an
+/// environment's fingerprint counts go through the (project, fingerprint, ...) indexes and visit only the errors.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClassFixture<DuckDbPostgresFixture>
@@ -50,6 +52,8 @@ public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClas
         var serviceRows = Rows(s => s.ServiceId == service);
         var versionRows = Rows(s => s.VersionId == version);
         var fingerprintRows = Rows(s => s.Fingerprint == Fingerprint(p, 0));
+        var errorRows = Rows(s => s.Fingerprint is not null);
+        var windowErrorRows = Rows(s => s.Fingerprint is not null && InWindow(s.StartUnixNano));
         string[] listed = [session, Session(p, 2), RareSession(p)];
         var sessionRows = Rows(s => s.Attributes.GetValueOrDefault("tamp.session.id") == session);
         var listedRows = Rows(s => s.Attributes.TryGetValue("tamp.session.id", out var sid) && listed.Contains(sid));
@@ -76,9 +80,9 @@ public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClas
             ("latest by rare fingerprint", () => reads.GetLatestOccurrenceAsync(p, RareFingerprint(p)), Both(1), fingerprint),
             ("latest exception", () => reads.GetLatestExceptionAsync(p, RareFingerprint(p)), Both(1), fingerprint),
             ("issue environments", () => reads.GetIssueEnvironmentCountsAsync(p, Fingerprint(p, 0), Window), Both(fingerprintRows), fingerprint),
-            // The project's error occurrences in any environment over all time: Postgres keeps no statistics on the
-            // fingerprint expression, so it may take any project index rather than the partial fingerprint one.
-            ("environment fingerprints", () => reads.GetEnvironmentFingerprintCountsAsync(p, [env]), Both(projectRows), []),
+            // The project's error occurrences in any environment over all time, through the partial fingerprint index
+            // now that the fingerprint statistics let the planner cost it (TOBS-204).
+            ("environment fingerprints", () => reads.GetEnvironmentFingerprintCountsAsync(p, [env]), Both(errorRows), fingerprint),
             ("latest by session", () => reads.GetLatestOccurrenceBySessionAsync(p, RareSession(p)), Both(1), sessions),
             ("occurrences by session", () => reads.GetOccurrencesBySessionAsync(p, session), Both(sessionRows), sessions),
             ("session issue counts", () => reads.GetSessionIssueCountsAsync(p, listed), Both(listedRows), sessions),
@@ -88,14 +92,21 @@ public sealed class RawTableIndexPushdownTests(DuckDbPostgresFixture db) : IClas
                 Both(serviceRows), [serviceIndex]),
             ("percentiles, by release", () => reads.GetLatencyPercentilesAsync(new SpanQuery(p, Window, VersionId: version)),
                 Both(versionRows), [versionIndex]),
-            ("operation issues", () => reads.GetOperationIssuesAsync(new SpanQuery(p, Window)), Both(windowRows), window),
+            // The window's error spans only, through the (project, fingerprint, start) index (TOBS-204).
+            ("operation issues", () => reads.GetOperationIssuesAsync(new SpanQuery(p, Window)), Both(windowErrorRows),
+                [TelemetryIndexes.SpanFingerprintIndex]),
             ("operation issues, by service", () => reads.GetOperationIssuesAsync(new SpanQuery(p, Window, ServiceId: service)),
                 Both(serviceRows), [serviceIndex]),
             ("operation issues, by release", () => reads.GetOperationIssuesAsync(new SpanQuery(p, Window, VersionId: version)),
                 Both(versionRows), [versionIndex]),
             ("span series", () => reads.GetSpanSeriesAsync(new SpanQuery(p, Window), 6), Both(chartRows), chart),
-            ("issue series", () => reads.GetIssueSeriesAsync(p, Window, 6, env), Both(chartRows), chart),
-            ("issue sessions", () => reads.GetIssueSessionCountAsync(p, Window), Both(chartRows), chart),
+            // The issue series and sessions read the error occurrences in the chart window. Since the fingerprint
+            // statistics (TOBS-204) the planner can cost the partial (project, fingerprint or session, time) indexes
+            // too, which hold the project's errors over all of its history, against the two chart ranges, which hold all
+            // of its rows near the window; here the two visit about as many rows, so which one it takes is its choice,
+            // and the check is the rows visited.
+            ("issue series", () => reads.GetIssueSeriesAsync(p, Window, 6, env), Both(chartRows), []),
+            ("issue sessions", () => reads.GetIssueSessionCountAsync(p, Window), Both(chartRows), []),
         };
 
         var failures = new List<string>();

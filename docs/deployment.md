@@ -329,6 +329,22 @@ the same table; expect the span and log tables' indexes to grow by roughly that 
 The span table's `(project, received)` index is only read by the DuckDB tier; the floor reads its charts from the
 rollup, but builds it on every install so a tier switch never starts with a scan.
 
+The same step also creates one statistics object per table on the span and log tables' fingerprint
+(`..._stat_fingerprint`, `CREATE STATISTICS` over `data ->> 'Fingerprint'`). Postgres has no statistics of its own on
+that expression, so without them it cannot tell that "has a fingerprint" keeps only the error occurrences, and reads
+like an environment's fingerprint counts or the operation issues visit every row of the project (or of its window)
+instead of going through the fingerprint index to its errors. Creating one is a catalog change only; a start that finds
+them in place sends nothing.
+
+Statistics only take effect once the table is analyzed. In production autovacuum does this on its own: it analyzes a
+table once about a tenth of it has changed since the last analyze (`autovacuum_analyze_scale_factor`, 0.1 by default),
+which the continuous inserts into these tables reach in time. On an upgraded install with large tables, run
+`ANALYZE observer.mt_doc_ingestedspan; ANALYZE observer.mt_doc_ingestedlog;` once to apply them at once rather than
+waiting. Their cost falls on ANALYZE only, never on a write: each analyze of the table evaluates the expression once
+for every row it samples (at most 30,000 at the default statistics target) and stores its most common values and
+histogram, a few kilobytes, on top of the column statistics it gathers anyway. An `ANALYZE` takes a lock that blocks
+neither reads nor writes.
+
 ## Variants (overlays)
 
 Each variant is a compose overlay layered on the floor; they are orthogonal and stack. The raw-bucket tier

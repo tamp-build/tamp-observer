@@ -53,7 +53,7 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
     }
 
     [Fact]
-    public async Task The_tail_poll_pushed_to_Postgres_is_a_limited_walk_over_the_project_and_received_index()
+    public async Task The_tail_poll_pushed_to_Postgres_is_a_limited_walk_over_the_project_rows_after_its_cursor()
     {
         // TOBS-188: a quiet project beside busy ones. Its rows were received first and theirs after, so a walk along the
         // ReceivedAt index every project shares passes every busy row before it finds the end of the quiet project's.
@@ -73,26 +73,30 @@ public sealed class LogCursorParityTests(DuckDbPostgresFixture db) : IClassFixtu
         await conn.OpenAsync();
         await using (var analyze = new NpgsqlCommand("ANALYZE observer.mt_doc_ingestedlog", conn))
             await analyze.ExecuteNonQueryAsync();
-        await using (var off = new NpgsqlCommand("SET enable_seqscan = off", conn))
-            await off.ExecuteNonQueryAsync();
-
+        // Checked by the rows the plan visits rather than the index it names (TOBS-204): since TOBS-201 a (project, time)
+        // index also leads with the project, and for a few rows all after the cursor the planner may read them through it
+        // and sort them, which visits exactly those rows. A walk over the ReceivedAt index every project shares visits the
+        // busy rows; a read of a busy project's backlog sorted afterwards visits all of it rather than a page.
         var from = LogReceipt.StartingAt(LogCursorCases.Received.AddMinutes(-1));
         // Every filter no index serves, caller text included, so the plan is the one such a narrowed poll gets; and
         // none. A service or version filter can read through that id's own index instead (TOBS-197), when the planner
         // finds it cheaper, as it does for an id no row carries; that is covered by the id filter test below.
-        foreach (var query in new[]
+        var failures = new List<string>();
+        foreach (var (read, query, max) in new (string, LogTailQuery, long)[]
                  {
-                     new LogTailQuery(quiet[0].ProjectId, from, Limit: 50),
-                     new LogTailQuery(quiet[0].ProjectId, from, MinSeverityNumber: 9, Limit: 50,
-                         Category: "c'at", Search: "it's 100%", EnvironmentId: Guid.NewGuid()),
+                     ("quiet project", new LogTailQuery(quiet[0].ProjectId, from, Limit: 50), quiet.Count),
+                     ("quiet project, narrowed", new LogTailQuery(quiet[0].ProjectId, from, MinSeverityNumber: 9, Limit: 50,
+                         Category: "c'at", Search: "it's 100%", EnvironmentId: Guid.NewGuid()), quiet.Count),
+                     ("busy project, a backlog of three pages", new LogTailQuery(busy[0], from, Limit: 20), 40),
                  })
         {
-            var lines = await ExplainAsync(conn, db.Reads.TailRemoteSql(query));
-            var plan = string.Join("\n", lines);
-
-            Assert.Contains(Postgres.TelemetryIndexes.LogProjectReceivedIndex, plan, StringComparison.Ordinal);
-            Assert.StartsWith("Limit", lines[0], StringComparison.Ordinal);
+            var plan = await RawReadPlans.ExplainAsync(conn, db.Reads.TailRemoteSql(query));
+            if (!plan.Limited)
+                failures.Add($"{read}: the plan is not limited:\n{plan}");
+            if (plan.Visited(Postgres.TelemetryIndexes.LogTable) > max)
+                failures.Add($"{read}: visits {plan.Visited(Postgres.TelemetryIndexes.LogTable)} rows, at most {max} expected:\n{plan}");
         }
+        Assert.True(failures.Count == 0, string.Join("\n\n", failures));
 
         // The quiet project's poll serves its own rows, as the floor's does.
         var floor = new Postgres.MartenObservabilityStore(db.Store, db.ConnectionString);

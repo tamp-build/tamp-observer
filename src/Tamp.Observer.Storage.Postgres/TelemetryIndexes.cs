@@ -1,3 +1,5 @@
+using Npgsql;
+
 namespace Tamp.Observer.Storage.Postgres;
 
 /// <summary>
@@ -14,6 +16,8 @@ namespace Tamp.Observer.Storage.Postgres;
 /// (a partial one only for the rows it holds) and the table's disk and vacuum work grow with it, so one is added only
 /// where a plan check measured a read walking other projects' rows without it (TOBS-201, RawTableIndexTests on both
 /// tiers); the cost of each is noted beside it and in docs/deployment.md.</para>
+/// <para>It also creates the statistics objects on the fingerprint expression (TOBS-204), without which the planner
+/// cannot cost the partial fingerprint indexes for a read that only asks for "has a fingerprint".</para>
 /// </summary>
 public static class TelemetryIndexes
 {
@@ -161,17 +165,72 @@ public static class TelemetryIndexes
     /// <summary>The names of every index built here.</summary>
     public static IEnumerable<string> Names => All.Select(i => i.Name);
 
+    // ---- statistics ----
+
+    /// <summary>
+    /// The statistics on the span table's fingerprint expression (TOBS-204). Postgres keeps statistics per column, and per
+    /// expression only for an expression a full index is built over; the fingerprint is an expression over the document
+    /// and only partial indexes are built over it, so the planner had nothing to tell it that "has a fingerprint" keeps
+    /// only the error occurrences, and costed the partial <see cref="SpanFingerprintIndex"/> like the whole-project
+    /// indexes. The operation issues and an environment's fingerprint counts then visited every row of the project's
+    /// window (or of the project) rather than its errors. With these statistics, gathered by ANALYZE (autovacuum's, in
+    /// production), it estimates that condition from the error share it samples and goes through the partial index.
+    /// Cost: none on a write; each ANALYZE of the table evaluates the expression once per sampled row and stores its most
+    /// common values and histogram, a few kilobytes.
+    /// </summary>
+    public const string SpanFingerprintStatistics = SpanTable + "_stat_fingerprint";
+
+    /// <summary><see cref="SpanFingerprintStatistics"/> for the log table and <see cref="LogFingerprintIndex"/>.</summary>
+    public const string LogFingerprintStatistics = LogTable + "_stat_fingerprint";
+
+    /// <summary>Every statistics object created here, by name, with the statement that creates it. Over exactly the
+    /// expression the reads compare (<see cref="Fingerprint"/>), which is how Postgres matches one to a predicate.</summary>
+    internal static readonly IReadOnlyList<(string Name, string Sql)> AllStatistics =
+    [
+        (SpanFingerprintStatistics, CreateStatistics(SpanFingerprintStatistics, SpanTable, Fingerprint)),
+        (LogFingerprintStatistics, CreateStatistics(LogFingerprintStatistics, LogTable, Fingerprint)),
+    ];
+
+    /// <summary>The names of every statistics object created here.</summary>
+    public static IEnumerable<string> StatisticsNames => AllStatistics.Select(s => s.Name);
+
+    // A single expression, already parenthesized: Postgres then builds the expression's own statistics only.
+    private static string CreateStatistics(string name, string table, string expression) =>
+        $"CREATE STATISTICS IF NOT EXISTS {Schema}.{name} ON {expression} FROM {Schema}.{table}";
+
     private static string Create(string name, string table, string columns, string? where = null) =>
         $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {Schema}.{table} ({columns})" + (where is null ? "" : $" WHERE {where}");
 
-    /// <summary>Build the indexes where they are missing (or left invalid by an interrupted build). Runs under
-    /// <see cref="ObserverSchema.ApplyLockKey"/>, after Marten created the tables, on its own plain connection: a
-    /// concurrent index build cannot run inside a transaction. Public so a test fixture that applies Marten's schema
-    /// on its own can add these too.</summary>
+    /// <summary>Build the indexes where they are missing (or left invalid by an interrupted build), then create the
+    /// statistics objects where they are missing. Runs under <see cref="ObserverSchema.ApplyLockKey"/>, after Marten
+    /// created the tables, on its own plain connection: a concurrent index build cannot run inside a transaction. Public
+    /// so a test fixture that applies Marten's schema on its own can add these too.</summary>
     public static async Task EnsureAsync(string connectionString, CancellationToken ct = default)
     {
         await using var conn = await SessionAdvisoryLock.OpenUnpooledAsync(connectionString, ct);
         foreach (var (name, sql) in All)
             await RollupSchema.EnsureIndexConcurrentlyAsync(conn, name, sql, ct);
+        foreach (var (name, sql) in AllStatistics)
+            await EnsureStatisticsAsync(conn, name, sql, ct);
+    }
+
+    /// <summary>Create a statistics object unless the catalog already has one by its name. CREATE STATISTICS takes a
+    /// SHARE UPDATE EXCLUSIVE lock on the table (which waits for no reader or writer, only for DDL and vacuum), even with
+    /// IF NOT EXISTS when the object exists, so an existing one is found in the catalog and nothing is sent (TOBS-157).
+    /// Marten manages no statistics objects, so its schema migration neither sees nor drops these.</summary>
+    private static async Task EnsureStatisticsAsync(NpgsqlConnection conn, string name, string createSql, CancellationToken ct)
+    {
+        const string existsSql = @"
+SELECT EXISTS (SELECT 1 FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
+               WHERE n.nspname = @schema AND s.stxname = @name)";
+        await using (var check = new NpgsqlCommand(existsSql, conn))
+        {
+            check.Parameters.AddWithValue("schema", Schema);
+            check.Parameters.AddWithValue("name", name);
+            if (await check.ExecuteScalarAsync(ct) is true)
+                return;
+        }
+        await using var create = new NpgsqlCommand(createSql, conn);
+        await create.ExecuteNonQueryAsync(ct);
     }
 }
