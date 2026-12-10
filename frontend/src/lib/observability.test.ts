@@ -136,6 +136,31 @@ describe("fetch patch", () => {
     expect(captured()[0].context).toBe("GET http://[bad/api/x");
   });
 
+  // TOBS-220: a navigation aborts a replay chunk upload still in flight. That is the sender's business (the recorder
+  // retries, the sink requeues), never an application error: no capture, no toast, the rejection passed through.
+  it.each([
+    ["an aborted replay upload", "/ingest/replay", new TypeError("Failed to fetch")],
+    ["a replay upload aborted with an AbortError", "https://api.example.invalid/ingest/replay", new DOMException("aborted", "AbortError")],
+    ["a timed-out replay upload", "/ingest/replay", new DOMException("signal timed out", "TimeoutError")],
+    ["a failed client relay batch", "/ingest/client", new TypeError("Failed to fetch")],
+    ["a failed masking policy read", "/observer/ingest/replay/policy?x=1", new TypeError("Failed to fetch")],
+  ])("never reports %s as an error, and rethrows it untouched", async (_label, url, failure) => {
+    fetchMock.mockRejectedValue(failure);
+
+    await expect(fetch(url, { method: "POST", body: "{}", keepalive: true })).rejects.toBe(failure);
+    await expect(fetch(new Request(new URL(url, "http://localhost:3000"), { method: "POST", body: "{}" }))).rejects.toBe(failure);
+
+    expect(errors.recent).toHaveLength(0);
+    expect(errors.last).toBeNull();
+    expect(nativeConsole).not.toHaveBeenCalled();
+  });
+
+  it("still reports a network failure of an app route that merely mentions ingest", async () => {
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    await fetch("/api/ingest/replay-sessions");
+    expect(captured()[0]).toMatchObject({ kind: "network", context: "GET /api/ingest/replay-sessions" });
+  });
+
   it("rethrows a same-origin failure outside /api", async () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
     await expect(fetch("/config.json")).rejects.toThrow("Failed to fetch");
@@ -173,6 +198,13 @@ describe("XHR patch", () => {
       ["client", "400 Bad Request"],
       ["server", "502 Bad Gateway"],
     ]);
+  });
+
+  it("never reports a failure of the app's own telemetry endpoints", () => {
+    request("post", "/ingest/replay").fire("error");
+    request("post", "/ingest/client").fire("timeout");
+    request("post", "/ingest/client").fire("load", 503);
+    expect(errors.recent).toHaveLength(0);
   });
 
   it("applies the same expected-status rules as fetch", () => {

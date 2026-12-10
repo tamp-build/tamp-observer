@@ -47,6 +47,7 @@ describe("startRecording", () => {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     });
+    vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });
     vi.stubGlobal("location", { href: `${ORIGIN}/p/x/issues`, origin: ORIGIN });
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       // The final flush runs after stop() has unhooked, so it arrives as a plain url + init.
@@ -290,8 +291,9 @@ describe("startRecording", () => {
     const intervalTick = () => (window.setInterval as unknown as Mock).mock.calls[0][0] as () => void;
     const timeouts = () => (window.setTimeout as unknown as Mock).mock.calls as [() => void, number][];
     const lastTimeout = () => timeouts()[timeouts().length - 1];
-    let answer: () => Response;
+    let answer: (keepalive: boolean) => Response;
     let replayPosts: number[][];
+    let keepalives: boolean[];
 
     function event(n: number): void {
       rr.state.emit?.({ type: 3, timestamp: n, data: { source: 2, n } });
@@ -302,14 +304,18 @@ describe("startRecording", () => {
       const rec = startRecording("key", {}, { maskingLevel: "strict" });
       await rec.ready;
       replayPosts = [];
+      keepalives = [];
       // Every post from here on (the recorder's own fetch goes through the network hook, so it may be a Request).
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
+        const keepalive = input instanceof Request ? input.keepalive : init?.keepalive === true;
         const body = JSON.parse(text) as { events: { data: { n: number } }[] };
         replayPosts.push(body.events.map((e) => e.data.n));
-        return answer();
+        keepalives.push(keepalive);
+        return answer(keepalive);
       });
-      return { rec, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS };
+      const { KEEPALIVE_BUDGET_BYTES } = await import("./recorder");
+      return { rec, MAX_PENDING_CHUNKS, RETRY_BASE_MS, RETRY_MAX_MS, KEEPALIVE_BUDGET_BYTES };
     }
 
     it.each([408, 429, 500, 502, 503])("retries a chunk answered %i and delivers it before newer events", async (status) => {
@@ -430,6 +436,140 @@ describe("startRecording", () => {
 
       await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1, 2]]));
       expect(window.clearTimeout).toHaveBeenCalled();
+    });
+
+    // Leaving the page (TOBS-220): a navigation aborts a plain fetch still in flight, and the next tick never comes.
+    const listener = (target: unknown, type: string) =>
+      ((target as { addEventListener: Mock }).addEventListener.mock.calls as [string, () => void][]).find(([t]) => t === type)![1];
+    const bigEvent = (n: number, bytes: number) => rr.state.emit?.({ type: 3, timestamp: n, data: { source: 2, n, pad: "x".repeat(bytes) } });
+
+    it("sends each chunk keepalive while it fits, so a navigation mid-upload cannot abort it", async () => {
+      const { rec } = await started();
+      answer = () => new Response("{}", { status: 202 });
+
+      event(1);
+      intervalTick()();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1]]));
+      expect(keepalives).toEqual([true]);
+      rec.stop();
+    });
+
+    it.each([
+      ["pagehide", () => listener(window, "pagehide")()],
+      [
+        "visibilitychange to hidden",
+        () => {
+          (document as { visibilityState: string }).visibilityState = "hidden";
+          listener(document, "visibilitychange")();
+        },
+      ],
+    ])("on %s flushes the pending chunk at once, keepalive", async (_label, hide) => {
+      const { rec } = await started();
+      answer = () => new Response("{}", { status: 202 });
+
+      event(1);
+      event(2);
+      hide();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1, 2]]));
+      expect(keepalives).toEqual([true]);
+      // Nothing is left for the next tick.
+      intervalTick()();
+      await Promise.resolve();
+      expect(replayPosts).toHaveLength(1);
+      expect(rec.droppedChunks).toBe(0);
+      rec.stop();
+    });
+
+    it("ignores a visibilitychange to visible", async () => {
+      const { rec } = await started();
+      answer = () => new Response("{}", { status: 202 });
+      event(1);
+      listener(document, "visibilitychange")();
+      await Promise.resolve();
+      expect(replayPosts).toEqual([]);
+      rec.stop();
+    });
+
+    it("sends on hide only what fits the keepalive budget, oldest first, and keeps the rest for the pump", async () => {
+      const { rec, KEEPALIVE_BUDGET_BYTES } = await started();
+      answer = () => new Response("{}", { status: 202 });
+      const third = Math.floor(KEEPALIVE_BUDGET_BYTES / 3);
+
+      // Three events of about a third of the budget each: with the envelope, only two fit one keepalive body.
+      bigEvent(1, third);
+      bigEvent(2, third);
+      bigEvent(3, third);
+      listener(window, "pagehide")();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1, 2]]));
+      expect(keepalives).toEqual([true]);
+
+      // The page lived on (the hide was a tab switch): the remainder goes with the next tick.
+      intervalTick()();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1, 2], [3]]));
+      expect(rec.droppedChunks).toBe(0);
+      rec.stop();
+    });
+
+    it("never skips past an event too big for any keepalive body, and the pump still delivers it plain", async () => {
+      const { rec, KEEPALIVE_BUDGET_BYTES } = await started();
+      answer = () => new Response("{}", { status: 202 });
+
+      bigEvent(1, KEEPALIVE_BUDGET_BYTES);
+      event(2);
+      listener(window, "pagehide")();
+      await Promise.resolve();
+      expect(replayPosts).toEqual([]);
+
+      intervalTick()();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1, 2]]));
+      expect(keepalives).toEqual([false]);
+      rec.stop();
+    });
+
+    it("retries a chunk the hide flush could not deliver once the page lives on", async () => {
+      const { rec } = await started();
+      answer = () => new Response("{}", { status: 503 });
+
+      event(1);
+      listener(window, "pagehide")();
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(1));
+      answer = () => new Response("{}", { status: 202 });
+      lastTimeout()[0]();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1]]));
+      expect(rec.droppedChunks).toBe(0);
+      rec.stop();
+    });
+
+    it("falls back to plain sends where keepalive is refused, so delivery never stalls on it", async () => {
+      const { rec } = await started();
+      // An engine that refuses a preflighted keepalive request fails it at the network level, every time.
+      answer = (keepalive) => {
+        if (keepalive) throw new TypeError("Failed to fetch");
+        return new Response("{}", { status: 202 });
+      };
+
+      event(1);
+      intervalTick()();
+      await vi.waitFor(() => expect(timeouts()).toHaveLength(1));
+      lastTimeout()[0]();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1]]));
+      expect(keepalives).toEqual([true, false]);
+
+      // From then on the regular sends go plain at once.
+      event(2);
+      intervalTick()();
+      await vi.waitFor(() => expect(replayPosts).toEqual([[1], [1], [2]]));
+      expect(keepalives).toEqual([true, false, false]);
+      expect(rec.droppedChunks).toBe(0);
+      rec.stop();
+    });
+
+    it("stops listening for hide once stopped", async () => {
+      const { rec } = await started();
+      rec.stop();
+      const removed = (window.removeEventListener as unknown as Mock).mock.calls.map((c) => c[0]);
+      expect(removed).toContain("pagehide");
+      expect((document.removeEventListener as unknown as Mock).mock.calls.map((c) => c[0])).toContain("visibilitychange");
     });
   });
 });
