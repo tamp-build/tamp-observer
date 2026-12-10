@@ -146,3 +146,58 @@ Secret, a connection string; without them both pods refuse to start.
 {{- fail (printf "%s needs a ClickHouse connection string: set secrets.clickhouseConnectionString, or provide the observer-clickhouse key in secrets.existingSecret." .setting) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Credential scan (TOBS-213, TOBS-233, TOBS-235). The evaluator scans telemetry and the api scans replay session fields,
+and both read OBSERVER_CREDENTIAL_SCAN_ENABLED and OBSERVER_CREDENTIAL_SCAN_MAX_CHARS. They run in different pods, so a
+value set on one alone makes them disagree with nothing failing. The chart renders both variables from credentialScan.*
+through this one helper, included by both pods, and refuses an api.extraEnv or evaluator.extraEnv entry that sets either
+(extraEnv renders last, so it would override the chart's value on one pod). maxChars is checked against the range the
+hosts accept (CredentialScan.MinMaxChars to MaxMaxChars); empty leaves the variable unset, and both use the built-in
+default. Renders container env entries; include it with nindent at the env list's indent.
+*/}}
+{{- define "tamp-observer.credentialScanEnv" -}}
+{{- $settings := dict "OBSERVER_CREDENTIAL_SCAN_ENABLED" "credentialScan.enabled" "OBSERVER_CREDENTIAL_SCAN_MAX_CHARS" "credentialScan.maxChars" -}}
+{{- range $workload := list "api" "evaluator" -}}
+{{- range (index $.Values $workload).extraEnv -}}
+{{- if kindIs "map" . -}}
+{{- $name := toString .name -}}
+{{- with get $settings $name -}}
+{{- fail (printf "%s.extraEnv must not set %s: the api and the evaluator must scan alike, so the chart sets it on both pods from %s, and an extraEnv entry would override it on one pod only. Remove %s from %s.extraEnv and set %s instead." $workload $name . $name $workload .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $scan := .Values.credentialScan | default dict -}}
+{{- $enabled := $scan.enabled -}}
+{{- if kindIs "invalid" $enabled -}}
+{{- $enabled = false -}}
+{{- else if not (kindIs "bool" $enabled) -}}
+{{- fail (printf "credentialScan.enabled must be true or false, got %q." (toString $enabled)) -}}
+{{- end -}}
+{{- $raw := $scan.maxChars -}}
+{{- $maxChars := "" -}}
+{{- if kindIs "string" $raw -}}
+{{- $maxChars = trim $raw -}}
+{{- else if kindIs "float64" $raw -}}
+{{- /* A number in a values file arrives as a float64; one that is whole and in reach is spelled as an integer. */ -}}
+{{- if and (ge $raw 0.0) (lt $raw 1000000000.0) (eq $raw (float64 (int64 $raw))) -}}
+{{- $maxChars = int64 $raw | toString -}}
+{{- else -}}
+{{- $maxChars = toString $raw -}}
+{{- end -}}
+{{- else if not (kindIs "invalid" $raw) -}}
+{{- $maxChars = toString $raw -}}
+{{- end -}}
+{{- if $maxChars -}}
+{{- if or (not (regexMatch "^[0-9]{1,9}$" $maxChars)) (lt (atoi $maxChars) 1024) (gt (atoi $maxChars) 16777216) -}}
+{{- fail (printf "credentialScan.maxChars must be a whole number of characters from 1024 to 16777216, or empty for the built-in default (1048576), got %q." $maxChars) -}}
+{{- end -}}
+{{- end -}}
+- name: OBSERVER_CREDENTIAL_SCAN_ENABLED
+  value: {{ ternary "1" "0" $enabled | quote }}
+{{- if $maxChars }}
+- name: OBSERVER_CREDENTIAL_SCAN_MAX_CHARS
+  value: {{ atoi $maxChars | toString | quote }}
+{{- end }}
+{{- end -}}

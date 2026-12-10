@@ -19,6 +19,16 @@
 # writable. One value, used by spool-init and by every service that mounts the spool; `ComposeLint` checks they agree.
 x-spool-gid: &spool-gid "10001"
 
+# The credential scan (TOBS-213, TOBS-233, TOBS-235): off unless OBSERVER_CREDENTIAL_SCAN_ENABLED is 1 (in .env or the
+# shell). On, the evaluator masks credential-shaped text in log bodies, span names and status messages and string
+# attribute values, and the api masks a replay session's start URL and user agent, each scanning at most MAX_CHARS
+# characters of a value. Each service reads the two variables itself, so a value given to one alone would make them
+# disagree with nothing failing: both merge this one block into their environment, and `ComposeLint` fails if the
+# resolved values differ. Set them in .env, never on one service.
+x-credential-scan: &credential-scan
+  OBSERVER_CREDENTIAL_SCAN_ENABLED: "${OBSERVER_CREDENTIAL_SCAN_ENABLED:-0}"
+  OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: "${OBSERVER_CREDENTIAL_SCAN_MAX_CHARS:-1048576}"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -136,10 +146,8 @@ services:
       # is charted at its receipt instead. The api must have the same values.
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
       OBSERVER_CLOCK_SKEW_FUTURE_MINUTES: "${OBSERVER_CLOCK_SKEW_FUTURE_MINUTES:-15}"
-      # Credential scan (TOBS-213): off unless set to 1. On, credential-shaped text in log bodies and string attribute
-      # values is masked, scanning at most MAX_CHARS characters of each value.
-      OBSERVER_CREDENTIAL_SCAN_ENABLED: "${OBSERVER_CREDENTIAL_SCAN_ENABLED:-0}"
-      OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: "${OBSERVER_CREDENTIAL_SCAN_MAX_CHARS:-1048576}"
+      # Credential scan (TOBS-213): the shared block above, the same values the api gets.
+      <<: *credential-scan
       # Alert delivery (TOBS-128): alerts go through a transactional outbox and a delivery worker, off the ingest path.
       # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
       # to the cap, for at most the given attempts, then recorded as failed in the alert history.
@@ -223,10 +231,10 @@ services:
       # window; OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off.
       OBSERVER_REPLAY_RETENTION_DAYS: "${OBSERVER_REPLAY_RETENTION_DAYS:-30}"
       OBSERVER_REPLAY_RETENTION_ENABLED: "${OBSERVER_REPLAY_RETENTION_ENABLED:-1}"
-      # Credential scan (TOBS-213, TOBS-233): the evaluator's setting, read the same way. On, the replay front door masks
-      # credentials in a session's start URL and user agent before storing them; the recorded events are never scanned.
-      OBSERVER_CREDENTIAL_SCAN_ENABLED: "${OBSERVER_CREDENTIAL_SCAN_ENABLED:-0}"
-      OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: "${OBSERVER_CREDENTIAL_SCAN_MAX_CHARS:-1048576}"
+      # Credential scan (TOBS-213, TOBS-233): the shared block above, the same values the evaluator gets. On, the replay
+      # front door masks credentials in a session's start URL and user agent before storing them; the recorded events
+      # are never scanned.
+      <<: *credential-scan
       # Agent clocks (TOBS-156): the evaluator's values, for the reads that chart raw events (DuckDB tier).
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
       OBSERVER_CLOCK_SKEW_FUTURE_MINUTES: "${OBSERVER_CLOCK_SKEW_FUTURE_MINUTES:-15}"

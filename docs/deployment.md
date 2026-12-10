@@ -726,9 +726,9 @@ log body (`login failed with eyJhbGciOi...`) or a string attribute under an ordi
 
 Set `OBSERVER_CREDENTIAL_SCAN_ENABLED=1` on the evaluator and the API (`true`, `on` and `yes` work too; unset, blank,
 `0`, `false`, `off` and `no` leave it off; any other value fails startup on either host, so a typo cannot leave it
-silently off). Both read the same two variables the same way; set them to the same values on both. Compose passes them
-to both services; with the Helm chart, set them through `evaluator.extraEnv` and `api.extraEnv`. The API's part is the
-replay front door (see "The replay front door" below). When it is on, the evaluator scans the free-text fields in the table
+silently off). Both read the same two variables the same way, and must be given the same values: in compose set them
+in `.env`, and with the Helm chart set `credentialScan.enabled` (see "Setting it in compose and on Kubernetes" below).
+The API's part is the replay front door (see "The replay front door" below). When it is on, the evaluator scans the free-text fields in the table
 below, and replaces each credential-shaped substring with `[tamp:not-captured]`, keeping the text around it. A value
 under a key that is itself sensitive is not scanned: it is gated whole, as before.
 
@@ -803,6 +803,37 @@ unscanned. Measured on one core of a development workstation (Release build, eac
 | hostile: the trigger of every pattern repeated together | 26 ms |
 | hostile: `password=`, `-----BEGIN PRIVATE KEY-----`, `a://b:`, `eyJ` or `bearer ` repeated, or one unterminated match over the whole value | 0.7 to 10 ms |
 
+### Setting it in compose and on Kubernetes
+
+The evaluator and the API run as separate services (pods on Kubernetes) and each reads the two variables itself, so a
+value given to one alone makes them disagree with nothing failing: telemetry masked but replay session fields stored as
+sent, or the other way round, or the two scanning different lengths (TOBS-235). Both deployments therefore set them in
+one place for both:
+
+* **Compose.** `docker-compose.yml` holds them once, in the `x-credential-scan` block, which the `evaluator` and `api`
+  services both merge into their environment. Set `OBSERVER_CREDENTIAL_SCAN_ENABLED=1` (and, if you want a different
+  cap, `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS`) in `.env` or the shell; do not add either to one service in an override
+  file. `ComposeLint` resolves every supported stacking and fails if the two services resolve to different settings
+  (compared as the hosts read them, so `1` and `true` agree), or if either holds a value its host would refuse at
+  startup. It also renders an overlay that gives the two services different values and fails unless both variables
+  are reported.
+* **Helm.** The chart has one value block, rendered into both the api and the evaluator pods:
+
+  ```yaml
+  credentialScan:
+    enabled: true       # OBSERVER_CREDENTIAL_SCAN_ENABLED, "1" or "0" on both pods; default false
+    maxChars: 2097152   # OBSERVER_CREDENTIAL_SCAN_MAX_CHARS on both pods; default empty
+  ```
+
+  `enabled` must be `true` or `false`. `maxChars` must be a whole number from 1024 to 16777216, the range the hosts
+  accept; empty (the default) leaves the variable unset on both pods, and both use the built-in 1048576. Anything else
+  fails `helm install`, `helm upgrade` and `helm template` with the reason. An `api.extraEnv` or `evaluator.extraEnv`
+  entry that sets either variable is refused the same way, pointing at `credentialScan.*`: `extraEnv` renders after the
+  chart's own variables, so it would change one pod only. An install that turned the scan on through both `extraEnv`
+  lists has to move the setting to `credentialScan` before upgrading. `HelmLint` renders each refusal and fails if it
+  renders, renders the scan on with a `maxChars` (from `--set` and from a values file) and fails unless both pods carry
+  the same two values, once each, and checks every other mode renders the scan off on both with no cap set.
+
 ### The replay front door
 
 `POST /ingest/replay` does not go through the evaluator: its chunks go to the replay metadata and blob stores (ADR
@@ -869,8 +900,8 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
 | `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
 | `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. Helm: `clockSkew.futureMinutes`. |
-| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | both | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies, span names and status messages, and string attribute values (resource identity keys excepted), on the evaluator; and in a replay session's start URL and user agent, on the API. Set the same on both. Any other value fails startup. See "Masking credentials in free text". Helm: no value (`evaluator.extraEnv`, `api.extraEnv`). |
-| `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` | both | characters (1024 to 16777216) | `1048576` | Most characters of one value the credential scan reads; the rest is kept as sent (on the evaluator, counted in `tamp.redaction.unscanned.chars`). Helm: no value (`evaluator.extraEnv`, `api.extraEnv`). |
+| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | both | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies, span names and status messages, and string attribute values (resource identity keys excepted), on the evaluator; and in a replay session's start URL and user agent, on the API. Set the same on both. Any other value fails startup. See "Masking credentials in free text". Helm: `credentialScan.enabled`, on both pods; `extraEnv` may not set it. |
+| `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` | both | characters (1024 to 16777216) | `1048576` | Most characters of one value the credential scan reads; the rest is kept as sent (on the evaluator, counted in `tamp.redaction.unscanned.chars`). Set the same on both. Helm: `credentialScan.maxChars`, on both pods; `extraEnv` may not set it. |
 | `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. Helm: no value (`api.extraEnv`). |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page. Helm: `api.health.freshnessTargetSec`. |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. Helm: `api.health.lagThresholdSec`. |
@@ -1407,7 +1438,10 @@ evaluator:
 
 Prefer a chart value where one exists. A name the chart already sets is overridden by the `extraEnv` entry, since
 Kubernetes keeps the last definition of a variable, but the API server warns on apply that it hides the earlier one,
-and the chart value is what the rest of the chart (the ingress body limit, the checks below) reads.
+and the chart value is what the rest of the chart (the ingress body limit, the checks below) reads. A few names are
+refused outright, because overriding them on one workload breaks it or makes it disagree with another:
+`K8S_NODE_NAME` in `logAgent.extraEnv`, and `OBSERVER_CREDENTIAL_SCAN_ENABLED` and `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS`
+in `api.extraEnv` and `evaluator.extraEnv` (use `credentialScan`, see "Masking credentials in free text").
 
 `imagePullSecrets` (top level) goes on every pod the chart runs, including Valkey, Postgres, Dex, the log agent and the
 provision Job, since a private registry mirror usually serves the upstream images as well. Give the Secrets in the

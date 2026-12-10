@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Tamp;
@@ -40,7 +41,8 @@ partial class Build
             + "spool can use it without root: it waits for spool-init and joins the spool group spool-init grants (TOBS-112), "
             + "and that a stack with Valkey runs it with the append-only file on, fsynced at least every second, on a named "
             + "volume (TOBS-132), and that the api reads spans and logs from the tier the evaluator writes them to, with the "
-            + "ClickHouse connection on both, and that stacking the DuckDB overlay on the ClickHouse one is caught (TOBS-208). "
+            + "ClickHouse connection on both, and that stacking the DuckDB overlay on the ClickHouse one is caught (TOBS-208), "
+            + "and that the api and the evaluator resolve the same credential scan settings, with a mismatch caught (TOBS-235). "
             + "Needs the docker CLI, not a daemon.")
         .Executes(() =>
         {
@@ -52,9 +54,11 @@ partial class Build
                 var problems = SpoolPermissionProblems(services);
                 problems.AddRange(RawBucketWiringProblems(services));
                 problems.AddRange(StorageTierProblems(services));
+                problems.AddRange(CredentialScanProblems(services));
                 failures.AddRange(problems.Select(p => $"{name}: {p}"));
                 Console.WriteLine(problems.Count == 0
-                    ? $"  {name}: spool permissions, raw bucket and storage tiers wired ({StorageTiers(services)})"
+                    ? $"  {name}: spool permissions, raw bucket, storage tiers and credential scan wired ({StorageTiers(services)}; "
+                        + $"{CredentialScanSummary(services)})"
                     : $"  {name}: {problems.Count} problem(s)");
 
                 if (!services.TryGetProperty(ValkeyService, out var valkey))
@@ -78,6 +82,21 @@ partial class Build
                         + "Postgres while the evaluator writes ClickHouse, but the storage tier check reported nothing.");
                 else
                     Console.WriteLine($"  clickhouse+duckdb: caught, as expected: {caught[0]}");
+            }
+
+            // TOBS-235: the api and the evaluator take the credential scan settings from one shared block, but an overlay
+            // (or an edit) can still give one service its own value. Compose cannot refuse that either, so prove the check
+            // catches a mismatch in each variable.
+            using (var mismatched = ComposeConfig([ComposeFile, WriteCredentialScanMismatchOverlay()]))
+            {
+                var caught = CredentialScanProblems(mismatched.RootElement.GetProperty("services"));
+                var missed = CredentialScanKeys.Where(key => !caught.Any(p => p.Contains(key, StringComparison.Ordinal))).ToList();
+                if (missed.Count > 0)
+                    failures.Add($"credential-scan-mismatch: an overlay giving the api and the evaluator different {string.Join(" and ", missed)} "
+                        + $"was not caught by the credential scan check (it reported: {(caught.Count == 0 ? "nothing" : string.Join(" | ", caught))}).");
+                else
+                    foreach (var problem in caught)
+                        Console.WriteLine($"  credential-scan-mismatch: caught, as expected: {problem}");
             }
 
             if (failures.Count > 0)
@@ -140,6 +159,81 @@ partial class Build
             && !string.IsNullOrWhiteSpace(apiClickHouse) && evaluatorClickHouse != apiClickHouse)
             problems.Add($"the api reads ClickHouse at '{apiClickHouse}' but the evaluator writes '{evaluatorClickHouse}'.");
         return problems;
+    }
+
+    static readonly string[] CredentialScanKeys = ["OBSERVER_CREDENTIAL_SCAN_ENABLED", "OBSERVER_CREDENTIAL_SCAN_MAX_CHARS"];
+
+    // A credential scan setting as CredentialScan.FromEnvironment reads it: ENABLED as on or off (blank, 0, false, off
+    // and no are off; 1, true, on and yes are on), MAX_CHARS as a whole number in range, blank being the built-in
+    // default. Null for a value the host would refuse at startup.
+    static string? CredentialScanSetting(string key, string? raw)
+    {
+        var value = raw?.Trim() ?? "";
+        if (key == "OBSERVER_CREDENTIAL_SCAN_ENABLED")
+            return value.ToLowerInvariant() switch
+            {
+                "" or "0" or "false" or "off" or "no" => "off",
+                "1" or "true" or "on" or "yes" => "on",
+                _ => null,
+            };
+        if (value.Length == 0)
+            return "1048576";
+        return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var chars) && chars is >= 1024 and <= 16_777_216
+            ? chars.ToString(CultureInfo.InvariantCulture)
+            : null;
+    }
+
+    static string CredentialScanSummary(JsonElement services) =>
+        services.TryGetProperty("evaluator", out var evaluator)
+            ? $"credential scan {CredentialScanSetting(CredentialScanKeys[0], Env(evaluator, CredentialScanKeys[0])) ?? "invalid"}, "
+                + $"max chars {CredentialScanSetting(CredentialScanKeys[1], Env(evaluator, CredentialScanKeys[1])) ?? "invalid"}"
+            : "no evaluator";
+
+    /// <summary>
+    /// TOBS-235: the evaluator scans telemetry and the api scans replay session fields, and each reads
+    /// OBSERVER_CREDENTIAL_SCAN_ENABLED and OBSERVER_CREDENTIAL_SCAN_MAX_CHARS itself, so the two must resolve to the
+    /// same settings. Values are compared as the hosts read them (1 and true are the same, blank is the default); one a
+    /// host would refuse at startup is reported as well.
+    /// </summary>
+    static List<string> CredentialScanProblems(JsonElement services)
+    {
+        var problems = new List<string>();
+        if (!services.TryGetProperty("evaluator", out var evaluator) || !services.TryGetProperty("api", out var api))
+            return problems;
+        foreach (var key in CredentialScanKeys)
+        {
+            var evaluatorRaw = Env(evaluator, key);
+            var apiRaw = Env(api, key);
+            var evaluatorSetting = CredentialScanSetting(key, evaluatorRaw);
+            var apiSetting = CredentialScanSetting(key, apiRaw);
+            if (evaluatorSetting is null)
+                problems.Add($"the evaluator's {key} is '{evaluatorRaw}', which it refuses at startup.");
+            if (apiSetting is null)
+                problems.Add($"the api's {key} is '{apiRaw}', which it refuses at startup.");
+            if (evaluatorSetting is not null && apiSetting is not null && evaluatorSetting != apiSetting)
+                problems.Add($"the api and the evaluator disagree on {key}: the api resolves "
+                    + $"{(apiRaw is null ? "unset" : $"'{apiRaw}'")} ({apiSetting}), the evaluator "
+                    + $"{(evaluatorRaw is null ? "unset" : $"'{evaluatorRaw}'")} ({evaluatorSetting}). Set it once, for both, "
+                    + "through the shared x-credential-scan block (OBSERVER_CREDENTIAL_SCAN_* in .env).");
+        }
+        return problems;
+    }
+
+    // An overlay that gives the two services their own values for both credential scan variables: the api has the scan
+    // on and a 4096 cap, the evaluator off and a 2048 cap. Both are set on both services, so the result does not depend
+    // on what .env or the shell sets. ComposeLint must report both.
+    AbsolutePath WriteCredentialScanMismatchOverlay()
+    {
+        var dir = Artifacts / "compose-lint";
+        System.IO.Directory.CreateDirectory(dir.Value);
+        var path = dir / "credential-scan-mismatch.yml";
+        System.IO.File.WriteAllText(path.Value, "# Generated by ComposeLint. Do not edit.\n"
+            + "services:\n"
+            + "  api:\n    environment:\n"
+            + "      OBSERVER_CREDENTIAL_SCAN_ENABLED: \"1\"\n      OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: \"4096\"\n"
+            + "  evaluator:\n    environment:\n"
+            + "      OBSERVER_CREDENTIAL_SCAN_ENABLED: \"0\"\n      OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: \"2048\"\n");
+        return path;
     }
 
     /// <summary>

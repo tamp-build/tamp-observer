@@ -140,6 +140,9 @@ spec:
               value: {{ .Values.clockSkew.pastMinutes | toString | quote }}
             - name: OBSERVER_CLOCK_SKEW_FUTURE_MINUTES
               value: {{ .Values.clockSkew.futureMinutes | toString | quote }}
+            # Credential scan (TOBS-233, TOBS-235): masks a replay session's start URL and user agent. From credentialScan,
+            # the same values the evaluator gets; api.extraEnv may not set them.
+            {{- include "tamp-observer.credentialScanEnv" . | nindent 12 }}
             # Storage & health chart thresholds in seconds (TOBS-33): freshness target and raw-bucket lag threshold.
             - name: OBSERVER_HEALTH_FRESHNESS_TARGET_SEC
               value: {{ .Values.api.health.freshnessTargetSec | toString | quote }}
