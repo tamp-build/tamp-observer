@@ -7004,6 +7004,22 @@
               "null",
               "string"
             ]
+          },
+          "username": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "password": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "clearPassword": {
+            "type": "boolean",
+            "default": false
           }
         }
       },

@@ -17,8 +17,9 @@ namespace Tamp.Observer.Evaluator.Tests;
 /// which writes the NewIssue alert to the outbox in the admit transaction; the delivery worker resolves its channels
 /// the way the evaluator host does (<see cref="AlertChannels.Resolver"/>: the saved <see cref="ChannelSettings"/>, else
 /// the environment-built channels), and <see cref="SmtpChannel"/> sends to a mailpit container. What mailpit received
-/// is read back over its HTTP API. Covers a plaintext relay with no credentials, STARTTLS with SMTP AUTH, and the
-/// refusals that show neither TLS nor authentication is being skipped.
+/// is read back over its HTTP API. Covers a plaintext relay with no credentials, STARTTLS with SMTP AUTH from the saved
+/// settings and from the environment (TOBS-219), and the refusals that show neither TLS nor authentication is being
+/// skipped.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class SmtpAlertDeliveryIntegrationTests(PostgresFixture pg, MailpitFixture mail)
@@ -70,15 +71,39 @@ public sealed class SmtpAlertDeliveryIntegrationTests(PostgresFixture pg, Mailpi
         Assert.Empty(await mail.Secure.MessagesAsync());
     }
 
-    /// <summary>A relay that requires STARTTLS and a login receives the alert from a channel with TLS on (the default)
-    /// and credentials. Neither the saved settings nor the host's environment variables have SMTP credential fields
-    /// today, so the channel is built directly and handed to the resolver as its fallback, the slot the host fills
-    /// from the environment when no saved channel is enabled.</summary>
+    /// <summary>TOBS-219: a relay that requires STARTTLS and a login receives the alert through the installation's
+    /// saved settings, the login entered on the Notification channels page, with TLS left at its default (on).</summary>
+    [Fact]
+    public async Task A_new_issue_is_mailed_over_starttls_with_the_saved_login()
+    {
+        await SaveSmtpSettingsAsync(mail.Secure.Relay, useSsl: null, MailpitFixture.Username, MailpitFixture.Password);
+        var project = await RaiseNewIssueAsync("System.TimeoutException");
+
+        var row = await DeliverWithWorkerAsync(Delivery(fallback: []), project);
+
+        Assert.Equal([new AlertDeliveryRow("smtp", "sent", null)], row.Deliveries);
+        var received = Assert.Single(await mail.Secure.WaitForMessagesAsync(1, TimeSpan.FromSeconds(10)));
+        AssertNewIssueMail(received, project, "System.TimeoutException");
+        Assert.Equal(MailpitFixture.Username, received.Username);
+        Assert.Empty(await mail.Plain.MessagesAsync());
+    }
+
+    /// <summary>A relay that requires STARTTLS and a login receives the alert from the channel the evaluator host builds
+    /// from its environment (OBSERVER_ALERT_SMTP_USERNAME and _PASSWORD, TOBS-219), handed to the resolver as its
+    /// fallback, the slot the host fills when no saved channel is enabled.</summary>
     [Fact]
     public async Task A_new_issue_is_mailed_over_starttls_with_credentials()
     {
         var project = await RaiseNewIssueAsync("System.TimeoutException");
-        var channel = new SmtpChannel(SecureOptions(MailpitFixture.Password));
+        var env = new Dictionary<string, string>
+        {
+            [SmtpEnvironment.HostKey] = mail.Secure.Relay,
+            [SmtpEnvironment.FromKey] = From,
+            [SmtpEnvironment.ToKey] = string.Join(", ", Recipients),
+            [SmtpEnvironment.UsernameKey] = MailpitFixture.Username,
+            [SmtpEnvironment.PasswordKey] = MailpitFixture.Password,
+        };
+        var channel = new SmtpChannel(SmtpEnvironment.Options(key => env.GetValueOrDefault(key))!);
         Assert.True(channel.Options.UseSsl);
 
         var row = await DeliverWithWorkerAsync(Delivery(fallback: [channel]), project);
@@ -106,19 +131,22 @@ public sealed class SmtpAlertDeliveryIntegrationTests(PostgresFixture pg, Mailpi
         Assert.Empty(await mail.Secure.MessagesAsync());
     }
 
-    /// <summary>The relay checks the login: a wrong password is refused, the alert is recorded as failed, and no
-    /// message is accepted. (SmtpClient does not surface the rejected AUTH itself: it carries on unauthenticated, and
-    /// the send fails at MAIL FROM, which is the reason recorded.)</summary>
+    /// <summary>The relay checks the login: a wrong saved password is refused, the alert is recorded as failed, and no
+    /// message is accepted. SmtpClient does not surface the rejected AUTH itself: it drops the relay's 535, carries on
+    /// unauthenticated, and the send fails at MAIL FROM with a 530. The channel records that as the login not being
+    /// accepted (TOBS-219), with the relay's own words after it; the password is not in the reason.</summary>
     [Fact]
-    public async Task A_wrong_password_is_refused_and_recorded_as_failed()
+    public async Task A_wrong_password_is_refused_and_recorded_as_the_login_not_accepted()
     {
+        await SaveSmtpSettingsAsync(mail.Secure.Relay, useSsl: null, MailpitFixture.Username, "not-the-password");
         var project = await RaiseNewIssueAsync("System.TimeoutException");
-        var channel = new SmtpChannel(SecureOptions("not-the-password"));
 
-        var outcome = await DeliverOnceAsync(Delivery(fallback: [channel], new AlertDeliveryOptions { MaxAttempts = 1 }), project);
+        var outcome = await DeliverOnceAsync(Delivery(fallback: [], new AlertDeliveryOptions { MaxAttempts = 1 }), project);
 
         Assert.Equal(("smtp", "failed"), (outcome.Channel, outcome.Outcome));
+        Assert.StartsWith("SMTP login not accepted", outcome.Reason, StringComparison.Ordinal);
         Assert.Contains("Authentication required", outcome.Reason, StringComparison.Ordinal);
+        Assert.DoesNotContain("not-the-password", outcome.Reason, StringComparison.Ordinal);
         Assert.Empty(await mail.Secure.MessagesAsync());
     }
 
@@ -175,9 +203,12 @@ public sealed class SmtpAlertDeliveryIntegrationTests(PostgresFixture pg, Mailpi
 
     /// <summary>Save the SMTP channel the way the admin API stores it. A null <paramref name="useSsl"/> leaves the
     /// document's default.</summary>
-    private async Task SaveSmtpSettingsAsync(string relay, bool? useSsl)
+    private async Task SaveSmtpSettingsAsync(string relay, bool? useSsl, string? username = null, string? password = null)
     {
-        var smtp = new SmtpConfig { Enabled = true, Host = relay, From = From, To = string.Join(", ", Recipients) };
+        var smtp = new SmtpConfig
+        {
+            Enabled = true, Host = relay, From = From, To = string.Join(", ", Recipients), Username = username, Password = password,
+        };
         if (useSsl is { } ssl)
             smtp.UseSsl = ssl;
         await using var s = _store.LightweightSession();

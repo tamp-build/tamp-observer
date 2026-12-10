@@ -67,8 +67,34 @@ public sealed class SmtpChannel(SmtpChannelOptions options) : INotificationChann
         if (!string.IsNullOrEmpty(options.Username))
             client.Credentials = new NetworkCredential(options.Username, options.Password);
 
-        await client.SendMailAsync(message, ct);
+        try
+        {
+            await client.SendMailAsync(message, ct);
+        }
+        catch (SmtpException ex) when (LoginNotAccepted(options, ex))
+        {
+            throw new SmtpException(ex.StatusCode, LoginNotAcceptedMessage(ex.Message));
+        }
     }
+
+    /// <summary>
+    /// True when a send that offered a login over TLS was refused as not logged in (TOBS-219). SmtpClient never reports
+    /// a rejected login: when the relay answers AUTH with a failure (535), it discards that reply, carries on
+    /// unauthenticated, and the send then fails at MAIL FROM with the relay's "authentication required" (530). So the
+    /// real login reply cannot be recorded. What can be said is that a 530 after a successful STARTTLS, with a login
+    /// offered, means the login did not take. 530 is the code <see cref="SmtpStatusCode.MustIssueStartTlsFirst"/>
+    /// names, but with TLS already up that reading does not apply; without TLS the same code does mean "STARTTLS
+    /// first", which is why this needs <see cref="SmtpChannelOptions.UseSsl"/>.
+    /// </summary>
+    public static bool LoginNotAccepted(SmtpChannelOptions options, SmtpException ex) =>
+        options.UseSsl && !string.IsNullOrEmpty(options.Username) && ex.StatusCode == SmtpStatusCode.MustIssueStartTlsFirst;
+
+    /// <summary>The recorded reason for <see cref="LoginNotAccepted"/>: what most likely happened, then the relay's own
+    /// words. The username is not repeated.</summary>
+    public static string LoginNotAcceptedMessage(string relaySaid) =>
+        "SMTP login not accepted: the relay refused the send as not logged in although a username and password were "
+        + "offered over TLS. Check them, and that the relay offers LOGIN, NTLM or GSSAPI (SmtpClient has no PLAIN or "
+        + $"CRAM-MD5). SmtpClient does not report the relay's reply to the login; the relay then said: {relaySaid}";
 
     /// <summary>
     /// The email subject: the alert's <see cref="AlertText.Headline"/> on one line (TOBS-217). The headline carries
