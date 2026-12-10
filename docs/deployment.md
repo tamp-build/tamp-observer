@@ -364,6 +364,12 @@ Overlays stack, for example the Valkey buffer with the ClickHouse tier:
 docker compose -f docker-compose.yml -f deploy/compose.valkey.yml -f deploy/compose.clickhouse.yml up --build
 ```
 
+The two storage overlays are alternatives, not a stack: `compose.duckdb.yml` sets only the API's read tier, so layered
+on `compose.clickhouse.yml` it points the API back at Postgres while the evaluator keeps writing spans and logs to
+ClickHouse, and nothing new is shown (TOBS-208). The API must always read where the evaluator writes; the valid pairs
+are in [Storage tiers on Kubernetes](#storage-tiers-on-kubernetes). `ComposeLint` checks the pair, and the ClickHouse
+connection on both services, for every stacking it lints, and fails if it does not catch the DuckDB-on-ClickHouse one.
+
 ### What each tier is
 
 * **Valkey buffer** (ADR 0004): the raw-bucket high tier. The collector `XADD`s raw OTLP to a Valkey stream;
@@ -676,7 +682,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_QUARANTINE_RETENTION_DAYS` | evaluator | days (> 0)    | `90`       | How long quarantine records are kept, with any bytes still kept for them. Helm: `evaluator.retention.quarantineDays`. |
 | `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` | evaluator | days (> 0) | `7`      | How long an admitted receipt is remembered, so a redelivery of it is not admitted twice. See "Redelivery and the admission ledger". Helm: `evaluator.retention.admissionLedgerDays`. |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006). Helm: `evaluator.sink`. |
-| `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006). Helm: `api.store`. |
+| `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006). Must read where `OBSERVER_SINK` writes (see [Storage tiers on Kubernetes](#storage-tiers-on-kubernetes)). Helm: `api.store`, which follows `evaluator.sink` when empty. |
 | `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`. Helm: `clickhouse.enabled` and the Secret's `observer-clickhouse` key. |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
 | `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
@@ -1043,6 +1049,48 @@ file in the volume once; that walk is proportional to the number of replay chunk
 runs. `OnRootMismatch` is what keeps it to once: later mounts see a matching root and skip the walk, where the default
 policy (`Always`) would repeat it on every pod start. On volume types that ignore `fsGroup` (above), nothing is
 changed and nothing is walked.
+
+### Storage tiers on Kubernetes
+
+The evaluator writes spans and logs where `evaluator.sink` says, and the api reads them where `api.store` says. They run
+in different pods and read their settings separately, so a pairing in which the api reads a store the evaluator does not
+write leaves every new span and log invisible, with nothing failing (TOBS-208). The chart pairs the two in one helper:
+
+| `evaluator.sink` | `api.store` | Result |
+|------------------|-------------|--------|
+| `postgres` (the default) | empty (the default) | api reads `duckdb`: DuckDB in-process over the same Postgres |
+| `postgres` | `duckdb` or `postgres` | as set: both read the Postgres the evaluator writes |
+| `postgres` | `clickhouse` | Refused: ClickHouse receives no new spans or logs |
+| `clickhouse` | empty | api reads `clickhouse` |
+| `clickhouse` | `clickhouse` | as set |
+| `clickhouse` | `duckdb` or `postgres` | Refused: spans and logs are only in ClickHouse |
+| `clickhouse`, without `clickhouse.enabled=true` | any | Refused: neither pod would get `OBSERVER_CLICKHOUSE`, and both refuse to start |
+| `clickhouse`, with no `secrets.clickhouseConnectionString` and no `secrets.existingSecret` | any | Refused: the connection string would be empty |
+| anything else (`duckdb`, a typo) | any | Refused, naming the valid values |
+| any | anything but empty, `postgres`, `duckdb`, `clickhouse` | Refused, naming the valid values |
+
+`api.store` is empty by default and follows `evaluator.sink`, because on each tier only one read store can see what the
+evaluator writes, except on the Postgres floor, where DuckDB and plain Postgres read the same rows. There the chart keeps
+DuckDB, the previous default, so an existing floor install renders exactly what it did; set `api.store=postgres` to
+read Postgres directly. An install that set `evaluator.sink=clickhouse` and left `api.store` at the old `duckdb`
+default was hiding its new spans and logs; after the upgrade its api reads ClickHouse and shows them. One that wrote
+`api.store: duckdb` into its own values file is refused instead, and has to drop the line or set `clickhouse`. The api's value is derived and never the evaluator's: the sink decides where data is kept, and
+`clickhouse.enabled` only supplies the connection (on with `evaluator.sink=postgres` it changes nothing but what the
+Storage & health page reads), so turning on the ClickHouse tier stays one explicit setting,
+`evaluator.sink=clickhouse`, plus its connection:
+
+```
+helm upgrade --install observer deploy/helm/tamp-observer \
+  --set evaluator.sink=clickhouse --set clickhouse.enabled=true \
+  --set secrets.clickhouseConnectionString='Host=clickhouse.example.internal;Port=8123;Database=observer;Username=observer;Password=...'
+```
+
+Values match case-insensitively, as the hosts read them, and render in lower case. The raw bucket does not enter into
+it: it is always Valkey on Kubernetes (above) and pairs with every storage tier. The same refusals fail `helm install`,
+`helm upgrade` and `helm template` with the reason, and `HelmLint` renders each one and fails if it renders, and renders
+the floor with each read store and the ClickHouse tier (from values and from an existing Secret) and fails unless the
+evaluator's `OBSERVER_SINK` and the api's `OBSERVER_STORE` come out as above. The Storage & health page's Evaluator card
+warns about a mismatch that reaches a running install some other way (TOBS-206).
 
 ### Pod security on Kubernetes
 

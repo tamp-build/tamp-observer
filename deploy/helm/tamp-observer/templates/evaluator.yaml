@@ -52,8 +52,9 @@ spec:
             - name: OBSERVER_VALKEY_MAX_DELIVERIES
               value: {{ .maxDeliveries | toString | quote }}
             {{- end }}
+            {{- /* Write tier; the api's read tier is paired with it in the same helper file (TOBS-208). */}}
             - name: OBSERVER_SINK
-              value: {{ .Values.evaluator.sink | quote }}
+              value: {{ include "tamp-observer.sink" . | quote }}
             - name: OBSERVER_TELEMETRY_RETENTION_DAYS
               value: {{ .Values.evaluator.retention.telemetryDays | quote }}
             - name: OBSERVER_ROLLUP_RETENTION_DAYS

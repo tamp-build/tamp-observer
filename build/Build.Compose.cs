@@ -38,27 +38,22 @@ partial class Build
         .Description("Resolve the compose stack alone and with each overlay, and check every service that mounts the shared "
             + "spool can use it without root: it waits for spool-init and joins the spool group spool-init grants (TOBS-112), "
             + "and that a stack with Valkey runs it with the append-only file on, fsynced at least every second, on a named "
-            + "volume (TOBS-132). Needs the docker CLI, not a daemon.")
+            + "volume (TOBS-132), and that the api reads spans and logs from the tier the evaluator writes them to, with the "
+            + "ClickHouse connection on both, and that stacking the DuckDB overlay on the ClickHouse one is caught (TOBS-208). "
+            + "Needs the docker CLI, not a daemon.")
         .Executes(() =>
         {
             var failures = new List<string>();
             foreach (var (name, files) in ComposeStacks())
             {
-                var output = new StringWriter();
-                ProcessRunner.Run(Docker.Compose.Config(s =>
-                {
-                    foreach (var f in files)
-                        s.AddFile(f.Value);
-                    s.SetFormat("json");
-                }), stdout: output, sourceTargetName: nameof(ComposeLint));
-
-                using var config = JsonDocument.Parse(output.ToString());
+                using var config = ComposeConfig(files);
                 var services = config.RootElement.GetProperty("services");
                 var problems = SpoolPermissionProblems(services);
                 problems.AddRange(RawBucketWiringProblems(services));
+                problems.AddRange(StorageTierProblems(services));
                 failures.AddRange(problems.Select(p => $"{name}: {p}"));
                 Console.WriteLine(problems.Count == 0
-                    ? $"  {name}: spool permissions and raw bucket wired"
+                    ? $"  {name}: spool permissions, raw bucket and storage tiers wired ({StorageTiers(services)})"
                     : $"  {name}: {problems.Count} problem(s)");
 
                 if (!services.TryGetProperty(ValkeyService, out var valkey))
@@ -69,9 +64,82 @@ partial class Build
                     ? $"  {name}: valkey persists its stream (AOF on a named volume)"
                     : $"  {name}: {valkeyProblems.Count} valkey persistence problem(s)");
             }
+
+            // TOBS-208: the DuckDB overlay sets only the api's read tier, so stacked on the ClickHouse overlay it points the
+            // api back at Postgres while the evaluator keeps writing spans and logs to ClickHouse. Compose cannot refuse
+            // that, so the check above has to catch it.
+            var deploy = RootDirectory / "deploy";
+            using (var misStacked = ComposeConfig([ComposeFile, deploy / "compose.clickhouse.yml", deploy / "compose.duckdb.yml"]))
+            {
+                var caught = StorageTierProblems(misStacked.RootElement.GetProperty("services"));
+                if (caught.Count == 0)
+                    failures.Add("clickhouse+duckdb: the DuckDB overlay stacked on the ClickHouse one leaves the api reading "
+                        + "Postgres while the evaluator writes ClickHouse, but the storage tier check reported nothing.");
+                else
+                    Console.WriteLine($"  clickhouse+duckdb: caught, as expected: {caught[0]}");
+            }
+
             if (failures.Count > 0)
                 throw new InvalidOperationException("ComposeLint:\n  " + string.Join("\n  ", failures));
         });
+
+    JsonDocument ComposeConfig(AbsolutePath[] files)
+    {
+        var output = new StringWriter();
+        ProcessRunner.Run(Docker.Compose.Config(s =>
+        {
+            foreach (var f in files)
+                s.AddFile(f.Value);
+            s.SetFormat("json");
+        }), stdout: output, sourceTargetName: nameof(ComposeLint));
+        return JsonDocument.Parse(output.ToString());
+    }
+
+    // The evaluator's write tier and the api's read tier as the hosts read them: blank is the Postgres floor, and any
+    // case matches (TOBS-137).
+    static (string Sink, string Store) TierPair(JsonElement services)
+    {
+        static string Tier(JsonElement services, string service, string variable) =>
+            services.TryGetProperty(service, out var s) && Env(s, variable) is { } v && v.Trim().Length > 0
+                ? v.Trim().ToLowerInvariant()
+                : "postgres";
+        return (Tier(services, "evaluator", "OBSERVER_SINK"), Tier(services, "api", "OBSERVER_STORE"));
+    }
+
+    static string StorageTiers(JsonElement services)
+    {
+        var (sink, store) = TierPair(services);
+        return $"evaluator writes {sink}, api reads {store}";
+    }
+
+    /// <summary>
+    /// TOBS-208: the api must read spans and logs where the evaluator writes them. postgres and duckdb both read
+    /// Postgres, so they pair with sink postgres; clickhouse pairs only with itself. On the ClickHouse tier both
+    /// services need OBSERVER_CLICKHOUSE (the hosts refuse to start without it), and the same server.
+    /// </summary>
+    static List<string> StorageTierProblems(JsonElement services)
+    {
+        var problems = new List<string>();
+        if (!services.TryGetProperty("evaluator", out var evaluator) || !services.TryGetProperty("api", out var api))
+            return problems;
+        var (sink, store) = TierPair(services);
+        if (sink == "clickhouse" && store != "clickhouse")
+            problems.Add($"the evaluator writes spans and logs to ClickHouse (OBSERVER_SINK=clickhouse) but the api reads {store} "
+                + "(OBSERVER_STORE), so new spans and logs are never shown.");
+        else if (sink != "clickhouse" && store == "clickhouse")
+            problems.Add($"the api reads ClickHouse (OBSERVER_STORE=clickhouse) but the evaluator writes {sink} "
+                + "(OBSERVER_SINK), so ClickHouse receives no new spans or logs.");
+        var evaluatorClickHouse = Env(evaluator, "OBSERVER_CLICKHOUSE");
+        var apiClickHouse = Env(api, "OBSERVER_CLICKHOUSE");
+        if (sink == "clickhouse" && string.IsNullOrWhiteSpace(evaluatorClickHouse))
+            problems.Add("the evaluator writes ClickHouse but has no OBSERVER_CLICKHOUSE.");
+        if (store == "clickhouse" && string.IsNullOrWhiteSpace(apiClickHouse))
+            problems.Add("the api reads ClickHouse but has no OBSERVER_CLICKHOUSE.");
+        if (sink == "clickhouse" && store == "clickhouse" && !string.IsNullOrWhiteSpace(evaluatorClickHouse)
+            && !string.IsNullOrWhiteSpace(apiClickHouse) && evaluatorClickHouse != apiClickHouse)
+            problems.Add($"the api reads ClickHouse at '{apiClickHouse}' but the evaluator writes '{evaluatorClickHouse}'.");
+        return problems;
+    }
 
     /// <summary>
     /// TOBS-145: when the evaluator drains Valkey, the API must be given the same Valkey address, or Storage and

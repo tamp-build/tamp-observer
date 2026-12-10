@@ -50,10 +50,11 @@ postgres:
   extraEnv: []
 
 # DuckDB is the in-process analytical accelerator; it is NOT a deployable. It runs inside the api pod, which is
-# why the api is given generous memory below. Nothing to configure here beyond OBSERVER_STORE=duckdb on the api.
+# why the api is given generous memory below. It is what api.store resolves to on the Postgres floor (below).
 
 # ClickHouse: opt-in top tier, always EXTERNAL (reached by connection string). Off by default; needs AVX2
-# hardware. When enabled, set secrets.clickhouseConnectionString (or provide it via existingSecret).
+# hardware. When enabled, set secrets.clickhouseConnectionString (or provide it via existingSecret). Enabling it only
+# hands the pods the connection; the telemetry tier itself is evaluator.sink=clickhouse (TOBS-208), which needs it.
 clickhouse:
   enabled: false
 
@@ -182,6 +183,8 @@ clockSkew:
 evaluator:
   repository: tamp-observer-evaluator
   tag: ""
+  # Where admitted spans and logs are written (TOBS-208): postgres, or clickhouse (needs clickhouse.enabled). The api's
+  # read tier follows it: leave api.store empty. A pairing that would hide new spans and logs fails the render.
   sink: postgres          # postgres | clickhouse
   # Telemetry retention (TOBS-24): raw spans/logs/metrics are pruned after telemetryDays; the small rollup
   # aggregates are kept rollupDays (longer, so sparklines survive after the raw events are gone). On the
@@ -243,7 +246,11 @@ evaluator:
 api:
   repository: tamp-observer-api
   tag: ""
-  store: duckdb           # postgres | duckdb | clickhouse
+  # Which engine answers read queries (TOBS-208). Empty follows evaluator.sink: duckdb on the Postgres floor, clickhouse
+  # with evaluator.sink=clickhouse. Set it only to choose postgres over duckdb on the floor. It must read where the
+  # evaluator writes: postgres or duckdb with sink postgres, clickhouse with sink clickhouse; anything else fails the
+  # render (see docs/deployment.md, "Storage tiers on Kubernetes").
+  store: ""               # "" (follow evaluator.sink) | postgres | duckdb | clickhouse
   replayBlob:
     persistence:
       size: 20Gi

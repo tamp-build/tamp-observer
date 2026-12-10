@@ -87,8 +87,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "tamp-observer.secretName" . }}
                   key: observer-db
+            {{- /* Read tier, paired with the evaluator's write tier by the chart (TOBS-208): empty follows evaluator.sink. */}}
             - name: OBSERVER_STORE
-              value: {{ .Values.api.store | quote }}
+              value: {{ include "tamp-observer.store" . | quote }}
             {{- if .Values.clickhouse.enabled }}
             - name: OBSERVER_CLICKHOUSE
               valueFrom:
