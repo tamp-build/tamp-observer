@@ -10,7 +10,7 @@
   import { router, link } from "../router.svelte";
   import EventList from "./EventList.svelte";
   import { buildRows, fmtOffset, recordingProblem, serverErrorIssuePath, sessionStart, upcomingServerError, upcomingText, type RrEvent, type ServerError } from "./events";
-  import { activityHistogram, idleStretches, markersFromRows, nextErrorOffset, IDLE_THRESHOLD_MS } from "./timeline";
+  import { activityHistogram, clampOffset, idleStretches, markersFromRows, nextErrorOffset, playOffset, replayerOffset, IDLE_THRESHOLD_MS } from "./timeline";
 
   interface Props {
     projectId: string;
@@ -61,16 +61,18 @@
   const upcoming = $derived(upcomingServerError(serverErrors, start, current));
   const playedPct = $derived(Math.max(0, Math.min(100, (current / total) * 100)));
 
+  // The playhead (current) stays on the track; the Replayer gets replayerOffset, which goes one millisecond past the
+  // end for a seek to the end so the recording's last event is applied (TOBS-240).
   function goto(ms: number, play = true) {
-    const t = Math.max(0, Math.min(total, ms));
+    const t = clampOffset(ms, total);
     current = t;
     if (!replayer) return;
     try {
       if (play) {
-        replayer.play(t);
+        replayer.play(replayerOffset(t, total));
         playing = true;
       } else {
-        replayer.pause(t);
+        replayer.pause(replayerOffset(t, total));
         playing = false;
       }
     } catch (e) {
@@ -83,7 +85,10 @@
       replayer.pause();
       playing = false;
     } else {
-      replayer.play(current);
+      // From the start again once playback has reached the end.
+      const from = playOffset(current, total);
+      current = clampOffset(from, total);
+      replayer.play(from);
       playing = true;
     }
   }
@@ -112,10 +117,10 @@
       playing = false;
     }
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    current = Math.max(0, Math.min(total, msAt(e.clientX)));
+    current = clampOffset(msAt(e.clientX), total);
   }
   function onPointerMove(e: PointerEvent) {
-    if (dragging) current = Math.max(0, Math.min(total, msAt(e.clientX)));
+    if (dragging) current = clampOffset(msAt(e.clientX), total);
   }
   function onPointerUp(e: PointerEvent) {
     if (!dragging) return;
@@ -151,6 +156,17 @@
     playing = false;
   }
 
+  // The Replayer reports no playback time of its own, so while it plays the playhead follows getCurrentTime() once a
+  // frame, clamped to the track (a seek to the end hands it one millisecond past the total length).
+  $effect(() => {
+    if (!playing) return;
+    let id = requestAnimationFrame(function step() {
+      if (replayer && !dragging) current = clampOffset(replayer.getCurrentTime(), total);
+      id = requestAnimationFrame(step);
+    });
+    return () => cancelAnimationFrame(id);
+  });
+
   onMount(() => {
     if (!stage || evs.length < 2 || problem) return;
     try {
@@ -162,11 +178,12 @@
       });
       const m = replayer.getMetaData();
       replayerTotal = m.totalTime || Math.max(1, m.endTime - m.startTime);
-      replayer.on("ui-update-current-time", (p: unknown) => {
-        const v = (p as { payload?: number })?.payload;
-        if (typeof v === "number" && !dragging) current = v;
+      // At the natural end the playhead lands on the total length. The Replayer also finishes shortly after a seek to
+      // the end applies the last event; its time is then the seek's own, so a later seek elsewhere is not undone.
+      replayer.on("finish", () => {
+        playing = false;
+        if (replayer && !dragging) current = clampOffset(replayer.getCurrentTime(), total);
       });
-      replayer.on("finish", () => (playing = false));
       // Jump to a correlated moment (e.g. the trace's time), paused, so the operator lands on the event (TOBS-28).
       if (typeof seekToMs === "number" && seekToMs > 0) goto(seekToMs, false);
       else replayer.pause(0);
