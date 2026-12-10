@@ -114,16 +114,24 @@ it.
 
 Two build targets guard this: `ComposeLint` (every PR) resolves the stack alone and with each overlay and fails if
 any service mounting the spool does not wait for `spool-init` or does not join its group, and `ComposeSmoke`
-(nightly) builds the images, runs the floor under its own project name from a root-owned spool volume, sends an OTLP
-log and checks it reaches Postgres and leaves the spool empty:
+(nightly) installs the whole floor as a first install would: it builds the images, starts every service under its own
+project name from a root-owned spool volume, creates a project and admits the dev user with the evaluator one-shots,
+signs in at the bundled Dex with the authorization code flow the UI uses, sends one OTLP span and one log, reads both
+back through the api as that user, and checks the log reached Postgres and left the spool empty. It prints how long
+each step took (TOBS-229):
 
 ```
 dotnet run --project build -- ComposeLint
 dotnet run --project build -- ComposeSmoke
 ```
 
-`ComposeSmoke` uses the project `tobs-smoke` and the loopback port 34318 (`--compose-smoke-project`,
-`--compose-smoke-otlp-port`), and removes its containers, volumes and built images when it finishes. If the collector
+`ComposeSmoke` uses the project `tobs-smoke` and the loopback ports 34318 (collector), 38080 (api) and 35556 (Dex)
+(`--compose-smoke-project`, `--compose-smoke-otlp-port`, `--compose-smoke-api-port`, `--compose-smoke-dex-port`), so it
+runs beside a stack already on the default ports. Inside its project the api reaches the smoke's own Dex as
+`id.localhost`, the issuer name, instead of through the host. `--compose-smoke-no-cache` builds without the layer cache,
+to time a first build. `ComposeSmokeTeardown` runs after it whether it passed, failed or was interrupted, and removes
+its containers, volumes and built images; after Ctrl+C it has Tamp's shutdown grace period (`--shutdown-timeout`,
+default 10 s), and anything a forced exit leaves behind is removed when the next `ComposeSmoke` starts. If the collector
 log shows `rawfile: land payload: ... permission denied`, the spool is not writable: check that `spool-init` exited 0
 (`docker compose ps -a`).
 
