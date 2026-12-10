@@ -134,7 +134,8 @@ public sealed class RecordingSymbolArtifactStore : ISymbolArtifactStore
 /// <summary>
 /// Boots the real API pipeline with its real JwtBearer scheme (validating <see cref="TestTokens"/>) and the given
 /// machine-identity mapping. The admission list admits any email with <paramref name="humanRole"/>, or nobody.
-/// <paramref name="settings"/> are extra configuration values, applied as the host boots.
+/// <paramref name="settings"/> are extra configuration values, applied as the host boots. <paramref name="instance"/>
+/// is the stored enforcement posture the startup checks read (TOBS-226); null leaves the real Marten source.
 /// </summary>
 public sealed class JwtApiFactory(
     SymbolUploadClients uploadClients,
@@ -143,7 +144,8 @@ public sealed class JwtApiFactory(
     bool humansAllowlisted = true,
     Role humanRole = Role.Editor,
     int? maxUploadMb = null,
-    IReadOnlyDictionary<string, string>? settings = null) : WebApplicationFactory<Program>
+    IReadOnlyDictionary<string, string>? settings = null,
+    InstanceSettings? instance = null) : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
@@ -181,6 +183,8 @@ public sealed class JwtApiFactory(
             services.AddSingleton<IIssueStore>(new FakeIssueStore());
             services.AddSingleton<IProjectDirectory>(new FakeProjectDirectory());
             services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
+            if (instance is not null)
+                services.AddSingleton<IInstanceSettingsSource>(new StartupConfigTests.FixedInstanceSettings(instance));
         });
     }
 }

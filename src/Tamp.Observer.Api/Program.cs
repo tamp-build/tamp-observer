@@ -92,9 +92,10 @@ builder.Services.AddAuthorizationBuilder()
     });
 builder.Services.AddSingleton<IAuthorizationHandler, AllowlistedHandler>();
 // Admission by email needs the IdP to vouch for the email (TOBS-129): email_verified false is always refused, and an
-// absent claim is refused unless OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false. Read through the configuration so a test
-// host can set it.
-builder.Services.AddSingleton(EmailVerification.From(key => builder.Configuration[key]));
+// absent claim is refused unless OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false, which is refused at startup on an
+// enforcing or locked instance (TOBS-226). Read through the configuration so a test host can set it.
+var emailVerification = EmailVerification.From(key => builder.Configuration[key]);
+builder.Services.AddSingleton(emailVerification);
 
 // Machine identities for CI source-map uploads (ADR 0019, TOBS-71): an operator-configured map from an IdP
 // client-credentials client id to the projects it may upload source maps to. Same authority and audience as
@@ -175,11 +176,14 @@ var generatingOpenApi = System.Reflection.Assembly.GetEntryAssembly()?.GetName()
 if (ObserverSchemaStartup.IsEnabled(builder.Configuration[ObserverSchemaStartup.EnabledKey]) && !generatingOpenApi)
     builder.Services.AddTampObserverSchemaStartup(connectionString);
 
-// With OBSERVER_OIDC_ALLOW_HTTP=1, stop before serving anything if the stored posture is enforcing or locked
-// (TOBS-129). Registered ahead of the background workers so it runs first; absent unless the setting is on.
+// With OBSERVER_OIDC_ALLOW_HTTP=1 (TOBS-129) or OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false (TOBS-226), stop before
+// serving anything if the stored posture is enforcing or locked. Registered ahead of the background workers so they
+// run first; each is absent unless its setting is on.
 builder.Services.AddSingleton<IInstanceSettingsSource, MartenInstanceSettingsSource>();
 if (allowHttpMetadata && !generatingOpenApi)
     builder.Services.AddHostedService<OidcHttpMetadataGuard>();
+if (!emailVerification.RequireClaim && !generatingOpenApi)
+    builder.Services.AddHostedService<EmailVerificationOptOutGuard>();
 
 // The evaluator's sink is set in its own process, so the API learns it only from the evaluator's last retention report
 // (TOBS-206). When that report names a sink this store cannot read, spans and logs are invisible here: warn as the API
