@@ -62,6 +62,7 @@ public sealed class SpanEventExceptionParityTests(ClickHouseFixture fx, Postgres
     /// <summary>Writes every admitted batch to the Postgres floor and to ClickHouse.</summary>
     private sealed class BothTiers(IEventSink postgres, IEventSink clickhouse) : IEventSink
     {
+        public bool WritesTelemetryTier => true;
         public int Writes { get; private set; }
 
         public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)

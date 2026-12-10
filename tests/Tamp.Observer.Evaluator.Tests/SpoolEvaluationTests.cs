@@ -1069,6 +1069,8 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
     {
         private bool _interleaved;
 
+        public bool WritesTelemetryTier => inner.WritesTelemetryTier;
+
         public int Writes { get; private set; }
 
         public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
