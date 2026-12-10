@@ -187,6 +187,11 @@ services:
       # Admission by email requires email_verified true (TOBS-129). The bundled Dex sends it, so the default holds;
       # set false only for your own IdP if it never sends the claim and only issues addresses it controls.
       OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED: "${OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED:-true}"
+      # The SPA's Content-Security-Policy (TOBS-218) lets the browser call this origin and OBSERVER_OIDC_AUTHORITY's.
+      # Extra origins it may call (an IdP token endpoint or an API elsewhere), and origins a replay may load a recorded
+      # page's images, fonts and stylesheets from; space or comma separated. See docs/deployment.md.
+      OBSERVER_CSP_CONNECT_ORIGINS: "${OBSERVER_CSP_CONNECT_ORIGINS:-}"
+      OBSERVER_CSP_REPLAY_ORIGINS: "${OBSERVER_CSP_REPLAY_ORIGINS:-}"
       # CI source-map uploads by IdP machine identity (ADR 0019): clientId=projectKey[,projectKey...], entries
       # separated by ';'. DEV ONLY default: lets the bundled Dex's dev CI client (deploy/dex/config.yaml) upload
       # maps to the "demo" project and nothing else. Set your own (or "") when you point at a real IdP.
