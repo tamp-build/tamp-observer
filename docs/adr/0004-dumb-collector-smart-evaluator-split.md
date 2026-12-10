@@ -133,10 +133,11 @@ chart's `replicas: 1`:
   host.
 * **Order comes from one drain.** The version sequence (ADR 0008) is "the order the server first saw versions in",
   which a single drain in arrival order gives by construction. Two drains interleave arbitrarily.
-* **Several write paths assume it.** A Service, Environment or Issue first seen by two evaluators at once collides on
-  its natural-key index and fails a whole batch (`MartenWriteConflicts` documents the Issue case); the retention pass
-  and the raw-bucket status singleton are read-modify-write. Each could be made safe, but the evaluator is not the
-  bottleneck the ingest tier is (ADR 0003): it batches, and it is one process per database.
+* **Several write paths assume it.** The retention pass and the raw-bucket status singleton are read-modify-write.
+  Each could be made safe, but the evaluator is not the bottleneck the ingest tier is (ADR 0003): it batches, and it is
+  one process per database. (A Service, Environment, Version or Issue first seen by two evaluators at once is already
+  safe: the second collides on its natural-key index, its batch is refused whole, and it is re-projected on the first
+  one's entity, TOBS-236 and TOBS-238.)
 
 The paths that allocate numbers are safe on their own anyway, so the window between losing the lock and noticing it,
 or a pre-TOBS-136 evaluator still running during an upgrade, cannot break them: the version sequence comes from an
@@ -144,9 +145,9 @@ atomic per-Service counter with a unique (ServiceId, Sequence) index behind it (
 locked per-project counter and ledger (TOBS-65).
 
 Scaling the evaluator out, if it is ever needed, is a successor decision: a claimable raw bucket (Valkey consumer
-groups already are), partitioning by Project so each Project has one writer, and making the entity and Issue first
-sights retry on a unique violation. The lock is where that work would start: replace "one writer per database" with
-"one writer per partition".
+groups already are) and partitioning by Project so each Project has one writer (entity and Issue first sights already
+retry on a unique violation). The lock is where that work would start: replace "one writer per database" with "one
+writer per partition".
 
 ### 7. Verdicts are per resource, quarantine keeps the bytes, and a poison item cannot stall the bucket (TOBS-133)
 

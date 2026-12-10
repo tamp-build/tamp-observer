@@ -306,6 +306,9 @@ public sealed partial class IngestEvaluator(
         // so re-projecting does not spend a second number on the same new version (TOBS-136). The same goes for a write
         // refused because another evaluator created one of its new entities first (TOBS-236): the next attempt resolves
         // that entity from the store and uses its id (a number reserved for a version it created is then left as a gap).
+        // And for one refused because another evaluator created the same new Issue first (TOBS-238): the next attempt
+        // reads that Issue and counts this event on it, raising no second NewIssue alert, and the rollup and admission
+        // ledger rows of the refused attempt went back with its transaction.
         var reservedSequences = new Dictionary<(Guid Service, string Version), long>();
         return await WriteConflictRetry.RunAsync(
             token => AdmitAsync(item, resources, reservedSequences, telemetryOnly: false, token),
