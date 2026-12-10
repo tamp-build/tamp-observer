@@ -22,6 +22,11 @@ shadow.innerHTML =
   '<span id="shadow-title" title="QxzShadowTitle">t</span>';
 shadow.appendChild(document.createTextNode(" QxzShadowRootText "));
 
+// A comment directly under the document, outside <html>: it has no parent element, so rrweb masks no change to it.
+// Changed to a marker after the first snapshot (mutate).
+const rootComment = document.createComment(" fixture root comment ");
+document.insertBefore(rootComment, document.documentElement);
+
 window.fixture = {
   /** Start recording the way an embedder does. Resolves once rrweb runs: the session id and the level it applied. */
   async begin() {
@@ -75,6 +80,22 @@ window.fixture = {
     await pause(400);
     console.log("QxzConsoleName qxz.consolemail@example.test");
     await fetch("/fixture/api/qxznetpath?q=QxzNetQueryValue");
+    await pause(400);
+    // CSS strings through the CSSOM (TOBS-239): a rule inserted into the page's stylesheet, a declaration set on that
+    // rule, and a custom property set on an element's inline style (a style attribute change).
+    const sheet = document.querySelector("style").sheet;
+    const at = sheet.insertRule('#css-content::after { content: " QxzRuleContent"; }', sheet.cssRules.length);
+    await pause(400);
+    sheet.cssRules[at].style.setProperty("quotes", '"QxzRuleSetContent" "x"');
+    await pause(400);
+    document.getElementById("css-content").style.setProperty("--note", '"QxzDynInlineContent"');
+    await pause(400);
+    // Comments after the first snapshot: one added, then changed, and the root comment changed.
+    const note = document.createComment(" QxzDynComment ");
+    dynamic.appendChild(note);
+    await pause(400);
+    note.data = " QxzChangedComment ";
+    rootComment.data = " QxzRootComment ";
     await pause(400);
 
     const done = document.createElement("div");

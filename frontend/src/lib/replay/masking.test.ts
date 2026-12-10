@@ -224,8 +224,8 @@ describe("resolveMaskingLevel", () => {
 
 // A recording that touches everything strict post-processes (CSS URLs in every place rrweb records CSS, links,
 // URL-valued and data attributes, comments, the Meta href, network rows). TOBS-108 changed strict only: under inputs
-// the events pass through untouched, and under default only the PII-scrubbed text attributes change, exactly as
-// before.
+// the events pass through untouched, and under default only the PII-scrubbed text attributes change, and (TOBS-239)
+// the comment, which default masks too.
 function richRecording(): { type: number; timestamp: number; data: Record<string, unknown> }[] {
   return [
     { type: 4, timestamp: 1, data: { href: "/p/x/issues", width: 800, height: 600 } },
@@ -327,10 +327,14 @@ describe("levels other than strict are unchanged (TOBS-108)", () => {
     expect(JSON.stringify(out)).toBe(JSON.stringify(richRecording()));
   });
 
-  it.each(Object.entries(maskers))("default changes only the PII-scrubbed text attributes (%s)", (_name, masker) => {
+  it.each(Object.entries(maskers))("default changes only the PII-scrubbed text attributes and the comment (%s)", (_name, masker) => {
     const out = richRecording().map(masker("default"));
-    const expected = richRecording() as { data: { node?: { childNodes: { childNodes: { attributes: Record<string, string> }[] }[] }; adds?: { node: { attributes: Record<string, string> } }[] } }[];
+    const expected = richRecording() as {
+      data: { node?: { childNodes: { childNodes: { attributes: Record<string, string>; textContent?: string }[] }[] }; adds?: { node: { attributes: Record<string, string> } }[] };
+    }[];
     const page = expected[1].data.node!.childNodes[1].childNodes;
+    // TOBS-239: comments are masked outright at default too.
+    page[2].textContent = " ***** *** **************** ";
     page[3].attributes.title = "Open [email]";
     page[4].attributes.alt = "Go [number]";
     expected[2].data.adds![0].node.attributes["aria-label"] = "Call 555 0100 [email]";
@@ -775,5 +779,156 @@ describe("shadow-root text under the real rrweb recorder (TOBS-109)", () => {
     expect(added).toBeDefined();
     expect(later(snapshotTextId, "Changed for jane@example.com")).toBe(first);
     expect(later(added!.node.id, "Changed 4111 1111 1111 1111")).toBe(second);
+  });
+});
+
+// ----- CSS strings and HTML comments (TOBS-239) -----
+
+const CSS_PAGE_TEXT = /Jane|Doe|jane@/;
+
+/** A recording that puts text on the page through CSS strings in every place rrweb records CSS, next to font and grid
+ *  strings that must survive. */
+function cssStringRecording(): Ev[] {
+  return [
+    {
+      type: 2,
+      timestamp: 1,
+      data: {
+        node: {
+          type: 0,
+          id: 1,
+          childNodes: [
+            {
+              type: 2,
+              id: 2,
+              tagName: "html",
+              attributes: {},
+              childNodes: [
+                {
+                  type: 2,
+                  id: 3,
+                  tagName: "style",
+                  attributes: { _cssText: '.who::before { content: "Jane Doe"; font-family: "Brand Sans" }' },
+                  childNodes: [{ type: 3, id: 4, textContent: '.grid { grid-template-areas: "a b"; --who: "jane@example.com" }', isStyle: true }],
+                },
+                { type: 2, id: 5, tagName: "div", attributes: { style: "content: 'Jane'; background: url(/jane.png)" }, childNodes: [] },
+              ],
+            },
+          ],
+        },
+        initialOffset: { top: 0, left: 0 },
+      },
+    },
+    {
+      type: 3,
+      timestamp: 2,
+      data: {
+        source: 0,
+        texts: [{ id: 4, value: 'q { quotes: "Jane" "Doe" }' }],
+        removes: [],
+        adds: [{ parentId: 2, nextId: null, node: { type: 2, id: 6, tagName: "p", attributes: { style: '--n: "Doe"' }, childNodes: [] } }],
+        attributes: [{ id: 5, attributes: { style: { content: '"Jane"', "--who": ['"Doe"', "important"], "font-family": '"Brand Sans"', color: false } } }],
+      },
+    },
+    { type: 3, timestamp: 3, data: { source: 8, id: 3, adds: [{ rule: '.x::after { content: "Jane" }', index: 1 }], replace: '@counter-style c { symbols: "Doe" }' } },
+    { type: 3, timestamp: 4, data: { source: 8, id: 3, replaceSync: 'a::before { content: "Jane" }' } },
+    { type: 3, timestamp: 5, data: { source: 13, id: 3, index: [1], set: { property: "content", value: '"Jane Doe"', priority: "" } } },
+    { type: 3, timestamp: 6, data: { source: 13, id: 3, index: [0], set: { property: "font-family", value: '"Jane Sans"', priority: "" } } },
+    { type: 3, timestamp: 7, data: { source: 15, id: 1, styleIds: [1], styles: [{ styleId: 1, rules: [{ rule: 'b::after { content: "Doe" }', index: 0 }] }] } },
+  ];
+}
+
+describe("strict: strings in CSS (TOBS-239)", () => {
+  it("masks every string the page can draw, wherever rrweb records CSS, and keeps the rest of the stylesheet", () => {
+    const out = cssStringRecording().map(createEventMasker("strict")) as Ev[];
+    // Event 5 sets a font family named after the page's data on purpose: checked below.
+    expect(JSON.stringify(out.filter((_, i) => i !== 5))).not.toMatch(CSS_PAGE_TEXT);
+
+    const html = (out[0].data.node as { childNodes: { childNodes: { attributes: Record<string, unknown>; childNodes: { textContent: string }[] }[] }[] }).childNodes[0];
+    expect(html.childNodes[0].attributes._cssText).toBe('.who::before { content: "**** ***"; font-family: "Brand Sans" }');
+    expect(html.childNodes[0].childNodes[0].textContent).toBe('.grid { grid-template-areas: "a b"; --who: "****************" }');
+    expect(html.childNodes[1].attributes.style).toBe(`content: '****'; background: ${EMPTY_CSS_URL}`);
+
+    expect(out[1].data.texts).toEqual([{ id: 4, value: 'q { quotes: "****" "***" }' }]);
+    expect(addedNode(out[1])).toMatchObject({ attributes: { style: '--n: "***"' } });
+    expect(out[1].data.attributes).toEqual([
+      { id: 5, attributes: { style: { content: '"****"', "--who": ['"***"', "important"], "font-family": '"Brand Sans"', color: false } } },
+    ]);
+    expect(out[2].data).toMatchObject({ adds: [{ rule: '.x::after { content: "****" }', index: 1 }], replace: '@counter-style c { symbols: "***" }' });
+    expect(out[3].data.replaceSync).toBe('a::before { content: "****" }');
+    expect(out[4].data.set).toEqual({ property: "content", value: '"**** ***"', priority: "" });
+    // A font family is a name the replay looks up, not text: kept.
+    expect(out[5].data.set).toEqual({ property: "font-family", value: '"Jane Sans"', priority: "" });
+    expect(out[6].data.styles).toEqual([{ styleId: 1, rules: [{ rule: 'b::after { content: "***" }', index: 0 }] }]);
+  });
+
+  it("is strict only: default and inputs record CSS strings as the page wrote them", () => {
+    for (const level of ["default", "inputs"] as const) {
+      const input = cssStringRecording();
+      expect(JSON.stringify(input.map(createEventMasker(level)))).toBe(JSON.stringify(cssStringRecording()));
+    }
+  });
+});
+
+/** A page with a comment in the body (id 4) and one directly under the document (id 5, which has no parent element,
+ *  so rrweb does not even mask a change to it), then a comment added by a mutation (id 6) and changes to all three. */
+function commentRecording(): Ev[] {
+  return [
+    {
+      type: 2,
+      timestamp: 1,
+      data: {
+        node: {
+          type: 0,
+          id: 1,
+          childNodes: [
+            { type: 5, id: 5, textContent: " root note for Jane " },
+            {
+              type: 2,
+              id: 2,
+              tagName: "html",
+              attributes: {},
+              childNodes: [{ type: 2, id: 3, tagName: "body", attributes: {}, childNodes: [{ type: 5, id: 4, textContent: " owner Jane Doe " }] }],
+            },
+          ],
+        },
+        initialOffset: { top: 0, left: 0 },
+      },
+    },
+    mutation(2, { adds: [{ parentId: 3, nextId: null, node: { type: 5, id: 6, textContent: "added for Jane" } }] }),
+    mutation(3, { texts: [{ id: 4, value: "now Doe" }, { id: 5, value: "root Jane" }, { id: 6, value: "changed Jane" }, { id: 7, value: "page text" }] }),
+  ];
+}
+
+describe("HTML comments (TOBS-239)", () => {
+  it.each(["strict", "default"] as const)("%s masks them in the snapshot, when added and when they change, wherever they sit", (level) => {
+    const out = commentRecording().map(createEventMasker(level)) as Ev[];
+    const doc = out[0].data.node as { childNodes: { textContent?: string; childNodes?: { childNodes: { textContent: string }[] }[] }[] };
+    expect(doc.childNodes[0].textContent).toBe(" **** **** *** **** ");
+    expect(doc.childNodes[1].childNodes![0].childNodes[0].textContent).toBe(" ***** **** *** ");
+    expect(addedNode(out[1])).toEqual({ type: 5, id: 6, textContent: "***** *** ****" });
+    // Text node 7 is not a comment: what rrweb recorded stands.
+    expect(texts(out[2])).toEqual([
+      { id: 4, value: "*** ***" },
+      { id: 5, value: "**** ****" },
+      { id: 6, value: "******* ****" },
+      { id: 7, value: "page text" },
+    ]);
+  });
+
+  it("forgets a removed comment and learns it again when it is added back", () => {
+    const mask = createEventMasker("default");
+    commentRecording().forEach(mask);
+    mask(mutation(4, { removes: [{ parentId: 3, id: 4 }] }));
+    expect(texts(mask(mutation(5, { texts: [{ id: 4, value: "gone" }] })))).toEqual([{ id: 4, value: "gone" }]);
+    mask(mutation(6, { adds: [{ parentId: 3, nextId: null, node: { type: 5, id: 4, textContent: "back" } }] }));
+    expect(texts(mask(mutation(7, { texts: [{ id: 4, value: "back again" }] })))).toEqual([{ id: 4, value: "**** *****" }]);
+  });
+
+  it("inputs records them as the page wrote them, and default leaves a change to anything else alone", () => {
+    const input = commentRecording();
+    expect(JSON.stringify(input.map(createEventMasker("inputs")))).toBe(JSON.stringify(commentRecording()));
+    const plain = mutation(8, { texts: [{ id: 7, value: "x" }] });
+    expect(createEventMasker("default")(plain)).toEqual(plain);
   });
 });

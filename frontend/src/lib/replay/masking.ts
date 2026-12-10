@@ -6,11 +6,14 @@
 //            replaced by placeholders, all inputs masked, console breadcrumb text masked. Attributes are an
 //            allowlist: only those replay needs for layout are kept (and only in their expected shape), every other
 //            value is masked or, for URL-valued attributes, removed; a link's href keeps its origin only. Every URL in
-//            recorded CSS becomes an empty data URI, so the replay viewer fetches nothing the page named. Page and
-//            network paths are recorded with each segment masked. The only hard guarantee.
+//            recorded CSS becomes an empty data URI, so the replay viewer fetches nothing the page named, and every
+//            string in a CSS declaration that the page can draw as text (`content: "..."`, quotes, counter styles,
+//            custom properties) is masked like page text (css-strings.ts). Page and network paths are recorded with
+//            each segment masked. The only hard guarantee.
 //   default  all inputs masked; page text and text-bearing attributes scrubbed of pattern-matched PII with the same
-//            rules as console breadcrumbs (scrubText in capture.ts). Best effort: patterns miss names and anything
-//            that is not text.
+//            rules as console breadcrumbs (scrubText in capture.ts); HTML comments masked outright, as under strict
+//            (TOBS-239: a comment is never drawn, so masking it costs the replay nothing). Best effort: patterns miss
+//            names and anything that is not text.
 //
 // Both levels that mask text also cover text placed directly in a shadow root (TOBS-109), which rrweb itself leaves
 // unmasked once the first snapshot is taken (createShadowTextMasker below).
@@ -23,6 +26,7 @@
 import type { components } from "../api/schema";
 import { scrubText } from "./capture";
 import { neutralizeCssUrls } from "./css-urls";
+import { maskCssStrings, maskCssValueStrings } from "./css-strings";
 import { ingestDeadline } from "../ingestBudget";
 
 export type MaskingLevel = "strict" | "default" | "inputs";
@@ -212,15 +216,25 @@ const verbatim: Rule = (v) => (typeof v === "string" ? v : scalar(v));
 const shaped = (shape: RegExp): Rule => (v) => (typeof v === "string" ? (shape.test(v) ? v : maskAll(v)) : scalar(v));
 /** Presence only: a boolean attribute's value means nothing to replay. */
 const flag: Rule = (v) => (typeof v === "string" ? "" : scalar(v));
-/** CSS, with every URL neutralized. A style mutation may carry a diff instead of a string:
- *  { property: value | [value, priority] | false }. */
+/** Stylesheet text or a declaration list under strict: every URL neutralized, every string the page could draw as
+ *  text masked. */
+export function strictCss(text: string): string {
+  return maskCssStrings(neutralizeCssUrls(text));
+}
+
+/** One declaration's value under strict, as strictCss. */
+function strictCssValue(property: string, value: string): string {
+  return maskCssValueStrings(property, neutralizeCssUrls(value));
+}
+
+/** CSS, strict. A style mutation may carry a diff instead of a string: { property: value | [value, priority] | false }. */
 const css: Rule = (v) => {
-  if (typeof v === "string") return neutralizeCssUrls(v);
+  if (typeof v === "string") return strictCss(v);
   if (!v || typeof v !== "object" || Array.isArray(v)) return scalar(v);
   return Object.fromEntries(
     Object.entries(v).map(([property, x]) => [
       property,
-      typeof x === "string" ? neutralizeCssUrls(x) : Array.isArray(x) ? [neutralizeCssUrls(String(x[0] ?? "")), x[1]] : x,
+      typeof x === "string" ? strictCssValue(property, x) : Array.isArray(x) ? [strictCssValue(property, String(x[0] ?? "")), x[1]] : x,
     ]),
   );
 };
@@ -233,7 +247,7 @@ const ALLOWLIST: [string, Rule][] = [
   // The page's selectors match on these, so its stylesheets lay the replay out as they laid out the page.
   ["class", verbatim],
   ["id", verbatim],
-  // Inline style and recorded stylesheet text, URLs neutralized.
+  // Inline style and recorded stylesheet text, URLs neutralized and drawable strings masked.
   ["style", css],
   ["_cssText", css],
   // Keywords that change how an element renders: input and list types, link relations, ARIA roles (selectors).
@@ -331,16 +345,15 @@ function strictNode(node: SerializedNode, state: StrictState): SerializedNode {
     if (isLink && typeof node.id === "number") state.links.add(node.id);
     out.attributes = strictAttributes(node.attributes, isLink);
   } else if (node.type === TEXT_NODE && typeof node.textContent === "string") {
-    // Page text is masked by rrweb already; a style element's text is CSS, recorded unmasked.
-    out.textContent = neutralizeCssUrls(node.textContent);
-  } else if (node.type === COMMENT_NODE && typeof node.textContent === "string") {
-    out.textContent = maskAll(node.textContent);
+    // Page text is masked by rrweb already; a style element's text is CSS, recorded unmasked. Comments are masked by
+    // createCommentMasker, at default as well.
+    out.textContent = strictCss(node.textContent);
   }
   if (Array.isArray(node.childNodes)) out.childNodes = node.childNodes.map((c) => strictNode(c, state));
   return out;
 }
 
-const cssOf = (value: unknown): unknown => (typeof value === "string" ? neutralizeCssUrls(value) : value);
+const cssOf = (value: unknown): unknown => (typeof value === "string" ? strictCss(value) : value);
 type CssRule = { rule?: unknown };
 const ruleCss = (r: CssRule): CssRule => (r && typeof r === "object" ? { ...r, rule: cssOf(r.rule) } : r);
 
@@ -370,8 +383,9 @@ function strictEvent(e: EventShape & { data: Record<string, unknown> }, state: S
       break;
     case STYLE_DECLARATION:
       if (data.set && typeof data.set === "object") {
-        const set = data.set as { value?: unknown };
-        data.set = { ...set, value: cssOf(set.value) };
+        const set = data.set as { property?: unknown; value?: unknown };
+        const value = typeof set.value === "string" ? strictCssValue(String(set.property ?? ""), set.value) : set.value;
+        data.set = { ...set, value };
       }
       break;
     case ADOPTED_STYLE_SHEET:
@@ -382,8 +396,9 @@ function strictEvent(e: EventShape & { data: Record<string, unknown> }, state: S
       });
       break;
     case FONT:
-      // Off at every level (collectFonts: false); neutralized anyway should that ever change.
-      if ("fontSource" in data) data.fontSource = cssOf(data.fontSource);
+      // Off at every level (collectFonts: false); neutralized anyway should that ever change. A font source's strings
+      // are local() names and format() keywords, not page text.
+      if (typeof data.fontSource === "string") data.fontSource = neutralizeCssUrls(data.fontSource);
       break;
     default:
       return e;
@@ -397,12 +412,12 @@ function withData(event: unknown): (EventShape & { data: Record<string, unknown>
 }
 
 /**
- * The event masked for `level` beyond what rrweb's options already did. Strict: the attribute allowlist, comments
- * masked and CSS URLs neutralized, across the full snapshot and every incremental event that carries DOM or CSS.
- * Default: text-bearing attributes scrubbed of PII patterns. Both: text placed directly in a shadow root masked with
- * the level's text function when it is added or changed. Inputs: untouched. Returns a copy where something changed,
- * never mutating rrweb's own objects. One-off: for a recording use createEventMasker, which remembers across events
- * which nodes are links and which are shadow-root text.
+ * The event masked for `level` beyond what rrweb's options already did. Strict: the attribute allowlist, CSS URLs
+ * neutralized and drawable CSS strings masked, across the full snapshot and every incremental event that carries DOM
+ * or CSS. Default: text-bearing attributes scrubbed of PII patterns. Both: HTML comments masked, and text placed
+ * directly in a shadow root masked with the level's text function when it is added or changed. Inputs: untouched.
+ * Returns a copy where something changed, never mutating rrweb's own objects. One-off: for a recording use
+ * createEventMasker, which remembers across events which nodes are links, comments and shadow-root text.
  */
 export function maskEventAttributes(event: unknown, level: MaskingLevel): unknown {
   return createEventMasker(level)(event);
@@ -469,22 +484,68 @@ function mapChanged<T>(items: unknown, fn: (item: T) => T): unknown {
   return out.some((x, i) => x !== items[i]) ? out : items;
 }
 
+// ----- HTML comments (TOBS-239) -----
+//
+// rrweb records a comment's text as the page wrote it at every level: in the snapshot and in added nodes it never
+// asks maskTextFn, and a later change to one is masked only when the comment has a parent element (one directly under
+// the document or a shadow root has none). A comment is never drawn, so masking it outright costs the replay nothing;
+// strict and default both do, with maskAll. This pass remembers which nodes are comments, from snapshots and added
+// nodes, so it can mask every later change to them as well.
+
+type Pass = (e: EventShape & { data: Record<string, unknown> }) => EventShape & { data: Record<string, unknown> };
+
+function createCommentMasker(): Pass {
+  const ids = new Set<number>();
+
+  const visit = (node: SerializedNode): SerializedNode => {
+    if (!node || typeof node !== "object") return node;
+    if (node.type === COMMENT_NODE) {
+      if (typeof node.id === "number") ids.add(node.id);
+      return typeof node.textContent === "string" && node.textContent ? { ...node, textContent: maskAll(node.textContent) } : node;
+    }
+    if (!Array.isArray(node.childNodes)) return node;
+    const childNodes = node.childNodes.map(visit);
+    return childNodes.some((c, i) => c !== node.childNodes![i]) ? { ...node, childNodes } : node;
+  };
+
+  return (e) => {
+    if (e.type === FULL_SNAPSHOT && e.data.node) {
+      const node = visit(e.data.node as SerializedNode);
+      return node === e.data.node ? e : { ...e, data: { ...e.data, node } };
+    }
+    if (e.type !== INCREMENTAL_SNAPSHOT || e.data.source !== MUTATION) return e;
+    // Removes first: rrweb records a move as a remove plus an add of the same id.
+    if (Array.isArray(e.data.removes)) {
+      for (const r of e.data.removes as { id?: unknown }[]) if (typeof r?.id === "number") ids.delete(r.id);
+    }
+    const adds = mapChanged<{ node: SerializedNode }>(e.data.adds, (a) => {
+      const node = visit(a?.node);
+      return node === a?.node ? a : { ...a, node };
+    });
+    const texts = mapChanged<{ id?: unknown; value?: unknown }>(e.data.texts, (t) =>
+      typeof t?.id === "number" && ids.has(t.id) && typeof t.value === "string" && t.value ? { ...t, value: maskAll(t.value) } : t,
+    );
+    return adds === e.data.adds && texts === e.data.texts ? e : { ...e, data: { ...e.data, adds, texts } };
+  };
+}
+
 /** A masker for one recording at `level` (see maskEventAttributes). */
 export function createEventMasker(level: MaskingLevel): (event: unknown) => unknown {
   if (level === "inputs") return (event) => event;
+  const comments = createCommentMasker();
   if (level === "default") {
     // A shadow-root text node has no element of its own for the tamp-mask check to look from: it is scrubbed.
     const shadowText = createShadowTextMasker(scrubText, false);
     return (event) => {
       const e = withData(event);
-      return e ? shadowText(scrubEventAttributes(e) as EventShape & { data: Record<string, unknown> }) : event;
+      return e ? shadowText(comments(scrubEventAttributes(e) as EventShape & { data: Record<string, unknown> })) : event;
     };
   }
   const state: StrictState = { links: new Set() };
   const shadowText = createShadowTextMasker(maskAll, true);
   return (event) => {
     const e = withData(event);
-    return e ? shadowText(strictEvent(e, state) as EventShape & { data: Record<string, unknown> }) : event;
+    return e ? shadowText(comments(strictEvent(e, state) as EventShape & { data: Record<string, unknown> })) : event;
   };
 }
 

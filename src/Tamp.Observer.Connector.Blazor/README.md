@@ -212,15 +212,16 @@ out of third-party request logs, and your proxy can rate-limit and size-cap what
 Masking happens in the browser at record time, before a chunk is sent, so nothing unmasked ever reaches the observer
 and nothing masked can be recovered there. `MaskingLevel` chooses how much:
 
-| Level | Page text | Images, video, canvas, SVG | Inputs | Attributes | URLs in CSS | Page, network and error paths | Console breadcrumbs |
-|---|---|---|---|---|---|---|---|
-| `Strict` | every visible character replaced by `*` (whitespace kept, so the layout still wraps), HTML comments too | replaced by a placeholder of the same size | masked | allowlist (below): everything else masked, URL-valued ones removed, link targets reduced to their origin | replaced by an empty data URI | each segment masked | masked |
-| `Default` (the default) | scrubbed of pattern-matched PII: emails, long numbers, tokens, JWTs, secret-shaped `key=value` pairs | recorded | masked | text attributes (`title`, `alt`, `placeholder`, ARIA labels) scrubbed the same way, the rest recorded | recorded | recorded | scrubbed |
-| `Inputs` | recorded | recorded | masked | recorded | recorded | recorded | scrubbed |
+| Level | Page text | HTML comments | Images, video, canvas, SVG | Inputs | Attributes | URLs in CSS | Text in CSS strings | Page, network and error paths | Console breadcrumbs |
+|---|---|---|---|---|---|---|---|---|---|
+| `Strict` | every visible character replaced by `*` (whitespace kept, so the layout still wraps) | masked the same way | replaced by a placeholder of the same size | masked | allowlist (below): everything else masked, URL-valued ones removed, link targets reduced to their origin | replaced by an empty data URI | masked like page text (below) | each segment masked | masked |
+| `Default` (the default) | scrubbed of pattern-matched PII: emails, long numbers, tokens, JWTs, secret-shaped `key=value` pairs | masked like `Strict` | recorded | masked | text attributes (`title`, `alt`, `placeholder`, ARIA labels) scrubbed the same way, the rest recorded | recorded | recorded | recorded | scrubbed |
+| `Inputs` | recorded | recorded | recorded | masked | recorded | recorded | recorded | recorded | scrubbed |
 
-`Default` is best effort: patterns miss names, addresses, free text and anything drawn rather than written. **Strict is
-the only hard guarantee.** Canvas recording and image inlining are off at every level, and network bodies and headers
-are never recorded. The query strings and fragments of the page URL, network rows and browser error URLs are never
+`Default` is best effort: patterns miss names, addresses, free text and anything drawn rather than written, and text a
+stylesheet puts on the page (`content: "..."`) is recorded as written. **Strict is the only hard guarantee.** HTML
+comments are never drawn, so `Default` masks them outright like `Strict`, at no cost to the replay. Canvas recording
+and image inlining are off at every level, and network bodies and headers are never recorded. The query strings and fragments of the page URL, network rows and browser error URLs are never
 recorded at any level; `Default` and `Inputs` record their paths, `Strict` masks every segment of them (`/customers/42`
 is recorded as `/*********/**`). A URL held in an attribute (an image's `src`, a link's `href`) is not one of those:
 below `Strict` it is recorded as the page wrote it, query string included, like any other attribute. A URL that is not
@@ -233,7 +234,8 @@ first loads and whenever it is added or changed later.
 
 These levels are checked in a real browser engine every night (`ReplayBrowserCheck`, TOBS-237): headless Chromium
 records a page seeded with marker strings (text, comments, input values, attributes, an image, a canvas, a shadow tree,
-the page URL, console and network rows, before and after the first snapshot) through this module, and the stored replay
+CSS `content` and `quotes` strings in a `<style>`, a `style` attribute and rules added through the CSSOM, the page URL,
+console and network rows, before and after the first snapshot) through this module, and the stored replay
 is searched for every marker. `Strict` must record none; `Default` must record exactly the ones this section says it
 leaves visible.
 
@@ -267,10 +269,19 @@ and adopted stylesheets. That covers background and list images, cursors, masks,
 `@font-face` sources, `image-set()` candidates and `@import` targets. The CSS stays parseable and keeps its rule count,
 so the replay lays out the same; images and web fonts are simply absent.
 
+Text a stylesheet draws on the page is masked the same way as page text, every visible character replaced by `*`, in
+those same places: every string in a declaration value, such as `content: "..."` on a pseudo-element, `quotes`, a
+`list-style-type` string, `@counter-style` symbols, prefixes and suffixes, `text-overflow`, and custom properties
+(any of which a `content: var(...)` can draw). The strings that are names the browser looks up rather than text it
+draws are kept, because replay needs them to lay out as the page did: font family names (`font-family`, `font`),
+font feature and variation tags, grid area names (`grid-template-areas`, `grid-template`, `grid`), keyframes named by
+a string (`animation`, `animation-name`), `@property` syntax and an `@font-face` `src`'s `local()` and `format()`.
+Selectors and at-rule preludes are kept as written, attribute selectors' strings included.
+
 What strict cannot hide: the page's structure (which elements exist, their nesting and sizes), the values of `class`
 and `id` (keep personal data out of them, or mark the element `tamp-block`), attribute names, the length of masked
-text and path segments, string literals in CSS (`content: "..."` on a pseudo-element), and the origins of link
-targets and cross-origin requests.
+text, path segments and CSS strings, the CSS strings kept above (font families, grid areas and the rest) and the
+strings in selectors, and the origins of link targets and cross-origin requests.
 
 The session states the level it was actually recorded at (`tamp.masking.level`), and the replay header shows it.
 
