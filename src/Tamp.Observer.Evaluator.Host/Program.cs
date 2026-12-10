@@ -158,8 +158,9 @@ RollupFold NewRollupFold()
 
 if (args.Length >= 1 && args[0] == "rollup-backfill" && sinkTier == "clickhouse")
 {
-    var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
-        ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
+    // Empty or whitespace counts as unset and refuses to start here (TOBS-209).
+    var clickHouse = TierDials.RequireClickHouse(
+        TierDials.SinkVariable, Environment.GetEnvironmentVariable(TierDials.ClickHouseVariable));
     await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew);
     var result = await ClickHouseRollupBackfill.RunAsync(clickHouse, NewRollupFold, rollupRetentionDays, clockSkew: clockSkew);
     Console.WriteLine($"rollup-backfill (clickhouse): folded {result.Spans} spans + {result.Logs} logs into "
@@ -191,8 +192,9 @@ builder.Services.AddSingleton<IAdmissionLedger>(sp => new PostgresAdmissionLedge
 Func<CancellationToken, Task>? ensureClickHouse = null;
 if (sinkTier == "clickhouse")
 {
-    var clickHouse = Environment.GetEnvironmentVariable("OBSERVER_CLICKHOUSE")
-        ?? throw new InvalidOperationException("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE (connection string).");
+    // Empty or whitespace counts as unset and refuses to start here (TOBS-209).
+    var clickHouse = TierDials.RequireClickHouse(
+        TierDials.SinkVariable, Environment.GetEnvironmentVariable(TierDials.ClickHouseVariable));
     // A ClickHouse write that fails after the Postgres commit is retried on its own (TOBS-134): the ledger records the
     // receipt as owing it, and the redelivery writes only the telemetry.
     builder.Services.AddSingleton<IEventSink>(sp => new CompositeTieredEventSink(

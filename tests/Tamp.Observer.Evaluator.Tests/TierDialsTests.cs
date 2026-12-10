@@ -74,4 +74,36 @@ public sealed class TierDialsTests
     public void An_unknown_store_names_every_read_tier() =>
         Assert.Contains("postgres, duckdb, clickhouse",
             Assert.Throws<InvalidOperationException>(() => TierDials.Store("flatfile")).Message);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t\n")]
+    public void A_blank_clickhouse_connection_counts_as_unset(string? value)
+    {
+        // TOBS-209: set but blank passed the "requires OBSERVER_CLICKHOUSE" check in both hosts and failed later, on the
+        // first ClickHouse write or read.
+        Assert.Null(TierDials.ClickHouse(value));
+        var ex = Assert.Throws<InvalidOperationException>(() => TierDials.RequireClickHouse(TierDials.SinkVariable, value));
+        Assert.Contains("OBSERVER_SINK=clickhouse requires OBSERVER_CLICKHOUSE", ex.Message);
+    }
+
+    [Fact]
+    public void A_clickhouse_connection_is_taken_trimmed()
+    {
+        Assert.Equal("Host=ch;Port=8123", TierDials.ClickHouse(" Host=ch;Port=8123 "));
+        Assert.Equal("Host=ch", TierDials.RequireClickHouse(TierDials.StoreVariable, "Host=ch"));
+    }
+
+    [Theory]
+    [InlineData(" ClickHouse ", "clickhouse")]
+    [InlineData("\tpostgres\n", "postgres")]
+    public void The_sink_is_trimmed_and_lower_cased_as_the_chart_does(string value, string expected) =>
+        Assert.Equal(expected, TierDials.Sink(value));
+
+    [Fact]
+    public void An_unknown_store_names_the_variable() =>
+        Assert.Contains("OBSERVER_STORE 'flatfile'",
+            Assert.Throws<InvalidOperationException>(() => TierDials.Store("flatfile")).Message);
 }

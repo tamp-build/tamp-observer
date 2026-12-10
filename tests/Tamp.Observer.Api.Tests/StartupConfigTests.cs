@@ -34,7 +34,74 @@ public sealed class StartupConfigTests
 
         var ex = Assert.ThrowsAny<Exception>(() => app.Services);
 
+        Assert.Contains("OBSERVER_STORE 'flatfile'", Flatten(ex));
         Assert.Contains("postgres, duckdb, clickhouse", Flatten(ex));
+    }
+
+    [Theory]
+    [InlineData(" ClickHouse ")]
+    [InlineData("CLICKHOUSE")]
+    public async Task The_store_tier_is_trimmed_and_matched_like_the_chart_reads_it(string value)
+    {
+        // TOBS-209: the chart trims and lower-cases api.store before it sets OBSERVER_STORE, and the API reads the
+        // variable the same way, so a value the chart accepts is one the API accepts.
+        using var env = new EnvScope(("OBSERVER_STORE", value), ("OBSERVER_CLICKHOUSE", "Host=127.0.0.1;Port=1"));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+
+        var health = await client.GetFromJsonAsync<StorageHealth>("/api/health/storage");
+
+        Assert.IsType<ClickHouseObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>());
+        Assert.Equal(new StorageHealth("postgres", "clickhouse", true), health);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t ")]
+    public void The_clickhouse_tier_with_a_blank_connection_string_refuses_to_boot(string blank)
+    {
+        // TOBS-209: set but blank used to pass the check and fail on the first ClickHouse read instead.
+        using var env = new EnvScope(("OBSERVER_STORE", "clickhouse"), ("OBSERVER_CLICKHOUSE", blank));
+        using var app = new BareFactory();
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        Assert.Contains("OBSERVER_STORE=clickhouse requires OBSERVER_CLICKHOUSE", Flatten(ex));
+    }
+
+    [Fact]
+    public async Task A_blank_clickhouse_connection_string_is_not_reported_as_configured()
+    {
+        using var env = new EnvScope(("OBSERVER_STORE", "duckdb"), ("OBSERVER_CLICKHOUSE", "  "));
+        using var app = new BareFactory();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.SubjectHeader, "admin");
+
+        var health = await client.GetFromJsonAsync<StorageHealth>("/api/health/storage");
+
+        Assert.Equal(new StorageHealth("postgres", "duckdb", false), health);
+    }
+
+    [Fact]
+    public async Task An_evaluator_sink_this_store_cannot_read_is_warned_about_at_startup()
+    {
+        // TOBS-209: the evaluator last reported writing ClickHouse, and this API reads Postgres through DuckDB.
+        var logs = new StartupSchemaIntegrationTests.CapturingLoggerProvider();
+        var report = new RetentionStatus { Sink = "clickhouse", LastRunAt = DateTimeOffset.Parse("2026-12-09T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture) };
+        using var env = new EnvScope(("OBSERVER_STORE", "duckdb"), ("OBSERVER_CLICKHOUSE", null));
+        using var app = new BareFactory(evaluatorReport: report, logs: logs);
+
+        var check = app.Services.GetServices<IHostedService>().OfType<EvaluatorSinkStartupCheck>().Single();
+        await check.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var warning = Assert.Single(logs.Entries, e => e.Category == typeof(EvaluatorSinkStartupCheck).FullName);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Warning, warning.Level);
+        Assert.Contains("OBSERVER_SINK=clickhouse", warning.Message);
+        Assert.Contains("OBSERVER_STORE=duckdb", warning.Message);
+        Assert.Contains("invisible", warning.Message);
+        Assert.IsType<DuckDbObservabilityStore>(app.Services.GetRequiredService<IObservabilityStore>()); // still serving
     }
 
     [Fact]
@@ -348,8 +415,12 @@ public sealed class StartupConfigTests
     /// test is exactly what Program.cs built. No endpoint used here touches the database. <paramref name="instance"/>
     /// is the stored enforcement posture the startup checks read (TOBS-129); null leaves the real Marten source, which
     /// cannot reach the unreachable test database. <paramref name="startAfterTheHostIsDisposed"/> holds the factory's
-    /// thread back until Program's own start has failed and disposed the host (TOBS-194); only for a host that fails.</summary>
-    internal sealed class BareFactory(InstanceSettings? instance = null, bool startAfterTheHostIsDisposed = false)
+    /// thread back until Program's own start has failed and disposed the host (TOBS-194); only for a host that fails.
+    /// <paramref name="evaluatorReport"/> is the evaluator's last retention report the sink check reads (TOBS-209), none
+    /// by default, and <paramref name="logs"/> an extra logger provider for a test that reads the host's log.</summary>
+    internal sealed class BareFactory(
+        InstanceSettings? instance = null, bool startAfterTheHostIsDisposed = false,
+        RetentionStatus? evaluatorReport = null, Microsoft.Extensions.Logging.ILoggerProvider? logs = null)
         : WebApplicationFactory<Program>
     {
         protected override IHost CreateHost(IHostBuilder builder) =>
@@ -393,12 +464,21 @@ public sealed class StartupConfigTests
                 services.AddSingleton<Marten.IDocumentStore>(_ => Storage.Postgres.ObserverStore.For(ApiFactory.UnreachableDb));
                 if (instance is not null)
                     services.AddSingleton<IInstanceSettingsSource>(new FixedInstanceSettings(instance));
+                // The evaluator's last retention report the sink check reads (TOBS-209); none unless a test gives one.
+                services.AddSingleton<IRetentionStatusSource>(new FixedRetentionStatus(evaluatorReport));
+                if (logs is not null)
+                    services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs);
             });
     }
 
     private sealed class FixedInstanceSettings(InstanceSettings instance) : IInstanceSettingsSource
     {
         public Task<InstanceSettings> LoadAsync(CancellationToken ct) => Task.FromResult(instance);
+    }
+
+    internal sealed class FixedRetentionStatus(RetentionStatus? status) : IRetentionStatusSource
+    {
+        public Task<RetentionStatus?> LoadAsync(CancellationToken ct) => Task.FromResult(status);
     }
 }
 

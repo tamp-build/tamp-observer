@@ -683,7 +683,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` | evaluator | days (> 0) | `7`      | How long an admitted receipt is remembered, so a redelivery of it is not admitted twice. See "Redelivery and the admission ledger". Helm: `evaluator.retention.admissionLedgerDays`. |
 | `OBSERVER_SINK`     | evaluator | `postgres` \| `clickhouse`      | `postgres` | Where admitted telemetry is written (ADR 0006). Helm: `evaluator.sink`. |
 | `OBSERVER_STORE`    | api       | `postgres` \| `duckdb` \| `clickhouse` | `postgres` | Which engine answers read queries (ADR 0006). Must read where `OBSERVER_SINK` writes (see [Storage tiers on Kubernetes](#storage-tiers-on-kubernetes)). Helm: `api.store`, which follows `evaluator.sink` when empty. |
-| `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`. Helm: `clickhouse.enabled` and the Secret's `observer-clickhouse` key. |
+| `OBSERVER_CLICKHOUSE`| both     | ClickHouse.Client conn string  | (unset)    | Required when sink/store is `clickhouse`; empty or whitespace counts as unset. Helm: `clickhouse.enabled` and the Secret's `observer-clickhouse` key. |
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
 | `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
 | `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. Helm: `clockSkew.futureMinutes`. |
@@ -727,9 +727,10 @@ this; `OBSERVER_SCHEMA_APPLY=0` turns it off for the API only (a test host with 
 > startup with an opaque parse error.
 
 Absent (or blank) env selects the floor: Postgres for `OBSERVER_SINK` and `OBSERVER_STORE`, the file spool for
-`OBSERVER_RAWBUCKET`. The three tier dials match case-insensitively (`ClickHouse` is `clickhouse`). Unknown values,
-or `clickhouse` without `OBSERVER_CLICKHOUSE`, fail loud at startup with the valid values rather than silently
-falling back, on the evaluator as on the API.
+`OBSERVER_RAWBUCKET`. The three tier dials are trimmed and match case-insensitively (` ClickHouse ` is `clickhouse`),
+as the chart reads `evaluator.sink` and `api.store`. Unknown values, or `clickhouse` with `OBSERVER_CLICKHOUSE` unset,
+empty or whitespace, fail loud at startup naming the variable and the valid values rather than silently falling back,
+on the evaluator as on the API.
 
 The evaluator and the API read their dials separately, so the evaluator reports its own (TOBS-206): every retention
 pass records its `OBSERVER_SINK` and `OBSERVER_RAWBUCKET`, and the Storage & health page's Evaluator card states what it
@@ -738,7 +739,9 @@ and logs to one store while the API reads another (`OBSERVER_SINK=clickhouse` wi
 `clickhouse`, or the reverse), when it drains a raw bucket the API does not report on, or when it runs without the
 telemetry tier while admitted items still owe a ClickHouse write (see
 [Redelivery and the admission ledger](#redelivery-and-the-admission-ledger)). Until an evaluator of this release has
-run a pass, the card says the tiers are not reported.
+run a pass, the card says the tiers are not reported. The API also checks that report once as it starts (TOBS-209): when
+the evaluator last reported a sink the API's `OBSERVER_STORE` cannot read, it logs a warning that spans and logs are
+invisible, and starts anyway, since the evaluator may be moving between tiers.
 
 The two health thresholds are the exception: they only position the dashed target and threshold lines on the
 Storage & health charts, so a missing, non-numeric, zero or negative value falls back to the default instead of
