@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    The real-browser replay check (TOBS-237, ADR 0010): headless Chromium records a fixture page through the real recorder
+    bundle and the real replay front door, the stored blobs are searched for the page's marker strings, and the SPA's
+    replay page plays the session back. Nightly only, through the ReplayBrowserCheck build target, which builds this
+    project, installs the browser and runs it.
+
+    Deliberately NOT in TampObserver.slnx: Microsoft.Playwright is a ~200 MB package, and keeping this project out of the
+    solution keeps it out of Compile, UnitTest and every PR lane's restore.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Tamp.Observer.Browser.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Microsoft.Playwright" />
+    <PackageReference Include="Testcontainers.PostgreSql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Tamp.Observer.Api\Tamp.Observer.Api.csproj" />
+    <ProjectReference Include="..\..\src\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
+    <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Abstractions\Tamp.Observer.Storage.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\TestPostgres.cs" Link="Shared\TestPostgres.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Fixture\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

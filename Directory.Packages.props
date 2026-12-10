@@ -78,4 +78,10 @@
     <PackageVersion Include="Testcontainers.PostgreSql" Version="4.15.0" />
   </ItemGroup>
 
+  <ItemGroup Label="Real-browser replay check (TOBS-237, Nightly only: ReplayBrowserCheck)">
+    <!-- Only tests/Tamp.Observer.Browser.Tests uses it, and that project is outside the solution, so the PR lanes never
+         restore this ~200 MB package (it carries the Playwright driver for every platform). -->
+    <PackageVersion Include="Microsoft.Playwright" Version="1.65.2" />
+  </ItemGroup>
+
 </Project>
