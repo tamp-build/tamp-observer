@@ -125,6 +125,13 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
         {
             throw new BatchAlreadyAdmittedException(receipt, ex);
         }
+        catch (Exception ex) when (EntityProvisionConflicts.IsLostRace(ex))
+        {
+            // Another writer created one of this batch's new entities first (TOBS-236). One transaction, so nothing
+            // landed: the caller resolves again, finds that entity, and re-projects on it.
+            throw new EntityProvisionConflictException(
+                "A Service, Environment or Version in the batch was created by another writer; the batch was not written.", ex);
+        }
         catch (Exception ex) when (MartenWriteConflicts.IsWriteConflict(ex))
         {
             // One transaction, so nothing in the batch landed: the caller re-projects on top of the newer Issue.
