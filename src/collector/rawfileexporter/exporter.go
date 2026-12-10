@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/tamp-build/tamp-observer/collector/receiptwrap"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
@@ -96,11 +97,11 @@ type envelope struct {
 // returns nil only once both are durable. Returning nil is the ack back to the pipeline; an error
 // goes to the exporterhelper retry stage, which lands the batch again (retry_on_failure, TOBS-190).
 //
-// Every attempt at one batch uses the batch's receipt id from ctx (receipt.go), so a retry writes the
+// Every attempt at one batch uses the batch's receipt id from ctx (receiptwrap), so a retry writes the
 // same two file names: it overwrites what an earlier attempt left behind instead of adding a second
 // copy, and a payload whose envelope failed is not orphaned.
 func (e *rawExporter) land(ctx context.Context, signal string, payload []byte) error {
-	id, err := receiptFrom(ctx)
+	id, err := receiptwrap.From(ctx)
 	if err != nil {
 		return fmt.Errorf("rawfile: receipt id: %w", err)
 	}

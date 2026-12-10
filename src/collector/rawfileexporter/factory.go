@@ -8,6 +8,7 @@ package rawfileexporter
 import (
 	"context"
 
+	"github.com/tamp-build/tamp-observer/collector/receiptwrap"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/exporter"
@@ -48,13 +49,13 @@ func createLogs(ctx context.Context, set exporter.Settings, cfg component.Config
 
 // newTraces, newMetrics and newLogs build the exporterhelper chain (queue -> retry -> timeout -> push)
 // around e and put the receipt wrapper in front of it, so the receipt id is minted once per batch,
-// ahead of the queue and the retry stage (receipt.go).
+// ahead of the queue and the retry stage (receiptwrap, shared with the other raw-landing exporter).
 func newTraces(ctx context.Context, set exporter.Settings, c *Config, e *rawExporter) (exporter.Traces, error) {
 	exp, err := exporterhelper.NewTraces(ctx, set, c, e.pushTraces, helperOptions(c, e)...)
 	if err != nil {
 		return nil, err
 	}
-	return receiptTraces{exp}, nil
+	return receiptwrap.Traces("rawfile", exp), nil
 }
 
 func newMetrics(ctx context.Context, set exporter.Settings, c *Config, e *rawExporter) (exporter.Metrics, error) {
@@ -62,7 +63,7 @@ func newMetrics(ctx context.Context, set exporter.Settings, c *Config, e *rawExp
 	if err != nil {
 		return nil, err
 	}
-	return receiptMetrics{exp}, nil
+	return receiptwrap.Metrics("rawfile", exp), nil
 }
 
 func newLogs(ctx context.Context, set exporter.Settings, c *Config, e *rawExporter) (exporter.Logs, error) {
@@ -70,7 +71,7 @@ func newLogs(ctx context.Context, set exporter.Settings, c *Config, e *rawExport
 	if err != nil {
 		return nil, err
 	}
-	return receiptLogs{exp}, nil
+	return receiptwrap.Logs("rawfile", exp), nil
 }
 
 func helperOptions(c *Config, e *rawExporter) []exporterhelper.Option {

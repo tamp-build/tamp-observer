@@ -16,7 +16,7 @@ import (
 //
 // Timeout, retry and queue are the standard exporterhelper settings (TOBS-190), with bounded
 // defaults: a transient landing failure is retried instead of dropped, and every attempt at one
-// batch lands it under the same receipt id (see receipt.go).
+// batch lands it under the same receipt id (see receiptwrap).
 type Config struct {
 	// TimeoutConfig is the per-attempt timeout (`timeout`, default 5s).
 	TimeoutConfig exporterhelper.TimeoutConfig `mapstructure:",squash"`

@@ -5,6 +5,7 @@ go 1.26.12
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/redis/go-redis/v9 v9.22.0
+	github.com/tamp-build/tamp-observer/collector/receiptwrap v0.0.0
 	go.opentelemetry.io/collector/component v1.72.0
 	go.opentelemetry.io/collector/component/componenttest v0.166.0
 	go.opentelemetry.io/collector/config/configoptional v1.72.0
@@ -64,3 +65,5 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
+
+replace github.com/tamp-build/tamp-observer/collector/receiptwrap => ../receiptwrap

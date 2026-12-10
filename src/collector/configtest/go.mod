@@ -132,6 +132,7 @@ require (
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/stretchr/testify v1.12.1 // indirect
+	github.com/tamp-build/tamp-observer/collector/receiptwrap v0.0.0 // indirect
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
 	github.com/valyala/fastjson v1.6.10 // indirect
@@ -258,5 +259,6 @@ require (
 
 replace (
 	github.com/tamp-build/tamp-observer/collector/rawfileexporter => ../rawfileexporter
+	github.com/tamp-build/tamp-observer/collector/receiptwrap => ../receiptwrap
 	github.com/tamp-build/tamp-observer/collector/valkeystreamexporter => ../valkeystreamexporter
 )

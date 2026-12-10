@@ -261,23 +261,6 @@ func TestShutdownClosesTheClient(t *testing.T) {
 	}
 }
 
-func TestReceiptIDsAreUnique(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 100; i++ {
-		id, err := newReceiptID()
-		if err != nil {
-			t.Fatalf("newReceiptID: %v", err)
-		}
-		if len(id) != 32 {
-			t.Fatalf("receipt id length = %d, want 32", len(id))
-		}
-		if seen[id] {
-			t.Fatalf("duplicate receipt id %q", id)
-		}
-		seen[id] = true
-	}
-}
-
 func TestConfigValidate(t *testing.T) {
 	if err := (&Config{Addr: "valkey:6379", StreamKey: "s"}).Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
