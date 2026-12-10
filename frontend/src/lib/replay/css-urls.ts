@@ -84,20 +84,60 @@ function scan(css: string, insideImage: boolean): string {
 
 /** Index just past the string starting at `i` (its quote). An unescaped newline ends a CSS string unterminated. */
 function skipString(css: string, i: number): number {
+  return readCssString(css, i).end;
+}
+
+/** A CSS string token as the browser reads it. */
+export interface CssString {
+  /** Index just past the token. */
+  end: number;
+  /** Its text with escapes resolved. */
+  value: string;
+  /** False when an unescaped newline ended it (a bad string, which voids its declaration). The end of the text
+   *  closes a string. */
+  closed: boolean;
+}
+
+/** The string token starting at `i` (its quote), read as the CSS tokenizer reads it: a backslash escapes the next
+ *  character, up to six hex digits (and one following whitespace) name a code point, a backslash before a newline
+ *  continues the string, and an unescaped newline (LF, CR or FF) ends it unterminated. */
+export function readCssString(css: string, i: number): CssString {
   const quote = css[i];
+  let value = "";
   let j = i + 1;
   while (j < css.length) {
     const ch = css[j];
-    if (ch === "\\") j += 2;
-    else if (ch === quote) return j + 1;
-    else if (ch === "\n") return j;
-    else j++;
+    if (ch === quote) return { end: j + 1, value, closed: true };
+    if (ch === "\n" || ch === "\r" || ch === "\f") return { end: j, value, closed: false };
+    if (ch !== "\\") {
+      value += ch;
+      j++;
+      continue;
+    }
+    const next = css[j + 1];
+    if (next === undefined) {
+      j++;
+    } else if (next === "\n" || next === "\f" || next === "\r") {
+      j += next === "\r" && css[j + 2] === "\n" ? 3 : 2; // a continued line: nothing
+    } else {
+      const hex = /^[\da-fA-F]{1,6}/.exec(css.slice(j + 1, j + 7));
+      if (hex) {
+        const cp = parseInt(hex[0], 16);
+        value += cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? "�" : String.fromCodePoint(cp);
+        j += 1 + hex[0].length;
+        if (css[j] === "\r" && css[j + 1] === "\n") j += 2;
+        else if (isSpace(css.charCodeAt(j))) j++;
+      } else {
+        value += next;
+        j += 2;
+      }
+    }
   }
-  return css.length;
+  return { end: css.length, value, closed: true };
 }
 
 /** Index just past the `)` that closes arguments starting at `i`, or -1 when they never close. */
-function skipArgs(css: string, i: number): number {
+export function skipArgs(css: string, i: number): number {
   let depth = 1;
   let j = i;
   while (j < css.length) {
@@ -114,7 +154,7 @@ function skipArgs(css: string, i: number): number {
   return -1;
 }
 
-function skipSpace(css: string, i: number): number {
+export function skipSpace(css: string, i: number): number {
   let j = i;
   for (;;) {
     while (j < css.length && isSpace(css.charCodeAt(j))) j++;
@@ -130,13 +170,13 @@ const isLetter = (c: number) => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0
 const isNameChar = (c: number) => isLetter(c) || c === 0x2d || (c >= 0x30 && c <= 0x39);
 const isEscape = (css: string, i: number) => css[i] === "\\" && i + 1 < css.length && css[i + 1] !== "\n";
 
-function isIdentStart(css: string, i: number): boolean {
+export function isIdentStart(css: string, i: number): boolean {
   const c = css.charCodeAt(i);
   return isLetter(c) || c === 0x2d || isEscape(css, i);
 }
 
 /** The identifier starting at `i` as written (escapes included), and the index just past it. */
-function readIdent(css: string, i: number): [string, number] {
+export function readIdent(css: string, i: number): [string, number] {
   let j = i;
   while (j < css.length) {
     if (isNameChar(css.charCodeAt(j))) {
@@ -152,7 +192,7 @@ function readIdent(css: string, i: number): [string, number] {
 }
 
 /** An identifier with its CSS escapes resolved, as the browser compares it. */
-function unescapeIdent(ident: string): string {
+export function unescapeIdent(ident: string): string {
   if (!ident.includes("\\")) return ident;
   return ident.replace(/\\([\da-fA-F]{1,6})\s?|\\([\s\S])/g, (_m, hex: string | undefined, ch: string | undefined) => {
     if (hex === undefined) return ch!;

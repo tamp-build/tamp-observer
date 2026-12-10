@@ -6,6 +6,7 @@
   <style>
     body { font-family: sans-serif; margin: 16px; }
     .box { width: 160px; height: 40px; border: 1px solid #888; }
+    #css-content::before { content: "QxzStyleContent "; font-family: "Fixture Sans", sans-serif; }
   </style>
 </head>
 <body>
@@ -40,6 +41,7 @@
     <img id="image" class="box" src="/fixture/img/qxzimgpath.png?q=QxzImgQueryValue" alt="QxzImgAlt">
     <canvas id="canvas" width="320" height="60"></canvas>
     <div id="css-url" class="box" style="background-image: url('/fixture/img/qxzcssurl.png')"></div>
+    <p id="css-content" style="content: 'QxzInlineContent'">generated text</p>
     <a id="link" href="https://example.test/qxzlinkpath?ref=1">link</a>
 
     <p id="mask-class" class="tamp-mask">QxzMaskClass</p>

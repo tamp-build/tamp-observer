@@ -16,8 +16,9 @@ public sealed record Marker(string Needle, string Where, bool VisibleAtDefault, 
 /// src/Tamp.Observer.Connector.Blazor/README.md ("Privacy and masking levels") and the level comments in
 /// frontend/src/lib/replay/masking.ts: default masks inputs, scrubs page text and the text attributes (title, alt,
 /// placeholder, ARIA labels) of pattern-matched PII (emails, long numbers, tokens, JWTs, secret-shaped key=value
-/// pairs), records every other attribute, images and CSS URLs as they are, keeps page and network paths, never records
-/// a query string or fragment of the page or network URLs, and never records canvas. Strict records none of them.
+/// pairs), masks HTML comments outright, records every other attribute, images and CSS (its URLs and strings) as they
+/// are, keeps page and network paths, never records a query string or fragment of the page or network URLs, and never
+/// records canvas. Strict records none of them.
 /// </summary>
 public static class Markers
 {
@@ -26,6 +27,8 @@ public static class Markers
     private const string Input = "every level: inputs are masked";
     private const string Recorded = "default: attributes other than text attributes are recorded as they are";
     private const string Query = "every level: page and network query strings and fragments are never recorded";
+    private const string Comment = "default and strict: HTML comments are masked";
+    private const string Css = "default: CSS is recorded as the page wrote it, strings included";
 
     public static readonly Marker[] All =
     [
@@ -33,7 +36,7 @@ public static class Markers
         new("QxzTextName", "text node of p#text-name", true, Names),
         new("qxz.textemail", "text node of p#text-email (an email)", false, Email),
         new("4929 3812 7765 0143", "text node of p#text-card (a card number)", false, "default: long numbers are scrubbed"),
-        new("QxzCommentName", "HTML comment in body", true, Names),
+        new("QxzCommentName", "HTML comment in body", false, Comment),
         new("QxzMaskClass", "text of p#mask-class (class tamp-mask)", false, "every level: tamp-mask masks the element's text"),
         new("QxzBlockClass", "text inside div#block-class (class tamp-block)", false, "every level: tamp-block replaces the element"),
 
@@ -60,6 +63,8 @@ public static class Markers
         new("QxzImgAlt", "alt of img#image", true, Names),
         new("QxzCanvasText", "text drawn on canvas#canvas", false, "every level: canvas recording is off"),
         new("qxzcssurl", "background-image url() in the style of div#css-url", true, "default: URLs in CSS are recorded"),
+        new("QxzStyleContent", "content string of #css-content::before in the page's <style>", true, Css),
+        new("QxzInlineContent", "content string in the style attribute of p#css-content", true, Css),
 
         // Shadow DOM (open), present in the first snapshot.
         new("QxzShadowName", "text of p#shadow-name in the shadow root of div#shadow-host", true, Names),
@@ -85,6 +90,12 @@ public static class Markers
         new("qxz.consolemail", "console.log message (an email)", false, Email),
         new("qxznetpath", "path of a fetch() the page made (network row)", true, "default: network paths are recorded"),
         new("QxzNetQueryValue", "query of a fetch() the page made (network row)", false, Query),
+        new("QxzRuleContent", "content string of a rule added with CSSStyleSheet.insertRule", true, Css),
+        new("QxzRuleSetContent", "quotes string set with setProperty on that inserted rule", true, Css),
+        new("QxzDynInlineContent", "custom property string set on p#css-content's inline style", true, Css),
+        new("QxzDynComment", "HTML comment added to div#dynamic", false, Comment),
+        new("QxzChangedComment", "that added comment's text, changed", false, Comment),
+        new("QxzRootComment", "text of a comment directly under the document (outside <html>), changed", false, Comment),
     ];
 
     /// <summary>What the page types into input#input-typed.</summary>
