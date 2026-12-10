@@ -68,8 +68,13 @@ function patchFetch(): void {
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = input instanceof Request ? input.url : String(input);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    // Apply a default timeout to every request that did not set its own signal, so nothing can hang forever.
-    const finalInit: RequestInit = init?.signal ? init : { ...init, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) };
+    // Apply a default timeout to every request that did not set its own signal, so nothing can hang forever. The app's
+    // own telemetry is the exception (TOBS-222): each sender sets a deadline scaled to its body (ingestBudget.ts), which
+    // a flat 15 s cannot be, since a large replay chunk on a slow link would time out on every attempt. The replay
+    // network hook hands its requests over as a Request with no init, where a caller's signal cannot be told from the
+    // default one, so the default is not added at all rather than risk replacing the sender's deadline.
+    const finalInit: RequestInit | undefined =
+      init?.signal || isOwnIngest(url) ? init : { ...init, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) };
 
     try {
       const res = await original(input as RequestInfo, finalInit);

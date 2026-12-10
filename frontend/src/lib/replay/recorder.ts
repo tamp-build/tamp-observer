@@ -9,6 +9,7 @@ import {
   resolveMaskingLevel,
   type MaskingLevel,
 } from "./masking";
+import { byteLength, ingestDeadline, REPLAY_KEEPALIVE_BUDGET_BYTES } from "../ingestBudget";
 
 // Client-side session recording (ADR 0010): rrweb captures the DOM as a structured event log, batched into
 // bursty chunks shipped to the session front door over the session's life (ADR 0010 section 2). Masking is
@@ -32,6 +33,14 @@ export const MAX_PENDING_CHUNKS = 24;
 export const RETRY_BASE_MS = 1000;
 export const RETRY_MAX_MS = 60000;
 
+// Deadlines (TOBS-222). Every send carries a deadline scaled to its body (ingestBudget.ts), not the app fetch patch's
+// flat 15 s, under which a large chunk on a slow link timed out on every attempt and was sent again from scratch. A send
+// past its deadline is a retry like any other, with the same backoff, but a chunk that runs out of time
+// MAX_CHUNK_TIMEOUTS times is dropped and counted: the deadline already allows for the slowest link worth serving, so
+// a chunk that keeps missing it is too big for this link, and sending it again only spends the link the next chunks need.
+/** Times one chunk may run past its deadline before it is given up on. */
+export const MAX_CHUNK_TIMEOUTS = 3;
+
 // Surviving navigation (TOBS-220). A plain fetch still in flight when the page navigates away is aborted by the browser,
 // so the chunk is lost and its retry never runs. A keepalive fetch outlives the page, but browsers cap the bodies of all
 // keepalive requests a page has in flight at 64 KiB combined (the error relay's last batch shares that allowance), and
@@ -42,19 +51,18 @@ export const RETRY_MAX_MS = 60000;
 // regular sends stay plain for the session, so such a browser delivers exactly as before (only the hide flush keeps
 // trying keepalive, which is its only chance).
 /** The recorder's share of the page's keepalive allowance, in bytes of request body; the rest is left to the error relay. */
-export const KEEPALIVE_BUDGET_BYTES = 48 * 1024;
+export const KEEPALIVE_BUDGET_BYTES = REPLAY_KEEPALIVE_BUDGET_BYTES;
 
 /** One event as it appears in the chunk's events array (an unserializable value becomes null, as in an array). */
 function serialize(event: unknown): string {
   return JSON.stringify(event) ?? "null";
 }
 
-const utf8 = new TextEncoder();
-function byteLength(s: string): number {
-  return utf8.encode(s).length;
-}
-
-type Delivery = { kind: "sent" } | { kind: "dropped" } | { kind: "refused" } | { kind: "retry"; afterMs: number };
+type Delivery =
+  | { kind: "sent" }
+  | { kind: "dropped" }
+  | { kind: "refused" }
+  | { kind: "retry"; afterMs: number; timedOut?: boolean };
 
 /** What to do with a chunk, given the front door's answer to it. */
 function delivery(res: Response | undefined): Delivery {
@@ -101,8 +109,8 @@ export interface Recording {
   /** Settles once the project's masking floor is known: the level recording started at, or null when the recording
    *  was stopped before it could start. Nothing is recorded before this settles. */
   ready: Promise<MaskingLevel | null>;
-  /** Chunks given up on (TOBS-125): refused by the front door with a 4xx other than 403, or pushed out of a full
-   *  backlog while delivery was failing. Zero when every captured chunk was delivered or is still waiting. */
+  /** Chunks given up on (TOBS-125): refused by the front door with a 4xx other than 403, pushed out of a full
+   *  backlog while delivery was failing, or past their deadline MAX_CHUNK_TIMEOUTS times (TOBS-222). Zero when every captured chunk was delivered or is still waiting. */
   readonly droppedChunks: number;
 }
 
@@ -148,6 +156,9 @@ export function startRecording(
   let failures = 0;
   let retryTimer: number | null = null;
   let droppedChunks = 0;
+  // How often each chunk has run past its deadline (TOBS-222). Keyed by the chunk itself: a retried chunk goes back
+  // into the backlog as the same array.
+  const timeouts = new WeakMap<unknown[], number>();
   // Bytes of keepalive request bodies this recorder has in flight, against KEEPALIVE_BUDGET_BYTES.
   let keepaliveBytes = 0;
   // The last keepalive send failed at the network level; and, once a plain send then got through, keepalive is taken as
@@ -175,24 +186,30 @@ export function startRecording(
   }
 
   /** Post one chunk body: keepalive when asked and it fits the recorder's share of the allowance, so it survives the
-   *  page navigating away mid-upload; plain otherwise. Never throws: a network failure (or an abort) is a retry. */
+   *  page navigating away mid-upload; plain otherwise. Bounded by a deadline scaled to the body. Never throws: a
+   *  network failure, an abort or a missed deadline is a retry. */
   async function send(body: string, bytes = byteLength(body), preferKeepalive = true): Promise<Delivery> {
     const keepalive = preferKeepalive && fitsKeepalive(bytes);
     if (keepalive) keepaliveBytes += bytes;
+    const deadline = ingestDeadline(bytes);
     try {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": projectKey },
         body,
         keepalive,
+        signal: deadline.signal,
       });
       if (keepalive) keepaliveFailed = false;
       else if (keepaliveFailed) keepaliveRefused = true;
       return delivery(res);
     } catch {
+      // A missed deadline says the link is slow, not that this engine refuses keepalive.
+      if (deadline.expired()) return { kind: "retry", afterMs: 0, timedOut: true };
       if (keepalive) keepaliveFailed = true;
       return { kind: "retry", afterMs: 0 }; // network failure, or the browser aborted it
     } finally {
+      deadline.clear();
       if (keepalive) keepaliveBytes -= bytes;
     }
   }
@@ -236,7 +253,15 @@ export function startRecording(
       return false;
     }
     if (teardown === null) return false; // stopped meanwhile: nothing is left to retry it
-    pending.unshift(events);
+    const missed = outcome.timedOut ? (timeouts.get(events) ?? 0) + 1 : 0;
+    if (missed >= MAX_CHUNK_TIMEOUTS) {
+      // Out of time too often: give it up, but still back off before the next chunk, since the link is struggling.
+      timeouts.delete(events);
+      droppedChunks += 1;
+    } else {
+      if (missed > 0) timeouts.set(events, missed);
+      pending.unshift(events);
+    }
     seal();
     failures += 1;
     if (retryTimer === null) {

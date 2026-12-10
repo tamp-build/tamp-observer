@@ -11,9 +11,16 @@
 // query strings) and are bounded, because this runs inside someone else's application. An error's URL loses its query
 // string and fragment at every level, and under strict masking its path segments too, exactly as the replay masks
 // paths (TOBS-109): the level is the one the replay recorder resolved, read when a batch is sent.
+//
+// The batch sent as the page is hidden goes keepalive, and the browser refuses a keepalive request outright once the
+// page's keepalive bodies in flight pass 64 KiB, of which the replay recorder takes 48 KiB (TOBS-222). So that batch
+// is cut to the encoded bytes that fit the relay's share, oldest first; the rest stays queued, sent with the next
+// regular flush if the page lives on and lost if it unloads (the queue lives in memory only). Every post carries a
+// deadline scaled to its body: the host page's fetch has no default timeout to bound it.
 import type { ClientEventPayload } from "../sink";
 import { scrubText, scrubUrl } from "../replay/capture";
 import type { MaskingLevel } from "../replay/masking";
+import { byteLength, fitBatch, ingestDeadline, RELAY_KEEPALIVE_BUDGET_BYTES } from "../ingestBudget";
 
 export const ERROR_FLUSH_MS = 5000;
 export const MAX_BATCH = 25;
@@ -156,6 +163,8 @@ export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
   const send = opts.send ?? ((url: string, init: RequestInit) => globalThis.fetch(url, init));
   let queue: Queued[] = [];
   let stopped = false;
+  // Bytes of keepalive batches in flight, against RELAY_KEEPALIVE_BUDGET_BYTES (hidden, then pagehide, can send two).
+  let keepaliveBytes = 0;
   // Only the stated values: an absent one is left out of the body rather than sent as null.
   const identity: Record<string, string> = {};
   if (opts.serviceName) identity.serviceName = opts.serviceName;
@@ -177,20 +186,34 @@ export function installErrorCapture(opts: ErrorCaptureOptions): ErrorCapture {
 
   async function flush(keepalive = false): Promise<void> {
     if (queue.length === 0) return;
-    const batch = queue.slice(0, MAX_BATCH);
-    queue = queue.slice(MAX_BATCH);
     const maskPaths = opts.maskingLevel ? (opts.maskingLevel() ?? "strict") === "strict" : false;
-    const events = batch.map((q) => (maskPaths && q.maskedUrl !== undefined ? { ...q.event, url: q.maskedUrl } : q.event));
+    const wire = (q: Queued) => (maskPaths && q.maskedUrl !== undefined ? { ...q.event, url: q.maskedUrl } : q.event);
+    const envelope = { sessionId: opts.sessionId(), userAgent: opts.userAgent, ...identity };
+    const candidates = queue.slice(0, MAX_BATCH).map(wire);
+    const fitted = keepalive
+      ? fitBatch(envelope, candidates, MAX_BATCH, RELAY_KEEPALIVE_BUDGET_BYTES - keepaliveBytes)
+      : undefined;
+    if (fitted?.take === 0) return; // not even the oldest fits what is left: it waits for a regular flush
+    const batch = queue.slice(0, fitted?.take ?? MAX_BATCH);
+    queue = queue.slice(batch.length);
+    const body = fitted?.body ?? JSON.stringify({ ...envelope, events: candidates });
+    const bytes = fitted?.bytes ?? byteLength(body);
+    const deadline = ingestDeadline(bytes);
+    if (keepalive) keepaliveBytes += bytes;
     try {
       await send(opts.ingestUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": opts.projectKey },
-        body: JSON.stringify({ sessionId: opts.sessionId(), userAgent: opts.userAgent, ...identity, events }),
+        body,
         keepalive,
+        signal: deadline.signal,
       });
     } catch {
       // Network blip: requeue for the next flush. Never report this failure (it would feed itself).
       queue = batch.concat(queue).slice(0, MAX_QUEUE);
+    } finally {
+      deadline.clear();
+      if (keepalive) keepaliveBytes -= bytes;
     }
   }
 

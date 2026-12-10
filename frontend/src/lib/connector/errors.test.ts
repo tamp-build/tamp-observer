@@ -12,6 +12,7 @@ import {
   type ErrorCaptureOptions,
   type ListenerTarget,
 } from "./errors";
+import { byteLength, RELAY_KEEPALIVE_BUDGET_BYTES } from "../ingestBudget";
 
 const ORIGIN = "https://app.example";
 
@@ -251,6 +252,61 @@ describe("installErrorCapture", () => {
     doc.visibilityState = "hidden";
     doc.fire("visibilitychange", {});
     await vi.waitFor(() => expect(sent).toHaveLength(2));
+  });
+
+  // TOBS-222: the replay recorder takes 48 KiB of the page's 64 KiB keepalive allowance, and a keepalive request over
+  // what is left is refused whole. A hide-time batch is cut to the relay's share; the rest waits for a regular flush.
+  it("sends on hide only what fits the relay's keepalive share, and the rest with the next flush", async () => {
+    const { win, sent, capture, tick } = setup();
+    for (let i = 0; i < 20; i++) capture.report({ message: `m${i}`, stack: `${i}`.padEnd(3000, "x") });
+
+    win.fire("pagehide", {});
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].init.keepalive).toBe(true);
+    expect(byteLength(String(sent[0].init.body))).toBeLessThanOrEqual(RELAY_KEEPALIVE_BUDGET_BYTES);
+    const first = sent[0].body.events.map((e) => e.message);
+    expect(first.length).toBeGreaterThan(0);
+    expect(capture.pending()).toBe(20 - first.length);
+
+    tick();
+    await vi.waitFor(() => expect(capture.pending()).toBe(0));
+    expect(sent.flatMap((s) => s.body.events.map((e) => e.message))).toEqual(Array.from({ length: 20 }, (_, i) => `m${i}`));
+  });
+
+  it("keeps two hide-time batches in flight within the share together", async () => {
+    const posted: string[] = [];
+    const { win, doc, capture } = setup({
+      send: (_url, init) => {
+        posted.push(String(init.body));
+        return new Promise(() => {}); // still in flight
+      },
+    });
+    for (let i = 0; i < 20; i++) capture.report({ message: `m${i}`, stack: `${i}`.padEnd(3000, "x") });
+
+    doc.visibilityState = "hidden";
+    doc.fire("visibilitychange", {});
+    win.fire("pagehide", {});
+    await vi.waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    expect(posted.reduce((n, b) => n + byteLength(b), 0)).toBeLessThanOrEqual(RELAY_KEEPALIVE_BUDGET_BYTES);
+  });
+
+  it("bounds every post by a deadline, requeuing a batch that misses it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let signal: AbortSignal | undefined;
+    const { capture } = setup({
+      send: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          signal = init.signal ?? undefined;
+          signal?.addEventListener("abort", () => reject(signal!.reason));
+        }),
+    });
+    capture.report({ message: "slow" });
+    const flushed = capture.flush();
+    expect(signal).toBeInstanceOf(AbortSignal);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await flushed;
+    expect(signal!.aborted).toBe(true);
+    expect(capture.pending()).toBe(1);
   });
 
   it("unhooks on stop, flushes once and ignores later reports", async () => {
