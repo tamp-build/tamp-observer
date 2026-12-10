@@ -34,13 +34,30 @@ function isSameOriginApi(url: string): boolean {
   }
 }
 
+// The app's own telemetry endpoints: the client relay, the replay front door and its masking policy. Matched on the
+// path, so an absolute VITE_API_BASE on another origin matches too.
+const OWN_INGEST = /\/ingest\/(?:client|replay(?:\/policy)?)\/?$/;
+
+/** Whether `url` is one of the app's own telemetry requests (TOBS-220). Their failures are never application errors:
+ *  an upload the browser aborted because the page navigated, a network blip, a relay that is down. The senders
+ *  handle them (the replay recorder retries, the sink requeues), and capturing one would feed the sink a loop. */
+export function isOwnIngest(url: string): boolean {
+  let path = url;
+  try {
+    path = new URL(url, location.origin).pathname;
+  } catch {
+    path = url.split(/[?#]/)[0];
+  }
+  return OWN_INGEST.test(path);
+}
+
 // Expected control flow, not errors worth capturing: pre-auth 401s, and the admission 403 on /api/me which the
 // NotAdmitted UI handles.
 function isExpected(url: string, status: number): boolean {
   if (status === 401) return true;
   if (status === 403 && url.includes("/api/me")) return true;
   // Never capture the telemetry relays themselves: capturing a sink failure would feed the sink (a loop).
-  if (url.includes("/ingest/client") || url.includes("/ingest/replay")) return true;
+  if (isOwnIngest(url)) return true;
   return false;
 }
 
@@ -67,6 +84,9 @@ function patchFetch(): void {
       }
       return res;
     } catch (e) {
+      // An aborted or failed telemetry upload (the page navigated mid-upload, a network blip) is the sender's to
+      // handle, not an application error: no capture, no toast, and the sender's own catch sees the failure as is.
+      if (isOwnIngest(url)) throw e;
       const timedOut = e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError");
       errors.capture({
         kind: timedOut ? "timeout" : "network",
@@ -105,6 +125,8 @@ function patchXhr(): void {
   XHR.prototype.send = function (this: Tagged, ...args: unknown[]) {
     const meta = this.__obs;
     const ctx = meta ? `${meta.method.toUpperCase()} ${pathOf(meta.url)}` : "xhr";
+    // The app's own telemetry is never sent over XHR today; if it ever is, its failures are not errors either.
+    if (meta && isOwnIngest(meta.url)) return sendAny.apply(this, args);
     this.addEventListener("error", () =>
       errors.capture({ kind: "network", context: ctx, message: "XHR network error", url: meta?.url }),
     );
