@@ -24,7 +24,9 @@ public sealed class EmailVerificationTests
             new RecordingSymbolArtifactStore(), humansAllowlisted: true, humanRole: Role.Admin,
             settings: requireSetting is null
                 ? null
-                : new Dictionary<string, string> { [EmailVerification.RequireKey] = requireSetting });
+                : new Dictionary<string, string> { [EmailVerification.RequireKey] = requireSetting },
+            // Advisory and unlocked, so the opt-out is accepted at startup (TOBS-226).
+            instance: new InstanceSettings());
 
     private static async Task<HttpStatusCode> Me(WebApplicationFactory<Program> app, string token)
     {

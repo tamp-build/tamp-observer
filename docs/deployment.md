@@ -694,7 +694,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_OIDC_AUDIENCE`  | api | audience                 | (unset)    | The audience tokens must carry. Helm: `api.oidc.audience`. |
 | `OBSERVER_OIDC_CLIENT_ID` | api | client id                | `tamp-observer` | The SPA's public PKCE client at the IdP, served to the browser; CI upload clients may not reuse it. Helm: `api.oidc.clientId`. |
 | `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
-| `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
+| `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it; refused at startup on an enforcing or locked instance. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
 | `OBSERVER_CSP_CONNECT_ORIGINS` | api | origins, space or comma separated | (unset) | Origins the SPA may call besides its own and `OBSERVER_OIDC_AUTHORITY`'s, added to its Content-Security-Policy `connect-src`. A value that is not an http(s) or ws(s) origin fails startup. See "The SPA's Content-Security-Policy". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_CSP_REPLAY_ORIGINS` | api | origins, space or comma separated | (unset) | Origins a replay may load a recorded page's images, fonts, media and stylesheets from. A value that is not an http(s) origin fails startup. See "The SPA's Content-Security-Policy". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). Helm: `api.symbolUploadClients`. |
@@ -1006,6 +1006,21 @@ claim, your IdP does not send `email_verified`: check whether it can (most do, w
 IdP that lets a user set an arbitrary email on their account and does not verify it would otherwise let anyone sign
 in as an address on your admission list. Helm: `api.oidc.requireEmailVerified: false`.
 
+The opt-out loosens admission, so it is held to the same rule as plain-HTTP IdP metadata (TOBS-226): when it is
+set, the API reads the stored enforcement posture (ADR 0002) as it starts and **refuses to start** if the instance
+mode is enforcing or the instance is locked, with an error naming the setting
+(`OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false is refused: ...`). It also refuses to start if the posture cannot be
+read (Postgres unreachable), rather than assume advisory. The check runs at startup, so an instance switched to
+enforcing or locked is caught on the API's next restart. With the requirement on (the default) nothing is read. An
+enforcing or locked instance therefore needs an IdP that sends `email_verified`.
+
+**Upgrading an existing install.** An instance that runs with the opt-out and is already enforcing or locked starts
+on the previous release and **will not start** on this one: the API exits at startup with the error above (on
+Kubernetes the api pod goes into CrashLoopBackOff). Before upgrading, check the instance's posture (the enforcement
+badge) and, if it is enforcing or locked, remove `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` (Helm: set
+`api.oidc.requireEmailVerified: true`) once the IdP sends `email_verified`. An advisory, unlocked instance with the
+opt-out upgrades unchanged, apart from logging a warning at startup.
+
 Machine identities for CI uploads (ADR 0019) carry no email and are not affected.
 
 ### Plain-HTTP identity provider metadata
@@ -1234,6 +1249,7 @@ Point the API at your IdP and drop the bundled one:
   instance will not start with it).
 * Check that your IdP puts `email_verified: true` in the tokens it issues (see "Admission requires a verified
   email"); if it never sends the claim, decide deliberately whether `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` is safe.
+  An enforcing or locked instance will not start with it.
 * For the SPA, set `VITE_OIDC_AUTHORITY` and `VITE_OIDC_CLIENT_ID` at build time to match. If a build-time
   authority is on a different origin from `OBSERVER_OIDC_AUTHORITY`, add its origin to
   `OBSERVER_CSP_CONNECT_ORIGINS` (see "The SPA's Content-Security-Policy").

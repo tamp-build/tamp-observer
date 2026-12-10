@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Tamp.Observer.Domain;
 
 namespace Tamp.Observer.Api;
 
@@ -43,6 +44,19 @@ public sealed record EmailVerification(bool RequireClaim)
         ArgumentNullException.ThrowIfNull(read);
         var raw = read(RequireKey)?.Trim().ToLowerInvariant();
         return new EmailVerification(raw is not ("0" or "false" or "off" or "no"));
+    }
+
+    /// <summary>Null when <paramref name="instance"/> may run with the requirement turned off; otherwise the startup
+    /// error. Turning it off loosens admission, so like plain-HTTP IdP metadata it is refused on an instance whose
+    /// enforcement mode is enforcing or whose mode is locked (ADR 0002, TOBS-226).</summary>
+    public static string? OptOutRefusal(InstanceSettings instance)
+    {
+        if (!InstancePosture.RefusesDevelopmentLoosening(instance))
+            return null;
+        return $"{RequireKey}=false is refused: the instance enforcement mode is {InstancePosture.Describe(instance)}, and an " +
+               "enforcing or locked instance must admit by email only when the identity provider vouches for the email " +
+               $"with email_verified true. Remove {RequireKey} (Helm: api.oidc.requireEmailVerified=true) and have the " +
+               "identity provider send the email_verified claim.";
     }
 
     /// <summary>The verification state <paramref name="user"/>'s token asserts. A JSON boolean claim arrives as the
