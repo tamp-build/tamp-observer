@@ -183,6 +183,56 @@ if (args.Length >= 1 && args[0] == "rollup-backfill")
     return;
 }
 
+// Admin one-shot (TOBS-214): re-admit into the ClickHouse telemetry tier the telemetry quarantined because it never
+// reached it (the tier was switched off while an item owed its write, TOBS-206, or the tier refused the write until the
+// raw bucket gave up, TOBS-134). Records quarantined for their content (an unknown project, a missing key, bytes that
+// do not parse, an item the bucket gave up on before admitting it) are left alone. Only the telemetry tier is written:
+// the Postgres Issues, rollup and admission ledger counted this telemetry at admission and are not touched. Each
+// re-admitted record is removed from quarantine with its bytes, so a second run re-admits nothing; rows the tier
+// already holds for a receipt are never written again, and one run writes at a time. Refuses to run without the tier.
+// Like the other one-shots it does not take the writer lock, and it ensures the ClickHouse schema as rollup-backfill
+// does.
+// Usage: OBSERVER_SINK=clickhouse quarantine-readmit [--dry-run] [--since <time>] [--project <key>]
+if (args.Length >= 1 && args[0] == "quarantine-readmit")
+{
+    if (!QuarantineReadmitOptions.TryParse(args[1..], out var readmitOptions, out var readmitError))
+    {
+        Console.Error.WriteLine($"quarantine-readmit: {readmitError}");
+        Console.Error.WriteLine($"usage: {QuarantineReadmitOptions.Usage}");
+        Environment.ExitCode = 2;
+        return;
+    }
+    if (QuarantineReadmission.Refusal(sinkTier) is { } refusal)
+    {
+        Console.Error.WriteLine($"quarantine-readmit: {refusal}");
+        Environment.ExitCode = 2;
+        return;
+    }
+    // Empty or whitespace counts as unset and refuses to start here (TOBS-209).
+    var clickHouse = TierDials.RequireClickHouse(
+        TierDials.SinkVariable, Environment.GetEnvironmentVariable(TierDials.ClickHouseVariable));
+    using var store = ObserverStore.For(connectionString);
+    await ApplySchemaAsync(store, connectionString);
+    await ClickHouseSchema.EnsureAsync(clickHouse, telemetryRetentionDays, rollupRetentionDays, clockSkew);
+    QuarantineReadmitReport report;
+    try
+    {
+        report = await new QuarantineReadmission(
+            store, connectionString, new ClickHouseEventSink(clickHouse),
+            (receipts, ct) => ClickHouseReceipts.LandedAsync(clickHouse, receipts, ct),
+            clockSkew).RunAsync(readmitOptions);
+    }
+    catch (ReadmitInProgressException busy)
+    {
+        Console.Error.WriteLine($"quarantine-readmit: {busy.Message}");
+        Environment.ExitCode = 1;
+        return;
+    }
+    foreach (var line in report.Lines())
+        Console.WriteLine(line);
+    return;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Services.AddTampObserverStore(connectionString);
