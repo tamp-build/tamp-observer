@@ -90,3 +90,5 @@ larger-screen experience.
 * The replay player this frontend wraps: ADR 0010 (TOBS-10).
 * The .NET backend/API it consumes (OpenAPI): ADR 0004 (TOBS-4) and the stack described in ADR 0001.
 * Originating design note: `docs/holdfast-architecture.md`, "Stack" (Frontend).
+* The no-WebAssembly and bundle-size claims are checked on every PR by the `FrontendBundleCheck` build target
+  (TOBS-216): no `.wasm` file or WebAssembly reference in the built SPA, and a gzip budget on its initial JS and CSS.
