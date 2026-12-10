@@ -36,6 +36,7 @@
     <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
     <Compile Include="..\Shared\SdkMetricIngest.cs" Link="Shared\SdkMetricIngest.cs" />
     <Compile Include="..\Shared\LogEventTimeIngest.cs" Link="Shared\LogEventTimeIngest.cs" />
+    <Compile Include="..\Shared\NonDotnetExceptions.cs" Link="Shared\NonDotnetExceptions.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -40,6 +40,7 @@
     <Compile Include="..\Shared\ValkeyFixture.cs" Link="Shared\ValkeyFixture.cs" />
     <Compile Include="..\Shared\MetricReadVolume.cs" Link="Shared\MetricReadVolume.cs" />
     <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
+    <Compile Include="..\Shared\NonDotnetExceptions.cs" Link="Shared\NonDotnetExceptions.cs" />
   </ItemGroup>
 
 </Project>

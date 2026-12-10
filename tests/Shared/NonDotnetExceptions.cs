@@ -1,0 +1,206 @@
+namespace Tamp.Observer.Tests.Shared;
+
+/// <summary>
+/// One exception as an OTel SDK records it: the <c>exception.type</c>, <c>exception.message</c> and
+/// <c>exception.stacktrace</c> attribute values, with the frame the grouping should name as the throw site.
+/// </summary>
+public sealed record ExceptionFixture(string Language, string Type, string Message, string? Stacktrace);
+
+/// <summary>
+/// Realistic exceptions from the Java, Python, Node.js and Go OTel SDKs (TOBS-243), for a sample "orders" service.
+/// Each builder takes the volatile parts as parameters: the throw site's line numbers and the ids in the message, which
+/// change between deployments of the same bug, and which of two throw sites raised it, which makes a different bug.
+/// Every fixture cites the SDK code that produces its shape.
+/// </summary>
+public static class NonDotnetExceptions
+{
+    /// <summary>
+    /// Java. opentelemetry-java <c>SdkSpan.recordException</c> delegates to <c>DefaultExceptionAttributeResolver</c>
+    /// (sdk/common/.../internal/DefaultExceptionAttributeResolver.java): <c>exception.type</c> is
+    /// <c>getClass().getCanonicalName()</c>, <c>exception.message</c> is <c>getMessage()</c>, and
+    /// <c>exception.stacktrace</c> is <c>StackTraceRenderer</c>, a copy of <c>Throwable.printStackTrace()</c>:
+    /// <c>toString()</c>, then <c>"\tat " + StackTraceElement</c> per frame (JDK frames carry their module,
+    /// <c>java.base/</c>), then <c>"Caused by: "</c> blocks whose frames shared with the parent fold into
+    /// <c>"\t... N more"</c>.
+    /// </summary>
+    public static ExceptionFixture Java(int shipLine = 87, string orderId = "1042", bool otherSite = false)
+    {
+        var site = otherSite
+            ? $"\tat com.example.orders.InventoryService.reserve(InventoryService.java:{shipLine})\n"
+            : $"\tat com.example.orders.OrderService.ship(OrderService.java:{shipLine})\n";
+        var stack =
+            $"java.lang.IllegalStateException: order {orderId} cannot be shipped\n" +
+            site +
+            "\tat com.example.orders.OrderController.lambda$ship$0(OrderController.java:41)\n" +
+            "\tat java.base/java.util.Optional.map(Optional.java:260)\n" +
+            "\tat com.example.orders.OrderController.ship(OrderController.java:41)\n" +
+            "\tat java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)\n" +
+            "\tat java.base/java.lang.reflect.Method.invoke(Method.java:580)\n" +
+            "\tat org.springframework.web.method.support.InvocableHandlerMethod.doInvoke(InvocableHandlerMethod.java:255)\n" +
+            "\tat org.springframework.web.servlet.FrameworkServlet.service(FrameworkServlet.java:885)\n" +
+            "\tat org.apache.catalina.core.ApplicationFilterChain.doFilter(ApplicationFilterChain.java:162)\n" +
+            "\tat java.base/java.lang.Thread.run(Thread.java:1583)\n" +
+            $"Caused by: java.sql.SQLException: connection {orderId} closed\n" +
+            "\tat org.postgresql.jdbc.PgConnection.checkClosed(PgConnection.java:1013)\n" +
+            "\tat com.example.orders.OrderRepository.load(OrderRepository.java:55)\n" +
+            "\tat com.example.orders.OrderService.ship(OrderService.java:80)\n" +
+            "\t... 9 more\n";
+        return new("java", "java.lang.IllegalStateException", $"order {orderId} cannot be shipped", stack);
+    }
+
+    /// <summary>
+    /// Python. opentelemetry-python <c>Span.record_exception</c> (opentelemetry-sdk/src/opentelemetry/sdk/trace/
+    /// __init__.py) and the logs handler's <c>_get_exception_attributes</c> (sdk/logs/_internal/_exceptions.py):
+    /// <c>exception.type</c> is <c>f"{module}.{qualname}"</c>, or the bare qualname for a builtin,
+    /// <c>exception.message</c> is <c>str(exception)</c>, and <c>exception.stacktrace</c> is
+    /// <c>"".join(traceback.format_exception(exception))</c>: most recent call last, the 3.11+ caret lines under a
+    /// source line, and a chained exception printed first, followed by "During handling of the above exception,
+    /// another exception occurred:" and the recorded one. The final line names the type module-qualified.
+    /// </summary>
+    public static ExceptionFixture Python(int raiseLine = 37, string orderId = "1042", bool otherSite = false)
+    {
+        var (file, fn, caller) = otherSite
+            ? ("/app/orders/refunds.py", "refund", "        refund = refunds.refund(order_id)\n")
+            : ("/app/orders/service.py", "ship", "        order = service.ship(order_id)\n");
+        var stack =
+            "Traceback (most recent call last):\n" +
+            $"  File \"{file}\", line {raiseLine - 2}, in {fn}\n" +
+            "    row = self._repository.load(order_id)\n" +
+            "  File \"/app/orders/repository.py\", line 21, in load\n" +
+            "    return self._rows[order_id]\n" +
+            "           ~~~~~~~~~~^^^^^^^^^^\n" +
+            $"KeyError: 'ord-{orderId}'\n" +
+            "\n" +
+            "During handling of the above exception, another exception occurred:\n" +
+            "\n" +
+            "Traceback (most recent call last):\n" +
+            "  File \"/usr/local/lib/python3.12/site-packages/flask/app.py\", line 1473, in wsgi_app\n" +
+            "    response = self.full_dispatch_request()\n" +
+            "               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n" +
+            "  File \"/usr/local/lib/python3.12/site-packages/flask/app.py\", line 882, in full_dispatch_request\n" +
+            "    rv = self.dispatch_request()\n" +
+            "         ^^^^^^^^^^^^^^^^^^^^^^^\n" +
+            "  File \"/app/orders/views.py\", line 14, in post\n" +
+            caller +
+            "                ^^^^^^^^^^^^^^^^^^^^^\n" +
+            $"  File \"{file}\", line {raiseLine}, in {fn}\n" +
+            "    raise OrderNotFound(f\"order {order_id} not found\")\n" +
+            $"orders.service.OrderNotFound: order {orderId} not found\n";
+        return new("python", "orders.service.OrderNotFound", $"order {orderId} not found", stack);
+    }
+
+    /// <summary>
+    /// Python, a builtin exception raised inside the standard library (opentelemetry-python, as above): the
+    /// innermost frame is <c>json/decoder.py</c>, which is not the app's, so the throw site is the app frame that
+    /// called it. A builtin's type is its bare qualname.
+    /// </summary>
+    public static ExceptionFixture PythonStdlib(int callLine = 12, string column = "1") => new(
+        "python", "json.decoder.JSONDecodeError", $"Expecting value: line 1 column {column} (char 0)",
+        "Traceback (most recent call last):\n" +
+        $"  File \"/app/orders/payload.py\", line {callLine}, in parse_order\n" +
+        "    return json.loads(body)\n" +
+        "           ^^^^^^^^^^^^^^^^\n" +
+        "  File \"/usr/local/lib/python3.12/json/__init__.py\", line 346, in loads\n" +
+        "    return _default_decoder.decode(s)\n" +
+        "  File \"/usr/local/lib/python3.12/json/decoder.py\", line 338, in decode\n" +
+        "    obj, end = self.raw_decode(s, idx=_w(s, 0).end())\n" +
+        "  File \"/usr/local/lib/python3.12/json/decoder.py\", line 356, in raw_decode\n" +
+        "    raise JSONDecodeError(\"Expecting value\", s, err.value) from None\n" +
+        $"json.decoder.JSONDecodeError: Expecting value: line 1 column {column} (char 0)\n");
+
+    /// <summary>
+    /// Node.js. opentelemetry-js <c>Span.recordException</c> (packages/sdk-trace/src/Span.ts): <c>exception.type</c>
+    /// is <c>exception.code</c> when set, else <c>exception.name</c>; <c>exception.message</c> is
+    /// <c>exception.message</c>; <c>exception.stacktrace</c> is <c>exception.stack</c>, V8's
+    /// <c>"Name: message"</c> then <c>"    at fn (path:line:column)"</c> frames, <c>async</c> frames and
+    /// non-location lines such as <c>"at async Promise.all (index 0)"</c> included.
+    /// </summary>
+    public static ExceptionFixture Node(int line = 18, string property = "total", bool otherSite = false)
+    {
+        var site = otherSite
+            ? $"    at applyDiscount (/app/src/orders/discounts.js:{line}:31)\n"
+            : $"    at computeTotals (/app/src/orders/totals.js:{line}:27)\n";
+        var message = $"Cannot read properties of undefined (reading '{property}')";
+        var stack =
+            $"TypeError: {message}\n" +
+            site +
+            "    at OrderService.ship (/app/src/orders/service.js:42:19)\n" +
+            "    at async Promise.all (index 0)\n" +
+            "    at async OrderRoutes.ship (/app/src/internal/routes/orders.js:12:5)\n" +
+            "    at Layer.handle [as handle_request] (/app/node_modules/express/lib/router/layer.js:95:5)\n" +
+            "    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)";
+        return new("node", "TypeError", message, stack);
+    }
+
+    /// <summary>
+    /// Node.js, a system error (opentelemetry-js, as above): it has a <c>code</c>, so <c>exception.type</c> is the code,
+    /// and every frame is Node's own, so the throw site is the innermost frame.
+    /// </summary>
+    public static ExceptionFixture NodeSystemError(string address = "10.0.0.5:5432") => new(
+        "node", "ECONNREFUSED", $"connect ECONNREFUSED {address}",
+        $"Error: connect ECONNREFUSED {address}\n" +
+        "    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1607:16)");
+
+    /// <summary>
+    /// Go with <c>trace.WithStackTrace(true)</c>. opentelemetry-go <c>recordingSpan.RecordError</c>
+    /// (sdk/trace/span.go): <c>exception.type</c> is <c>typeStr(err)</c>, <c>reflect.Type.String()</c> for a pointer
+    /// (<c>*fmt.wrapError</c> for any <c>fmt.Errorf("...: %w")</c>), <c>exception.message</c> is <c>err.Error()</c>,
+    /// and <c>exception.stacktrace</c> is <c>recordStackTrace()</c>, <c>runtime.Stack(buf[:2048], false)</c>: the
+    /// goroutine header, then a function line and a tab-indented <c>file:line +0xoffset</c> per frame, innermost first,
+    /// starting with the SDK's own frames, ending with <c>"created by ... in goroutine N"</c>. The stack is where
+    /// <c>RecordError</c> was called, not where the error was made.
+    /// </summary>
+    public static ExceptionFixture Go(int line = 57, string orderId = "1042", bool otherSite = false)
+    {
+        var site = otherSite
+            ? "example.com/orders/internal/service.(*RefundService).Refund(0xc000126000, {0xa45f08, 0xc0001b0000}, 0x412)\n" +
+              $"\t/src/internal/service/refunds.go:{line} +0x1f4\n"
+            : "example.com/orders/internal/service.(*OrderService).Ship(0xc000126000, {0xa45f08, 0xc0001b0000}, 0x412)\n" +
+              $"\t/src/internal/service/orders.go:{line} +0x1f4\n";
+        var stack =
+            "goroutine 42 [running]:\n" +
+            "go.opentelemetry.io/otel/sdk/trace.recordStackTrace()\n" +
+            "\t/go/pkg/mod/go.opentelemetry.io/otel/sdk@v1.32.0/trace/span.go:452 +0x5b\n" +
+            "go.opentelemetry.io/otel/sdk/trace.(*recordingSpan).RecordError(0xc0001a2000, {0xa3c1e0, 0xc000118040}, {0xc00009e0f0, 0x1, 0x1})\n" +
+            "\t/go/pkg/mod/go.opentelemetry.io/otel/sdk@v1.32.0/trace/span.go:430 +0x2a5\n" +
+            site +
+            "example.com/orders/internal/api.(*Handler).ship(0xc00011c000, {0xa44d80, 0xc0001c2000}, 0xc0001d4000)\n" +
+            "\t/src/internal/api/handler.go:33 +0xd1\n" +
+            "net/http.HandlerFunc.ServeHTTP(0xc0001c4000?, {0xa44d80?, 0xc0001c2000?}, 0xc0001d4000?)\n" +
+            "\t/usr/local/go/src/net/http/server.go:2220 +0x29\n" +
+            "net/http.(*conn).serve(0xc0001b2000, {0xa45f08, 0xc0001a6000})\n" +
+            "\t/usr/local/go/src/net/http/server.go:2092 +0x5d0\n" +
+            "created by net/http.(*Server).Serve in goroutine 1\n" +
+            "\t/usr/local/go/src/net/http/server.go:3360 +0x485\n";
+        return new("go", "*fmt.wrapError", $"ship order {orderId}: load: sql: no rows in result set", stack);
+    }
+
+    /// <summary>
+    /// Go with the default options (opentelemetry-go, as above): no <c>exception.stacktrace</c> at all, and an
+    /// <c>errors.New</c> error's type is <c>*errors.errorString</c>, shared by every such error in the program.
+    /// </summary>
+    public static ExceptionFixture GoNoStack(string message = "payment a1b2c3d4 declined") =>
+        new("go", "*errors.errorString", message, null);
+
+    /// <summary>
+    /// Go, a recovered runtime panic recorded from the deferred handler (opentelemetry-go, as above, with
+    /// <c>WithStackTrace(true)</c>). The deferred function runs on the panicking stack, so the dump shows the SDK, the
+    /// handler, <c>panic(...)</c> and then the code that panicked, an inlined frame without an offset included. A
+    /// <c>runtime.Error</c> is a named non-pointer type, so <c>typeStr</c> gives <c>runtime.boundsError</c>.
+    /// </summary>
+    public static ExceptionFixture GoPanic(int line = 44, int index = 5) => new(
+        "go", "runtime.boundsError", $"runtime error: index out of range [{index}] with length 3",
+        "goroutine 7 [running]:\n" +
+        "go.opentelemetry.io/otel/sdk/trace.recordStackTrace()\n" +
+        "\t/go/pkg/mod/go.opentelemetry.io/otel/sdk@v1.32.0/trace/span.go:452 +0x5b\n" +
+        "go.opentelemetry.io/otel/sdk/trace.(*recordingSpan).RecordError(0xc0001a2000, {0xa3c1e0, 0xc000118040}, {0xc00009e0f0, 0x1, 0x1})\n" +
+        "\t/go/pkg/mod/go.opentelemetry.io/otel/sdk@v1.32.0/trace/span.go:430 +0x2a5\n" +
+        "example.com/orders/internal/api.(*Handler).recoverPanic.func1()\n" +
+        "\t/src/internal/api/recover.go:19 +0x6a\n" +
+        "panic({0x9c2e40?, 0xc000016150?})\n" +
+        "\t/usr/local/go/src/runtime/panic.go:785 +0x132\n" +
+        "example.com/orders/internal/pricing.Discount(...)\n" +
+        $"\t/src/internal/pricing/discount.go:{line}\n" +
+        "example.com/orders/internal/api.(*Handler).quote(0xc00011c000, {0xa44d80, 0xc0001c2000}, 0xc0001d4000)\n" +
+        "\t/src/internal/api/handler.go:71 +0x1c5\n");
+}

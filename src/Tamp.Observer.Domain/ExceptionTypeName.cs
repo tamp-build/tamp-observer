@@ -101,6 +101,19 @@ public static partial class ExceptionTypeName
         }
     }
 
+    /// <summary>
+    /// True for an <c>exception.type</c> the OTel Go SDK writes (TOBS-243). Its <c>typeStr</c> gives a pointer type as
+    /// <c>reflect.Type.String()</c> (<c>*errors.errorString</c>, <c>*fmt.wrapError</c>) and any other named type as
+    /// its import path and name (<c>github.com/acme/orders.NotFoundError</c>). A leading <c>*</c> or a <c>/</c> is
+    /// never part of a .NET, Java, Python or JavaScript type name. Every <c>errors.New</c> and <c>fmt.Errorf</c> error
+    /// shares one of a handful of such types, so the type alone does not tell two Go errors apart; the message does.
+    /// </summary>
+    public static bool IsGoErrorType(string type)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        return type.StartsWith('*') || type.Contains('/');
+    }
+
     /// <summary>The longest value treated as a type name; anything longer is not one.</summary>
     public const int MaxTypeNameLength = 512;
 
