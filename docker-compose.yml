@@ -136,6 +136,10 @@ services:
       # is charted at its receipt instead. The api must have the same values.
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
       OBSERVER_CLOCK_SKEW_FUTURE_MINUTES: "${OBSERVER_CLOCK_SKEW_FUTURE_MINUTES:-15}"
+      # Credential scan (TOBS-213): off unless set to 1. On, credential-shaped text in log bodies and string attribute
+      # values is masked, scanning at most MAX_CHARS characters of each value.
+      OBSERVER_CREDENTIAL_SCAN_ENABLED: "${OBSERVER_CREDENTIAL_SCAN_ENABLED:-0}"
+      OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: "${OBSERVER_CREDENTIAL_SCAN_MAX_CHARS:-1048576}"
       # Alert delivery (TOBS-128): alerts go through a transactional outbox and a delivery worker, off the ingest path.
       # Each channel send is cut off after the timeout; a failed one is retried with a backoff from the base, doubling up
       # to the cap, for at most the given attempts, then recorded as failed in the alert history.

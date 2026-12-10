@@ -20,12 +20,17 @@ namespace Tamp.Observer.Evaluator;
 /// one is gated too. A log record's body is judged the same way (TOBS-195): a body that is a key-value list, or an
 /// array holding them, has its sensitive keys gated at any depth, while a body of any other type (a string message)
 /// names no key and is kept as sent, as are the bytes of a payload that does not parse as its signal.
+/// <para>With the credential scan on (<see cref="CredentialScan"/>, TOBS-213) the kept bytes are scanned as admitted
+/// telemetry is: a string log body and every string value under a key that is not sensitive, in every attribute list
+/// above and at any depth inside key-value lists and arrays, has its credential-shaped substrings masked. A replay then
+/// admits the masked text, as the original would have stored it.</para>
 /// </remarks>
 public static class OtlpRedaction
 {
-    /// <summary>The payload of <paramref name="signal"/> with its sensitive attributes gated: the same array when
-    /// nothing in it is sensitive, or when it does not parse as that signal.</summary>
-    public static byte[] RedactPayload(string signal, byte[] payload)
+    /// <summary>The payload of <paramref name="signal"/> with its sensitive attributes gated, and with credential-shaped
+    /// text masked when <paramref name="scan"/> is on: the same array when nothing in it changed, or when it does not
+    /// parse as that signal.</summary>
+    public static byte[] RedactPayload(string signal, byte[] payload, CredentialScan? scan = null)
     {
         IMessage message;
         try
@@ -42,83 +47,104 @@ public static class OtlpRedaction
         {
             return payload;
         }
-        return message is not null && Redact(message) ? message.ToByteArray() : payload;
+        return message is not null && Redact(message, scan) ? message.ToByteArray() : payload;
     }
 
-    /// <summary>Gate the sensitive attributes of an OTLP payload or resource block in place. True when any was.</summary>
-    public static bool Redact(IMessage message) => message switch
+    /// <summary>Gate the sensitive attributes of an OTLP payload or resource block in place, and mask credential-shaped
+    /// text when <paramref name="scan"/> is on. True when anything changed.</summary>
+    public static bool Redact(IMessage message, CredentialScan? scan = null) =>
+        new Walker(scan is { Enabled: true } ? scan : null).Redact(message);
+
+    // One pass over a payload, carrying the scan (null when off).
+    private sealed class Walker(CredentialScan? scan)
     {
-        TracesData d => Any(d.ResourceSpans, Redact),
-        LogsData d => Any(d.ResourceLogs, Redact),
-        MetricsData d => Any(d.ResourceMetrics, Redact),
-        ResourceSpans rs => Redact(rs.Resource) | Any(rs.ScopeSpans, ss => Redact(ss.Scope) | Any(ss.Spans, Redact)),
-        ResourceLogs rl => Redact(rl.Resource)
-            | Any(rl.ScopeLogs, sl => Redact(sl.Scope) | Any(sl.LogRecords, Redact)),
-        ResourceMetrics rm => Redact(rm.Resource) | Any(rm.ScopeMetrics, sm => Redact(sm.Scope) | Any(sm.Metrics, Redact)),
-        _ => false,
-    };
-
-    private static bool Redact(Resource? resource) => resource is not null && Redact(resource.Attributes);
-
-    private static bool Redact(InstrumentationScope? scope) => scope is not null && Redact(scope.Attributes);
-
-    private static bool Redact(Span span) =>
-        Redact(span.Attributes) | Any(span.Events, e => Redact(e.Attributes)) | Any(span.Links, l => Redact(l.Attributes));
-
-    // The body is an AnyValue, not an attribute list, but a structured one is a key-value list like any attribute value.
-    private static bool Redact(LogRecord record) => Redact(record.Attributes) | Redact(record.Body);
-
-    private static bool Redact(Metric metric) => Redact(metric.Metadata) | metric.DataCase switch
-    {
-        Metric.DataOneofCase.Gauge => Any(metric.Gauge.DataPoints, Redact),
-        Metric.DataOneofCase.Sum => Any(metric.Sum.DataPoints, Redact),
-        Metric.DataOneofCase.Histogram => Any(metric.Histogram.DataPoints,
-            p => Redact(p.Attributes) | Any(p.Exemplars, Redact)),
-        Metric.DataOneofCase.ExponentialHistogram => Any(metric.ExponentialHistogram.DataPoints,
-            p => Redact(p.Attributes) | Any(p.Exemplars, Redact)),
-        Metric.DataOneofCase.Summary => Any(metric.Summary.DataPoints, p => Redact(p.Attributes)),
-        _ => false,
-    };
-
-    private static bool Redact(NumberDataPoint point) => Redact(point.Attributes) | Any(point.Exemplars, Redact);
-
-    private static bool Redact(Exemplar exemplar) => Redact(exemplar.FilteredAttributes);
-
-    private static bool Redact(RepeatedField<KeyValue> attributes)
-    {
-        var changed = false;
-        foreach (var kv in attributes)
+        public bool Redact(IMessage message) => message switch
         {
-            if (!AttributeRedaction.IsSensitive(kv.Key))
+            TracesData d => Any(d.ResourceSpans, Redact),
+            LogsData d => Any(d.ResourceLogs, Redact),
+            MetricsData d => Any(d.ResourceMetrics, Redact),
+            ResourceSpans rs => Redact(rs.Resource) | Any(rs.ScopeSpans, ss => Redact(ss.Scope) | Any(ss.Spans, Redact)),
+            ResourceLogs rl => Redact(rl.Resource)
+                | Any(rl.ScopeLogs, sl => Redact(sl.Scope) | Any(sl.LogRecords, Redact)),
+            ResourceMetrics rm => Redact(rm.Resource) | Any(rm.ScopeMetrics, sm => Redact(sm.Scope) | Any(sm.Metrics, Redact)),
+            _ => false,
+        };
+
+        private bool Redact(Resource? resource) => resource is not null && Redact(resource.Attributes);
+
+        private bool Redact(InstrumentationScope? scope) => scope is not null && Redact(scope.Attributes);
+
+        private bool Redact(Span span) =>
+            Redact(span.Attributes) | Any(span.Events, e => Redact(e.Attributes)) | Any(span.Links, l => Redact(l.Attributes));
+
+        // The body is an AnyValue, not an attribute list, but a structured one is a key-value list like any attribute
+        // value, and a string one is free text the scan reads.
+        private bool Redact(LogRecord record) => Redact(record.Attributes) | Redact(record.Body);
+
+        private bool Redact(Metric metric) => Redact(metric.Metadata) | metric.DataCase switch
+        {
+            Metric.DataOneofCase.Gauge => Any(metric.Gauge.DataPoints, Redact),
+            Metric.DataOneofCase.Sum => Any(metric.Sum.DataPoints, Redact),
+            Metric.DataOneofCase.Histogram => Any(metric.Histogram.DataPoints,
+                p => Redact(p.Attributes) | Any(p.Exemplars, Redact)),
+            Metric.DataOneofCase.ExponentialHistogram => Any(metric.ExponentialHistogram.DataPoints,
+                p => Redact(p.Attributes) | Any(p.Exemplars, Redact)),
+            Metric.DataOneofCase.Summary => Any(metric.Summary.DataPoints, p => Redact(p.Attributes)),
+            _ => false,
+        };
+
+        private bool Redact(NumberDataPoint point) => Redact(point.Attributes) | Any(point.Exemplars, Redact);
+
+        private bool Redact(Exemplar exemplar) => Redact(exemplar.FilteredAttributes);
+
+        private bool Redact(RepeatedField<KeyValue> attributes)
+        {
+            var changed = false;
+            foreach (var kv in attributes)
             {
-                // A non-sensitive key can still hold sensitive ones, in a key-value list value or an array of them.
-                changed |= Redact(kv.Value);
-                continue;
+                if (!AttributeRedaction.IsSensitive(kv.Key))
+                {
+                    // A non-sensitive key can still hold sensitive ones, in a key-value list value or an array of them,
+                    // and a string value can hold credential-shaped text.
+                    changed |= Redact(kv.Value);
+                    continue;
+                }
+                if (kv.Value is { ValueCase: AnyValue.ValueOneofCase.StringValue, StringValue: AttributeRedaction.NotCaptured })
+                    continue;
+                // A new value, not an edit of the old one: whatever the old one held, nested lists and any field this
+                // schema keeps only as unknown bytes included, goes with it rather than being written back beside the
+                // sentinel.
+                kv.Value = new AnyValue { StringValue = AttributeRedaction.NotCaptured };
+                changed = true;
             }
-            if (kv.Value is { ValueCase: AnyValue.ValueOneofCase.StringValue, StringValue: AttributeRedaction.NotCaptured })
-                continue;
-            // A new value, not an edit of the old one: whatever the old one held, nested lists and any field this
-            // schema keeps only as unknown bytes included, goes with it rather than being written back beside the
-            // sentinel.
-            kv.Value = new AnyValue { StringValue = AttributeRedaction.NotCaptured };
-            changed = true;
+            return changed;
         }
-        return changed;
-    }
 
-    private static bool Redact(AnyValue? value) => value switch
-    {
-        { ValueCase: AnyValue.ValueOneofCase.KvlistValue } => Redact(value.KvlistValue.Values),
-        { ValueCase: AnyValue.ValueOneofCase.ArrayValue } => Any(value.ArrayValue.Values, Redact),
-        _ => false,
-    };
+        private bool Redact(AnyValue? value) => value switch
+        {
+            { ValueCase: AnyValue.ValueOneofCase.KvlistValue } => Redact(value.KvlistValue.Values),
+            { ValueCase: AnyValue.ValueOneofCase.ArrayValue } => Any(value.ArrayValue.Values, Redact),
+            { ValueCase: AnyValue.ValueOneofCase.StringValue } when scan is not null => Mask(value),
+            _ => false,
+        };
 
-    // Every element is visited (no short circuit): each one has to be redacted, not just the first that needs it.
-    private static bool Any<T>(IEnumerable<T> items, Func<T, bool> redact)
-    {
-        var changed = false;
-        foreach (var item in items)
-            changed |= redact(item);
-        return changed;
+        private bool Mask(AnyValue value)
+        {
+            int masked = 0, unscanned = 0;
+            var after = scan!.Mask(value.StringValue, ref masked, ref unscanned);
+            if (ReferenceEquals(after, value.StringValue))
+                return false;
+            value.StringValue = after;
+            return true;
+        }
+
+        // Every element is visited (no short circuit): each one has to be redacted, not just the first that needs it.
+        private static bool Any<T>(IEnumerable<T> items, Func<T, bool> redact)
+        {
+            var changed = false;
+            foreach (var item in items)
+                changed |= redact(item);
+            return changed;
+        }
     }
 }
