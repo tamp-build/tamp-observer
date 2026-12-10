@@ -19,7 +19,8 @@ namespace Tamp.Observer.Api.Tests;
 /// <list type="bullet">
 /// <item>a replay chunk below strict masking (<see cref="Loosening.SubStrictPiiMasking"/>), for the advisory project;</item>
 /// <item>giving a reachback channel a destination or enabling it, sending it a test, sending it a health event, and
-/// live dispatch to it from saved settings or the environment fallback (<see cref="Loosening.ComponentReachback"/>);</item>
+/// live dispatch to it from saved settings or the environment fallback (<see cref="Loosening.ComponentReachback"/>),
+/// while clearing its secret, a tightening, still saves (TOBS-221);</item>
 /// <item>the RBAC bootstrap at the advisory project's scope (<see cref="Loosening.SubRbacAuth"/>);</item>
 /// <item>an identity not on the admission list;</item>
 /// <item>writing the posture itself: no route accepts a write, so it cannot be unlocked through the API.</item>
@@ -169,6 +170,40 @@ public sealed class LockedEnforcementFloorEndpointTests(PostgresApiFixture fx)
             var after = await StoredChannelsAsync();
             Assert.True(after.Smtp.Enabled);
             Assert.False(after.Telegram.Enabled);
+        });
+    }
+
+    [Fact]
+    public async Task Clearing_a_reachback_secret_and_turning_smtp_tls_off_are_not_loosenings_and_save()
+    {
+        // TOBS-221: clearing a webhook URL or bot token leaves the channel nowhere to send, a tightening, so the locked
+        // floor allows it even for a channel enabled back when the instance was advisory, once that channel is turned
+        // off in the same save. SMTP is not reachback, so its TLS choice is editable too.
+        var stored = new ChannelSettings
+        {
+            Slack = { Enabled = true, WebhookUrl = "https://hooks.example.test/services/T/B/old" },
+            Telegram = { Enabled = false, BotToken = "111:old", ChatId = "-100111" },
+        };
+        using var admin = fx.As(PostgresApiFixture.AdminEmail);
+
+        await LockedAsync(stored, async () =>
+        {
+            var response = await admin.PutAsJsonAsync("/api/channels/config", new ChannelConfigUpdate(
+                new SmtpUpdate(true, "relay.internal:25", "observer@x.internal", "ops@x.internal", UseSsl: false),
+                new SlackUpdate(false, null, ClearWebhookUrl: true),
+                new TelegramUpdate(false, null, "-100111", ClearBotToken: true)));
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var view = await response.Content.ReadFromJsonAsync<ChannelsView>();
+            Assert.False(view!.ReachbackAllowed);
+            Assert.False(view.Channels.Single(c => c.Type == "slack").Fields.Single(f => f.Key == "webhookUrl").Set);
+            Assert.False(view.Channels.Single(c => c.Type == "smtp").UseSsl);
+            var after = await StoredChannelsAsync();
+            Assert.False(after.Slack.Enabled);
+            Assert.Null(after.Slack.WebhookUrl);
+            Assert.Null(after.Telegram.BotToken);
+            Assert.Equal("-100111", after.Telegram.ChatId);
+            Assert.False(after.Smtp.UseSsl);
         });
     }
 
