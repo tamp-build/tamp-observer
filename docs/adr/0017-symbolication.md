@@ -39,8 +39,12 @@ blob storage later (as session replay does, ADR 0010).
 
 ### 3. Resolution is a storage-agnostic frame lookup
 
-`ISymbolicator.Symbolicate(project, service, version, MinifiedFrame) -> OriginalFrame?` resolves a
-generated `(line, column)` to the original `(source, line, column, name)`. The source-map decode (base64
+`ISymbolicator.SymbolicateAsync(project, service, version, MinifiedFrame) -> OriginalFrame?` resolves a
+generated `(line, column)` to the original `(source, line, column, name)`. (First sketched here as `Symbolicate`.
+The interface, `SymbolArtifact`, `MinifiedFrame`, `OriginalFrame` and `ISymbolArtifactStore` are in
+`src/Tamp.Observer.Domain/Symbolication.cs`; the resolver is `SourceMapSymbolicator` in
+`src/Tamp.Observer.Symbolication/SourceMapSymbolicator.cs`, and the Marten store is `MartenSymbolArtifactStore` in
+`src/Tamp.Observer.Storage.Postgres/MartenSymbolArtifactStore.cs`.) The source-map decode (base64
 VLQ mappings per the v3 spec) is implemented in-house, no external package. The resolver depends only on an
 `ISymbolArtifactStore` abstraction, so it is unit-tested with an in-memory store (fast lane); a Marten store
 backs it in production.
@@ -52,7 +56,8 @@ readable frames and to refine the Issue fingerprint (ADR 0015) once exception st
 OTLP attributes. This ADR delivers the core (store + resolve).
 
 Status of the integration (2026-12-09 audit): readable frames are built. The issue stack-trace view resolves
-minified browser frames against uploaded maps at read time, with source context, and CI uploads arrive through
+minified browser frames against uploaded maps at read time, in the API rather than the evaluator
+(`StackTraceSymbolication`, `src/Tamp.Observer.Api/StackTrace.cs`), with source context, and CI uploads arrive through
 the machine identity of ADR 0019; the 2026-12-09 spike symbolicated a real minified stack end to end. Refining
 the Issue fingerprint from symbolicated frames is not built: grouping keys on the exception type (or the
 span or log identity, ADR 0015), not on frames, so minification does not split Issues today.

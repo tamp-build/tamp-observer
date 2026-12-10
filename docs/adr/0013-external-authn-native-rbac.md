@@ -47,9 +47,11 @@ mapping layer (later) maps groups to roles as **inputs**, never as the role mode
 ### 3. Audit: deferred, but routed through one chokepoint now
 
 Audit logging is deferred, but every authorization check routes through a single chokepoint seam now,
-`IAuthorizationService.Check(...)`, so audit later becomes "emit from the chokepoint" rather than a retrofit
-into many call sites. In ITAR contexts "who viewed which replay, when" is likely a compliance requirement, so
-the seam is built even though the emission is not yet.
+`IAuthorizationService.CheckAsync(...)` (`src/Tamp.Observer.Domain/Authorization.cs`, implemented by
+`MartenAuthorizationService` in `src/Tamp.Observer.Storage.Postgres/MartenAuthorizationService.cs`; first sketched
+here as `Check`), so audit later becomes "emit from the chokepoint" rather than a retrofit into many call sites.
+In ITAR contexts "who viewed which replay, when" is likely a compliance requirement, so the seam is built even
+though the emission is not yet.
 
 ### 4. Identity-mode default (owned here, used by capture policy)
 
@@ -88,7 +90,10 @@ capture cannot be enabled in production. These loosening paths are absent at the
 * The concrete capability-verb set grows with the app features (dashboards, tracing UI, log explorer) that
   introduce new actions to authorize; the seam and the Project/Environment scoping are fixed here.
 * VisibilityScope bootstrap posture (what a brand-new install can see before the first role grant) is an
-  implementation concern to pin when RBAC is built; noted so it is not forgotten.
+  implementation concern to pin when RBAC is built; noted so it is not forgotten. No `VisibilityScope` type was
+  built: grants are scoped by `ResourceScope`, and the bootstrap case (no grants anywhere yet) is decided in
+  `AuthorizationDecider` (both in `src/Tamp.Observer.Domain/Authorization.cs`), permitted under advisory and refused
+  under enforcing (ADR 0002).
 
 ## Spike notes
 

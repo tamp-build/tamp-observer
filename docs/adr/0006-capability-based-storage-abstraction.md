@@ -43,14 +43,16 @@ pipeline (ADR 0004); it decides the seam they meet at.
 Do not build one entity model with one query path. Build **one write model** and a **capability-based
 read interface**, each with per-engine translators.
 
-### 2. `IEventSink.Write(batch)`: the single write contract
+### 2. `IEventSink.WriteAsync(batch)`: the single write contract
 
-All writes into the store go through one contract, `IEventSink.Write(batch)`, with identical semantics no
+All writes into the store go through one contract, `IEventSink.WriteAsync(batch)`
+(`src/Tamp.Observer.Storage.Abstractions/IEventSink.cs`; first sketched here as `Write`), with identical semantics no
 matter who calls it: the evaluator's admit path (ADR 0004) in steady state, and a second
 backfill/parallel-run consumer during a tier cutover (ADR 0005 §6). Because the contract is identical,
 buffering slots **in front of** the sink and is never a rewrite of it. That is precisely what lets the
-raw-bucket tier (in-process channel vs Postgres pending table vs Valkey Streams, ADR 0004 §2) be a config
-choice rather than a code fork, and what lets a cutover be "point another sink-writer at the new engine."
+raw-bucket tier (file spool vs Valkey Streams, ADR 0004 §2; first sketched here as in-process channel vs Postgres
+pending table vs Valkey Streams, and only the spool and Valkey were built) be a config choice rather than a code
+fork, and what lets a cutover be "point another sink-writer at the new engine."
 
 The write model itself is the superset schema from ADR 0005 §6: designed against the most-constrained
 target (ClickHouse column types, weaker joins) so every engine can accept it and a backfill is a copy, not
@@ -62,6 +64,12 @@ Reads go through `IObservabilityStore`, whose operations are defined as **intent
 `GetLatencyPercentiles(window, groupBy)`, `TopErrorsByFrequency(window)`, `SessionsForError(id)`, and so
 on. Each provider translates intent into its native dialect. There is no shared query string and no
 generic cross-engine query builder; there are small per-provider translators.
+
+Those three names were illustrations, not the built surface. As built, the intents are the `...Async` methods of
+`IObservabilityStore` (`src/Tamp.Observer.Storage.Abstractions/IObservabilityStore.cs`): latency percentiles is
+`GetLatencyPercentilesAsync(SpanQuery)`; there is no `TopErrorsByFrequency` or `SessionsForError` method (Issue lists
+are read through `IIssueStore`, `src/Tamp.Observer.Storage.Abstractions/IIssueStore.cs`, and an error's sessions
+through reads such as `GetIssueSeriesAsync` and `GetOccurrencesBySessionAsync`).
 
 * Write side and point / recent-slice reads abstract cleanly and look uniform across providers.
 * The analytical reads are where a shared dialect would leak, which is exactly why those operations are

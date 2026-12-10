@@ -24,8 +24,9 @@ agree with each other:
   `src/Tamp.Observer.Storage.Abstractions/IObservabilityStore.cs`), and every other narrowing (service,
   category, minimum severity, environment, version, trace, session) is its own query-string parameter
   (`Program.cs`, the `ProjectLogs` endpoint). The same name, `q`, means two different things.
-* **Sessions** have no filter at all: `IReplaySessionStore.ListAsync(projectId, limit)`
-  (`src/Tamp.Observer.Storage.Abstractions/IReplayStore.cs`) behind `ListReplaySessions`.
+* **Sessions** have no query text at all: `IReplaySessionStore.ListAsync(projectId, limit, filter)`
+  (`src/Tamp.Observer.Storage.Abstractions/IReplayStore.cs`) behind `ListReplaySessions`, where `filter` is a
+  `ReplaySessionFilter` carrying only the global environment, version and service labels (TOBS-141, TOBS-161).
 * **Spans** have no search; they are reached only through aggregates (`SpanQuery` is project, window and one
   optional service) and by trace id.
 
@@ -256,7 +257,7 @@ Enforced in the binder, so every surface gets them, with configurable defaults:
 | Leading wildcard | refused | Cannot use any index; turns into a full scan |
 | Free-text minimum | 3 characters on raw signals | Substring scans over `lower(body)` have no index on the floor |
 | Window on raw signals, Postgres floor | 7 days (config) | Raw scans are sequential within the time index; DuckDB and ClickHouse may allow the full telemetry retention |
-| Result rows | per surface, clamped as today (issues 1..1000 in `IssueQueryResolver.Resolve`, logs up to 10 000 in the ClickHouse translator) | Lists are paged (keyset, `BeforeUnixNano`), never offset |
+| Result rows | per surface, clamped as today (issues 1..1000 in `IssueQueryResolver.Resolve`, logs up to 10 000 in the ClickHouse translator) | Lists are paged (keyset, `LogQuery.Before`, a `LogKey` of time and id since TOBS-150; first written here as `BeforeUnixNano`), never offset |
 | Statement timeout | 10 s (config) | Postgres `SET LOCAL statement_timeout`, ClickHouse `max_execution_time` and `max_rows_to_read`, DuckDB a cancellation token. DuckDB serialises every read through one gated connection (`DuckDbObservabilityStore`, the `_gate` semaphore), so one slow query stalls every reader without it |
 
 A refused query says which limit it hit and how to narrow it ("add `service:` or shorten the window"), in the same
