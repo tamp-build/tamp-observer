@@ -52,6 +52,7 @@ that supersedes it. Typo fixes and link repairs are fine.
 | 0023 | [One filter language across issues, logs, spans and sessions, grown from the issue search grammar](0023-query-language.md) | Proposed | TOBS-37 |
 | 0024 | [Replay chunk-stream ingest: framing, idempotency, limits, retention, and a blob tier that can scale out](0024-replay-chunk-stream-ingest.md) | Proposed | TOBS-39 |
 | 0025 | [Cross-origin browser ingest: per-project origins, preflight, and abuse controls for a public key](0025-cross-origin-browser-ingest.md) | Proposed | TOBS-105 |
+| 0026 | [The browser error front door: an anonymous JSON adapter that re-enters ingestion as OTLP](0026-browser-error-front-door.md) | Proposed | TOBS-232 |
 
 ADR numbers are stable and gap-allowed. ADRs 0001 to 0014 share their number with their tracking issue
 (`TOBS-N`); from 0015 on the numbers diverge, and the table's last column names each ADR's ticket. `Planned` rows are reserved slots with

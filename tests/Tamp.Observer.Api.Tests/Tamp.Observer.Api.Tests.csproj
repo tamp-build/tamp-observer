@@ -22,7 +22,12 @@
     <ProjectReference Include="..\..\src\Tamp.Observer.Api\Tamp.Observer.Api.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Domain\Tamp.Observer.Domain.csproj" />
     <ProjectReference Include="..\..\src\Tamp.Observer.Storage.Abstractions\Tamp.Observer.Storage.Abstractions.csproj" />
+    <!-- The real evaluator, so the front-door parity tests (TOBS-232) admit what each door lands in the raw bucket. -->
+    <ProjectReference Include="..\..\src\Tamp.Observer.Evaluator\Tamp.Observer.Evaluator.csproj" />
   </ItemGroup>
+
+  <!-- The official OTLP types, for payloads built the way a real sender builds them (TOBS-138). -->
+  <Import Project="..\Shared\OtlpTestPayloads.props" />
 
   <ItemGroup>
     <!-- The real esbuild source-map fixture is shared with the symbolication tests. -->
@@ -34,6 +39,7 @@
     <Compile Include="..\Shared\PostgresFixture.cs" Link="Shared\PostgresFixture.cs" />
     <Compile Include="..\Shared\ValkeyFixture.cs" Link="Shared\ValkeyFixture.cs" />
     <Compile Include="..\Shared\MetricReadVolume.cs" Link="Shared\MetricReadVolume.cs" />
+    <Compile Include="..\Shared\LandedPayloadBucket.cs" Link="Shared\LandedPayloadBucket.cs" />
   </ItemGroup>
 
 </Project>
