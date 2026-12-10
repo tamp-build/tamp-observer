@@ -82,7 +82,9 @@ public interface IEventSink
     /// <summary>Persist an admitted batch atomically. Throws <see cref="IssueWriteConflictException"/>, having
     /// written nothing, when an Issue changed after the version recorded in
     /// <see cref="AdmittedBatch.IssueVersions"/>, and <see cref="BatchAlreadyAdmittedException"/>, having written
-    /// nothing, when the admission ledger already holds <see cref="AdmittedBatch.BatchId"/> (TOBS-134).</summary>
+    /// nothing, when the admission ledger already holds <see cref="AdmittedBatch.BatchId"/> (TOBS-134), and
+    /// <see cref="EntityProvisionConflictException"/>, having written nothing, when another writer created one of the
+    /// batch's new entities under the same natural key first (TOBS-236).</summary>
     Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default);
 
     /// <summary>True when this sink writes telemetry to a separate tier after the system of record commits, and so
