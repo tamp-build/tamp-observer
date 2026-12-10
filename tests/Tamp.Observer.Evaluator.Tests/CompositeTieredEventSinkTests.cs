@@ -12,6 +12,7 @@ public sealed class CompositeTieredEventSinkTests
 {
     private sealed class CapturingSink : IEventSink
     {
+        public bool WritesTelemetryTier => false;
         public AdmittedBatch? Written { get; private set; }
         public int Calls { get; private set; }
 
@@ -101,6 +102,7 @@ public sealed class CompositeTieredEventSinkTests
 
     private sealed class ConflictingSink : IEventSink
     {
+        public bool WritesTelemetryTier => false;
         public AdmittedBatch? Seen { get; private set; }
 
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
@@ -168,6 +170,7 @@ public sealed class CompositeTieredEventSinkTests
 
     private sealed class FailingSink : IEventSink
     {
+        public bool WritesTelemetryTier => false;
         public int Calls { get; private set; }
 
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
