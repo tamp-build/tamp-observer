@@ -540,7 +540,9 @@ api.MapGet("/enforcement", async (IDocumentStore docs, CancellationToken ct) =>
 // the source of truth shared with the evaluator's live dispatch.
 async Task<(EnforcementMode Mode, ChannelSettings Settings)> LoadChannelsAsync(IQuerySession session, CancellationToken ct)
 {
-    var mode = (await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings()).EnforcementMode;
+    // Channels are instance-wide: the effective mode is the instance's, resolved with no project (ADR 0002).
+    var instance = await session.LoadAsync<InstanceSettings>(InstanceSettings.SingletonId, ct) ?? new InstanceSettings();
+    var mode = EnforcementResolver.Resolve(instance, projectMode: null);
     var settings = await session.LoadAsync<ChannelSettings>(ChannelSettings.SingletonId, ct) ?? new ChannelSettings();
     return (mode, settings);
 }
@@ -560,7 +562,8 @@ api.MapGet("/channels", async (HttpContext http, IAllowedIdentityStore allow, ID
 
 // Save per-channel config. A blank secret keeps the stored one (ADR 0016). Every supplied value is validated first
 // and a channel cannot be enabled unless it would be configured; any failure is a 400 ValidationProblem keyed by
-// field (smtp.host, slack.webhookUrl, ...) and nothing is saved (TOBS-148).
+// field (smtp.host, slack.webhookUrl, ...) and nothing is saved (TOBS-148). Outside advisory mode a write that would
+// enable a reachback channel or give it a new destination is refused the same way (ADR 0002, TOBS-215).
 api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http, IAllowedIdentityStore allow, IDocumentStore docs, CancellationToken ct) =>
     {
         var denied = await HttpAuthorization.RequireAsync(http, allow, Capability.AdministerInstance, ct);
@@ -568,7 +571,7 @@ api.MapPut("/channels/config", async (ChannelConfigUpdate body, HttpContext http
             return denied;
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
-        var errors = ChannelMapper.Validate(settings, body);
+        var errors = ChannelMapper.Validate(settings, body, mode);
         if (errors.Count > 0)
             return Results.ValidationProblem(errors, title: "The channel configuration was not saved.");
         ChannelMapper.Apply(settings, body);
@@ -616,7 +619,7 @@ api.MapPost("/channels/{type}/test", async (string type, HttpContext http, IAllo
         await using var session = docs.LightweightSession();
         var (mode, settings) = await LoadChannelsAsync(session, ct);
 
-        if (ChannelFactory.IsReachback(type) && mode != EnforcementMode.Advisory)
+        if (ChannelFactory.IsReachback(type) && !ChannelMapper.ReachbackAllowed(mode))
             return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, ManualHealthSend.RefusedReason(mode)));
         if (!ChannelFactory.Configured(type, settings))
             return Results.Ok(new ChannelTestView(DateTime.UtcNow, false, 0, ManualHealthSend.NotConfiguredReason));

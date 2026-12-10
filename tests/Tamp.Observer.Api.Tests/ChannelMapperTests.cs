@@ -380,4 +380,93 @@ public sealed class ChannelMapperTests
 
         Assert.Empty(errors);
     }
+
+    // ---- 5. enforcement on save (ADR 0002, TOBS-215) ----
+
+    private static ChannelSettings StoredReachback(bool enabled) => new()
+    {
+        Slack = new SlackConfig { Enabled = enabled, WebhookUrl = "https://hooks.example.test/services/T/B/old" },
+        Telegram = new TelegramConfig { Enabled = enabled, BotToken = "111:old", ChatId = "-100111" },
+    };
+
+    [Fact]
+    public void ReachbackAllowed_is_the_gates_answer_for_every_mode()
+    {
+        foreach (var mode in Enum.GetValues<EnforcementMode>())
+            Assert.Equal(new EnforcementGate(mode).Allows(Loosening.ComponentReachback, advisoryOverride: true), ChannelMapper.ReachbackAllowed(mode));
+        Assert.True(ChannelMapper.ReachbackAllowed(EnforcementMode.Advisory));
+        Assert.False(ChannelMapper.ReachbackAllowed(EnforcementMode.Enforcing));
+    }
+
+    [Fact]
+    public void Enforcing_refuses_enabling_a_disabled_reachback_channel()
+    {
+        var errors = ChannelMapper.Validate(StoredReachback(enabled: false), new ChannelConfigUpdate(
+            null, new SlackUpdate(true, null), new TelegramUpdate(true, null, "-100111")), EnforcementMode.Enforcing);
+
+        Assert.Equal(["slack.enabled", "telegram.enabled"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.All(errors.Values, v => Assert.Equal("Refused under Enforcing mode: reachback channel.", Assert.Single(v)));
+    }
+
+    [Fact]
+    public void Enforcing_refuses_a_new_reachback_destination_even_on_a_disabled_channel_without_echoing_it()
+    {
+        var errors = ChannelMapper.Validate(StoredReachback(enabled: false), new ChannelConfigUpdate(
+            null, new SlackUpdate(false, "https://hooks.example.test/SECRET"), new TelegramUpdate(false, "222:SECRET", "-100222")),
+            EnforcementMode.Enforcing);
+
+        Assert.Equal(["slack.webhookUrl", "telegram.botToken", "telegram.chatId"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(errors.Values.SelectMany(v => v), m => m.Contains("SECRET", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Enforcing_refuses_configuring_a_reachback_channel_on_a_fresh_install()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            null, new SlackUpdate(true, "https://hooks.example.test/services/T/B/x"), null), EnforcementMode.Enforcing);
+
+        Assert.Equal(["slack.enabled", "slack.webhookUrl"], errors.Keys.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Enforcing_passes_the_forms_round_trip_of_the_stored_state(bool enabled)
+    {
+        // The form posts every channel back with blank secrets and the stored chat id; that loosens nothing, so an
+        // SMTP change made beside a reachback channel enabled back when the instance was advisory still saves.
+        var errors = ChannelMapper.Validate(StoredReachback(enabled), new ChannelConfigUpdate(
+            new SmtpUpdate(true, "relay.internal:25", "o@x.internal", "ops@x.internal"),
+            new SlackUpdate(enabled, ""),
+            new TelegramUpdate(enabled, null, " -100111 ")), EnforcementMode.Enforcing);
+
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Enforcing_lets_a_reachback_channel_be_disabled_or_its_chat_id_cleared()
+    {
+        var errors = ChannelMapper.Validate(StoredReachback(enabled: true), new ChannelConfigUpdate(
+            null, new SlackUpdate(false, null), new TelegramUpdate(false, null, "")), EnforcementMode.Enforcing);
+
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Advisory_adds_no_refusal_to_the_format_checks()
+    {
+        var update = new ChannelConfigUpdate(
+            null, new SlackUpdate(true, "https://hooks.example.test/services/T/B/new"), new TelegramUpdate(true, "222:new", "-100222"));
+
+        Assert.Empty(ChannelMapper.Validate(StoredReachback(enabled: false), update, EnforcementMode.Advisory));
+    }
+
+    [Fact]
+    public void A_refusal_replaces_a_format_error_on_the_same_field()
+    {
+        var errors = ChannelMapper.Validate(new ChannelSettings(), new ChannelConfigUpdate(
+            null, new SlackUpdate(false, "not a url"), null), EnforcementMode.Enforcing);
+
+        Assert.Equal("Refused under Enforcing mode: reachback channel.", Assert.Single(Assert.Single(errors, e => e.Key == "slack.webhookUrl").Value));
+    }
 }
