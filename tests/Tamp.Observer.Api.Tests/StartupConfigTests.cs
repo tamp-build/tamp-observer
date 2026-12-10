@@ -388,6 +388,65 @@ public sealed class StartupConfigTests
         Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is OidcHttpMetadataGuard);
     }
 
+    [Theory]
+    [MemberData(nameof(EnforcingOrLocked))]
+    public void The_email_verified_opt_out_is_refused_at_startup_on_an_enforcing_or_locked_instance(EnforcementMode mode, bool locked)
+    {
+        // TOBS-226: admitting a token with no email_verified claim is a loosening, refused on an enforcing or locked
+        // instance exactly as plain-HTTP IdP metadata is.
+        using var env = new EnvScope(("OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED", "false"));
+        using var app = new BareFactory(instance: new InstanceSettings { EnforcementMode = mode, Locked = locked });
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        var message = Flatten(ex);
+        Assert.Contains("OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false is refused", message);
+        Assert.Contains(locked ? $"{mode} (locked)" : mode.ToString(), message);
+    }
+
+    [Theory]
+    [InlineData("false")]
+    [InlineData(" OFF ")] // every spelling that turns the requirement off is guarded
+    [InlineData("0")]
+    [InlineData("no")]
+    public void The_email_verified_opt_out_is_allowed_on_an_advisory_unlocked_instance(string optOut)
+    {
+        using var env = new EnvScope(("OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED", optOut));
+        using var app = new BareFactory(instance: new InstanceSettings());
+
+        Assert.False(app.Services.GetRequiredService<EmailVerification>().RequireClaim);
+        Assert.Contains(app.Services.GetServices<IHostedService>(), s => s is EmailVerificationOptOutGuard);
+    }
+
+    [Fact]
+    public void The_email_verified_opt_out_fails_closed_when_the_posture_cannot_be_read()
+    {
+        // No posture override: the real Marten source, aimed at a database nothing listens on.
+        using var env = new EnvScope(("OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED", "false"));
+        using var app = new BareFactory();
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        var message = Flatten(ex);
+        Assert.Contains("OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false is set", message);
+        Assert.Contains("could not be read", message);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("true")]
+    [InlineData("flase")] // a typo keeps the requirement on, so there is nothing to refuse
+    public void With_the_email_verified_requirement_on_the_posture_is_never_read(string? requireEmailVerified)
+    {
+        // An enforcing, locked posture that would refuse the opt-out; with the requirement on there is nothing to
+        // refuse, and no startup read of the database at all.
+        using var env = new EnvScope(("OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED", requireEmailVerified));
+        using var app = new BareFactory(instance: new InstanceSettings { EnforcementMode = EnforcementMode.Enforcing, Locked = true });
+
+        Assert.True(app.Services.GetRequiredService<EmailVerification>().RequireClaim);
+        Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is EmailVerificationOptOutGuard);
+    }
+
     private static string Flatten(Exception ex)
     {
         var messages = new List<string>();
@@ -471,7 +530,7 @@ public sealed class StartupConfigTests
             });
     }
 
-    private sealed class FixedInstanceSettings(InstanceSettings instance) : IInstanceSettingsSource
+    internal sealed class FixedInstanceSettings(InstanceSettings instance) : IInstanceSettingsSource
     {
         public Task<InstanceSettings> LoadAsync(CancellationToken ct) => Task.FromResult(instance);
     }
