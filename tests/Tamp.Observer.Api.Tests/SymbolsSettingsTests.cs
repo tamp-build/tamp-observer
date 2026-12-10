@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Http;
 using Tamp.Observer.Domain;
+using Tamp.Observer.Symbolication;
 using Xunit;
 
 namespace Tamp.Observer.Api.Tests;
@@ -251,6 +252,100 @@ public sealed class SymbolsSettingsTests
         Assert.Equal(StatusCodes.Status404NotFound, Status(await SymbolUpload.DeleteAsync(Guid.NewGuid(), v, "app.min.js", artifacts)));
         Assert.Equal(StatusCodes.Status400BadRequest, Status(await SymbolUpload.DeleteAsync(P, v, "  ", artifacts)));
         Assert.Single(artifacts.Items);
+    }
+
+    // ---- the upload's parse goes into the cache; replace and delete drop the old one (TOBS-231) ----
+
+    private static SourceMapCacheKey CacheKey(SymbolArtifact a) => SourceMapCacheKey.For(a.Id, a.UploadedAtUtc);
+
+    [Fact]
+    public async Task Upload_puts_its_parse_in_the_cache_so_the_first_view_loads_nothing()
+    {
+        var artifacts = new InMemorySymbolArtifactStore();
+        var cache = new SourceMapCache();
+        var v = Version(P, 3);
+
+        Assert.Equal(StatusCodes.Status200OK, Status(await SymbolUpload.SaveAsync(P, v, "app.min.js", Map, artifacts, cache: cache)));
+        var stored = Assert.Single(artifacts.Items);
+        Assert.True(cache.Contains(CacheKey(stored)));
+
+        var frame = await new SourceMapSymbolicator(artifacts, cache).SymbolicateAsync(P, S, v.Id, new MinifiedFrame("app.min.js", 1, 1));
+        Assert.Equal("app.js", frame!.Source);
+        Assert.Equal((1L, 0L, 0L), (cache.Hits, cache.Misses, cache.Loads));
+    }
+
+    [Fact]
+    public async Task Re_upload_replaces_the_cached_parse_with_the_new_revision()
+    {
+        var artifacts = new InMemorySymbolArtifactStore();
+        var cache = new SourceMapCache();
+        var v = Version(P, 3);
+        await SymbolUpload.SaveAsync(P, v, "app.min.js", Map, artifacts, cache: cache);
+        var first = Assert.Single(artifacts.Items);
+        var firstKey = CacheKey(first);
+        await Task.Delay(20); // a later upload time, to the millisecond
+
+        await SymbolUpload.SaveAsync(P, v, "app.min.js", Map.Replace("app.js", "app-v2.js", StringComparison.Ordinal), artifacts, cache: cache);
+        var second = Assert.Single(artifacts.Items);
+
+        Assert.Equal(first.Id, second.Id);
+        Assert.False(cache.Contains(firstKey));
+        Assert.True(cache.Contains(CacheKey(second)));
+        Assert.Equal(1, cache.Count);
+        var frame = await new SourceMapSymbolicator(artifacts, cache).SymbolicateAsync(P, S, v.Id, new MinifiedFrame("app.min.js", 1, 1));
+        Assert.Equal("app-v2.js", frame!.Source);
+        Assert.Equal(0, cache.Loads);
+    }
+
+    [Fact]
+    public async Task Delete_drops_the_cached_parse()
+    {
+        var artifacts = new InMemorySymbolArtifactStore();
+        var cache = new SourceMapCache();
+        var v = Version(P, 3);
+        await SymbolUpload.SaveAsync(P, v, "app.min.js", Map, artifacts, cache: cache);
+        await SymbolUpload.SaveAsync(P, v, "vendor.js", Map, artifacts, cache: cache);
+        var app = CacheKey(artifacts.Items.Single(a => a.GeneratedFile == "app.min.js"));
+        var vendor = CacheKey(artifacts.Items.Single(a => a.GeneratedFile == "vendor.js"));
+
+        Assert.Equal(StatusCodes.Status204NoContent, Status(await SymbolUpload.DeleteAsync(P, v, "app.min.js", artifacts, cache)));
+
+        Assert.False(cache.Contains(app));
+        Assert.True(cache.Contains(vendor));
+        Assert.Equal(1, cache.Count);
+        Assert.Equal(StatusCodes.Status404NotFound, Status(await SymbolUpload.DeleteAsync(P, v, "app.min.js", artifacts, cache)));
+    }
+
+    private sealed class FailingSaveStore : InMemorySymbolArtifactStore
+    {
+        public override Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default)
+        {
+            artifact.Id = Guid.NewGuid();
+            throw new InvalidOperationException("the database went away");
+        }
+    }
+
+    [Fact]
+    public async Task A_failed_save_leaves_nothing_in_the_cache()
+    {
+        var cache = new SourceMapCache();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SymbolUpload.SaveAsync(P, Version(P, 3), "app.min.js", Map, new FailingSaveStore(), cache: cache));
+
+        Assert.Equal((0, 0L), (cache.Count, cache.SizeBytes));
+    }
+
+    [Fact]
+    public async Task An_upload_larger_than_the_cache_budget_is_stored_but_not_cached()
+    {
+        var artifacts = new InMemorySymbolArtifactStore();
+        var cache = new SourceMapCache(1);
+
+        Assert.Equal(StatusCodes.Status200OK, Status(await SymbolUpload.SaveAsync(P, Version(P, 3), "app.min.js", Map, artifacts, cache: cache)));
+
+        Assert.Single(artifacts.Items);
+        Assert.Equal((0, 0L), (cache.Count, cache.SizeBytes));
     }
 
     // ---- HTTP gates ----

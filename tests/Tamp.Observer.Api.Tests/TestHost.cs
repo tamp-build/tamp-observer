@@ -256,12 +256,15 @@ public class InMemorySymbolArtifactStore : ISymbolArtifactStore
     public Task<SymbolArtifact?> FindAsync(Guid p, Guid s, Guid v, string file, CancellationToken ct = default) =>
         Task.FromResult(Items.FirstOrDefault(a => a.ProjectId == p && a.ServiceId == s && a.VersionId == v && a.GeneratedFile == file));
 
-    public Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default)
+    public virtual Task SaveAsync(SymbolArtifact artifact, CancellationToken ct = default)
     {
-        Items.RemoveAll(a => a.ProjectId == artifact.ProjectId && a.ServiceId == artifact.ServiceId
+        // Like the Marten store, a re-upload of the same release file takes over the stored artifact's id.
+        var existing = Items.FirstOrDefault(a => a.ProjectId == artifact.ProjectId && a.ServiceId == artifact.ServiceId
             && a.VersionId == artifact.VersionId && a.GeneratedFile == artifact.GeneratedFile);
+        if (existing is not null)
+            Items.Remove(existing);
         if (artifact.Id == Guid.Empty)
-            artifact.Id = Guid.NewGuid();
+            artifact.Id = existing?.Id ?? Guid.NewGuid();
         Items.Add(artifact);
         return Task.CompletedTask;
     }

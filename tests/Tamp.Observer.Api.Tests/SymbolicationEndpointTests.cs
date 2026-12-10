@@ -9,10 +9,10 @@ using Xunit;
 namespace Tamp.Observer.Api.Tests;
 
 /// <summary>
-/// The issue stack-trace endpoint against a real database (TOBS-80): a map uploaded through the API is parsed once
-/// and then served from the cache, a re-upload of the same file is picked up at once (the cache key is the stored
-/// artifact's id and upload time, read back from Postgres), a delete is honoured, and a third-party script in the
-/// stack is never reported as missing a map.
+/// The issue stack-trace endpoint against a real database (TOBS-80): a map uploaded through the API is parsed once,
+/// by the upload, and every view is then served from the cache (TOBS-231), a re-upload of the same file is picked up
+/// at once (the cache key is the stored artifact's id and upload time, read back from Postgres), a delete is
+/// honoured and drops the parse, and a third-party script in the stack is never reported as missing a map.
 /// </summary>
 [Trait("Category", "Integration")]
 [Collection(PostgresApiCollection.Name)]
@@ -77,13 +77,14 @@ public sealed class SymbolicationEndpointTests(PostgresApiFixture fx)
         using var editor = fx.As(PostgresApiFixture.EditorEmail);
         using var viewer = fx.As(PostgresApiFixture.ViewerEmail);
         var uploaded = await UploadAsync(editor, project, version, FixtureMap);
+        // The upload's own parse is cached under the revision Postgres stored, so the first view loads nothing.
+        Assert.True(Cache.Contains(SourceMapCacheKey.For(uploaded.Id, uploaded.UploadedAtUtc)));
 
-        var misses = Cache.Misses;
-        var hits = Cache.Hits;
+        var (misses, hits, loads) = (Cache.Misses, Cache.Hits, Cache.Loads);
         var first = await StackAsync(viewer, project, issue);
-        Assert.Equal((misses + 1, hits), (Cache.Misses, Cache.Hits));
+        Assert.Equal((misses, hits + 1), (Cache.Misses, Cache.Hits));
         var second = await StackAsync(viewer, project, issue);
-        Assert.Equal((misses + 1, hits + 1), (Cache.Misses, Cache.Hits));
+        Assert.Equal((misses, hits + 2), (Cache.Misses, Cache.Hits));
 
         foreach (var view in new[] { first, second })
         {
@@ -101,23 +102,25 @@ public sealed class SymbolicationEndpointTests(PostgresApiFixture fx)
         var afterReplace = await StackAsync(viewer, project, issue);
 
         Assert.Equal("checkout-v2.js", afterReplace.Frames[0].File);
-        Assert.Equal(misses + 2, Cache.Misses);
+        Assert.Equal((misses, loads), (Cache.Misses, Cache.Loads));
         Assert.False(Cache.Contains(SourceMapCacheKey.For(uploaded.Id, uploaded.UploadedAtUtc)));
         Assert.True(Cache.Contains(SourceMapCacheKey.For(replaced.Id, replaced.UploadedAtUtc)));
     }
 
     [Fact]
-    public async Task A_deleted_map_is_no_longer_applied_even_though_its_parse_was_cached()
+    public async Task A_deleted_map_is_no_longer_applied_and_its_parse_is_dropped()
     {
         var (project, version, issue) = await SeedAsync();
         using var editor = fx.As(PostgresApiFixture.EditorEmail);
-        await UploadAsync(editor, project, version, FixtureMap);
+        var uploaded = await UploadAsync(editor, project, version, FixtureMap);
         Assert.True((await StackAsync(editor, project, issue)).Symbolicated);
+        Assert.True(Cache.Contains(SourceMapCacheKey.For(uploaded.Id, uploaded.UploadedAtUtc)));
 
         var deleted = await editor.DeleteAsync($"/api/projects/{project}/versions/{version}/symbols?file=app.min.js");
         var after = await StackAsync(editor, project, issue);
 
         Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        Assert.False(Cache.Contains(SourceMapCacheKey.For(uploaded.Id, uploaded.UploadedAtUtc)));
         Assert.False(after.Symbolicated);
         // With no map left the release has nothing to learn the app's origin from, so every script counts again.
         Assert.Equal(["app.min.js", "widget.min.js"], after.MissingArtifacts);
