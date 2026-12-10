@@ -296,6 +296,35 @@ public sealed class SpoolEvaluationTests(PostgresFixture pg) : IClassFixture<Pos
         Assert.Equal(expectedVersions, versions.Select(v => v.VersionString).ToArray());
     }
 
+    /// <summary>TOBS-236: the sequence is the order the server first saw versions in (ADR 0008), never an order of the
+    /// strings. v10 then v9 then a commit sha number 1, 2, 3: sorted as text the sha would come first and v9 last, and
+    /// read as semver v9 would come before v10. A later v9 is the version already numbered 2, not a new one.</summary>
+    [Fact]
+    public async Task Versions_are_numbered_in_arrival_order_not_by_their_strings()
+    {
+        const string sha = "3f9c2ab7e1d04c6b8a5f0e2d9c7b6a5f4e3d2c1b";
+        await SeedProjectAsync("acme");
+        LandTraces("acme", "api", "v10", "prod");
+        LandTraces("acme", "api", "v9", "prod");
+        LandTraces("acme", "api", sha, "prod");
+        LandTraces("acme", "api", "v9", "prod");
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        var stats = await evaluator.DrainAsync();
+
+        Assert.Equal(4, stats.Admitted);
+        await using var q = _store.QuerySession();
+        var versions = await q.Query<ServiceVersion>().OrderBy(v => v.Sequence).ToListAsync();
+        Assert.Equal([("v10", 1L), ("v9", 2L), (sha, 3L)], versions.Select(v => (v.VersionString, v.Sequence)).ToArray());
+
+        // Both v9 items were stamped with the one v9 version, sequence 2.
+        var v9 = versions.Single(v => v.VersionString == "v9");
+        var spans = await q.Query<IngestedSpan>().ToListAsync();
+        Assert.Equal(4, spans.Count);
+        Assert.Equal(2, spans.Count(s => s.VersionId == v9.Id));
+        Assert.Equal(versions.Select(v => v.Id).Order(), spans.Select(s => s.VersionId).Distinct().Order());
+    }
+
     /// <summary>TOBS-156: an empty or whitespace-only service.version names no version, exactly like a missing one,
     /// so all of them file under the one synthetic unversioned bucket instead of a version per blank spelling.</summary>
     [Fact]

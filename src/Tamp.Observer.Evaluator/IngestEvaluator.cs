@@ -43,7 +43,9 @@ public readonly record struct DrainStats(int Admitted, int Quarantined, int Alre
 /// ledger; null takes the Postgres one in <paramref name="store"/>, which is what the sink writes to.
 /// <paramref name="credentialScan"/> masks credential-shaped text in log bodies, span names and status messages, and
 /// string attribute values (resource ones too, except the identity keys entities are resolved from), and in the bytes
-/// kept for quarantine (TOBS-213, TOBS-227); null takes <see cref="CredentialScan.Off"/>, the default.</para>
+/// kept for quarantine (TOBS-213, TOBS-227); null takes <see cref="CredentialScan.Off"/>, the default.
+/// <paramref name="resolutionCache"/> bounds the cross-item entity resolution cache (TOBS-236, see
+/// <see cref="EntityResolutionCache"/>); null takes <see cref="ResolutionCacheOptions.Default"/>.</para>
 /// </summary>
 public sealed partial class IngestEvaluator(
     IDocumentStore store,
@@ -52,7 +54,8 @@ public sealed partial class IngestEvaluator(
     ILogger<IngestEvaluator> logger,
     ClockSkewTolerance? clockSkew = null,
     IAdmissionLedger? ledger = null,
-    CredentialScan? credentialScan = null)
+    CredentialScan? credentialScan = null,
+    ResolutionCacheOptions? resolutionCache = null)
 {
     private const int BatchSize = 500;
 
@@ -70,6 +73,12 @@ public sealed partial class IngestEvaluator(
 
     // New versions take their sequence from the per-Service counter (TOBS-136).
     private readonly VersionSequenceAllocator _sequences = new(store);
+
+    // Resolved Project, Service, Environment and Version identities, kept across items (ADR 0004/0008, TOBS-236).
+    private readonly EntityResolutionCache _entities = new(resolutionCache);
+
+    /// <summary>The cross-item entity resolution cache (TOBS-236), for its counters.</summary>
+    public EntityResolutionCache ResolutionCache => _entities;
 
     // The raw-bucket fault last written to the store (TOBS-116, TOBS-118); written again only when it changes.
     private bool _faultReported;
@@ -112,7 +121,8 @@ public sealed partial class IngestEvaluator(
         Message = "receipt {ReceiptId}: replaced {Chars} characters no store can hold with U+FFFD")]
     private partial void LogSanitized(string receiptId, int chars);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "receipt {ReceiptId}: an Issue changed after it was read (attempt {Attempt}); re-projecting")]
+    [LoggerMessage(Level = LogLevel.Debug, Message = "receipt {ReceiptId}: an Issue it read changed, or another writer "
+        + "created one of its new entities (attempt {Attempt}); re-projecting")]
     private partial void LogIssueWriteConflict(string receiptId, int attempt);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "could not record the raw-bucket status; will retry on the next drain")]
@@ -293,11 +303,13 @@ public sealed partial class IngestEvaluator(
         // read on top of the newer Issue, so both the status change and this event's counts survive (and a resolved
         // Issue recurring in a later version still regresses). Out of attempts, the failure propagates and the item
         // stays in the spool for the next drain. A version sequence taken on a refused attempt is kept for the next one,
-        // so re-projecting does not spend a second number on the same new version (TOBS-136).
+        // so re-projecting does not spend a second number on the same new version (TOBS-136). The same goes for a write
+        // refused because another evaluator created one of its new entities first (TOBS-236): the next attempt resolves
+        // that entity from the store and uses its id (a number reserved for a version it created is then left as a gap).
         var reservedSequences = new Dictionary<(Guid Service, string Version), long>();
         return await WriteConflictRetry.RunAsync(
             token => AdmitAsync(item, resources, reservedSequences, telemetryOnly: false, token),
-            ex => ex is IssueWriteConflictException,
+            ex => ex is IssueWriteConflictException or EntityProvisionConflictException,
             MaxIssueWriteAttempts,
             ct,
             (failedAttempt, token) =>
@@ -373,7 +385,7 @@ public sealed partial class IngestEvaluator(
         // A lightweight session rather than a query-only one, used for reads only: it records the stored version of
         // each document it loads, which the Issue projection hands to the sink (TOBS-73). It is never saved.
         await using var read = _store.LightweightSession();
-        var resolver = new BatchResolver(read, _sequences, reservedSequences);
+        var resolver = new BatchResolver(read, _sequences, reservedSequences, _entities);
         var issueProjector = new IssueProjector(read);
 
         // Validate the trust-root Project and service grain of each resource. One that fails is quarantined on its
@@ -594,6 +606,9 @@ public sealed partial class IngestEvaluator(
         await _sink.WriteAsync(batch, ct);
         if (telemetryOnly)
             return new ItemOutcome(Admitted: pending.Count > 0, Quarantined: 0);
+        // The new entities are in the store now: from here on they resolve from the cache (TOBS-236). A telemetry-only
+        // batch carries none, so whatever its resolver made up for an entity it did not find is never cached.
+        resolver.Committed();
 
         if (sanitized > 0)
             LogSanitized(item.Envelope.ReceiptId, sanitized);
