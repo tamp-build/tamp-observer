@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activityHistogram, idleStretches, isUserActivity, markersFromRows, nextErrorOffset, IDLE_THRESHOLD_MS } from "./timeline";
+import { activityHistogram, clampOffset, idleStretches, isUserActivity, markersFromRows, nextErrorOffset, playOffset, replayerOffset, END_NUDGE_MS, IDLE_THRESHOLD_MS } from "./timeline";
 import type { EventRow, RrEvent } from "./events";
 
 function row(atMs: number, kind: EventRow["kind"], extra: Partial<EventRow> = {}): EventRow {
@@ -93,5 +93,38 @@ describe("nextErrorOffset", () => {
     expect(nextErrorOffset(offsets, 9000, 1)).toBeNull();
     expect(nextErrorOffset(offsets, 9000, -1)).toBe(5000);
     expect(nextErrorOffset(offsets, 1000, -1)).toBeNull();
+  });
+});
+
+describe("seek offsets (TOBS-240)", () => {
+  it("keeps the playhead on the track", () => {
+    expect(clampOffset(-50, 8000)).toBe(0);
+    expect(clampOffset(4000, 8000)).toBe(4000);
+    expect(clampOffset(9000, 8000)).toBe(8000);
+  });
+  it("hands the Replayer one millisecond past the end, so the last event (at the total length) is applied", () => {
+    expect(replayerOffset(8000, 8000)).toBe(8000 + END_NUDGE_MS);
+    // Past the end clamps to the end first, then nudges once.
+    expect(replayerOffset(8000 + 60_000, 8000)).toBe(8001);
+  });
+  it("leaves every other seek alone", () => {
+    expect(replayerOffset(0, 8000)).toBe(0);
+    expect(replayerOffset(-10, 8000)).toBe(0);
+    expect(replayerOffset(3500, 8000)).toBe(3500);
+    expect(replayerOffset(7999, 8000)).toBe(7999);
+  });
+  it("applies the last event exactly when the playhead is at the end, matching rrweb's strictly-before rule", () => {
+    const first = 1_000_000;
+    const stamps = [first, first + 2500, first + 8000];
+    const applied = (ms: number) => stamps.filter((t) => t < first + replayerOffset(ms, 8000)).length;
+    expect(applied(8000)).toBe(3);
+    expect(applied(7999)).toBe(2);
+    expect(applied(2500)).toBe(1);
+  });
+  it("plays from the playhead, and from the start once playback has reached the end", () => {
+    expect(playOffset(3500, 8000)).toBe(3500);
+    expect(playOffset(0, 8000)).toBe(0);
+    expect(playOffset(8000, 8000)).toBe(0);
+    expect(playOffset(9000, 8000)).toBe(0);
   });
 });

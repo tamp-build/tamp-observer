@@ -94,3 +94,25 @@ export function nextErrorOffset(offsets: number[], currentMs: number, dir: 1 | -
   const hit = dir === 1 ? sorted.find((o) => o > currentMs + slackMs) : sorted.reverse().find((o) => o < currentMs - slackMs);
   return hit ?? null;
 }
+
+/** rrweb's Replayer applies only the events strictly before the offset it is given (TOBS-240). */
+export const END_NUDGE_MS = 1;
+
+/** A playhead offset kept on the track: 0 to the total length. */
+export function clampOffset(ms: number, totalMs: number): number {
+  return Math.max(0, Math.min(totalMs, ms));
+}
+
+/** The offset to hand the Replayer for a playhead at `ms`. rrweb applies only the events strictly before the offset,
+ *  and the recording's last event sits exactly at the total length, so a seek to the end goes one millisecond past
+ *  it: otherwise the final frame is never shown. Everywhere else the offset is the playhead's own. */
+export function replayerOffset(ms: number, totalMs: number): number {
+  const t = clampOffset(ms, totalMs);
+  return t >= totalMs ? totalMs + END_NUDGE_MS : t;
+}
+
+/** Where Play starts from a playhead at `ms`: from the start once playback has reached the end, as a video player
+ *  replays, else from the playhead. */
+export function playOffset(ms: number, totalMs: number): number {
+  return clampOffset(ms, totalMs) >= totalMs ? 0 : replayerOffset(ms, totalMs);
+}

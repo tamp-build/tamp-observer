@@ -45,7 +45,8 @@ window.fixture = {
 
   /** Change the page after the first snapshot, so every masked kind also goes through rrweb's incremental events. The
    *  steps are spaced out so the recording has a timeline to seek along. Then #fixture-done, which the player check
-   *  looks for after seeking, and last #fixture-end, so the check knows the whole recording has landed once it sees it.
+   *  looks for after seeking, and last #fixture-end, so the check knows the whole recording has landed once it sees it
+   *  (and, as the recording's last event, that the player shows it at the end of the track, TOBS-240).
    *  Every level keeps both (ids). */
   async mutate() {
     const dynamic = document.getElementById("dynamic");

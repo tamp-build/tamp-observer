@@ -270,8 +270,29 @@ public sealed class ReplayMaskingBrowserTests(BrowserHost host, ITestOutputHelpe
             await frame.Locator("#" + Markers.DoneSentinel).WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Attached, Timeout = 15_000 });
             var after = await seek.GetAttributeAsync("aria-valuenow");
             Assert.True(int.Parse(after!) > int.Parse(before!), $"Seeking did not move the playhead ({before} s to {after} s).");
+
+            // TOBS-240: the very end of the track shows the page's last change. Drag the playhead past the right edge, as a
+            // person scrubs to the end: the seek lands on the total length, and the recording's last event (#fixture-end,
+            // the last thing the page did) is applied, where a seek to exactly the total length used to leave it out.
+            await DragPastEndAsync(page, seek);
+            await AssertShowsEndAsync(page, frame, "seeking to the end");
+
+            // And the natural end: seek back to three quarters of the track (before the page's last change), play to the
+            // end, and the frame shows the last change while the time readout follows playback to the total length.
+            box = await seek.BoundingBoxAsync() ?? throw new InvalidOperationException("The seek track has no box.");
+            await seek.ClickAsync(new LocatorClickOptions { Position = new Position { X = box.Width * 0.75f, Y = box.Height / 2 } });
+            await frame.Locator("#" + Markers.EndSentinel).WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Detached, Timeout = 15_000 });
+            var play = page.GetByRole(AriaRole.Button, new PageGetByRoleOptions { Name = "Play", Exact = true });
+            await play.ClickAsync();
+            // Playing (the button reads Pause), then finished (it reads Play again).
+            await page.GetByRole(AriaRole.Button, new PageGetByRoleOptions { Name = "Pause", Exact = true })
+                .WaitForAsync(new LocatorWaitForOptions { Timeout = 5_000 });
+            await play.WaitForAsync(new LocatorWaitForOptions { Timeout = 30_000 });
+            await AssertShowsEndAsync(page, frame, "playing to the end");
+
             await page.ScreenshotAsync(new PageScreenshotOptions { Path = shot, FullPage = true });
-            output.WriteLine($"{recorded.Level}: the player rendered the recording and seeked from {before} s to {after} s.");
+            output.WriteLine($"{recorded.Level}: the player rendered the recording, seeked from {before} s to {after} s, and showed the "
+                + "page's last change at the end of the track, by seeking and by playing.");
         }
         catch
         {
@@ -279,6 +300,36 @@ public sealed class ReplayMaskingBrowserTests(BrowserHost host, ITestOutputHelpe
             output.WriteLine($"SPA console:\n{string.Join("\n", console)}");
             throw;
         }
+    }
+
+    /// <summary>Press on the track and drag the pointer well past its right edge before releasing. The track captures the
+    /// pointer, so the release still lands on it and the seek clamps to the total length.</summary>
+    private static async Task DragPastEndAsync(IPage page, ILocator seek)
+    {
+        await seek.ScrollIntoViewIfNeededAsync();
+        var box = await seek.BoundingBoxAsync() ?? throw new InvalidOperationException("The seek track has no box.");
+        var y = box.Y + box.Height / 2;
+        await page.Mouse.MoveAsync(box.X + box.Width / 2, y);
+        await page.Mouse.DownAsync();
+        await page.Mouse.MoveAsync(box.X + box.Width + 60, y, new MouseMoveOptions { Steps = 5 });
+        await page.Mouse.UpAsync();
+    }
+
+    /// <summary>The frame holds the page's last change (#fixture-end) and the time readout reads the total length.</summary>
+    private static async Task AssertShowsEndAsync(IPage page, IFrameLocator frame, string how)
+    {
+        try
+        {
+            await frame.Locator("#" + Markers.EndSentinel).WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Attached, Timeout = 10_000 });
+        }
+        catch (TimeoutException)
+        {
+            throw new Xunit.Sdk.XunitException($"After {how}, the frame does not show the page's last change (#{Markers.EndSentinel}).");
+        }
+        var time = page.Locator(".controls .time");
+        var at = (await time.Locator("strong").TextContentAsync())?.Trim();
+        var total = (await time.Locator(".muted").TextContentAsync())?.Trim().TrimStart('/').Trim();
+        Assert.True(at == total, $"After {how}, the time readout reads {at}, not the total length {total}.");
     }
 
     /// <summary>Hand the SPA a completed login the way oidc-client-ts stores one (key oidc.user:&lt;authority&gt;:&lt;client
