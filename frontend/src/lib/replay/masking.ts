@@ -23,6 +23,7 @@
 import type { components } from "../api/schema";
 import { scrubText } from "./capture";
 import { neutralizeCssUrls } from "./css-urls";
+import { ingestDeadline } from "../ingestBudget";
 
 export type MaskingLevel = "strict" | "default" | "inputs";
 
@@ -512,13 +513,18 @@ export async function resolveMaskingLevel(
   fetchImpl: typeof fetch = (...args) => fetch(...args),
 ): Promise<MaskingLevel> {
   if (requested === "strict") return "strict";
+  // The app's fetch patch adds no default timeout to the app's own telemetry (TOBS-222), so the read sets its own: a
+  // policy that never answers would otherwise hold recording back for good.
+  const deadline = ingestDeadline(0);
   try {
-    const res = await fetchImpl(policyUrl, { headers: { "X-Tamp-Project-Key": projectKey } });
+    const res = await fetchImpl(policyUrl, { headers: { "X-Tamp-Project-Key": projectKey }, signal: deadline.signal });
     if (!res.ok) return "strict";
     const policy = (await res.json()) as ReplayPolicy;
     const floor = parseMaskingLevel(policy?.minimumMaskingLevel);
     return floor ? stricterLevel(requested, floor) : "strict";
   } catch {
     return "strict";
+  } finally {
+    deadline.clear();
   }
 }

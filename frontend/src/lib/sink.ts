@@ -3,6 +3,7 @@ import { loadConfig } from "./config";
 import { currentSessionId } from "./replay/recorder";
 import { scrubUrl } from "./replay/capture";
 import { isOwnIngest } from "./observability";
+import { byteLength, clip, fitBatch, ingestDeadline, RELAY_KEEPALIVE_BUDGET_BYTES } from "./ingestBudget";
 
 // The backend sink: forwards captured errors to tamp-observer itself via the /ingest/client relay, so the
 // platform observes its own frontend and the errors correlate to session replay (tamp.session.id) and the
@@ -13,6 +14,18 @@ const INGEST_URL = (import.meta.env.VITE_API_BASE ?? "") + "/ingest/client";
 const FLUSH_MS = 5000;
 const MAX_BATCH = 25;
 const MAX_QUEUE = 100;
+
+// Size (TOBS-222). The batch sent as the page is hidden goes keepalive, so it can outlive the page, and the browser
+// refuses a keepalive request outright once the page's keepalive bodies in flight pass 64 KiB. The replay recorder
+// takes 48 KiB of that, so a hide-time batch is cut to the encoded bytes that fit the relay's 16 KiB share
+// (RELAY_KEEPALIVE_BUDGET_BYTES, less any hide-time batch of ours still in flight), oldest first. What does not fit
+// stays in the queue: sent with the next regular flush if the page lives on (a tab switch), lost if it unloads, since
+// the queue lives in memory only. To make a lost tail rare, every event leaves with its message and stack clipped,
+// so a long stack cannot take a batch's whole share on its own. The in-app error list keeps them in full.
+/** Longest message sent, in characters (the last one an ellipsis when clipped). */
+export const MAX_MESSAGE = 1000;
+/** Longest stack sent, in characters: about forty frames of a minified bundle. */
+export const MAX_STACK = 4000;
 
 export interface ClientEventPayload {
   kind: string;
@@ -66,35 +79,50 @@ export function toPayload(e: AppError): ClientEventPayload {
   return {
     kind: e.kind,
     level: LEVEL_BY_KIND[e.kind],
-    message: e.message,
+    message: clip(e.message, MAX_MESSAGE),
     // Scrubbed before it leaves (TOBS-110): no query string or fragment, which can carry search terms or OIDC
     // parameters; a same-origin URL becomes its path, a cross-origin one keeps its origin. The in-app error list
     // keeps the full URL. Paths stay readable: they are the observer's own routes, needed to debug it.
     url: e.url ? scrubUrl(e.url, location.origin) : undefined,
     status: e.status,
-    stack: e.stack,
+    stack: e.stack === undefined ? undefined : clip(e.stack, MAX_STACK),
     atUnixMs: Date.parse(e.at) || Date.now(),
   };
 }
 
+// Bytes of hide-time batches in flight, against RELAY_KEEPALIVE_BUDGET_BYTES (hidden, then pagehide, can send two).
+let keepaliveBytes = 0;
+
+/** Send up to one batch. A keepalive batch (the page is being hidden) is cut to what fits the relay's share of the
+ *  keepalive allowance; when not even the oldest event fits, nothing is sent and the queue waits for a regular flush. */
 async function flush(useKeepalive = false): Promise<void> {
   if (queue.length === 0 || !projectKey) return;
-  const batch = queue.slice(0, MAX_BATCH);
-  queue = queue.slice(MAX_BATCH);
+  const envelope = { sessionId: currentSessionId(), userAgent: navigator.userAgent };
+  const fitted = useKeepalive
+    ? fitBatch(envelope, queue, MAX_BATCH, RELAY_KEEPALIVE_BUDGET_BYTES - keepaliveBytes)
+    : undefined;
+  if (fitted?.take === 0) return;
+  const batch = queue.slice(0, fitted?.take ?? MAX_BATCH);
+  queue = queue.slice(batch.length);
+  const body = fitted?.body ?? JSON.stringify({ ...envelope, events: batch });
+  const bytes = fitted?.bytes ?? byteLength(body);
+  // The fetch patch leaves the app's own telemetry to set its deadline (TOBS-222): one scaled to the body.
+  const deadline = ingestDeadline(bytes);
+  if (useKeepalive) keepaliveBytes += bytes;
   try {
     await fetch(INGEST_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Tamp-Project-Key": projectKey },
-      body: JSON.stringify({
-        sessionId: currentSessionId(),
-        userAgent: navigator.userAgent,
-        events: batch,
-      }),
+      body,
       keepalive: useKeepalive,
+      signal: deadline.signal,
     });
   } catch {
     // Network blip: requeue (bounded) for the next flush. Never report this failure (would feed the sink).
     queue = batch.concat(queue).slice(0, MAX_QUEUE);
+  } finally {
+    deadline.clear();
+    if (useKeepalive) keepaliveBytes -= bytes;
   }
 }
 

@@ -19,6 +19,7 @@ import {
   type MaskingLevel,
 } from "./masking";
 import { EMPTY_CSS_URL } from "./css-urls";
+import { INGEST_TIMEOUT_FLOOR_MS } from "../ingestBudget";
 
 function el(html: string, selector: string): HTMLElement {
   const host = document.createElement("div");
@@ -173,7 +174,7 @@ describe("resolveMaskingLevel", () => {
   it("asks the project's policy with the project key and records at the stricter level", async () => {
     const advisory = reply({ minimumMaskingLevel: "inputs", enforced: false });
     expect(await resolveMaskingLevel("default", "/ingest/replay/policy", "k", advisory)).toBe("default");
-    expect(advisory).toHaveBeenCalledWith("/ingest/replay/policy", { headers: { "X-Tamp-Project-Key": "k" } });
+    expect(advisory).toHaveBeenCalledWith("/ingest/replay/policy", { headers: { "X-Tamp-Project-Key": "k" }, signal: expect.any(AbortSignal) });
     expect(await resolveMaskingLevel("inputs", "/p", "k", reply({ minimumMaskingLevel: "inputs" }))).toBe("inputs");
     expect(await resolveMaskingLevel("inputs", "/p", "k", reply({ minimumMaskingLevel: "default" }))).toBe("default");
     expect(await resolveMaskingLevel("default", "/p", "k", reply({ minimumMaskingLevel: "strict", enforced: true }))).toBe("strict");
@@ -196,6 +197,21 @@ describe("resolveMaskingLevel", () => {
       throw new TypeError("network");
     });
     expect(await resolveMaskingLevel("default", "/p", "k", offline)).toBe("strict");
+  });
+
+  it("gives up on a policy read that never answers at the floor deadline, and fails closed (TOBS-222)", async () => {
+    vi.useFakeTimers();
+    try {
+      const hung = vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))),
+      );
+      const level = resolveMaskingLevel("default", "/p", "k", hung as unknown as typeof fetch);
+      await vi.advanceTimersByTimeAsync(INGEST_TIMEOUT_FLOOR_MS);
+      expect(await level).toBe("strict");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("uses the global fetch by default", async () => {

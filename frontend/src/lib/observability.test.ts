@@ -101,6 +101,23 @@ describe("fetch patch", () => {
     expect(fetchMock.mock.calls[1][1].signal).toBe(own);
   });
 
+  // TOBS-222: a flat 15 s timed a large replay chunk out on every attempt. The app's own uploads carry a deadline scaled
+  // to their body, set by the sender, which the patch must neither replace nor shorten.
+  it("adds no default timeout to the app's own telemetry, leaving the sender's deadline in place", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 202 }));
+    const deadline = new AbortController().signal;
+    const chunk = new Request("http://localhost:3000/ingest/replay", { method: "POST", body: "{}", signal: deadline });
+
+    await fetch(chunk);
+    await fetch("/ingest/client", { method: "POST", body: "{}", keepalive: true });
+    await fetch("/ingest/client", { method: "POST", body: "{}", signal: deadline });
+
+    expect(fetchMock.mock.calls[0][0]).toBe(chunk);
+    expect(fetchMock.mock.calls[0][1]).toBeUndefined();
+    expect(fetchMock.mock.calls[1][1]).not.toHaveProperty("signal");
+    expect(fetchMock.mock.calls[2][1].signal).toBe(deadline);
+  });
+
   it("turns a same-origin API network failure into a 503 so callers never hang on a throw", async () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
 

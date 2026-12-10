@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { toPayload } from "./sink";
+import { MAX_MESSAGE, MAX_STACK, toPayload } from "./sink";
+import { byteLength, ingestTimeoutMs, RELAY_KEEPALIVE_BUDGET_BYTES } from "./ingestBudget";
 import type { AppError, ErrorKind } from "./stores/errors.svelte";
 
 const cfg = vi.hoisted(() => ({ clientProjectKey: "" }));
@@ -75,6 +76,19 @@ describe("toPayload passthrough", () => {
     for (const kind of ["render", "script", "unhandled", "server"] as ErrorKind[]) {
       expect(toPayload(error(kind, { stack: "TypeError: x\n    at f" })), kind).not.toHaveProperty("exceptionType");
     }
+  });
+
+  it("clips a long message and stack to their documented limits, marking the cut (TOBS-222)", () => {
+    const p = toPayload(error("script", { message: "m".repeat(MAX_MESSAGE * 3), stack: "s".repeat(MAX_STACK * 3) }));
+
+    expect(p.message).toHaveLength(MAX_MESSAGE);
+    expect(p.message.endsWith("\u2026")).toBe(true);
+    expect(p.stack).toHaveLength(MAX_STACK);
+    expect(p.stack!.endsWith("\u2026")).toBe(true);
+    // At the limit nothing is cut.
+    const exact = toPayload(error("script", { message: "m".repeat(MAX_MESSAGE), stack: "s".repeat(MAX_STACK) }));
+    expect(exact.message).toBe("m".repeat(MAX_MESSAGE));
+    expect(exact.stack).toBe("s".repeat(MAX_STACK));
   });
 
   it("parses the captured timestamp", () => {
@@ -220,6 +234,73 @@ describe("installClientSink", () => {
     expect(fetchMock.mock.calls.map((c) => c[1].keepalive)).toEqual([true, true]);
     expect(sentEvents(0).map((e) => e.message)).toEqual(["on hide"]);
     expect(sentEvents(1).map((e) => e.message)).toEqual(["on pagehide"]);
+  });
+
+  // TOBS-222: the browser refuses a keepalive request whole once the page's keepalive bodies pass 64 KiB, and the
+  // replay recorder takes 48 KiB of that. A hide-time batch is cut to the relay's share; the rest waits in memory.
+  describe("on the way out", () => {
+    const hide = () => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const bodyBytes = (call: number) => byteLength(fetchMock.mock.calls[call][1].body as string);
+    // Under MAX_BATCH events, so no early regular flush; together far over the relay's share.
+    const captureMany = (n: number) => {
+      for (let i = 0; i < n; i++) capture(`m${i}`, { kind: "script", stack: `${i}`.padEnd(3000, "x") });
+    };
+
+    it("sends only what fits the relay's keepalive share, oldest first, and the rest with the next flush", async () => {
+      await sink.installClientSink();
+      captureMany(20);
+
+      hide();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1].keepalive).toBe(true);
+      expect(bodyBytes(0)).toBeLessThanOrEqual(RELAY_KEEPALIVE_BUDGET_BYTES);
+      const first = sentEvents(0).map((e) => e.message);
+      expect(first.length).toBeGreaterThan(0);
+      expect(first.length).toBeLessThan(20);
+      // The body is exactly what the relay expects, just shorter.
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toMatchObject({ sessionId: "sess-1" });
+
+      // The page lived on (a tab switch): the remainder goes with the regular flush, in order, nothing lost.
+      await vi.advanceTimersByTimeAsync(5000);
+      const rest = fetchMock.mock.calls.slice(1).flatMap((_, i) => sentEvents(i + 1).map((e) => e.message));
+      expect([...first, ...rest]).toEqual(Array.from({ length: 20 }, (_, i) => `m${i}`));
+    });
+
+    it("keeps two hide-time batches in flight within the share together, sending nothing it cannot fit", async () => {
+      fetchMock.mockImplementation(() => new Promise(() => {})); // the first batch is still in flight
+      await sink.installClientSink();
+      captureMany(20);
+
+      hide();
+      window.dispatchEvent(new Event("pagehide"));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const sent = fetchMock.mock.calls.map((_, i) => bodyBytes(i));
+      expect(sent.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(RELAY_KEEPALIVE_BUDGET_BYTES);
+      expect(fetchMock.mock.calls.every((c) => c[1].keepalive === true)).toBe(true);
+    });
+
+    it("bounds every relay post by a deadline scaled to its body, and requeues a batch that misses it", async () => {
+      fetchMock.mockImplementationOnce(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason))),
+      );
+      await sink.installClientSink();
+      capture("slow");
+
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+      await vi.advanceTimersByTimeAsync(ingestTimeoutMs(bodyBytes(0)));
+      expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(sentEvents(fetchMock.mock.calls.length - 1).map((e) => e.message)).toEqual(["slow"]);
+    });
   });
 
   it("ignores a visibility change that is not a hide", async () => {

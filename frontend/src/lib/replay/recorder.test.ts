@@ -564,6 +564,153 @@ describe("startRecording", () => {
       rec.stop();
     });
 
+    // Retry-After as an HTTP date (TOBS-222): the wait is the time until that date, capped like any other, and a date
+    // already past (or unreadable) leaves the ordinary backoff in charge.
+    it.each([
+      ["30 s ahead", 30_000, 30_000],
+      ["beyond the cap", 10 * 60_000, "max"],
+      ["already past", -30_000, "base"],
+    ] as const)("honours a Retry-After HTTP date %s", async (_label, aheadMs, expected) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
+        const { rec, RETRY_BASE_MS, RETRY_MAX_MS } = await started();
+        const retryAt = new Date(Date.now() + aheadMs).toUTCString();
+        answer = () => new Response("{}", { status: 503, headers: { "Retry-After": retryAt } });
+
+        event(1);
+        intervalTick()();
+        await vi.waitFor(() => expect(timeouts()).toHaveLength(1));
+        const delay = lastTimeout()[1];
+        if (expected === "max") expect(delay).toBe(RETRY_MAX_MS);
+        else if (expected === "base") expect(delay).toBeLessThanOrEqual(RETRY_BASE_MS);
+        else {
+          // The time left until that date. Waiting for the send moves the fake clock on a little (vi.waitFor advances
+          // fake timers as it polls), so allow for it; the ordinary backoff alone could not exceed RETRY_BASE_MS.
+          expect(delay).toBeLessThanOrEqual(expected);
+          expect(delay).toBeGreaterThan(expected - 1000);
+        }
+        rec.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // Deadlines (TOBS-222): a send is bounded by a deadline scaled to its body, not the fetch patch's flat 15 s, and a
+    // chunk that keeps missing it is not resent forever.
+    describe("deadlines", () => {
+      let aborted: number;
+      let hanging: boolean;
+
+      /** A front door that never answers while `hanging`: each send hangs until its deadline aborts it. */
+      function hang(): void {
+        aborted = 0;
+        hanging = true;
+        vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+          const text = input instanceof Request ? await input.text() : String(init?.body ?? "");
+          const signal = input instanceof Request ? input.signal : init?.signal;
+          replayPosts.push((JSON.parse(text) as { events: { data: { n: number } }[] }).events.map((e) => e.data.n));
+          keepalives.push(input instanceof Request ? input.keepalive : init?.keepalive === true);
+          if (!hanging) return new Response("{}", { status: 202 });
+          return new Promise<Response>((_resolve, reject) =>
+            signal!.addEventListener("abort", () => {
+              aborted += 1;
+              reject(new DOMException("aborted", "AbortError"));
+            }),
+          );
+        });
+      }
+
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it("scales the deadline to the chunk, so a large chunk is not cut off at the flat default", async () => {
+        const { rec } = await started();
+        const { INGEST_TIMEOUT_FLOOR_MS, ingestTimeoutMs } = await import("../ingestBudget");
+        hang();
+
+        bigEvent(1, 512 * 1024);
+        intervalTick()();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(replayPosts).toHaveLength(1);
+        expect(keepalives).toEqual([false]); // far over the keepalive share
+
+        await vi.advanceTimersByTimeAsync(INGEST_TIMEOUT_FLOOR_MS);
+        expect(aborted).toBe(0);
+        await vi.advanceTimersByTimeAsync(ingestTimeoutMs(512 * 1024 + 1024) - INGEST_TIMEOUT_FLOOR_MS);
+        expect(aborted).toBe(1);
+        // A missed deadline is a retry with the usual backoff, never an immediate resend.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(timeouts()).toHaveLength(1);
+        expect(replayPosts).toHaveLength(1);
+        rec.stop();
+      });
+
+      it("drops a chunk that misses its deadline MAX_CHUNK_TIMEOUTS times, backing off between tries", async () => {
+        const { rec, RETRY_BASE_MS } = await started();
+        const { MAX_CHUNK_TIMEOUTS } = await import("./recorder");
+        const { INGEST_TIMEOUT_CEILING_MS } = await import("../ingestBudget");
+        hang();
+
+        event(1);
+        intervalTick()();
+        for (let attempt = 1; attempt <= MAX_CHUNK_TIMEOUTS; attempt++) {
+          await vi.advanceTimersByTimeAsync(INGEST_TIMEOUT_CEILING_MS);
+          expect(aborted).toBe(attempt);
+          // Every miss, the last one too, waits out the backoff before the next send.
+          expect(timeouts()).toHaveLength(attempt);
+          expect(lastTimeout()[1]).toBeLessThanOrEqual(Math.min(60_000, RETRY_BASE_MS * 2 ** (attempt - 1)));
+          expect(replayPosts).toHaveLength(attempt);
+          if (attempt < MAX_CHUNK_TIMEOUTS) lastTimeout()[0]();
+        }
+        expect(rec.droppedChunks).toBe(1);
+        // A slow link is not a keepalive refusal: the sends stayed keepalive throughout.
+        expect(keepalives).toEqual(Array(MAX_CHUNK_TIMEOUTS).fill(true));
+
+        // The front door answers again: the next chunk goes, the dropped one is not resent.
+        hanging = false;
+        event(2);
+        lastTimeout()[0]();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(replayPosts).toEqual([...Array(MAX_CHUNK_TIMEOUTS).fill([1]), [2]]);
+        expect(rec.droppedChunks).toBe(1);
+        rec.stop();
+      });
+
+      it("starts the count afresh for each chunk", async () => {
+        const { rec } = await started();
+        const { MAX_CHUNK_TIMEOUTS } = await import("./recorder");
+        const { INGEST_TIMEOUT_CEILING_MS } = await import("../ingestBudget");
+        hang();
+
+        // Two chunks each one miss short of the cap: together over it, yet neither is dropped.
+        const missShortOfCap = async () => {
+          for (let attempt = 1; attempt < MAX_CHUNK_TIMEOUTS; attempt++) {
+            await vi.advanceTimersByTimeAsync(INGEST_TIMEOUT_CEILING_MS);
+            hanging = attempt < MAX_CHUNK_TIMEOUTS - 1;
+            lastTimeout()[0]();
+          }
+          await vi.advanceTimersByTimeAsync(0);
+        };
+        event(1);
+        intervalTick()();
+        await missShortOfCap();
+        hanging = true;
+        event(2);
+        intervalTick()();
+        await missShortOfCap();
+
+        expect(aborted).toBe(2 * (MAX_CHUNK_TIMEOUTS - 1));
+        expect(rec.droppedChunks).toBe(0);
+        expect(replayPosts).toEqual([...Array(MAX_CHUNK_TIMEOUTS).fill([1]), ...Array(MAX_CHUNK_TIMEOUTS).fill([2])]);
+        rec.stop();
+      });
+    });
+
     it("stops listening for hide once stopped", async () => {
       const { rec } = await started();
       rec.stop();
