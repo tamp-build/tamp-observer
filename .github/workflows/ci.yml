@@ -100,9 +100,11 @@ jobs:
           restore-keys: |
             nuget-${{ runner.os }}-
 
-      # Compile (emits the OpenAPI doc) -> npm ci -> regen typed client -> svelte-check -> vite build.
+      # Compile (emits the OpenAPI doc) -> npm ci -> regen typed client -> svelte-check -> vite build, then check the
+      # built SPA against ADR 0014: no WebAssembly anywhere in it, and the initial JS and CSS within their gzip budget
+      # (FrontendBundleCheck, TOBS-216).
       - name: Build frontend (dogfood Tamp.Npm)
-        run: dotnet run --project build -- FrontendBuild
+        run: dotnet run --project build -- FrontendBuild FrontendBundleCheck
 
       # The Blazor connector's browser module is bundled from the frontend sources and committed (the .NET lanes
       # pack it without Node). Rebuild it and fail if the committed copy is stale.
