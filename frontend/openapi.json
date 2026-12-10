@@ -4120,6 +4120,12 @@
                 "$ref": "#/components/schemas/ChannelTestView"
               }
             ]
+          },
+          "useSsl": {
+            "type": [
+              "null",
+              "boolean"
+            ]
           }
         }
       },
@@ -6972,6 +6978,10 @@
               "null",
               "string"
             ]
+          },
+          "clearWebhookUrl": {
+            "type": "boolean",
+            "default": false
           }
         }
       },
@@ -7020,6 +7030,10 @@
           "clearPassword": {
             "type": "boolean",
             "default": false
+          },
+          "useSsl": {
+            "type": "boolean",
+            "default": true
           }
         }
       },
@@ -7433,6 +7447,10 @@
               "null",
               "string"
             ]
+          },
+          "clearBotToken": {
+            "type": "boolean",
+            "default": false
           }
         }
       },

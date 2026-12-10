@@ -485,8 +485,8 @@ public sealed class ChannelMapperTests
         },
     };
 
-    private static ChannelConfigUpdate Login(string? username, string? password = null, bool clearPassword = false) =>
-        new(new SmtpUpdate(true, "relay.internal:587", "o@x.internal", "ops@x.internal", username, password, clearPassword), null, null);
+    private static ChannelConfigUpdate Login(string? username, string? password = null, bool clearPassword = false, bool useSsl = true) =>
+        new(new SmtpUpdate(true, "relay.internal:587", "o@x.internal", "ops@x.internal", username, password, clearPassword, useSsl), null, null);
 
     [Fact]
     public void The_smtp_password_is_reported_only_as_set_and_the_username_is_returned()
@@ -595,12 +595,163 @@ public sealed class ChannelMapperTests
     {
         // The channel would refuse to send the password over plaintext; the save is refused first, so no channel is
         // left configured that cannot send.
-        var errors = ChannelMapper.Validate(StoredSmtp(useSsl: false), Login("alerts", "pw"));
+        var errors = ChannelMapper.Validate(StoredSmtp(useSsl: false), Login("alerts", "pw", useSsl: false));
 
         Assert.Equal(["smtp.username"], errors.Keys);
-        Assert.Contains("TLS", Assert.Single(errors["smtp.username"]), StringComparison.Ordinal);
-        // Without a login the same relay still saves.
-        Assert.Empty(ChannelMapper.Validate(StoredSmtp(useSsl: false), Login(null)));
+        Assert.Contains("Turn TLS on", Assert.Single(errors["smtp.username"]), StringComparison.Ordinal);
+        // Without a login the same relay still saves, and turning TLS on in the same save as the login is fine.
+        Assert.Empty(ChannelMapper.Validate(StoredSmtp(useSsl: false), Login(null, useSsl: false)));
+        Assert.Empty(ChannelMapper.Validate(StoredSmtp(useSsl: false), Login("alerts", "pw", useSsl: true)));
+    }
+
+    // ---- 7. SMTP TLS (TOBS-221) ----
+
+    [Fact]
+    public void The_smtp_view_carries_the_tls_choice_and_the_reachback_channels_none()
+    {
+        var on = ChannelMapper.Build(StoredSmtp(), EnforcementMode.Advisory).Channels;
+        var off = ChannelMapper.Build(StoredSmtp(useSsl: false), EnforcementMode.Advisory).Channels;
+
+        Assert.True(on.Single(c => c.Type == "smtp").UseSsl);
+        Assert.False(off.Single(c => c.Type == "smtp").UseSsl);
+        Assert.All(on.Where(c => c.Type != "smtp"), c => Assert.Null(c.UseSsl));
+    }
+
+    [Fact]
+    public void Tls_is_on_unless_the_update_turns_it_off()
+    {
+        Assert.True(new SmtpUpdate(true, "relay.internal:25", "o@x.internal", "ops@x.internal").UseSsl);
+
+        var s = StoredSmtp();
+        Assert.Empty(ChannelMapper.Validate(s, Login(null, useSsl: false)));
+        ChannelMapper.Apply(s, Login(null, useSsl: false));
+        Assert.False(s.Smtp.UseSsl);
+        Assert.False(ChannelFactory.SmtpOptions(s).UseSsl);
+
+        ChannelMapper.Apply(s, Login(null));
+        Assert.True(s.Smtp.UseSsl);
+    }
+
+    [Fact]
+    public void Turning_tls_off_while_a_login_is_stored_is_refused_on_the_tls_field()
+    {
+        var stored = StoredSmtp("alerts", "stored-pw");
+
+        // The form posts the stored username and a blank password, which is the stored one.
+        var errors = ChannelMapper.Validate(stored, Login("alerts", useSsl: false));
+
+        Assert.Equal(["smtp.useSsl"], errors.Keys);
+        Assert.Contains("Clear the username and password first", Assert.Single(errors["smtp.useSsl"]), StringComparison.Ordinal);
+        // Turning TLS off in the same save that removes the login is fine.
+        Assert.Empty(ChannelMapper.Validate(stored, Login(null, clearPassword: true, useSsl: false)));
+    }
+
+    [Fact]
+    public void Adding_a_login_while_turning_tls_off_is_refused_on_the_tls_field()
+    {
+        var errors = ChannelMapper.Validate(StoredSmtp(), Login("alerts", "pw", useSsl: false));
+
+        Assert.Equal(["smtp.useSsl"], errors.Keys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Turning_tls_off_is_not_a_reachback_and_saves_under_enforcing(bool stored)
+    {
+        // SMTP is not reachback (ADR 0016, TOBS-215), so the TLS choice is editable under any mode; the login rule
+        // is the only thing that can refuse it.
+        var errors = ChannelMapper.Validate(StoredSmtp(useSsl: stored), Login(null, useSsl: false), EnforcementMode.Enforcing);
+
+        Assert.Empty(errors);
+        Assert.Equal(["smtp.useSsl"],
+            ChannelMapper.Validate(StoredSmtp("alerts", "pw"), Login("alerts", useSsl: false), EnforcementMode.Enforcing).Keys);
+    }
+
+    // ---- 8. clearing a reachback secret (TOBS-221) ----
+
+    [Fact]
+    public void ClearWebhookUrl_and_ClearBotToken_remove_the_stored_secrets()
+    {
+        var s = StoredReachback(enabled: false);
+        var update = new ChannelConfigUpdate(
+            null, new SlackUpdate(false, null, ClearWebhookUrl: true), new TelegramUpdate(false, null, "-100111", ClearBotToken: true));
+
+        Assert.Empty(ChannelMapper.Validate(s, update));
+        ChannelMapper.Apply(s, update);
+
+        Assert.Null(s.Slack.WebhookUrl);
+        Assert.False(s.Slack.Configured);
+        Assert.Null(s.Telegram.BotToken);
+        Assert.Equal("-100111", s.Telegram.ChatId);
+        var view = ChannelMapper.Build(s, EnforcementMode.Advisory).Channels;
+        Assert.False(view.Single(c => c.Type == "slack").Fields.Single(f => f.Key == "webhookUrl").Set);
+        Assert.False(view.Single(c => c.Type == "telegram").Fields.Single(f => f.Key == "botToken").Set);
+    }
+
+    [Fact]
+    public void Without_the_clear_flag_a_blank_reachback_secret_is_kept()
+    {
+        var s = StoredReachback(enabled: false);
+
+        ChannelMapper.Apply(s, new ChannelConfigUpdate(null, new SlackUpdate(false, " "), new TelegramUpdate(false, "", "-100111")));
+
+        Assert.Equal("https://hooks.example.test/services/T/B/old", s.Slack.WebhookUrl);
+        Assert.Equal("111:old", s.Telegram.BotToken);
+    }
+
+    [Fact]
+    public void A_new_reachback_secret_and_a_clear_in_one_write_is_refused_without_echoing_it()
+    {
+        var errors = ChannelMapper.Validate(StoredReachback(enabled: false), new ChannelConfigUpdate(
+            null,
+            new SlackUpdate(false, "https://hooks.example.test/SECRET", ClearWebhookUrl: true),
+            new TelegramUpdate(false, "222:SECRET", "-100111", ClearBotToken: true)));
+
+        Assert.Equal(["slack.webhookUrl", "telegram.botToken"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.All(errors.Values, v => Assert.Contains("not both", Assert.Single(v), StringComparison.Ordinal));
+        Assert.DoesNotContain(errors.Values.SelectMany(v => v), m => m.Contains("SECRET", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Clearing_the_secret_of_a_channel_that_stays_enabled_is_refused_on_its_toggle()
+    {
+        var errors = ChannelMapper.Validate(StoredReachback(enabled: true), new ChannelConfigUpdate(
+            null, new SlackUpdate(true, null, ClearWebhookUrl: true), new TelegramUpdate(true, null, "-100111", ClearBotToken: true)));
+
+        Assert.Equal(["slack.enabled", "telegram.enabled"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.Contains("Turn Slack off", Assert.Single(errors["slack.enabled"]), StringComparison.Ordinal);
+        Assert.Contains("Turn Telegram off", Assert.Single(errors["telegram.enabled"]), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Clearing_a_reachback_secret_is_a_tightening_and_saves_under_enforcing(bool storedEnabled)
+    {
+        // Under enforcing (the posture a locked instance is held at) clearing a webhook URL or bot token gives the
+        // channel nowhere to send, so it is allowed whatever the stored channel's state, as long as it ends up off.
+        var s = StoredReachback(storedEnabled);
+        var update = new ChannelConfigUpdate(
+            new SmtpUpdate(true, "relay.internal:25", "o@x.internal", "ops@x.internal"),
+            new SlackUpdate(false, null, ClearWebhookUrl: true),
+            new TelegramUpdate(false, null, "-100111", ClearBotToken: true));
+
+        Assert.Empty(ChannelMapper.Validate(s, update, EnforcementMode.Enforcing));
+        ChannelMapper.Apply(s, update);
+
+        Assert.Null(s.Slack.WebhookUrl);
+        Assert.Null(s.Telegram.BotToken);
+    }
+
+    [Fact]
+    public void Under_enforcing_a_clear_beside_a_new_reachback_secret_is_still_refused_as_a_loosening()
+    {
+        var errors = ChannelMapper.Validate(StoredReachback(enabled: false), new ChannelConfigUpdate(
+            null, new SlackUpdate(false, "https://hooks.example.test/services/T/B/new", ClearWebhookUrl: true), null),
+            EnforcementMode.Enforcing);
+
+        Assert.Equal("Refused under Enforcing mode: reachback channel.", Assert.Single(Assert.Single(errors).Value));
     }
 
     [Fact]

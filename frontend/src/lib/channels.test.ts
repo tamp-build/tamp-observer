@@ -10,7 +10,18 @@ vi.mock("./api/client", () => ({ api: { GET, PUT, POST } }));
 
 import { INVALID_NOTICE, errorKey, routingOutcome, saveOutcome, validationErrors } from "./channels";
 
-function view(login: { username?: string | null; passwordSet?: boolean } = {}) {
+type ViewOptions = {
+  username?: string | null;
+  passwordSet?: boolean;
+  useSsl?: boolean;
+  webhookSet?: boolean;
+  botTokenSet?: boolean;
+  // Mode refuses reachback; the reachback channels are shown unavailable, enabled as stored.
+  enforcing?: boolean;
+  reachbackEnabled?: boolean;
+};
+
+function view(login: ViewOptions = {}) {
   const f = (key: string, value: string | null, secret = false, set = false) => ({
     key,
     label: key,
@@ -19,20 +30,21 @@ function view(login: { username?: string | null; passwordSet?: boolean } = {}) {
     set,
     placeholder: null,
   });
-  const ch = (type: string, reachback: boolean, fields: ReturnType<typeof f>[]) => ({
+  const ch = (type: string, reachback: boolean, fields: ReturnType<typeof f>[], useSsl: boolean | null = null) => ({
     type,
     label: type,
     reachback,
     outsideHost: null,
-    allowedUnderMode: true,
-    enabled: false,
+    allowedUnderMode: !(reachback && login.enforcing),
+    enabled: reachback ? (login.reachbackEnabled ?? false) : false,
     configured: false,
     fields,
     lastTest: null,
+    useSsl,
   });
   return {
-    mode: "Advisory",
-    reachbackAllowed: true,
+    mode: login.enforcing ? "Enforcing" : "Advisory",
+    reachbackAllowed: !login.enforcing,
     channels: [
       ch("smtp", false, [
         f("host", "relay.internal"),
@@ -40,9 +52,9 @@ function view(login: { username?: string | null; passwordSet?: boolean } = {}) {
         f("to", "ops@x.internal"),
         f("username", login.username ?? null, false, !!login.username),
         f("password", null, true, login.passwordSet ?? false),
-      ]),
-      ch("slack", true, [f("webhookUrl", null, true)]),
-      ch("telegram", true, [f("botToken", null, true), f("chatId", null)]),
+      ], login.useSsl ?? true),
+      ch("slack", true, [f("webhookUrl", null, true, login.webhookSet ?? false)]),
+      ch("telegram", true, [f("botToken", null, true, login.botTokenSet ?? false), f("chatId", login.botTokenSet ? "-100123" : null)]),
     ],
     alertKinds: [],
     routing: [],
@@ -361,5 +373,121 @@ describe("Channels page", () => {
     expect(input("smtp.username").getAttribute("aria-describedby")).toBe(err.id);
     // What was typed is kept for another try.
     expect(input("smtp.password").value).toBe("pw");
+  });
+
+  // ---- SMTP TLS (TOBS-221) ----
+
+  function tick(name: string): void {
+    input(name).click();
+    flushSync();
+  }
+
+  it("shows TLS on by default and posts it with the SMTP section", async () => {
+    PUT.mockResolvedValue(ok(view()));
+    await render();
+
+    expect(input("smtp.useSsl").checked).toBe(true);
+    expect(host.querySelector(".hint")).toBeNull();
+    await save();
+
+    expect(PUT.mock.calls[0][1].body.smtp).toMatchObject({ useSsl: true });
+  });
+
+  it("shows a saved TLS-off relay as off and warns about it", async () => {
+    GET.mockResolvedValue(ok(view({ useSsl: false })));
+    await render();
+
+    expect(input("smtp.useSsl").checked).toBe(false);
+    expect(host.querySelector(".hint")?.textContent).toContain("A login is refused");
+  });
+
+  it("posts TLS off when the admin turns it off", async () => {
+    PUT.mockResolvedValue(ok(view({ useSsl: false })));
+    await render();
+
+    tick("smtp.useSsl");
+    await save();
+
+    expect(PUT.mock.calls[0][1].body.smtp).toMatchObject({ useSsl: false });
+    expect(input("smtp.useSsl").checked).toBe(false);
+  });
+
+  it("shows a refused TLS change next to the TLS control and keeps it off for another try", async () => {
+    GET.mockResolvedValue(ok(view({ username: "alerts", passwordSet: true })));
+    PUT.mockResolvedValue(refused({ "smtp.useSsl": ["TLS cannot be turned off while a login is set."] }));
+    await render();
+
+    tick("smtp.useSsl");
+    await save();
+
+    const err = host.querySelector('[data-field-error="smtp.useSsl"]')!;
+    expect(err.textContent).toContain("while a login is set");
+    expect(input("smtp.useSsl").getAttribute("aria-describedby")).toBe(err.id);
+    expect(input("smtp.useSsl").checked).toBe(false);
+  });
+
+  // ---- clearing a reachback secret (TOBS-221) ----
+
+  it("offers no clear control for a webhook URL or bot token that is not stored", async () => {
+    await render();
+
+    expect(host.querySelector('input[name="slack.clearWebhookUrl"]')).toBeNull();
+    expect(host.querySelector('input[name="telegram.clearBotToken"]')).toBeNull();
+  });
+
+  it("keeps the stored webhook URL and bot token unless a clear is ticked", async () => {
+    GET.mockResolvedValue(ok(view({ webhookSet: true, botTokenSet: true })));
+    PUT.mockResolvedValue(ok(view({ webhookSet: true, botTokenSet: true })));
+    await render();
+
+    await save();
+
+    const body = PUT.mock.calls[0][1].body;
+    expect(body.slack).toEqual({ enabled: false, webhookUrl: null, clearWebhookUrl: false });
+    expect(body.telegram).toEqual({ enabled: false, botToken: null, chatId: "-100123", clearBotToken: false });
+  });
+
+  it("clears the stored webhook URL and bot token when asked, and sends no new value with the clear", async () => {
+    GET.mockResolvedValue(ok(view({ webhookSet: true, botTokenSet: true })));
+    PUT.mockResolvedValue(ok(view()));
+    await render();
+
+    type("slack.webhookUrl", "https://typed-then-cleared");
+    type("telegram.botToken", "1:typed-then-cleared");
+    tick("slack.clearWebhookUrl");
+    tick("telegram.clearBotToken");
+    expect(input("slack.webhookUrl").disabled).toBe(true);
+    expect(input("slack.webhookUrl").value).toBe("");
+    expect(input("telegram.botToken").disabled).toBe(true);
+    await save();
+
+    const body = PUT.mock.calls[0][1].body;
+    expect(body.slack).toMatchObject({ webhookUrl: null, clearWebhookUrl: true });
+    expect(body.telegram).toMatchObject({ botToken: null, clearBotToken: true });
+  });
+
+  it("lets a refused-mode channel be cleared and turned off, but not turned on", async () => {
+    // Under enforcing the reachback cards are unavailable; clearing a secret and switching an enabled channel off are
+    // tightenings the server accepts, so those controls stay live while the destination inputs stay locked.
+    GET.mockResolvedValue(ok(view({ enforcing: true, reachbackEnabled: true, webhookSet: true, botTokenSet: true })));
+    PUT.mockResolvedValue(ok(view({ enforcing: true })));
+    await render();
+
+    expect(input("slack.webhookUrl").disabled).toBe(true);
+    expect(input("slack.clearWebhookUrl").disabled).toBe(false);
+    expect(input("telegram.clearBotToken").disabled).toBe(false);
+    expect(input("slack.enabled").disabled).toBe(false);
+    expect(input("smtp.useSsl").disabled).toBe(false);
+
+    tick("slack.enabled");
+    tick("slack.clearWebhookUrl");
+    await save();
+
+    expect(PUT.mock.calls[0][1].body.slack).toEqual({ enabled: false, webhookUrl: null, clearWebhookUrl: true });
+    // Saved, the channel is off under a refusing mode, so it cannot be switched back on.
+    await vi.waitFor(() => {
+      flushSync();
+      if (!input("slack.enabled").disabled) throw new Error("not re-hydrated yet");
+    });
   });
 });
