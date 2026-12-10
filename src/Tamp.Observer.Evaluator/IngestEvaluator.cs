@@ -322,6 +322,12 @@ public sealed partial class IngestEvaluator(
     public const string TierSwitchedOffReason =
         "the evaluator now runs without the telemetry tier (OBSERVER_SINK=postgres), and tier moves are upward only";
 
+    /// <summary>How the reason of every quarantine record for telemetry that never reached the telemetry tier begins
+    /// (TOBS-134, TOBS-206): the rest is <see cref="TierSwitchedOffReason"/> or why the raw bucket gave up on the item.
+    /// The only records <see cref="QuarantineReadmission"/> re-admits (TOBS-214).</summary>
+    public const string TelemetryNeverReachedTierPrefix =
+        "admitted to the system of record, but its telemetry never reached the telemetry tier: ";
+
     /// <summary>Quarantine the telemetry an item owed the tier (<see cref="QuarantineUnlandedTelemetryAsync"/>), then
     /// clear the receipt's mark (TOBS-206), so it no longer counts as owing and a later redelivery is acknowledged and
     /// nothing else. A crash in between delivers the item again, which quarantines nothing twice (the records are
@@ -356,7 +362,8 @@ public sealed partial class IngestEvaluator(
     /// <see cref="AdmittedBatch.TelemetryOnly"/> batch, with no Issue projected and nothing else in it.</summary>
     private async Task<ItemOutcome> AdmitAsync(
         RawBucketItem item, IReadOnlyList<ParsedResource> resources,
-        IDictionary<(Guid Service, string Version), long> reservedSequences, bool telemetryOnly, CancellationToken ct)
+        IDictionary<(Guid Service, string Version), long> reservedSequences, bool telemetryOnly, CancellationToken ct,
+        string? batchId = null, ICollection<int>? admittedIndexes = null)
     {
         // A lightweight session rather than a query-only one, used for reads only: it records the stored version of
         // each document it loads, which the Issue projection hands to the sink (TOBS-73). It is never saved.
@@ -399,6 +406,7 @@ public sealed partial class IngestEvaluator(
             }
 
             pending.Add((res, project, serviceName));
+            admittedIndexes?.Add(index);
         }
 
         // Resolve discovered entities and stamp the telemetry, accumulating a batch for the sink.
@@ -556,7 +564,8 @@ public sealed partial class IngestEvaluator(
         }
 
         // The bytes of the admitted resources only: those of a rejected resource are kept with its quarantine record.
-        rollup.AttributeBytes(rejected.Count == 0
+        // Re-admitted quarantined telemetry (TOBS-214) has no raw item, only its resources: their bytes, likewise.
+        rollup.AttributeBytes(rejected.Count == 0 && item.Payload.Length > 0
             ? item.Payload.Length
             : pending.Sum(p => (long)OtlpParser.EncodedSize(p.Res)));
         // New / regressed Issue alerts ride in the batch and are written to the alert outbox in the Issues' own
@@ -566,7 +575,7 @@ public sealed partial class IngestEvaluator(
         // The receipt is the batch id: the sink records it in the admission ledger in the same transaction (TOBS-134),
         // and the telemetry tier derives its deduplication tokens from it (TOBS-85).
         var batch = telemetryOnly
-            ? new AdmittedBatch([], [], [], spans, logs, [], rollup.Build(), BatchId: item.Envelope.ReceiptId, TelemetryOnly: true)
+            ? new AdmittedBatch([], [], [], spans, logs, [], rollup.Build(), BatchId: batchId ?? item.Envelope.ReceiptId, TelemetryOnly: true)
             : new AdmittedBatch(
                 resolver.NewServices, resolver.NewEnvironments, resolver.NewVersions, spans, logs,
                 issueProjector.Touched.ToList(), rollup.Build(), metrics, issueProjector.Versions,
@@ -584,6 +593,29 @@ public sealed partial class IngestEvaluator(
         if (pending.Count > 0)
             LogAdmitted(item.Envelope.ReceiptId, item.Envelope.Signal);
         return new ItemOutcome(Admitted: pending.Count > 0, Quarantined: rejected.Count);
+    }
+
+    /// <summary>
+    /// Write to the telemetry tier, and nowhere else, the telemetry of resources that were admitted to the system of
+    /// record and then quarantined because it never reached the tier (TOBS-214): the same telemetry
+    /// <see cref="CompleteTelemetryAsync"/> writes for a receipt still owing it, built the same way on the entities the
+    /// admission created, as one <see cref="AdmittedBatch.TelemetryOnly"/> batch through this evaluator's sink with
+    /// <paramref name="batchId"/> as its id (the telemetry tier derives its deduplication tokens from it). No Issue is
+    /// projected and nothing is written to the system of record, whose Issues and rollup counted it at admission.
+    /// <paramref name="envelope"/> stands for the raw item, which is gone: its receipt and received time are the
+    /// quarantine record's. Returns the positions in <paramref name="resources"/> that were written; one whose project
+    /// no longer exists, or that names no service, is not.
+    /// </summary>
+    public async Task<IReadOnlyList<int>> ReadmitTelemetryAsync(
+        RawEnvelope envelope, IReadOnlyList<ParsedResource> resources, string batchId, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        ArgumentNullException.ThrowIfNull(resources);
+        ArgumentException.ThrowIfNullOrEmpty(batchId);
+        var admitted = new List<int>(resources.Count);
+        await AdmitAsync(new RawBucketItem(envelope, [], Handle: batchId), resources,
+            new Dictionary<(Guid Service, string Version), long>(), telemetryOnly: true, ct, batchId, admitted);
+        return admitted;
     }
 
     // A copy of a record's attributes, stamped with how many of its characters were sanitized when there were any.
@@ -679,7 +711,7 @@ public sealed partial class IngestEvaluator(
         {
             resources = [];
         }
-        var reason = $"admitted to the system of record, but its telemetry never reached the telemetry tier: {givenUp}";
+        var reason = TelemetryNeverReachedTierPrefix + givenUp;
         if (resources.Count == 0)
         {
             // Not reachable for an item that was admitted (it parsed then); kept so the item is never dropped silently.

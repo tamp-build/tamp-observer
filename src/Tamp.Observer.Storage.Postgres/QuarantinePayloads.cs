@@ -165,4 +165,48 @@ public static class QuarantinePayloads
         return new QuarantinePayload(
             r.GetGuid(0), new DateTimeOffset(r.GetDateTime(1), TimeSpan.Zero), r.GetString(2), (byte[])r.GetValue(3));
     }
+
+    /// <summary>The kept payloads of the quarantine records <paramref name="ids"/>, by id, in one query; a record
+    /// with none kept is absent (TOBS-214). Empty when the table does not exist yet.</summary>
+    public static async Task<IReadOnlyDictionary<Guid, QuarantinePayload>> ReadManyAsync(
+        string connectionString, IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        var found = new Dictionary<Guid, QuarantinePayload>();
+        if (ids.Count == 0)
+            return found;
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using (var exists = new NpgsqlCommand("SELECT to_regclass(@t) IS NOT NULL", conn))
+        {
+            exists.Parameters.AddWithValue("t", QuarantinePayloadSchema.Qualified);
+            if (await exists.ExecuteScalarAsync(ct) is not true)
+                return found;
+        }
+        await using var cmd = new NpgsqlCommand(
+            $"SELECT id, quarantined_at, signal, payload FROM {QuarantinePayloadSchema.Qualified} WHERE id = ANY(@ids)", conn);
+        cmd.Parameters.AddWithValue("ids", ids.ToArray());
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            var payload = new QuarantinePayload(
+                r.GetGuid(0), new DateTimeOffset(r.GetDateTime(1), TimeSpan.Zero), r.GetString(2), (byte[])r.GetValue(3));
+            found[payload.Id] = payload;
+        }
+        return found;
+    }
+
+    /// <summary>Queue the removal of the quarantine records <paramref name="ids"/> and of any payloads kept for them
+    /// into <paramref name="session"/>, so both go in its one transaction (TOBS-214): their telemetry left custody.
+    /// Removing a record that is already gone does nothing. The caller ensures the payload table first.</summary>
+    public static void Remove(IDocumentSession session, IReadOnlyCollection<Guid> ids)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(ids);
+        if (ids.Count == 0)
+            return;
+        foreach (var id in ids)
+            session.Delete<QuarantinedEvent>(id);
+        session.QueueSqlCommand($"DELETE FROM {QuarantinePayloadSchema.Qualified} WHERE id = ANY(?)", ids.ToArray());
+    }
 }

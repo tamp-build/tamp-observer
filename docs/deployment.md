@@ -544,8 +544,9 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   Postgres rollup stay counted once. At the limit it is not quarantined whole: each resource that was admitted gets
   one quarantine record, with its bytes, whose reason starts with `admitted to the system of record, but its telemetry
   never reached the telemetry tier` (a resource rejected on the first attempt keeps the record it got then). Those
-  bytes are for putting the telemetry into ClickHouse; resending them to the collector would count their Issues and
-  rollup a second time.
+  bytes are for putting the telemetry into ClickHouse, with the `quarantine-readmit` one-shot (see
+  [Re-admitting quarantined telemetry](#re-admitting-quarantined-telemetry)); resending them to the collector would
+  count their Issues and rollup a second time.
 * Switching the telemetry tier off (an evaluator restarted without `OBSERVER_SINK=clickhouse`) while items still owe
   their ClickHouse write abandons that telemetry, explicitly (TOBS-206). It is not written to Postgres instead: tier
   moves are upward only (ADR 0005), and the item's Issues and Postgres rollup already counted it. At start the
@@ -556,13 +557,65 @@ memory and the delete retried, TOBS-116), after the next restart. Since TOBS-134
   how many receipts still owe a write, and the Storage & health page's Evaluator card (and a health event) warns while
   any do on an evaluator without the tier. A receipt whose item is gone from the raw bucket has no bytes left to
   quarantine; it stays counted until the ledger forgets it (below). Turning the tier back on later does not bring that
-  telemetry back.
+  telemetry back by itself; the `quarantine-readmit` one-shot does, from the kept bytes (see
+  [Re-admitting quarantined telemetry](#re-admitting-quarantined-telemetry)).
 * The retention pass forgets a receipt `OBSERVER_ADMISSION_LEDGER_RETENTION_DAYS` (default 7) after it was admitted
   (`evaluator.retention.admissionLedgerDays` in the chart).
   An item delivered again after that is admitted again. The only path that can take that long is a spool file the
   evaluator cannot delete, which the Storage & health page reports as a raw-bucket fault; fix the permissions within
   the window, or raise it. The table holds one small row per raw item admitted in the window (a raw item is one
   collector batch, not one span).
+
+### Re-admitting quarantined telemetry
+
+Telemetry quarantined because it never reached the ClickHouse tier (the two cases above: the tier refused the write
+until the attempt limit, or the evaluator ran without the tier while the item owed its write) is put into ClickHouse by
+an evaluator one-shot, once the tier is back and taking writes (TOBS-214). Run it with the ClickHouse overlay, which
+sets `OBSERVER_SINK=clickhouse` and `OBSERVER_CLICKHOUSE` on the evaluator:
+
+```
+docker compose -f docker-compose.yml -f deploy/compose.clickhouse.yml run --rm evaluator quarantine-readmit --dry-run
+docker compose -f docker-compose.yml -f deploy/compose.clickhouse.yml run --rm evaluator quarantine-readmit
+```
+
+* **Only tier failures.** It takes the quarantine records whose reason starts with `admitted to the system of record,
+  but its telemetry never reached the telemetry tier`, and never one quarantined for its content (`missing
+  tamp.project.key`, `unknown project '...'`, `missing service.name`, `unparseable OTLP payload: ...`, `no resource in
+  payload`, or an item the raw bucket gave up on before it was admitted, `failed N times without being consumed ...` /
+  `delivered N times ...`). Those were never admitted; replay their bytes through the collector once the cause is fixed.
+* **Only the telemetry tier is written.** The spans or logs and ClickHouse's copy of the rollup are rebuilt from the
+  kept bytes, on the entities the admission created, and written to ClickHouse alone. The Issues, the Postgres rollup,
+  the alerts and the admission ledger counted the item when it was admitted and are not touched, so nothing is counted
+  twice. Metric points live in Postgres and were stored at admission; for a metrics item only the rollup copy is
+  written.
+* **Each record re-admitted leaves quarantine**, with its bytes, in one Postgres transaction after ClickHouse has taken
+  the write, so a second run re-admits nothing. Before writing, it looks up the receipt's rows in ClickHouse (every
+  span and log row carries its receipt): rows already there, from a first write that landed before the item was
+  quarantined or from a run interrupted before it removed the records, are not written again, and the records are
+  removed. ClickHouse's own insert deduplication remembers only the last 1000 blocks of each table, too few to rely on
+  for telemetry quarantined days ago. A second run started while one is writing is refused (a Postgres advisory
+  lock); a dry run takes no lock.
+* **What is left in quarantine**, and said so in the output: records whose bytes the payload retention has already
+  removed (`OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS`, default 30; re-admit before then), records of a project that
+  no longer exists, and bytes that do not read back as one resource.
+* `--dry-run` writes and removes nothing, and lists each receipt and project it would re-admit, then the totals per
+  reason (`tier-switched-off`, `tier-gave-up`) and how many records within the same filters were quarantined for their
+  content. `--since <time>` takes only records quarantined at or after it (a date or an ISO 8601 time, UTC unless it
+  gives an offset); `--project <key>` only that project's. A receipt's records are re-admitted a project at a time, so
+  the filters never split a write.
+* It refuses to run (exit code 2) without `OBSERVER_SINK=clickhouse`, and stops at start, as the evaluator does, when
+  `OBSERVER_CLICKHOUSE` is unset: quarantined telemetry is never written to Postgres instead, as tier moves are upward
+  only (ADR 0005).
+* Two limits. Where the receipt's rows were already in ClickHouse, the rollup copy is not written either: the first
+  write puts the rollup after the spans and logs, so it most likely landed with them, but if that write failed between
+  the two the ClickHouse series charts undercount those events (the Postgres rollup does not). And the re-admitted rows
+  are charted as admitted now, so the raw-bucket wait on the ClickHouse rollup copy shows how long they were in
+  quarantine. Data older than the telemetry retention is re-admitted and then expires with the next TTL merge, like
+  any other.
+
+Like the other one-shots it does not take the writer lock and may run beside a running evaluator, which never writes a
+receipt whose telemetry is in quarantine (the ledger reads it as admitted). It applies the Postgres schema and ensures
+the ClickHouse one as the ClickHouse `rollup-backfill` does.
 
 ### Landing retries in the collector
 
@@ -621,8 +674,8 @@ ensures the ClickHouse schema only once it holds the lock, so a standby never ch
 evaluator's writes. An upgrade that changes a rollup materialized view rewrites it in place, which ClickHouse does
 atomically; on a server that refuses to alter a view's query, the view is dropped and recreated, and only the
 evaluator holding the lock does that, before it writes, because rollup rows inserted between the two would be lost.
-Admin one-shots (`create-project`, `allow-user`, `rollup-backfill`) do not take the lock and run beside a running
-evaluator as before; the ClickHouse `rollup-backfill` leaves a view it cannot alter in place to the evaluator. Advisory locks
+Admin one-shots (`create-project`, `allow-user`, `rollup-backfill`, `quarantine-readmit`) do not take the lock and run
+beside a running evaluator as before; the ClickHouse `rollup-backfill` leaves a view it cannot alter in place to the evaluator. Advisory locks
 belong to a database, so two installations sharing one Postgres server do not wait on each other.
 
 **Version sequences.** A new version's sequence (ADR 0008) comes from a per-Service counter,
@@ -634,7 +687,8 @@ Before TOBS-136, two evaluators running at once could store two versions of one 
 database that only ever had one evaluator has none of these, and the first start on this release checks and changes
 nothing. Where there are duplicates, the startup schema apply (TOBS-152) repairs them in one transaction, under the
 schema-apply lock and before Marten builds the unique index, in whichever process starts first: the API, the
-evaluator, or one of the evaluator's admin one-shots (`create-project`, `allow-user`, `rollup-backfill`), which apply
+evaluator, or one of the evaluator's admin one-shots (`create-project`, `allow-user`, `rollup-backfill`,
+`quarantine-readmit`), which apply
 the schema too. The check reads the versions without locking them, so a start with nothing to repair never holds up
 a version write:
 
