@@ -353,6 +353,7 @@ public sealed class PoisonAndPerResourceEvaluationTests(PostgresFixture pg) : IC
     private sealed class SwitchableSink(IEventSink inner) : IEventSink
     {
         public IEventSink Inner { get; set; } = inner;
+        public bool WritesTelemetryTier => Inner.WritesTelemetryTier;
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default) => Inner.WriteAsync(batch, ct);
     }
 

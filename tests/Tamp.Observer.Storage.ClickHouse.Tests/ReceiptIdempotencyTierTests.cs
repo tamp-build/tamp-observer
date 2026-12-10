@@ -293,6 +293,8 @@ public sealed class ReceiptIdempotencyTierTests(ClickHouseFixture fx, PostgresFi
         private int _before = failBefore;
         private int _after = failAfter;
 
+        public bool WritesTelemetryTier => inner.WritesTelemetryTier;
+
         public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
         {
             if (_before-- > 0)

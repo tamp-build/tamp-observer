@@ -213,6 +213,7 @@ public sealed class PoisonAndPerResourceTierTests(ClickHouseFixture fx, Postgres
     // Sends the one poison item to a sink that refuses it, and everything else to the working tier.
     private sealed class RoutingSink(string poisonReceipt, IEventSink refusing, IEventSink working) : IEventSink
     {
+        public bool WritesTelemetryTier => working.WritesTelemetryTier;
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default) =>
             (batch.BatchId == poisonReceipt ? refusing : working).WriteAsync(batch, ct);
     }
@@ -220,6 +221,7 @@ public sealed class PoisonAndPerResourceTierTests(ClickHouseFixture fx, Postgres
     private sealed class SwitchableSink(IEventSink inner) : IEventSink
     {
         public IEventSink Inner { get; set; } = inner;
+        public bool WritesTelemetryTier => Inner.WritesTelemetryTier;
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default) => Inner.WriteAsync(batch, ct);
     }
 }

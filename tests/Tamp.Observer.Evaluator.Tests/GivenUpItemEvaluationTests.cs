@@ -142,6 +142,7 @@ public sealed class GivenUpItemEvaluationTests(PostgresFixture pg) : IClassFixtu
 
     private sealed class CountingSink(IEventSink inner) : IEventSink
     {
+        public bool WritesTelemetryTier => inner.WritesTelemetryTier;
         public int Writes { get; private set; }
 
         public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
