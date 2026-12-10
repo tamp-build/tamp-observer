@@ -40,6 +40,15 @@ public static class ResourceKeys
     /// <summary>Stamped by the evaluator on a span, log record or metric point whose strings (its own or its
     /// resource's) held characters the stores cannot hold: the number replaced with U+FFFD (TOBS-133).</summary>
     public const string SanitizedChars = "tamp.sanitized.chars";
+
+    /// <summary>Stamped by the evaluator, when the credential scan is on, on a span, log record or metric point that
+    /// had credential-shaped text masked in its body or string attribute values: the number of substrings replaced
+    /// with <see cref="Domain.AttributeRedaction.NotCaptured"/> (TOBS-213).</summary>
+    public const string MaskedValues = "tamp.redaction.masked";
+
+    /// <summary>Stamped beside <see cref="MaskedValues"/> on a record with a value longer than the scan's per-value
+    /// cap: the number of characters past the cap, which were kept as sent without being scanned (TOBS-213).</summary>
+    public const string UnscannedChars = "tamp.redaction.unscanned.chars";
 }
 
 /// <summary>The resource attributes of one resource block within an OTLP payload.</summary>

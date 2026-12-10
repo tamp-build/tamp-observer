@@ -482,8 +482,9 @@ What the evaluator cannot admit goes to quarantine, a durable record with a reas
   every attribute list of the payload (resource, instrumentation scope, span, span event, span link and log record
   attributes, every kind of metric data point, exemplars and metric metadata), and in key-value lists nested in an
   attribute value at any depth (TOBS-191). A log record's body that is a key-value list (or an array of them) is
-  gated the same way (TOBS-195); a string body names no key and is kept as sent, and so is an item whose bytes do not
-  parse: nothing in it can be found to gate. The payloads live in the Postgres table
+  gated the same way (TOBS-195); a string body names no key and is kept as sent (unless the opt-in credential scan
+  masks credential-shaped text in it, see [Masking credentials in free text](#masking-credentials-in-free-text-opt-in)),
+  and so is an item whose bytes do not parse: nothing in it can be found to gate. The payloads live in the Postgres table
   `observer.observer_quarantine_payload`, keyed by the quarantine record's id. The retention pass removes them
   after `OBSERVER_QUARANTINE_PAYLOAD_RETENTION_DAYS` (default 30), and then, oldest first, while they hold more
   than `OBSERVER_QUARANTINE_PAYLOAD_MAX_MB` (default 1024). The quarantine records stay longer (below). To take one
@@ -707,6 +708,68 @@ Whichever process did it logs what it changed, the one-shots included: `version 
 rewrote I issue(s) and A recorded alert(s) to match`. Stop any evaluator older than this release before upgrading:
 one still running can store a fresh duplicate after the repair, and the next start then repairs it again.
 
+## Masking credentials in free text (opt-in)
+
+Attribute redaction works by key: a value under a key such as `authorization`, `db.password` or `access_token` is
+stored as `[tamp:not-captured]` (TOBS-28). A credential written into free text is not under such a key: a plain-text
+log body (`login failed with eyJhbGciOi...`) or a string attribute under an ordinary key
+(`db.url = postgres://app:s3cr3t@db/app`) is stored as sent. The credential scan (TOBS-213) closes that gap. It is
+**off by default**: it changes stored text and costs ingest time, so turning it on is the operator's decision.
+
+Set `OBSERVER_CREDENTIAL_SCAN_ENABLED=1` on the evaluator (`true`, `on` and `yes` work too; unset, blank, `0`,
+`false`, `off` and `no` leave it off; any other value fails startup, so a typo cannot leave it silently off). With the
+Helm chart, set it through `evaluator.extraEnv`. When it is on, the evaluator scans every log record's string body and
+every string attribute value of spans, log records and metric points whose key is not itself sensitive (those are
+gated whole, as before), and replaces each credential-shaped substring with `[tamp:not-captured]`, keeping the text
+around it. It masks:
+
+| Pattern | What is masked | Example (masked part in brackets) |
+|---------|----------------|-----------------------------------|
+| JWT | the whole token: `eyJ` and at least 8 more base64url characters, `.`, a base64url segment, `.`, and an optional signature segment | `session [eyJhbGciOi....eyJzdWIi....dozjgN...]` |
+| Sensitive key, `key=value` or `key: value` | the value, when the key is sensitive by the same rules attribute keys are judged by (the list in `AttributeRedaction`, including the whole-segment rule for `token`, so `input_tokens=512` is kept). The key may be quoted (`"key":`, `'key'=`, JSON-escaped `\"key\":`); the value is a double-quoted, single-quoted or JSON-escaped string (its content is masked), or a bare run that ends at whitespace or one of `" ' , ; & < > ( ) { } [ ]`. A leading `Bearer` or `Basic` scheme word before a bare value is kept | `password=[hunter2]`, `{"client_secret":"[abc]"}`, `Authorization: Bearer [abc123]` |
+| Standalone `Bearer` token | the token after `Bearer` (any case) and spaces: 16 or more token68 characters (`A-Z a-z 0-9 - . _ ~ + /`, then optional `=`), holding a digit, one of those symbols, or an upper-case letter after its first character, so prose such as "the bearer of bad news" is kept | `retrying with Bearer [9f8e7d6c5b4a3928...]` |
+| AWS access key id | `AKIA` or `ASIA` and 16 upper-case letters or digits, as a whole word | `uploading with [AKIAIOSFODNN7EXAMPLE]` |
+| Private key PEM block | from `-----BEGIN ... PRIVATE KEY-----` through `-----END ... PRIVATE KEY-----` (RSA, EC, OPENSSH, ENCRYPTED or none), including legacy `Proc-Type`/`DEK-Info` headers and JSON-escaped `\n` line breaks; a block with no END line is masked through the end of its body | `[-----BEGIN RSA PRIVATE KEY----- ... -----END RSA PRIVATE KEY-----]` |
+| URL credentials | the `user:password` of `scheme://user:password@host` (the password runs to the last `@` before the host; the user may be empty, as in `redis://:pw@host`) | `postgres://[app:s3cr3t]@db:5432/app` |
+
+Overlapping finds (a JWT that is also the value of `token=`) become one mask. A record that had anything masked carries
+the attribute `tamp.redaction.masked` with the number of substrings masked; search for it to find them. Masking runs
+before the record is read for anything else, so an Issue created from an error log or a span's exception message is
+titled and grouped from the masked text. Turning the scan on can therefore start new Issues for errors whose message
+carried a credential, and group occurrences that differed only by the credential into one. The bytes kept for a
+quarantined resource or item are scanned the same way (string log bodies, and string values at any depth in every
+attribute list), so a replay admits what the original would have stored. A span's name and status message, resource
+attributes as used to resolve the project and service, and anything already stored before the scan was turned on are
+not scanned.
+
+What it deliberately does not do:
+
+* **No entropy guessing.** A UUID, a hex hash in prose, a git commit id or base64 data (an image as a `data:` URL under
+  an ordinary key, for example) is kept: none of the shapes above matches it. The trade-off is that a credential with no
+  recognisable shape and no sensitive key in front of it (a bare API key in a sentence) is not caught. Send such values
+  under a sensitive attribute key instead.
+* **No partial cookies or multi-word values.** A bare value ends at the first delimiter, so `Cookie: sid=abc; theme=dark`
+  masks `sid=abc` and keeps `theme=dark`, and a password containing a space is masked only up to the space unless it is
+  quoted. Prose such as `reset password: done` masks `done`; the cost of a false positive is one masked word.
+
+Ingest cannot be slowed by hostile input. Every pattern runs on .NET's non-backtracking regular expression engine
+(`RegexOptions.NonBacktracking`), whose time is linear in the text, and each is shaped so a match attempt never looks
+past the run of characters it could consume; a pass whose literal anchor (`eyJ`, `PRIVATE KEY`, `AKIA`/`ASIA`, `://`,
+`bearer`, or a sensitive key word next to `:` or `=`) is absent from the value is skipped after a vectorized search.
+Only the first `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` characters of each value are scanned (1024 to 16777216, default
+1048576); the rest is kept as sent and the record carries `tamp.redaction.unscanned.chars` with how many characters went
+unscanned. Measured on one core of a development workstation (Release build, each value 1 MiB):
+
+| Input | Time per 1 MiB value |
+|-------|----------------------|
+| ordinary log text with no trigger word | 1.4 ms |
+| base64 image data | 2.6 ms |
+| log text with a JWT, a bearer header, a `password=`, a URL password and an AWS key id every ~1 KB (3,688 masked) | 13.6 ms |
+| text mentioning `token` and `password` with many `key: value` pairs and nothing to mask | 36 ms |
+| hostile: `secret="` repeated (65,536 masks) | 46 ms |
+| hostile: the trigger of every pattern repeated together | 26 ms |
+| hostile: `password=`, `-----BEGIN PRIVATE KEY-----`, `a://b:`, `eyJ` or `bearer ` repeated, or one unterminated match over the whole value | 0.7 to 10 ms |
+
 ## Configuration dials (env)
 
 The overlays set these; you can also set them directly.
@@ -741,6 +804,8 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
 | `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
 | `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. Helm: `clockSkew.futureMinutes`. |
+| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | evaluator | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies and string attribute values. Any other value fails startup. See "Masking credentials in free text". Helm: no value (`evaluator.extraEnv`). |
+| `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` | evaluator | characters (1024 to 16777216) | `1048576` | Most characters of one value the credential scan reads; the rest is kept as sent and counted in `tamp.redaction.unscanned.chars`. Helm: no value (`evaluator.extraEnv`). |
 | `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. Helm: no value (`api.extraEnv`). |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page. Helm: `api.health.freshnessTargetSec`. |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. Helm: `api.health.lagThresholdSec`. |
@@ -748,7 +813,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_OIDC_AUDIENCE`  | api | audience                 | (unset)    | The audience tokens must carry. Helm: `api.oidc.audience`. |
 | `OBSERVER_OIDC_CLIENT_ID` | api | client id                | `tamp-observer` | The SPA's public PKCE client at the IdP, served to the browser; CI upload clients may not reuse it. Helm: `api.oidc.clientId`. |
 | `OBSERVER_OIDC_ALLOW_HTTP` | api | `1` \| unset              | (unset)    | `1` fetches IdP metadata and signing keys over plain HTTP. Development only; refused at startup on an enforcing or locked instance. See "Authentication". Helm: `api.oidc.allowHttp`. |
-| `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
+| `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` | api | `true` \| `false` | `true` | Refuse admission by email when the token has no `email_verified` claim. `false` (or `0`/`off`/`no`) only for an IdP that never sends it; refused at startup on an enforcing or locked instance. An `email_verified` of false is always refused. See "Authentication". Helm: `api.oidc.requireEmailVerified`. |
 | `OBSERVER_CSP_CONNECT_ORIGINS` | api | origins, space or comma separated | (unset) | Origins the SPA may call besides its own and `OBSERVER_OIDC_AUTHORITY`'s, added to its Content-Security-Policy `connect-src`. A value that is not an http(s) or ws(s) origin fails startup. See "The SPA's Content-Security-Policy". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_CSP_REPLAY_ORIGINS` | api | origins, space or comma separated | (unset) | Origins a replay may load a recorded page's images, fonts, media and stylesheets from. A value that is not an http(s) origin fails startup. See "The SPA's Content-Security-Policy". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_SYMBOL_UPLOAD_CLIENTS` | api | `clientId=key[,key];...` | (unset) | CI machine identities allowed to upload source maps, per project (ADR 0019). Helm: `api.symbolUploadClients`. |
@@ -1060,6 +1125,21 @@ claim, your IdP does not send `email_verified`: check whether it can (most do, w
 IdP that lets a user set an arbitrary email on their account and does not verify it would otherwise let anyone sign
 in as an address on your admission list. Helm: `api.oidc.requireEmailVerified: false`.
 
+The opt-out loosens admission, so it is held to the same rule as plain-HTTP IdP metadata (TOBS-226): when it is
+set, the API reads the stored enforcement posture (ADR 0002) as it starts and **refuses to start** if the instance
+mode is enforcing or the instance is locked, with an error naming the setting
+(`OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false is refused: ...`). It also refuses to start if the posture cannot be
+read (Postgres unreachable), rather than assume advisory. The check runs at startup, so an instance switched to
+enforcing or locked is caught on the API's next restart. With the requirement on (the default) nothing is read. An
+enforcing or locked instance therefore needs an IdP that sends `email_verified`.
+
+**Upgrading an existing install.** An instance that runs with the opt-out and is already enforcing or locked starts
+on the previous release and **will not start** on this one: the API exits at startup with the error above (on
+Kubernetes the api pod goes into CrashLoopBackOff). Before upgrading, check the instance's posture (the enforcement
+badge) and, if it is enforcing or locked, remove `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED` (Helm: set
+`api.oidc.requireEmailVerified: true`) once the IdP sends `email_verified`. An advisory, unlocked instance with the
+opt-out upgrades unchanged, apart from logging a warning at startup.
+
 Machine identities for CI uploads (ADR 0019) carry no email and are not affected.
 
 ### Plain-HTTP identity provider metadata
@@ -1288,6 +1368,7 @@ Point the API at your IdP and drop the bundled one:
   instance will not start with it).
 * Check that your IdP puts `email_verified: true` in the tokens it issues (see "Admission requires a verified
   email"); if it never sends the claim, decide deliberately whether `OBSERVER_OIDC_REQUIRE_EMAIL_VERIFIED=false` is safe.
+  An enforcing or locked instance will not start with it.
 * For the SPA, set `VITE_OIDC_AUTHORITY` and `VITE_OIDC_CLIENT_ID` at build time to match. If a build-time
   authority is on a different origin from `OBSERVER_OIDC_AUTHORITY`, add its origin to
   `OBSERVER_CSP_CONNECT_ORIGINS` (see "The SPA's Content-Security-Policy").

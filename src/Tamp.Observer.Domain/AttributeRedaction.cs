@@ -50,6 +50,20 @@ public static class AttributeRedaction
         return key.Contains("token", StringComparison.OrdinalIgnoreCase) && HasTokenSegment(key);
     }
 
+    /// <summary>True when <paramref name="text"/> contains, anywhere and in any case, a substring that can make a key
+    /// sensitive: one of the sensitive tokens, or "token". False means no key inside the text can be
+    /// <see cref="IsSensitive"/>, which lets <see cref="CredentialScan"/> skip its key-value pass over ordinary text
+    /// without a second copy of the list (TOBS-213).</summary>
+    internal static bool MentionsSensitiveToken(ReadOnlySpan<char> text)
+    {
+        if (text.Contains("token", StringComparison.OrdinalIgnoreCase))
+            return true;
+        foreach (var t in SensitiveTokens)
+            if (text.Contains(t, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
     private static bool HasTokenSegment(string key)
     {
         var segments = Segments(key);

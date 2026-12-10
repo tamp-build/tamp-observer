@@ -85,6 +85,11 @@ var alertRetentionDays = int.TryParse(Environment.GetEnvironmentVariable("OBSERV
 // day) and OBSERVER_CLOCK_SKEW_FUTURE_MINUTES (default 15). The rollup is bucketed with it, its retention allows the
 // past bound on top of the window, and the API must be given the same values for the reads it answers from raw rows.
 var clockSkew = ClockSkewTolerance.FromEnvironment(Environment.GetEnvironmentVariable);
+// The credential scan (TOBS-213): off unless OBSERVER_CREDENTIAL_SCAN_ENABLED turns it on. On, it masks credential-shaped
+// text (JWTs, bearer tokens, values of sensitive keys, AWS access key ids, private keys, URL passwords) in log bodies
+// and string attribute values, scanning at most OBSERVER_CREDENTIAL_SCAN_MAX_CHARS characters of each value. A value
+// that does not read stops the evaluator here rather than leaving the scan silently off.
+var credentialScan = CredentialScan.FromEnvironment(Environment.GetEnvironmentVariable);
 
 // The admin one-shots below apply the schema too, so after an upgrade one of them may be the first process to start
 // and so the one that performs the version sequence repair (TOBS-136): log it as the hosts do (TOBS-157).
@@ -355,6 +360,7 @@ builder.Services.AddSingleton(sp => new AlertDelivery(
     publicUrl));
 builder.Services.AddHostedService<AlertDeliveryWorker>();
 builder.Services.AddSingleton(clockSkew);
+builder.Services.AddSingleton(credentialScan);
 builder.Services.AddSingleton<IngestEvaluator>();
 builder.Services.AddHostedService<SpoolIngestWorker>();
 

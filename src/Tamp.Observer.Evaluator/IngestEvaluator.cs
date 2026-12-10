@@ -40,7 +40,9 @@ public readonly record struct DrainStats(int Admitted, int Quarantined, int Alre
 /// </para>
 /// <para><paramref name="clockSkew"/> decides when an agent's clock is too far off to chart its events at their own
 /// time (TOBS-156); null takes <see cref="ClockSkewTolerance.Default"/>. <paramref name="ledger"/> is the admission
-/// ledger; null takes the Postgres one in <paramref name="store"/>, which is what the sink writes to.</para>
+/// ledger; null takes the Postgres one in <paramref name="store"/>, which is what the sink writes to.
+/// <paramref name="credentialScan"/> masks credential-shaped text in log bodies and string attribute values, and in the
+/// bytes kept for quarantine (TOBS-213); null takes <see cref="CredentialScan.Off"/>, the default.</para>
 /// </summary>
 public sealed partial class IngestEvaluator(
     IDocumentStore store,
@@ -48,7 +50,8 @@ public sealed partial class IngestEvaluator(
     IEventSink sink,
     ILogger<IngestEvaluator> logger,
     ClockSkewTolerance? clockSkew = null,
-    IAdmissionLedger? ledger = null)
+    IAdmissionLedger? ledger = null,
+    CredentialScan? credentialScan = null)
 {
     private const int BatchSize = 500;
 
@@ -62,6 +65,7 @@ public sealed partial class IngestEvaluator(
     private readonly ILogger<IngestEvaluator> _log = logger;
     private readonly ClockSkewTolerance _clockSkew = clockSkew ?? ClockSkewTolerance.Default;
     private readonly IAdmissionLedger _ledger = ledger ?? new PostgresAdmissionLedger(store);
+    private readonly CredentialScan _credentialScan = credentialScan ?? CredentialScan.Off;
 
     // New versions take their sequence from the per-Service counter (TOBS-136).
     private readonly VersionSequenceAllocator _sequences = new(store);
@@ -443,8 +447,13 @@ public sealed partial class IngestEvaluator(
             var instanceId = InstanceId.ValueOrUnknown(attrs.Get(ResourceKeys.ServiceInstanceId));
 
             // An exception recorded the OTel way (a span event) is promoted onto the span's attributes before anything
-            // reads them, so it fingerprints, projects and stores exactly like the attribute form (TOBS-91).
-            var resSpans = res.Spans.Select(ExceptionEventPromotion.Promote).ToList();
+            // reads them, so it fingerprints, projects and stores exactly like the attribute form (TOBS-91). Then, with
+            // the credential scan on, credential-shaped text is masked before anything reads a record either, so no
+            // Issue title or grouping key is built from it (TOBS-213).
+            var resSpans = res.Spans
+                .Select(s => CredentialMasking.Apply(_credentialScan, ExceptionEventPromotion.Promote(s))).ToList();
+            var resLogs = res.Logs.Select(l => CredentialMasking.Apply(_credentialScan, l)).ToList();
+            var resMetrics = res.Metrics.Select(mp => CredentialMasking.Apply(_credentialScan, mp)).ToList();
 
             foreach (var s in resSpans)
             {
@@ -486,7 +495,7 @@ public sealed partial class IngestEvaluator(
                     environmentId, version.Id);
             }
 
-            foreach (var l in res.Logs)
+            foreach (var l in resLogs)
             {
                 var fingerprint = l.SeverityNumber >= 17 // OTLP SEVERITY_NUMBER_ERROR
                     ? IssueGrouping.ForLog(l).Fingerprint(service.Id)
@@ -519,7 +528,7 @@ public sealed partial class IngestEvaluator(
                     environmentId, version.Id);
             }
 
-            foreach (var mp in res.Metrics)
+            foreach (var mp in resMetrics)
             {
                 // OTLP requires a data point's time; one sent without it is stored when it was received, where the
                 // rollup charts it, not at Unix time 0 (TOBS-175).
@@ -554,7 +563,7 @@ public sealed partial class IngestEvaluator(
                 await issueProjector.ProjectAsync(project.Id, service.Id, version.Sequence, key.ErrorType, key.Title, key.GroupingKey, item.Envelope.ReceivedAt, ct);
             }
 
-            foreach (var l in res.Logs)
+            foreach (var l in resLogs)
             {
                 if (l.SeverityNumber < 17) // OTLP SEVERITY_NUMBER_ERROR
                     continue;
@@ -631,13 +640,13 @@ public sealed partial class IngestEvaluator(
     }
 
     // One rejected resource of an item, with its bytes as a standalone payload of the item's signal (TOBS-133), its
-    // sensitive attributes gated as admitted telemetry's are (TOBS-181).
-    private static QuarantinedResource RejectResource(
+    // sensitive attributes gated (TOBS-181) and its credential-shaped text masked (TOBS-213) as admitted telemetry's are.
+    private QuarantinedResource RejectResource(
         RawBucketItem item, ParsedResource res, int index, string reason, string? claimedProjectKey, string? claimedService,
         DateTimeOffset quarantinedAt)
     {
         var payload = OtlpParser.Standalone(item.Envelope.Signal, res) is { } standalone
-            ? OtlpRedaction.RedactPayload(item.Envelope.Signal, standalone)
+            ? OtlpRedaction.RedactPayload(item.Envelope.Signal, standalone, _credentialScan)
             : null;
         return new QuarantinedResource(
             Record(item, reason, claimedProjectKey, claimedService, index, res.RecordCount, payload?.Length ?? 0, quarantinedAt),
@@ -684,7 +693,7 @@ public sealed partial class IngestEvaluator(
     {
         await EnsureQuarantineAsync(ct);
         await using var session = _store.LightweightSession();
-        var payload = OtlpRedaction.RedactPayload(item.Envelope.Signal, item.Payload);
+        var payload = OtlpRedaction.RedactPayload(item.Envelope.Signal, item.Payload, _credentialScan);
         var record = Record(item, reason, claimedProjectKey: null, claimedService: null, index: null, recordCount,
             payload.Length, DateTimeOffset.UtcNow);
         QuarantinePayloads.Enqueue(session, [new QuarantinedResource(record, payload)]);
