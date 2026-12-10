@@ -156,6 +156,13 @@
         <div class="title mono">{data.replay.sessionId}</div>
         <div class="muted sub">{num(data.replay.eventCount)} events</div>
       </div>
+    {:else if data.sessionId && current !== "replay"}
+      <!-- Not recorded (TOBS-230): the session's page is where recording is requested. -->
+      <a class="card linked replay" href={p(projectId, `/replay/${data.sessionId}`)} use:link data-keep-filters="true">
+        <div class="step"><span class="n">{steps.replay}</span> Session replay</div>
+        <div class="muted sub">Session {data.sessionId.slice(0, 8)}… not recorded</div>
+        <div class="open">Record this session</div>
+      </a>
     {:else}
       <div class="card disabled">
         <div class="step"><span class="n">{steps.replay}</span> Session replay</div>

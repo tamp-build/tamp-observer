@@ -5,6 +5,8 @@
   // carries, links to the correlated issue and trace), the correlation walk, and the custom player with its
   // event list. Presentation logic lives in ../replay/*.ts and is unit tested. The filter bar's environment and version
   // narrow the list on the server to the sessions whose capture stamped them (TOBS-141); there is no time window.
+  // A session is buffered in the browser and sent only once recording is requested and the host consents (ADR 0011), so
+  // the page also carries the operator's recording requests and, on a session, "Record this session" (TOBS-230).
   import { api } from "../api/client";
   import type { components } from "../api/schema";
   import { router, link } from "../router.svelte";
@@ -21,6 +23,9 @@
   import { nanos, nanosToMs } from "../nanos";
   import { guard, timeout } from "../net";
   import { loadSessionDetail } from "../replay/detail";
+  import RecordSession from "../replay/RecordSession.svelte";
+  import RecordingRequests from "../replay/RecordingRequests.svelte";
+  import { session } from "../stores/session.svelte";
   import { fmtOffset, serverErrorIssuePath, serverErrorOffset, sessionStart, traceLink, type RrEvent, type ServerError } from "../replay/events";
   import { issueKey } from "../issueKey";
   import {
@@ -44,6 +49,9 @@
     sessionId?: string;
   }
   let { projectId, sessionId }: Props = $props();
+
+  // Requesting a recording is an Editor action (EditCapturePolicy, TOBS-230).
+  const canRecord = $derived(session.can("EditCapturePolicy", { project: projectId }));
 
   type Session = components["schemas"]["SessionListItem"];
   type Detail = components["schemas"]["SessionDetailView"];
@@ -174,6 +182,7 @@
       {#if facts.length > 0}<p class="muted small facts">{facts.join(" · ")}</p>{/if}
     </div>
     <div class="sh-pills">
+      <RecordSession {projectId} {sessionId} canEdit={canRecord} />
       <span class="pill mask" class:unknown={!masking.known} title={masking.title}><Icon name="lock" size={11} />Masking: {masking.value}</span>
       <span class="pill mask" class:unknown={!identity.known} title={identity.title}>Identity: {identity.value}{#if user} · {user}{/if}</span>
       {#if primaryIssue?.issueId}
@@ -198,7 +207,7 @@
     <section class="panel pad">
       <NotFoundState
         title="Session not found"
-        message={`No replay is stored for session ${sessionId} in this project. It may be older than the retention window, or was never recorded.`}
+        message={`No replay is stored for session ${sessionId} in this project. It may be older than the retention window, or was never recorded: a session is sent only once recording is requested (Record this session, above) and the host app consents.`}
         href={router.projectHref(projectId, "/replay")}
         linkLabel="All sessions"
       />
@@ -215,6 +224,7 @@
   {/if}
 {:else}
   <header class="surface-head"><h1>Session replay</h1><FilterBar {projectId} showWindow={false} /></header>
+  <RecordingRequests {projectId} canEdit={canRecord} />
   <div class="toolbar">
     <input class="search" type="search" placeholder="Search id, URL, browser, environment…" aria-label="Search sessions" bind:value={query} />
     <button class="chip" class:on={errorsOnly} aria-pressed={errorsOnly} onclick={() => (errorsOnly = !errorsOnly)}>With errors</button>

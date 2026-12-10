@@ -365,6 +365,33 @@ public sealed class FakeIssueStore : IIssueStore
     }
 }
 
+/// <summary>Recording flags (TOBS-230) in memory, keyed like the Marten store by (project, session). Records each
+/// write, so a test can tell an idempotent request (no write) from one that wrote.</summary>
+public sealed class FakeReplayCaptureTriggerStore : IReplayCaptureTriggerStore
+{
+    private readonly ConcurrentDictionary<(Guid, string), ReplayCaptureTrigger> _flags = new();
+
+    public List<ReplayCaptureTrigger> Saved { get; } = [];
+
+    public Task<ReplayCaptureTrigger?> FindAsync(Guid projectId, string sessionId, CancellationToken ct = default) =>
+        Task.FromResult(_flags.GetValueOrDefault((projectId, sessionId)));
+
+    public Task<IReadOnlyList<ReplayCaptureTrigger>> ListAsync(Guid projectId, int limit, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ReplayCaptureTrigger>>(_flags.Values
+            .Where(t => t.ProjectId == projectId)
+            .OrderByDescending(t => t.TriggeredAtUtc)
+            .Take(Math.Clamp(limit, 1, IReplayCaptureTriggerStore.MaxListLimit))
+            .ToList());
+
+    public Task SaveAsync(ReplayCaptureTrigger trigger, CancellationToken ct = default)
+    {
+        lock (Saved)
+            Saved.Add(trigger);
+        _flags[(trigger.ProjectId, trigger.SessionId)] = trigger;
+        return Task.CompletedTask;
+    }
+}
+
 /// <summary>A project directory where every project exists unless a test lists it as missing (TOBS-146), so the
 /// project-scope check runs without a database and a test can ask for a project that is not there.</summary>
 public sealed class FakeProjectDirectory : IProjectDirectory
@@ -519,6 +546,7 @@ public sealed class ApiFactory(
     public FakeIssueStore Issues { get; } = issues ?? new();
     public FakeReplaySessionStore Replays { get; } = new();
     public FakeReplayBlobStore Blobs { get; } = new();
+    public FakeReplayCaptureTriggerStore Triggers { get; } = new();
     public FakeAllowedIdentityStore Allowlist { get; } = new(allowlisted, role);
     public FakeAlertHistoryReader AlertHistory { get; } = new();
     public FakeHealthEventReader HealthEvents { get; } = new();
@@ -556,6 +584,7 @@ public sealed class ApiFactory(
             services.AddSingleton<IIssueStore>(Issues);
             services.AddSingleton<IReplaySessionStore>(Replays);
             services.AddSingleton<IReplayBlobStore>(Blobs);
+            services.AddSingleton<IReplayCaptureTriggerStore>(Triggers);
             services.AddSingleton<IAlertHistoryReader>(AlertHistory);
             services.AddSingleton<IHealthEventReader>(HealthEvents);
             services.AddSingleton<IAlertRecorder>(Recorded);

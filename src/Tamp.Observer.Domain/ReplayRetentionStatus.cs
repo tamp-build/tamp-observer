@@ -33,6 +33,10 @@ public class ReplayRetentionStatus
     /// an earlier pass that stopped between deleting a session's metadata and its blob.</summary>
     public long LastOrphanChunksRemoved { get; set; }
 
+    /// <summary>Spent recording flags the last pass removed (TOBS-230): closed with no recording under them, or whose
+    /// recording's replay is gone.</summary>
+    public long LastTriggersRemoved { get; set; }
+
     /// <summary>Why the last pass failed, or null when it succeeded.</summary>
     public string? LastError { get; set; }
 }

@@ -120,6 +120,8 @@ builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceM
 // Browser front-door caps (TOBS-125): the replay chunk body (OBSERVER_REPLAY_MAX_CHUNK_MB) and the browser-telemetry
 // batch (OBSERVER_CLIENT_MAX_BATCH_KB, OBSERVER_CLIENT_MAX_EVENTS, OBSERVER_CLIENT_MAX_FIELD_CHARS).
 builder.Services.AddSingleton(IngestLimits.From(key => builder.Configuration[key]));
+// How long an operator's recording request stays open (TOBS-230): OBSERVER_REPLAY_TRIGGER_TTL_MINUTES, default 60.
+builder.Services.AddSingleton(ReplayCaptureTriggerSettings.From(key => builder.Configuration[key]));
 // The clock the live tail's settle window reads (TOBS-150); a test host swaps in a fixed one.
 builder.Services.AddSingleton(TimeProvider.System);
 
@@ -330,7 +332,9 @@ app.MapPost("/ingest/replay", async (
         IDocumentStore docs,
         IReplayBlobStore blobs,
         IReplaySessionStore sessions,
+        IReplayCaptureTriggerStore triggers,
         IngestLimits limits,
+        TimeProvider clock,
         CancellationToken ct) =>
     {
         // Read under the chunk cap (TOBS-125) before anything else: an oversize body is refused with 413, never held.
@@ -353,10 +357,20 @@ app.MapPost("/ingest/replay", async (
         // the key is valid; the project's posture forbids it, and no edit of this payload can make its events strict.
         if (ReplayMaskingPolicy.Refusal(front.Gate, body!.Attributes) is { } refused)
             return Results.Problem(refused, statusCode: StatusCodes.Status403Forbidden, title: "Replay masking below strict is refused");
-        // Server-triggered, consented capture (ADR 0011): nothing is stored for a session the server did not flag, and
-        // nothing without the host's consent verdict. 403 for the same reason as above: the posture forbids it.
-        if (ReplayCapturePolicy.Refusal(front.Gate, front.Triggered, body.Attributes) is { } withheld)
+        // Server-triggered, consented capture (ADR 0011): nothing is stored for a session the server did not flag (or
+        // whose flag closed before its recording began, TOBS-230), and nothing without the host's consent verdict. 403
+        // for the same reason as above: the posture forbids it.
+        var now = clock.GetUtcNow();
+        if (ReplayCapturePolicy.Refusal(front.Gate, front.Admits(now), body.Attributes) is { } withheld)
             return Results.Problem(withheld.Detail, statusCode: StatusCodes.Status403Forbidden, title: withheld.Title);
+        // The first chunk under the flag marks the recording as begun (TOBS-230), before the chunk is stored: a failed
+        // mark stores nothing and the recorder sends the chunk again, and a mark whose chunk then fails only keeps the
+        // flag admitting the retry. Once begun, the recording outlives the flag's lifetime.
+        if (front.Trigger is { RecordingStartedAtUtc: null } begun)
+        {
+            begun.RecordingStartedAtUtc = now;
+            await triggers.SaveAsync(begun, ct);
+        }
 
         try
         {
@@ -387,7 +401,7 @@ app.MapPost("/ingest/replay", async (
 // It is also the recorder's pull channel (ADR 0011 section 3): asked with `?session=<its session id>` every few seconds
 // while it buffers, it answers `record: true` once the server has flagged that session. A session id is a UUID the
 // browser minted, so the answer tells nothing to anyone who does not already hold it.
-app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs, string? session, CancellationToken ct) =>
+app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs, TimeProvider clock, string? session, CancellationToken ct) =>
     {
         // Trimmed (TOBS-192): a padded key names the same project as the bare one.
         var key = Project.NormalizeKey(http.Request.Headers["X-Tamp-Project-Key"].ToString());
@@ -398,7 +412,8 @@ app.MapGet("/ingest/replay/policy", async (HttpContext http, IDocumentStore docs
         await using var qs = docs.QuerySession();
         if (await ReplayFrontDoor.ResolveAsync(qs, key, session, ct) is not { } front)
             return Results.Unauthorized();
-        return Results.Ok(ReplayCapturePolicy.Directive(ReplayMaskingPolicy.Describe(front.Gate), front.Triggered));
+        // Record only while the session's flag is open: a flag past its lifetime (TOBS-230) starts nothing.
+        return Results.Ok(ReplayCapturePolicy.Directive(ReplayMaskingPolicy.Describe(front.Gate), front.Directs(clock.GetUtcNow())));
     })
     .AllowAnonymous()
     .WithName("ReplayPolicy")
@@ -1563,6 +1578,9 @@ api.MapGet("/projects/{projectId:guid}/issues/{issueId:guid}/last-alert", async 
 
 // Issue triage (assign, Area tags) and the issue-detail side reads (TOBS-26).
 api.MapIssueTriage();
+
+// The operator's manual capture trigger (TOBS-230): ask for a session to be recorded (ADR 0011), and the requests' state.
+api.MapReplayCaptureRequests();
 
 // An unmatched API, ingest or OpenAPI GET is a JSON 404 problem (TOBS-146), never the SPA's index.html with a 200: a
 // client calling a route that does not exist (or an id that fails a route constraint) must see that it does not. These

@@ -11,7 +11,8 @@ namespace Tamp.Observer.Api;
 /// them still cannot store a session:
 /// <list type="bullet">
 /// <item>a chunk for a session with no trigger is refused, in every enforcement mode: "never transmitted until
-/// triggered" is the design, not a loosening;</item>
+/// triggered" is the design, not a loosening. A trigger past its lifetime counts as none, unless the session's
+/// recording began before it closed (<see cref="ReplayFrontDoor.Admits"/>, TOBS-230);</item>
 /// <item>a chunk that states no consent verdict is refused unless the gate permits
 /// <see cref="Loosening.SessionTransmitWithoutConsent"/>. Under enforcing (and so under a locked floor) the gate refuses
 /// it without consulting any override (section 5, ADR 0002 invariant 3). Under advisory the operator's override would
@@ -63,14 +64,23 @@ public static class ReplayCapturePolicy
 /// <summary>A front-door refusal: the problem title and its detail.</summary>
 public sealed record ReplayCaptureRefusal(string Title, string Detail);
 
-/// <summary>What the replay front door knows once a key resolves: the project, its enforcement gate, and whether the
-/// session asked about (if any) has been flagged for recording.</summary>
-public sealed record ReplayFrontDoor(Project Project, IEnforcementGate Gate, bool Triggered)
+/// <summary>What the replay front door knows once a key resolves: the project, its enforcement gate and, when a session
+/// was asked about, that session's recording flag (null when it has none).</summary>
+public sealed record ReplayFrontDoor(Project Project, IEnforcementGate Gate, ReplayCaptureTrigger? Trigger)
 {
+    /// <summary>The recorder's directive (ADR 0011 section 3): record only while the session's flag is open. A flag past
+    /// its lifetime (TOBS-230) no longer starts a recording, so a browser that never asked in time is never told
+    /// to.</summary>
+    public bool Directs(DateTimeOffset now) => Trigger?.IsOpen(now) == true;
+
+    /// <summary>Whether the front door counts the session as triggered for a chunk arriving now: its flag is open, or a
+    /// recording began under it before it closed (<see cref="ReplayCaptureTrigger.Admits"/>).</summary>
+    public bool Admits(DateTimeOffset now) => Trigger?.Admits(now) == true;
+
     /// <summary>
     /// The project behind a front-door key, its enforcement gate and, when <paramref name="sessionId"/> is given, that
-    /// session's trigger, in one database round trip (the project lookup the front door already makes, batched with the
-    /// instance settings and the trigger). Null when no project has the key.
+    /// session's flag, in one database round trip (the project lookup the front door already makes, batched with the
+    /// instance settings and the flag). Null when no project has the key.
     /// </summary>
     public static async Task<ReplayFrontDoor?> ResolveAsync(IQuerySession session, string key, string? sessionId, CancellationToken ct)
     {
@@ -89,7 +99,7 @@ public sealed record ReplayFrontDoor(Project Project, IEnforcementGate Gate, boo
         if (project is null)
             return null;
         var instance = await instanceTask ?? new InstanceSettings();
-        var triggered = triggersTask is not null && (await triggersTask).Any(t => t.ProjectId == project.Id);
-        return new(project, EnforcementGate.Resolve(instance, project.EnforcementMode), triggered);
+        var trigger = triggersTask is null ? null : (await triggersTask).FirstOrDefault(t => t.ProjectId == project.Id);
+        return new(project, EnforcementGate.Resolve(instance, project.EnforcementMode), trigger);
     }
 }

@@ -65,8 +65,9 @@ connectors') works like this:
    { "minimumMaskingLevel": "inputs", "enforced": false, "record": true }
    ```
 
-   `record` is true once the server has flagged that session (a `ReplayCaptureTrigger` record for the project and
-   session id). Without `?session=` the answer carries `record: false`. A `session` that is not a UUID gets `400`.
+   `record` is true while the server has an open flag on that session (a `ReplayCaptureTrigger` record for the project
+   and session id that has not expired, see below). Without `?session=` the answer carries `record: false`. A `session`
+   that is not a UUID gets `400`.
 3. **Consent.** Once `record` is true it stops asking and asks the host app instead, through the host's consent hook.
    The recorder never renders anything: the app asks its user in its own UI, or answers by its own policy. While the
    host decides, recording goes on and the 30 seconds before the trigger are kept.
@@ -77,7 +78,8 @@ connectors') works like this:
 The front door enforces the same rules, so a client that skips them stores nothing. `POST /ingest/replay` answers
 `403` with a problem body, and stores nothing, for a chunk:
 
-* of a session the server has not flagged (title `Replay session not triggered`), in every enforcement mode;
+* of a session the server has not flagged, or whose flag expired before its recording began (title
+  `Replay session not triggered`), in every enforcement mode;
 * that does not state `tamp.replay.consent = granted` (title `Replay consent missing`). Transmitting without consent is
   the `SessionTransmitWithoutConsent` loosening (ADR 0002): under enforcing, or a locked enforcing floor, it is refused
   at the mode boundary with no override consulted; under advisory the operator's override would decide, and none
@@ -85,9 +87,32 @@ The front door enforces the same rules, so a client that skips them stores nothi
 
 The masking floor is checked first, as before (see [Replay masking and enforcement](#replay-masking-and-enforcement)).
 
-**What triggers a session is not built yet.** ADR 0011 puts the trigger in the evaluator (an error-rate anomaly
-against a per-Service and Version baseline), with thresholds that are operator capture policy under ADR 0012. Until
-that lands nothing in the product flags a session, so no replay is uploaded: recorders buffer, ask, and discard.
+**Requesting a recording.** The automatic trigger is not built yet: ADR 0011 puts it in the evaluator (an error-rate
+anomaly against a per-Service and Version baseline), with thresholds that are operator capture policy under ADR 0012.
+Until then a session is flagged only by hand (TOBS-230). An Editor or Admin presses **Record this session** on the
+session's replay page (reached from an issue's correlation walk, a trace or a log line carrying its
+`tamp.session.id`), or pastes a session id into **Recording requests** on the Session replay page. The API:
+
+* `POST /api/projects/{projectId}/sessions/{sessionId}/recording` flags the session and records who asked and when.
+  It needs `EditCapturePolicy` (Editor or Admin); a Viewer gets `403`, an unknown project `404`, a session id that is
+  not a UUID `400` (keyed `sessionId`). It answers `201` with the new request, or `200` with the standing one when
+  the session is already requested or recording: asking again changes nothing. Only an expired request is renewed,
+  as a new request by the caller.
+* `GET /api/projects/{projectId}/sessions/{sessionId}/recording` and `GET /api/projects/{projectId}/recording-requests`
+  (`ViewReplay`) say where a request stands: `requested` (open, nothing received yet), `recording` (the first
+  consented chunk arrived) or `expired` (it closed with nothing received). A host that declines consent sends
+  nothing at all, so a declined request is not told apart from a browser that never asked: it reads `requested`, then
+  `expired`.
+
+Requesting a recording is not a loosening under ADR 0002: it only makes the server ask. The browser still asks the
+host, and the front door still refuses every chunk without the host's consent verdict, under enforcing and a locked
+floor without consulting any override. The request behaves the same in every enforcement mode.
+
+A request is open for `OBSERVER_REPLAY_TRIGGER_TTL_MINUTES` (default 60, 1 to 10080), so a session whose browser is
+gone does not stay flagged forever. Past that the directive no longer tells the browser to record and the front door
+refuses the session's chunks, unless its recording had already begun: a recording that started while the request was
+open keeps being stored to the end of that page, and the request stays as long as its replay is kept. The replay
+retention pass below deletes spent requests: expired ones with nothing recorded, and ones whose replay it removed.
 
 #### Replay retention
 
@@ -101,6 +126,10 @@ Each pass removes session metadata first, in batches of at most 500 sessions per
 sessions' blobs. A pass that stops in between leaves only blobs with no metadata, never a listed session whose
 recording is gone, and every pass also removes such orphan blobs once their newest chunk is older than the window. A
 blob with no metadata whose chunk is recent is a chunk still being recorded, and is kept.
+
+The same pass deletes spent recording requests (TOBS-230): requests that expired with nothing recorded, and requests
+whose session's replay is gone (removed by this pass or an earlier one). A request whose recording is still kept stays,
+because the front door admits that session's chunks by it.
 
 The Storage & health page lists replay in the retention section as "Session replay (metadata + blobs)": its keep
 window, its size (the metadata table plus the payload bytes its sessions recorded, not a reading of the volume), its
@@ -753,6 +782,7 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_REPLAY_BLOB`           | api | a directory              | `./_replay` | Where replay chunks are stored; a volume in compose (`observer-replay`) and Helm (the api's PVC at `/data/replay`). |
 | `OBSERVER_REPLAY_RETENTION_DAYS` | api | days (> 0)               | `30`       | Keep window for replay sessions and blobs, by last chunk received. See "Replay retention". Helm: `api.replayBlob.retentionDays`. |
 | `OBSERVER_REPLAY_RETENTION_ENABLED` | api | `1` \| `0`              | `1`        | `0` turns the replay retention pass off. Helm: `api.replayBlob.retentionEnabled`. |
+| `OBSERVER_REPLAY_TRIGGER_TTL_MINUTES` | api | minutes (1 to 10080) | `60` | How long a recording request stays open; an invalid value reads as the default. See "Replay triggering and consent". Helm: no value (`api.extraEnv`). |
 | `OBSERVER_CLIENT_MAX_BATCH_KB`   | api | KB (1 to 65536)          | `1024`     | Largest browser-telemetry batch `/ingest/client` accepts; larger gets 413. Helm: `api.ingest.clientMaxBatchKb`. |
 | `OBSERVER_CLIENT_MAX_EVENTS`     | api | events (1 to 10000)      | `100`      | Most events in one browser-telemetry batch; more gets 413. Helm: `api.ingest.clientMaxEvents`. |
 | `OBSERVER_CLIENT_MAX_FIELD_CHARS`| api | characters (256 to 1048576) | `16384` | Longest string kept in a browser-telemetry event; longer is cut, not refused. Helm: `api.ingest.clientMaxFieldChars`. |

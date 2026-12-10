@@ -11,7 +11,8 @@ namespace Tamp.Observer.Storage.Postgres.Tests;
 /// <summary>
 /// Replay retention (TOBS-126) against real Postgres and the file blob store: sessions past the window go, metadata
 /// and blob; recent ones and ones still receiving stay; a pass that stops between the metadata and the blobs leaves
-/// orphan blobs the next pass removes; every delete is bounded by the batch size.
+/// orphan blobs the next pass removes; every delete is bounded by the batch size. The same pass removes spent recording
+/// flags (TOBS-230): closed with no recording under them, or whose recording's replay is gone.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class ReplayRetentionIntegrationTests(PostgresFixture pg) : IClassFixture<PostgresFixture>, IAsyncLifetime
@@ -212,6 +213,97 @@ public sealed class ReplayRetentionIntegrationTests(PostgresFixture pg) : IClass
 
         Assert.True(row.SizeBytes > 300); // the metadata table plus the 300 payload bytes the sessions recorded
         Assert.Equal(Now.AddDays(-12).ToUnixTimeMilliseconds(), row.OldestUnixNano!.Value / 1_000_000);
+    }
+
+    /// <summary>A recording flag for a session, closing at <paramref name="expires"/>, its recording begun at
+    /// <paramref name="started"/> (or not).</summary>
+    private async Task<ReplayCaptureTrigger> FlagAsync(
+        Guid project, string session, DateTimeOffset expires, DateTimeOffset? started = null)
+    {
+        var flag = new ReplayCaptureTrigger
+        {
+            Id = ReplayCaptureTrigger.IdFor(project, session),
+            ProjectId = project,
+            SessionId = session,
+            TriggeredAtUtc = expires.AddHours(-1),
+            ExpiresAtUtc = expires,
+            RecordingStartedAtUtc = started,
+        };
+        await using var s = _store.LightweightSession();
+        s.Store(flag);
+        await s.SaveChangesAsync();
+        return flag;
+    }
+
+    private async Task<HashSet<string>> FlaggedSessionsAsync()
+    {
+        await using var q = _store.QuerySession();
+        return (await q.Query<ReplayCaptureTrigger>().ToListAsync()).Select(t => t.SessionId).ToHashSet();
+    }
+
+    [Fact]
+    public async Task Spent_recording_flags_go_and_open_ones_and_ones_whose_replay_is_kept_stay()
+    {
+        var project = Guid.NewGuid();
+        var open = await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddMinutes(10));
+        var neverRecorded = await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddMinutes(-1));
+        // Recorded, flag long closed, replay still kept: the front door admits the session's chunks by this flag.
+        var kept = await SeedAsync(project, Now.AddDays(-2));
+        await FlagAsync(project, kept.Session, Now.AddDays(-2), started: Now.AddDays(-2));
+        // Recorded, and its replay is past the window: this pass removes the replay, then the flag.
+        var old = await SeedAsync(project, Now.AddDays(-45));
+        await FlagAsync(project, old.Session, Now.AddDays(-45), started: Now.AddDays(-45));
+        // Recorded, flag closed, replay already gone (an earlier pass, or never stored).
+        var gone = await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddDays(-1), started: Now.AddDays(-1));
+
+        var status = await ReplayRetention.RunAndReportAsync(_conn, _store, _blobs, Policy, Now);
+
+        Assert.Null(status.LastError);
+        Assert.Equal((1L, 3L), (status.LastSessionsRemoved, status.LastTriggersRemoved));
+        Assert.Equal(new HashSet<string> { open.SessionId, kept.Session }, await FlaggedSessionsAsync());
+        Assert.DoesNotContain(neverRecorded.SessionId, await FlaggedSessionsAsync());
+        Assert.DoesNotContain(gone.SessionId, await FlaggedSessionsAsync());
+
+        await using var q = _store.QuerySession();
+        Assert.Equal(3L, (await q.LoadAsync<ReplayRetentionStatus>(ReplayRetentionStatus.SingletonId))!.LastTriggersRemoved);
+        Assert.Equal(0L, (await ReplayRetention.RunOnceAsync(_conn, _blobs, Policy, Now)).TriggersRemoved);
+    }
+
+    [Fact]
+    public async Task Spent_flags_go_before_any_session_was_ever_recorded()
+    {
+        // A fresh database with flags and no session table: no replay is kept for any flag.
+        var project = Guid.NewGuid();
+        var open = await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddMinutes(1));
+        await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddMinutes(-1));
+        await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddMinutes(-1), started: Now.AddMinutes(-30));
+
+        var result = await ReplayRetention.RunOnceAsync(_conn, _blobs, Policy, Now);
+
+        Assert.Equal(2L, result.TriggersRemoved);
+        Assert.Equal(new HashSet<string> { open.SessionId }, await FlaggedSessionsAsync());
+    }
+
+    [Fact]
+    public async Task A_pass_with_no_flag_ever_recorded_removes_none()
+    {
+        var result = await ReplayRetention.RunOnceAsync(_conn, _blobs, Policy, Now);
+
+        Assert.Equal(0L, result.TriggersRemoved);
+    }
+
+    [Fact]
+    public async Task Spent_flags_are_removed_in_batches_until_none_is_left()
+    {
+        var project = Guid.NewGuid();
+        for (var i = 0; i < 5; i++)
+            await FlagAsync(project, Guid.NewGuid().ToString(), Now.AddMinutes(-1 - i));
+
+        Assert.Equal(2, await ReplayRetention.DeleteSpentTriggersBatchAsync(_conn, Now, 2));
+        var result = await ReplayRetention.RunOnceAsync(_conn, _blobs, Policy with { BatchSize = 2 }, Now);
+
+        Assert.Equal(3L, result.TriggersRemoved);
+        Assert.Empty(await FlaggedSessionsAsync());
     }
 
     /// <summary>The file store with every retention delete failing.</summary>

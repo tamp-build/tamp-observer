@@ -45,6 +45,9 @@ public static class ServiceCollectionExtensions
         // Replay session metadata store (ADR 0010); the blob store is a filesystem/object-storage concern wired
         // by the host, like the raw bucket.
         services.AddSingleton<IReplaySessionStore, MartenReplaySessionStore>();
+
+        // Replay capture flags (ADR 0011 section 2): the operator's recording requests (TOBS-230).
+        services.AddSingleton<IReplayCaptureTriggerStore, MartenReplayCaptureTriggerStore>();
         return services;
     }
 

@@ -164,8 +164,10 @@ public static class ObserverStoreConfiguration
 
         // Replay capture triggers (ADR 0011 section 2): one flag per (client SessionId, Project). The session id leads
         // the index because the front door looks a flag up by session id in the same batch that resolves the project.
+        // The project index serves the operator's list of a project's recording requests (TOBS-230).
         options.Schema.For<ReplayCaptureTrigger>()
-            .UniqueIndex(x => x.SessionId, x => x.ProjectId);
+            .UniqueIndex(x => x.SessionId, x => x.ProjectId)
+            .Index(x => x.ProjectId);
 
         // Symbol artifacts (ADR 0017): one per (Project, Service, Version, generated file). Explicit index
         // name because the auto-generated one exceeds Postgres's 63-char identifier limit.
