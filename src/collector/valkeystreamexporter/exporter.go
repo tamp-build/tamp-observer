@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/tamp-build/tamp-observer/collector/receiptwrap"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
@@ -105,11 +106,11 @@ type envelope struct {
 	PayloadBytes int    `json:"payload_bytes"`
 }
 
-// land XADDs one batch under the batch's receipt id from ctx (receipt.go): every retry of the batch
+// land XADDs one batch under the batch's receipt id from ctx (receiptwrap): every retry of the batch
 // carries the same id, so a batch that lands twice (an attempt whose XADD took effect but whose reply
 // never arrived) is admitted once by the evaluator's ledger (ADR 0004 section 8).
 func (e *valkeyExporter) land(ctx context.Context, signal string, payload []byte) error {
-	id, err := receiptFrom(ctx)
+	id, err := receiptwrap.From(ctx)
 	if err != nil {
 		return fmt.Errorf("valkeystream: receipt id: %w", err)
 	}

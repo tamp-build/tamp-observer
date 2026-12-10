@@ -50,7 +50,10 @@ exporters:
   # Kept for dev visibility alongside the raw landing.
   - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.166.0
 
-# The raw-landing exporters are local modules in this repo (relative to output_path ./_dist).
+# The raw-landing exporters are local modules in this repo (relative to output_path ./_dist), and so is the
+# receipt-id wrapper they share (TOBS-212). A replace in an exporter's own go.mod does not reach the generated
+# distribution, so every local module the exporters import needs its replace here too.
 replaces:
   - github.com/tamp-build/tamp-observer/collector/rawfileexporter => ../rawfileexporter
+  - github.com/tamp-build/tamp-observer/collector/receiptwrap => ../receiptwrap
   - github.com/tamp-build/tamp-observer/collector/valkeystreamexporter => ../valkeystreamexporter

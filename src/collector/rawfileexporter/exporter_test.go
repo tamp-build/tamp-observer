@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tamp-build/tamp-observer/collector/receiptwrap"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configoptional"
@@ -169,11 +170,11 @@ func TestLandWritesPayloadThenEnvelope(t *testing.T) {
 
 func TestLandUsesTheReceiptIDInTheContext(t *testing.T) {
 	dir := t.TempDir()
-	ctx, err := withReceipt(context.Background())
+	ctx, err := receiptwrap.With(context.Background())
 	if err != nil {
-		t.Fatalf("withReceipt: %v", err)
+		t.Fatalf("receiptwrap.With: %v", err)
 	}
-	want, _ := receiptFrom(ctx)
+	want, _ := receiptwrap.From(ctx)
 
 	if err := testExporter(dir).land(ctx, "logs", []byte("x")); err != nil {
 		t.Fatalf("land: %v", err)
@@ -322,23 +323,6 @@ func TestMarshalFailureIsPermanent(t *testing.T) {
 	}
 }
 
-func TestReceiptIDsAreUnique(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 100; i++ {
-		id, err := newReceiptID()
-		if err != nil {
-			t.Fatalf("newReceiptID: %v", err)
-		}
-		if len(id) != 32 {
-			t.Fatalf("receipt id length = %d, want 32", len(id))
-		}
-		if seen[id] {
-			t.Fatalf("duplicate receipt id %q", id)
-		}
-		seen[id] = true
-	}
-}
-
 func TestConfigValidate(t *testing.T) {
 	if err := (&Config{Directory: "spool"}).Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
@@ -466,7 +450,7 @@ func TestPushLogsKeepsObservedTime(t *testing.T) {
 	observed := pcommon.Timestamp(1_765_000_000_123_456_789)
 	rec.SetObservedTimestamp(observed)
 	rec.Body().SetStr("observed only")
-	ctx, err := withReceipt(context.Background())
+	ctx, err := receiptwrap.With(context.Background())
 	if err != nil {
 		t.Fatalf("receipt: %v", err)
 	}
