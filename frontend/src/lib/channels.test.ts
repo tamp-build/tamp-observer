@@ -8,7 +8,7 @@ import { flushSync, mount, unmount } from "svelte";
 const { GET, PUT, POST } = vi.hoisted(() => ({ GET: vi.fn(), PUT: vi.fn(), POST: vi.fn() }));
 vi.mock("./api/client", () => ({ api: { GET, PUT, POST } }));
 
-import { INVALID_NOTICE, errorKey, routingOutcome, saveOutcome, validationErrors } from "./channels";
+import { INVALID_NOTICE, chatIdRefused, errorKey, refusedUnder, routingOutcome, saveOutcome, validationErrors } from "./channels";
 
 type ViewOptions = {
   username?: string | null;
@@ -127,6 +127,36 @@ describe("routingOutcome", () => {
       notice: "Could not save routing (500 Internal Server Error).",
       bad: true,
     });
+  });
+});
+
+// TOBS-223: the form decides a chat id under enforcement as ChannelMapper.Validate does with the mode.
+describe("chatIdRefused", () => {
+  it("refuses nothing while the mode allows reachback", () => {
+    expect(chatIdRefused(true, "@new", "-100123")).toBe(false);
+    expect(chatIdRefused(true, "@new", null)).toBe(false);
+  });
+
+  it("passes a blank chat id under a refusing mode: clearing is a tightening", () => {
+    expect(chatIdRefused(false, "", "-100123")).toBe(false);
+    expect(chatIdRefused(false, "   ", "-100123")).toBe(false);
+    expect(chatIdRefused(false, "", null)).toBe(false);
+  });
+
+  it("passes the stored chat id, compared trimmed", () => {
+    expect(chatIdRefused(false, "-100123", "-100123")).toBe(false);
+    expect(chatIdRefused(false, "  -100123 ", "-100123")).toBe(false);
+  });
+
+  it("refuses a changed or new chat id under a refusing mode, compared exactly", () => {
+    expect(chatIdRefused(false, "-1001234", "-100123")).toBe(true);
+    expect(chatIdRefused(false, "@Channel", "@channel")).toBe(true);
+    expect(chatIdRefused(false, "@channel", null)).toBe(true);
+    expect(chatIdRefused(false, "@channel", undefined)).toBe(true);
+  });
+
+  it("words the refusal as the server does", () => {
+    expect(refusedUnder("Enforcing")).toBe("Refused under Enforcing mode: reachback channel.");
   });
 });
 
@@ -489,5 +519,68 @@ describe("Channels page", () => {
       flushSync();
       if (!input("slack.enabled").disabled) throw new Error("not re-hydrated yet");
     });
+  });
+
+  // ---- the Telegram chat id under enforcement (TOBS-223) ----
+
+  it("lets the chat id be blanked under a refusing mode and posts it blank", async () => {
+    GET.mockResolvedValue(ok(view({ enforcing: true, reachbackEnabled: true, botTokenSet: true })));
+    PUT.mockResolvedValue(ok(view({ enforcing: true })));
+    await render();
+
+    expect(input("telegram.chatId").disabled).toBe(false);
+    expect(input("telegram.chatId").value).toBe("-100123");
+    tick("telegram.enabled");
+    type("telegram.chatId", "");
+    expect(host.querySelector('[data-field-error="telegram.chatId"]')).toBeNull();
+    await save();
+
+    expect(PUT).toHaveBeenCalledTimes(1);
+    expect(PUT.mock.calls[0][1].body.telegram).toMatchObject({ enabled: false, chatId: "" });
+  });
+
+  it("refuses a changed chat id under a refusing mode beside the field, and sends nothing", async () => {
+    GET.mockResolvedValue(ok(view({ enforcing: true, reachbackEnabled: true, botTokenSet: true })));
+    await render();
+
+    type("telegram.chatId", "@elsewhere");
+    const err = host.querySelector('[data-field-error="telegram.chatId"]')!;
+    expect(err.textContent).toBe(refusedUnder("Enforcing"));
+    expect(input("telegram.chatId").getAttribute("aria-invalid")).toBe("true");
+    expect(input("telegram.chatId").getAttribute("aria-describedby")).toBe(err.id);
+    await save();
+
+    expect(PUT).not.toHaveBeenCalled();
+    expect(host.querySelector(".notice")!.textContent).toBe(INVALID_NOTICE);
+    expect(input("telegram.chatId").value).toBe("@elsewhere");
+
+    // Putting the stored value back (spaces aside) lifts the refusal, and the save goes through.
+    PUT.mockResolvedValue(ok(view({ enforcing: true, reachbackEnabled: true, botTokenSet: true })));
+    type("telegram.chatId", " -100123 ");
+    expect(host.querySelector('[data-field-error="telegram.chatId"]')).toBeNull();
+    await save();
+    await vi.waitFor(() => expect(PUT).toHaveBeenCalledTimes(1));
+    expect(PUT.mock.calls[0][1].body.telegram).toMatchObject({ chatId: " -100123 " });
+  });
+
+  it("refuses a new chat id under a refusing mode when none is stored", async () => {
+    GET.mockResolvedValue(ok(view({ enforcing: true })));
+    await render();
+
+    type("telegram.chatId", "-100999");
+    expect(host.querySelector('[data-field-error="telegram.chatId"]')!.textContent).toBe(refusedUnder("Enforcing"));
+    await save();
+    expect(PUT).not.toHaveBeenCalled();
+  });
+
+  it("does not refuse a changed chat id while the mode allows reachback", async () => {
+    GET.mockResolvedValue(ok(view({ botTokenSet: true })));
+    PUT.mockResolvedValue(ok(view({ botTokenSet: true })));
+    await render();
+
+    type("telegram.chatId", "@elsewhere");
+    expect(host.querySelector('[data-field-error="telegram.chatId"]')).toBeNull();
+    await save();
+    expect(PUT.mock.calls[0][1].body.telegram).toMatchObject({ chatId: "@elsewhere" });
   });
 });

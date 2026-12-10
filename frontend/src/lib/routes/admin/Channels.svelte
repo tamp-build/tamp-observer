@@ -5,7 +5,8 @@
   // (Slack webhook, Telegram bot token, SMTP password) are never sent to the browser: the field shows only whether one
   // is set, and a blank value on save keeps the stored secret. Each stored secret can also be cleared on purpose
   // (TOBS-219, TOBS-221), for a relay that no longer needs a login or a retired webhook or bot. Clearing a reachback
-  // secret, and turning an enabled reachback channel off, are tightenings, so both stay available under enforcing. The
+  // secret, turning an enabled reachback channel off, and blanking the Telegram chat id (TOBS-223) are tightenings, so
+  // they stay available under enforcing; a new or changed chat id is refused in the form before it is sent. The
   // SMTP card also carries the TLS choice (TOBS-221), on by default; a login needs it. A save the server refuses
   // (TOBS-148) is a 400 keyed by field: nothing is stored, the form keeps what was typed, and each message shows next
   // to its field.
@@ -17,7 +18,7 @@
   import { router } from "../../router.svelte";
   import { guard, timeout } from "../../net";
   import { timeAgo } from "../../format";
-  import { errorKey, routingOutcome, saveOutcome, type FieldErrors } from "../../channels";
+  import { chatIdRefused, errorKey, INVALID_NOTICE, refusedUnder, routingOutcome, saveOutcome, type FieldErrors } from "../../channels";
 
   type ChannelsView = components["schemas"]["ChannelsView"];
   type ChannelConfigView = components["schemas"]["ChannelConfigView"];
@@ -42,10 +43,22 @@
   let testing = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let noticeBad = $state(false);
-  let fieldErrors = $state<FieldErrors>({});
+  // What the last save refused, plus the chat id the mode refuses as it is typed (TOBS-223), so the refusal shows
+  // beside the field before any save and goes as soon as the value is blanked or put back.
+  let savedErrors = $state<FieldErrors>({});
+  let chatIdRefusal = $derived(
+    view && chatIdRefused(view.reachbackAllowed, telegram.chatId, storedChatId(view)) ? refusedUnder(view.mode) : null,
+  );
+  let fieldErrors = $derived<FieldErrors>(
+    chatIdRefusal ? { ...savedErrors, [errorKey("telegram", "chatId")]: chatIdRefusal } : savedErrors,
+  );
 
   function field(ch: ChannelConfigView, key: string): ChannelFieldView | undefined {
     return ch.fields.find((f) => f.key === key);
+  }
+  function storedChatId(v: ChannelsView): string | null | undefined {
+    const tg = v.channels.find((c) => c.type === "telegram");
+    return tg ? field(tg, "chatId")?.value : null;
   }
   function channel(type: string): ChannelConfigView | undefined {
     return view?.channels.find((c) => c.type === type);
@@ -85,8 +98,14 @@
   }
 
   async function saveConfig() {
-    savingConfig = true;
     notice = null;
+    if (chatIdRefusal) {
+      // The server would refuse the whole write on this field; say so without sending it.
+      notice = INVALID_NOTICE;
+      noticeBad = true;
+      return;
+    }
+    savingConfig = true;
     let problem: unknown = undefined;
     const err = await guard("save channel config", async () => {
       const { data, error: body, response } = await api.PUT("/api/channels/config", {
@@ -122,7 +141,7 @@
     });
     savingConfig = false;
     const outcome = saveOutcome(err, problem);
-    fieldErrors = outcome.errors;
+    savedErrors = outcome.errors;
     notice = outcome.notice;
     noticeBad = err !== null;
   }
@@ -349,8 +368,12 @@
             </label>
           {/if}
           <label class="fl"><span>Chat id</span>
-            <div class="field"><input class="mono" name="telegram.chatId" aria-invalid={fieldErrors[errorKey("telegram", "chatId")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "chatId")] ? "err-telegram-chatId" : undefined} bind:value={telegram.chatId} placeholder={field(ch, "chatId")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="telegram.chatId" aria-invalid={fieldErrors[errorKey("telegram", "chatId")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "chatId")] ? "err-telegram-chatId" : undefined} bind:value={telegram.chatId} placeholder={field(ch, "chatId")?.placeholder} /></div>
             {@render fieldError("telegram", "chatId")}
+            {#if !ch.allowedUnderMode && !chatIdRefusal}
+              <!-- Blanking is a tightening, so the input stays live when the mode refuses the channel; a change is not. -->
+              <small class="muted hint">Refused under {view.mode} mode: the chat id can be cleared, not changed.</small>
+            {/if}
           </label>
         {/if}
 

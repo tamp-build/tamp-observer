@@ -320,4 +320,53 @@ describe("installClientSink", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("sends nothing on pagehide or a hide once stopped, even with events still queued (TOBS-223)", async () => {
+    await sink.installClientSink();
+    capture("queued before stop");
+    sink.stopClientSink();
+
+    window.dispatchEvent(new Event("pagehide"));
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(20000);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves exactly one pagehide and one visibilitychange listener after start, stop, start (TOBS-223)", async () => {
+    // Tracks what is registered right now, by the same rules as the DOM: one entry per (type, listener) pair.
+    const live = new Map<string, Set<unknown>>();
+    const track = (target: Window | Document) => {
+      const add = target.addEventListener.bind(target);
+      const remove = target.removeEventListener.bind(target);
+      vi.spyOn(target, "addEventListener").mockImplementation((type: string, listener: unknown, options?: unknown) => {
+        if (!live.has(type)) live.set(type, new Set());
+        live.get(type)!.add(listener);
+        add(type, listener as EventListener, options as AddEventListenerOptions);
+      });
+      vi.spyOn(target, "removeEventListener").mockImplementation((type: string, listener: unknown, options?: unknown) => {
+        live.get(type)?.delete(listener);
+        remove(type, listener as EventListener, options as EventListenerOptions);
+      });
+    };
+    track(window);
+    track(document);
+
+    await sink.installClientSink();
+    sink.stopClientSink();
+    expect(live.get("pagehide")?.size ?? 0).toBe(0);
+    expect(live.get("visibilitychange")?.size ?? 0).toBe(0);
+
+    await sink.installClientSink();
+    expect(live.get("pagehide")?.size).toBe(1);
+    expect(live.get("visibilitychange")?.size).toBe(1);
+
+    // And the one pair still works: a hide after the restart flushes once.
+    capture("after restart");
+    window.dispatchEvent(new Event("pagehide"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1].keepalive).toBe(true);
+  });
 });
