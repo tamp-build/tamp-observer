@@ -1,7 +1,8 @@
 name: Nightly
 
 # Nightly lane: integration tests (Testcontainers: Postgres / ClickHouse / Valkey) plus the full
-# SonarCloud scan with C#, Go and frontend coverage. Fast unit tests + PR checks live in ci.yml.
+# SonarCloud scan with C#, Go and frontend coverage, and the real-browser replay check. Fast unit tests + PR checks live
+# in ci.yml.
 on:
   schedule:
     # 07:00 UTC daily.
@@ -82,3 +83,62 @@ jobs:
       - name: Compose smoke
         if: ${{ !cancelled() }}
         run: dotnet run --project build -- ComposeSmoke
+
+  # ADR 0010 in a real browser (TOBS-237): headless Chromium records a fixture page seeded with marker strings through the
+  # committed recorder bundle and the real replay front door at strict and default masking, the stored blobs are searched
+  # for every marker, and the SPA's replay page plays each session and seeks. Its own job so the Playwright package
+  # (~200 MB) and the browser stay out of the other jobs' caches.
+  browser:
+    name: replay masking in a real browser
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Set up Node
+        # The check plays the replay in the built SPA (FrontendBuild) and rebuilds the recorder bundle (ConnectorBundleCheck).
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: NuGet cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-browser-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: |
+            nuget-browser-${{ runner.os }}-
+
+      - name: Playwright browser cache
+        # BrowserInstall skips the download when the pinned Playwright version's browser is already here.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('Directory.Packages.props') }}
+
+      # Builds the SPA and the check, installs headless Chromium (with its apt packages on this fresh runner), starts
+      # Postgres in Docker and runs the check. Prints each level's marker table.
+      - name: Replay masking in a real browser
+        run: dotnet run --project build -- ReplayBrowserCheck --playwright-with-deps
+
+      - name: Upload the marker tables and replay screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: replay-browser-check
+          path: artifacts/replay-browser-check
+          if-no-files-found: ignore
