@@ -3,9 +3,12 @@
   // /api/channels/routing, POST /api/channels/{type}/test. AdministerInstance only. A reachback channel (one that
   // reaches an outside host) is shown disabled with the reason under enforcing/locked, never hidden. Secrets
   // (Slack webhook, Telegram bot token, SMTP password) are never sent to the browser: the field shows only whether one
-  // is set, and a blank value on save keeps the stored secret. The SMTP password can also be cleared on purpose
-  // (TOBS-219), for a relay that no longer needs a login. A save the server refuses (TOBS-148) is a 400 keyed by field:
-  // nothing is stored, the form keeps what was typed, and each message shows next to its field.
+  // is set, and a blank value on save keeps the stored secret. Each stored secret can also be cleared on purpose
+  // (TOBS-219, TOBS-221), for a relay that no longer needs a login or a retired webhook or bot. Clearing a reachback
+  // secret, and turning an enabled reachback channel off, are tightenings, so both stay available under enforcing. The
+  // SMTP card also carries the TLS choice (TOBS-221), on by default; a login needs it. A save the server refuses
+  // (TOBS-148) is a 400 keyed by field: nothing is stored, the form keeps what was typed, and each message shows next
+  // to its field.
   import { api } from "../../api/client";
   import type { components } from "../../api/schema";
   import LoadingState from "../../components/ui/LoadingState.svelte";
@@ -26,9 +29,9 @@
   let error = $state<string | null>(null);
 
   // Editable form state. Secret fields start blank and only overwrite the stored value when filled.
-  let smtp = $state({ enabled: false, host: "", from: "", to: "", username: "", password: "", clearPassword: false });
-  let slack = $state({ enabled: false, webhookUrl: "" });
-  let telegram = $state({ enabled: false, botToken: "", chatId: "" });
+  let smtp = $state({ enabled: false, host: "", from: "", to: "", username: "", password: "", clearPassword: false, useSsl: true });
+  let slack = $state({ enabled: false, webhookUrl: "", clearWebhookUrl: false });
+  let telegram = $state({ enabled: false, botToken: "", chatId: "", clearBotToken: false });
   let routing = $state<Record<string, Set<string>>>({});
 
   let savingConfig = $state(false);
@@ -61,9 +64,10 @@
       username: field(s!, "username")?.value ?? "",
       password: "",
       clearPassword: false,
+      useSsl: s?.useSsl ?? true,
     };
-    slack = { enabled: sl?.enabled ?? false, webhookUrl: "" };
-    telegram = { enabled: tg?.enabled ?? false, botToken: "", chatId: field(tg!, "chatId")?.value ?? "" };
+    slack = { enabled: sl?.enabled ?? false, webhookUrl: "", clearWebhookUrl: false };
+    telegram = { enabled: tg?.enabled ?? false, botToken: "", chatId: field(tg!, "chatId")?.value ?? "", clearBotToken: false };
     const map: Record<string, Set<string>> = {};
     for (const row of v.routing) map[row.kind] = new Set(row.channels);
     routing = map;
@@ -95,9 +99,19 @@
             username: smtp.username,
             password: smtp.clearPassword ? null : smtp.password || null,
             clearPassword: smtp.clearPassword,
+            useSsl: smtp.useSsl,
           },
-          slack: { enabled: slack.enabled, webhookUrl: slack.webhookUrl || null },
-          telegram: { enabled: telegram.enabled, botToken: telegram.botToken || null, chatId: telegram.chatId },
+          slack: {
+            enabled: slack.enabled,
+            webhookUrl: slack.clearWebhookUrl ? null : slack.webhookUrl || null,
+            clearWebhookUrl: slack.clearWebhookUrl,
+          },
+          telegram: {
+            enabled: telegram.enabled,
+            botToken: telegram.clearBotToken ? null : telegram.botToken || null,
+            chatId: telegram.chatId,
+            clearBotToken: telegram.clearBotToken,
+          },
         },
         ...timeout(),
       });
@@ -153,6 +167,11 @@
 
   function enabledFor(type: string): boolean {
     return type === "smtp" ? smtp.enabled : type === "slack" ? slack.enabled : telegram.enabled;
+  }
+  // A channel the mode refuses can still be turned off (and back to its stored state), since disabling is a
+  // tightening; it cannot be turned on from off.
+  function toggleLocked(ch: ChannelConfigView): boolean {
+    return !ch.allowedUnderMode && !ch.enabled;
   }
   function setEnabled(type: string, on: boolean) {
     if (type === "smtp") smtp = { ...smtp, enabled: on };
@@ -228,8 +247,9 @@
         <label class="toggle">
           <input
             type="checkbox"
+            name={`${ch.type}.enabled`}
             checked={enabledFor(ch.type)}
-            disabled={!ch.allowedUnderMode}
+            disabled={toggleLocked(ch)}
             onchange={(e) => setEnabled(ch.type, (e.currentTarget as HTMLInputElement).checked)}
           />
           Enabled
@@ -272,16 +292,62 @@
               Clear the stored password on save
             </label>
           {/if}
+          <label class="toggle">
+            <input
+              type="checkbox"
+              name="smtp.useSsl"
+              aria-invalid={fieldErrors[errorKey("smtp", "useSsl")] ? "true" : undefined}
+              aria-describedby={fieldErrors[errorKey("smtp", "useSsl")] ? "err-smtp-useSsl" : undefined}
+              checked={smtp.useSsl}
+              disabled={!ch.allowedUnderMode}
+              onchange={(e) => (smtp = { ...smtp, useSsl: (e.currentTarget as HTMLInputElement).checked })}
+            />
+            Encrypt the connection to the relay (TLS)
+          </label>
+          {@render fieldError("smtp", "useSsl")}
+          {#if !smtp.useSsl}
+            <small class="muted hint">Without TLS, mail crosses the network in the clear. A login is refused.</small>
+          {/if}
         {:else if ch.type === "slack"}
           <label class="fl"><span>Webhook URL {#if field(ch, "webhookUrl")?.set}<span class="tag">configured</span>{/if}</span>
-            <div class="field"><input class="mono" name="slack.webhookUrl" aria-invalid={fieldErrors[errorKey("slack", "webhookUrl")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("slack", "webhookUrl")] ? "err-slack-webhookUrl" : undefined} type="password" bind:value={slack.webhookUrl} placeholder={field(ch, "webhookUrl")?.set ? "•••••••• (leave blank to keep)" : field(ch, "webhookUrl")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="slack.webhookUrl" aria-invalid={fieldErrors[errorKey("slack", "webhookUrl")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("slack", "webhookUrl")] ? "err-slack-webhookUrl" : undefined} type="password" bind:value={slack.webhookUrl} placeholder={field(ch, "webhookUrl")?.set ? "•••••••• (leave blank to keep)" : field(ch, "webhookUrl")?.placeholder} disabled={!ch.allowedUnderMode || slack.clearWebhookUrl} /></div>
             {@render fieldError("slack", "webhookUrl")}
           </label>
+          {#if field(ch, "webhookUrl")?.set}
+            <!-- Clearing is a tightening, so it stays available when the mode refuses the channel. -->
+            <label class="toggle">
+              <input
+                type="checkbox"
+                name="slack.clearWebhookUrl"
+                checked={slack.clearWebhookUrl}
+                onchange={(e) => {
+                  const on = (e.currentTarget as HTMLInputElement).checked;
+                  slack = { ...slack, clearWebhookUrl: on, webhookUrl: on ? "" : slack.webhookUrl };
+                }}
+              />
+              Clear the stored webhook URL on save
+            </label>
+          {/if}
         {:else if ch.type === "telegram"}
           <label class="fl"><span>Bot token {#if field(ch, "botToken")?.set}<span class="tag">configured</span>{/if}</span>
-            <div class="field"><input class="mono" name="telegram.botToken" aria-invalid={fieldErrors[errorKey("telegram", "botToken")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "botToken")] ? "err-telegram-botToken" : undefined} type="password" bind:value={telegram.botToken} placeholder={field(ch, "botToken")?.set ? "•••••••• (leave blank to keep)" : field(ch, "botToken")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
+            <div class="field"><input class="mono" name="telegram.botToken" aria-invalid={fieldErrors[errorKey("telegram", "botToken")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "botToken")] ? "err-telegram-botToken" : undefined} type="password" bind:value={telegram.botToken} placeholder={field(ch, "botToken")?.set ? "•••••••• (leave blank to keep)" : field(ch, "botToken")?.placeholder} disabled={!ch.allowedUnderMode || telegram.clearBotToken} /></div>
             {@render fieldError("telegram", "botToken")}
           </label>
+          {#if field(ch, "botToken")?.set}
+            <!-- Clearing is a tightening, so it stays available when the mode refuses the channel. -->
+            <label class="toggle">
+              <input
+                type="checkbox"
+                name="telegram.clearBotToken"
+                checked={telegram.clearBotToken}
+                onchange={(e) => {
+                  const on = (e.currentTarget as HTMLInputElement).checked;
+                  telegram = { ...telegram, clearBotToken: on, botToken: on ? "" : telegram.botToken };
+                }}
+              />
+              Clear the stored bot token on save
+            </label>
+          {/if}
           <label class="fl"><span>Chat id</span>
             <div class="field"><input class="mono" name="telegram.chatId" aria-invalid={fieldErrors[errorKey("telegram", "chatId")] ? "true" : undefined} aria-describedby={fieldErrors[errorKey("telegram", "chatId")] ? "err-telegram-chatId" : undefined} bind:value={telegram.chatId} placeholder={field(ch, "chatId")?.placeholder} disabled={!ch.allowedUnderMode} /></div>
             {@render fieldError("telegram", "chatId")}
@@ -430,6 +496,9 @@
   }
   .ferr {
     color: var(--err);
+    font-size: 12px;
+  }
+  .hint {
     font-size: 12px;
   }
   .fl input[aria-invalid="true"] {

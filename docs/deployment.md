@@ -897,15 +897,34 @@ password are secrets: give them to the evaluator from a Secret through `evaluato
 
 A relay that wants a login gets one from the username and password on the Notification channels page, or from
 `OBSERVER_ALERT_SMTP_USERNAME` and `OBSERVER_ALERT_SMTP_PASSWORD` (TOBS-219). The login is only ever sent over TLS:
-STARTTLS on the relay's port, on by default and turned off only by `OBSERVER_ALERT_SMTP_NO_TLS=1` (or a saved setting
-written with TLS off). A login with TLS off is refused, at startup for the environment and on save for the page, rather
-than putting the password on the wire unencrypted. A username without a password, or a password without a username,
-is refused the same way. A relay that needs no login leaves both empty.
+STARTTLS on the relay's port, on by default and turned off only by `OBSERVER_ALERT_SMTP_NO_TLS=1` for the environment,
+or by unticking "Encrypt the connection to the relay (TLS)" on the page (TOBS-221). A login with TLS off is refused, at
+startup for the environment and on save for the page, rather than putting the password on the wire unencrypted: turning
+TLS off while a login is stored is refused beside the TLS box (clear the username and password in the same save, or
+first), and entering a login while TLS stays off is refused beside the username. A username without a password, or a
+password without a username, is refused the same way. A relay that needs no login leaves both empty.
+
+Turn TLS off only for a plaintext-only relay on a trusted path, such as loopback or an in-enclave relay that terminates
+TLS elsewhere: without it, alert mail crosses the network unencrypted. SMTP is not a reachback channel, so the TLS
+choice, like the rest of the SMTP card, stays editable under enforcing mode.
 
 The page treats the password like the other secrets: it is never sent back to the browser, the field only says whether
 one is stored, and saving with it blank keeps the stored one. To remove it, tick "Clear the stored password on save"
 and empty the username in the same save. The username is shown and saved like any other field. Spaces at either end of
 a password are kept; a username is trimmed.
+
+#### Clearing a stored secret
+
+The Slack webhook URL and the Telegram bot token are kept the same way as the SMTP password, and each can be removed
+with its own "Clear the stored webhook URL on save" or "Clear the stored bot token on save" box (TOBS-221), shown once
+one is stored. Leaving the field blank without the box keeps the stored value. Typing a new value and ticking the box in
+the same save is refused, since it is unclear which was meant. A channel left enabled has to keep somewhere to send, so
+clearing its secret is refused beside its Enabled box until it is turned off in the same save, or a new value is
+entered instead.
+
+Clearing a webhook URL or bot token takes a destination away, a tightening, so it is allowed under enforcing mode and on
+a locked instance, where the reachback cards are otherwise read-only. Turning off a reachback channel that was enabled
+before the mode changed is allowed there too; turning one on, or giving it a new destination, is not.
 
 The client logs in with LOGIN, NTLM or GSSAPI, whichever the relay offers; a relay that offers only PLAIN or CRAM-MD5
 cannot be logged in to. When the relay refuses the login, the .NET SMTP client does not report it: it carries on

@@ -8,9 +8,9 @@ namespace Tamp.Observer.Api;
 
 // Notification-channel admin surface (ADR 0016, TOBS-29, design 7.5): editable per-channel config, send-test,
 // and a routing matrix. Secrets (Slack webhook, Telegram bot token, SMTP password) are never serialized back to the
-// browser; a field reports only whether it is set, and a blank value on save keeps the stored secret. The SMTP password
-// can also be cleared on purpose (SmtpUpdate.ClearPassword), since a relay that stops needing a login must be able to
-// lose it.
+// browser; a field reports only whether it is set, and a blank value on save keeps the stored secret. Each secret can
+// also be cleared on purpose (SmtpUpdate.ClearPassword, SlackUpdate.ClearWebhookUrl, TelegramUpdate.ClearBotToken), since
+// a relay that stops needing a login, or a webhook or bot that is retired, must be able to lose it (TOBS-219, TOBS-221).
 
 /// <summary>The whole channels admin view: posture, each channel's config, the alert-kind catalog, and routing.</summary>
 public sealed record ChannelsView(
@@ -20,7 +20,8 @@ public sealed record ChannelsView(
     IReadOnlyList<AlertKindView> AlertKinds,
     IReadOnlyList<RoutingRow> Routing);
 
-/// <summary>One channel card: its nature, whether the current mode permits it, its fields, and last test.</summary>
+/// <summary>One channel card: its nature, whether the current mode permits it, its fields, and last test.
+/// <see cref="UseSsl"/> is the SMTP channel's TLS choice (TOBS-221), null for the other channels.</summary>
 public sealed record ChannelConfigView(
     string Type,
     string Label,
@@ -30,7 +31,8 @@ public sealed record ChannelConfigView(
     bool Enabled,
     bool Configured,
     IReadOnlyList<ChannelFieldView> Fields,
-    ChannelTestView? LastTest);
+    ChannelTestView? LastTest,
+    bool? UseSsl = null);
 
 /// <summary>A single config input. Secret fields never carry <see cref="Value"/>; <see cref="Set"/> says whether
 /// one is stored so the UI can show "configured" and accept a replacement.</summary>
@@ -52,14 +54,21 @@ public sealed record ChannelConfigUpdate(SmtpUpdate? Smtp, SlackUpdate? Slack, T
 
 /// <summary>The SMTP section of a config save. <see cref="Username"/> is an ordinary field (blank clears it).
 /// <see cref="Password"/> is a secret: blank keeps the stored one, and only <see cref="ClearPassword"/> removes it
-/// (TOBS-219). Sending a new password and asking to clear in the same write is refused.</summary>
+/// (TOBS-219). Sending a new password and asking to clear in the same write is refused. <see cref="UseSsl"/> encrypts
+/// the connection to the relay (STARTTLS), on unless sent as false (TOBS-221); a login is refused with it off.</summary>
 public sealed record SmtpUpdate(
     bool Enabled, string? Host, string? From, string? To,
-    string? Username = null, string? Password = null, bool ClearPassword = false);
+    string? Username = null, string? Password = null, bool ClearPassword = false, bool UseSsl = true);
 
-public sealed record SlackUpdate(bool Enabled, string? WebhookUrl);
+/// <summary>The Slack section of a config save. <see cref="WebhookUrl"/> is a secret: blank keeps the stored one, and
+/// only <see cref="ClearWebhookUrl"/> removes it (TOBS-221). Sending a new URL and asking to clear in the same write is
+/// refused.</summary>
+public sealed record SlackUpdate(bool Enabled, string? WebhookUrl, bool ClearWebhookUrl = false);
 
-public sealed record TelegramUpdate(bool Enabled, string? BotToken, string? ChatId);
+/// <summary>The Telegram section of a config save. <see cref="BotToken"/> is a secret: blank keeps the stored one, and
+/// only <see cref="ClearBotToken"/> removes it (TOBS-221). Sending a new token and asking to clear in the same write is
+/// refused. <see cref="ChatId"/> is an ordinary field (blank clears it).</summary>
+public sealed record TelegramUpdate(bool Enabled, string? BotToken, string? ChatId, bool ClearBotToken = false);
 
 /// <summary>A routing-matrix save: the full set of rows replaces the stored matrix.</summary>
 public sealed record RoutingUpdate(IReadOnlyList<RoutingRow> Rows);
@@ -111,7 +120,8 @@ public static class ChannelMapper
                 Enabled: Enabled(type, s),
                 Configured: ChannelFactory.Configured(type, s),
                 Fields: Fields(type, s),
-                LastTest: test is null ? null : new ChannelTestView(test.AtUtc, test.Ok, test.Ms, test.Error));
+                LastTest: test is null ? null : new ChannelTestView(test.AtUtc, test.Ok, test.Ms, test.Error),
+                UseSsl: type == "smtp" ? s.Smtp.UseSsl : null);
         }).ToList();
 
         var routing = AlertKinds.Select(k =>
@@ -154,8 +164,10 @@ public static class ChannelMapper
     /// Validate a config write against the stored settings before anything is applied (TOBS-148). Every non-blank
     /// value supplied must be well formed, and a channel may only be enabled when it would be configured after the
     /// save (a blank secret counts as the stored one). Returns field errors keyed <c>type.field</c>, matching the
-    /// view's field keys (<c>smtp.host</c>, <c>slack.webhookUrl</c>, ...) plus <c>type.enabled</c>; empty when the
-    /// write is valid. Messages never echo the submitted value, since some fields are secrets.
+    /// view's field keys (<c>smtp.host</c>, <c>slack.webhookUrl</c>, ...) plus <c>type.enabled</c> and
+    /// <c>smtp.useSsl</c>; empty when the write is valid. Messages never echo the submitted value, since some fields
+    /// are secrets. A secret's clear flag counts as removing the stored secret, and asking for one beside a new value
+    /// is refused on the secret's key.
     /// </summary>
     public static Dictionary<string, string[]> Validate(ChannelSettings current, ChannelConfigUpdate u)
     {
@@ -177,21 +189,31 @@ public static class ChannelMapper
         }
         if (u.Slack is { } slack)
         {
-            if (!string.IsNullOrWhiteSpace(slack.WebhookUrl) && !ChannelValues.IsWebhookUrl(slack.WebhookUrl.Trim()))
+            var typed = !string.IsNullOrWhiteSpace(slack.WebhookUrl);
+            if (slack.ClearWebhookUrl && typed)
+                Fail("slack.webhookUrl", "Enter a new webhook URL or clear the stored one, not both.");
+            else if (typed && !ChannelValues.IsWebhookUrl(slack.WebhookUrl!.Trim()))
                 Fail("slack.webhookUrl", "Enter an absolute http or https URL.");
-            var configured = !string.IsNullOrWhiteSpace(slack.WebhookUrl) || current.Slack.Configured;
+            var configured = typed || (!slack.ClearWebhookUrl && current.Slack.Configured);
             if (slack.Enabled && !configured)
-                Fail("slack.enabled", "Enter a webhook URL before enabling Slack.");
+                Fail("slack.enabled", slack.ClearWebhookUrl
+                    ? "Turn Slack off to clear its webhook URL, or enter a new one."
+                    : "Enter a webhook URL before enabling Slack.");
         }
         if (u.Telegram is { } tg)
         {
-            if (!string.IsNullOrWhiteSpace(tg.BotToken) && !ChannelValues.IsBotToken(tg.BotToken.Trim()))
+            var typed = !string.IsNullOrWhiteSpace(tg.BotToken);
+            if (tg.ClearBotToken && typed)
+                Fail("telegram.botToken", "Enter a new bot token or clear the stored one, not both.");
+            else if (typed && !ChannelValues.IsBotToken(tg.BotToken!.Trim()))
                 Fail("telegram.botToken", "A bot token looks like 123456:ABC-def_ghi.");
             if (!string.IsNullOrWhiteSpace(tg.ChatId) && !ChannelValues.IsChatId(tg.ChatId.Trim()))
                 Fail("telegram.chatId", "Enter a numeric chat id (may be negative) or @channelusername.");
-            var token = !string.IsNullOrWhiteSpace(tg.BotToken) || !string.IsNullOrWhiteSpace(current.Telegram.BotToken);
+            var token = typed || (!tg.ClearBotToken && !string.IsNullOrWhiteSpace(current.Telegram.BotToken));
             if (tg.Enabled && !(token && !string.IsNullOrWhiteSpace(tg.ChatId)))
-                Fail("telegram.enabled", "Enter a bot token and chat id before enabling Telegram.");
+                Fail("telegram.enabled", tg.ClearBotToken && !typed
+                    ? "Turn Telegram off to clear its bot token, or enter a new one."
+                    : "Enter a bot token and chat id before enabling Telegram.");
         }
         return errors;
     }
@@ -201,7 +223,8 @@ public static class ChannelMapper
     /// the stored one, <see cref="SmtpUpdate.ClearPassword"/> removes it. A username needs a password and the reverse,
     /// and a login needs TLS to the relay, since without it the password would cross the network in the clear
     /// (<see cref="SmtpChannel"/> refuses to send it then, so the save is refused rather than leave a channel that
-    /// cannot send). The TLS choice is the stored <see cref="SmtpConfig.UseSsl"/>, on unless it was turned off.
+    /// cannot send). The TLS choice is the submitted <see cref="SmtpUpdate.UseSsl"/> (TOBS-221): turning TLS off while a
+    /// login is kept is refused on <c>smtp.useSsl</c>, and a login saved while TLS stays off on <c>smtp.username</c>.
     /// </summary>
     private static void SmtpLoginErrors(ChannelSettings current, SmtpUpdate smtp, Action<string, string> fail)
     {
@@ -216,7 +239,7 @@ public static class ChannelMapper
             return;
         }
         var password = smtp.ClearPassword ? null : string.IsNullOrWhiteSpace(smtp.Password) ? current.Smtp.Password : smtp.Password;
-        switch (SmtpLogin.Check(smtp.Username, password, current.Smtp.UseSsl))
+        switch (SmtpLogin.Check(smtp.Username, password, smtp.UseSsl))
         {
             case SmtpLoginProblem.PasswordWithoutUsername:
                 fail("smtp.username", "Enter the username for this password, or clear the password.");
@@ -224,9 +247,15 @@ public static class ChannelMapper
             case SmtpLoginProblem.UsernameWithoutPassword:
                 fail("smtp.password", "Enter the password for this username, or leave the username blank to send without a login.");
                 break;
+            case SmtpLoginProblem.WithoutTls when current.Smtp.UseSsl:
+                fail("smtp.useSsl",
+                    "TLS cannot be turned off while a login is set: the password would cross the network unencrypted. " +
+                    "Clear the username and password first, or keep TLS on.");
+                break;
             case SmtpLoginProblem.WithoutTls:
                 fail("smtp.username",
-                    "A login is refused while TLS to this relay is off: the password would cross the network unencrypted.");
+                    "A login is refused while TLS to this relay is off: the password would cross the network unencrypted. " +
+                    "Turn TLS on to use a login.");
                 break;
         }
     }
@@ -235,9 +264,10 @@ public static class ChannelMapper
     /// <see cref="Validate(ChannelSettings, ChannelConfigUpdate)"/>, plus the enforcement refusal (ADR 0002, TOBS-215):
     /// when <paramref name="mode"/> refuses <see cref="Loosening.ComponentReachback"/>, a write may not enable a
     /// reachback channel that is disabled, nor give one a webhook URL, bot token or chat id other than the stored one.
-    /// Leaving a reachback channel as stored, disabling it, or blanking its chat id are not loosenings and pass, so the
-    /// admin form (which posts every channel back) still saves an SMTP change. A refused field replaces any format
-    /// error on the same key; messages never echo the submitted value.
+    /// Leaving a reachback channel as stored, disabling it, clearing its webhook URL or bot token (TOBS-221), or blanking
+    /// its chat id are not loosenings and pass, so the admin form (which posts every channel back) still saves an SMTP
+    /// change. SMTP is not reachback, so every SMTP change, TLS off included, is left to the format checks. A refused
+    /// field replaces any format error on the same key; messages never echo the submitted value.
     /// </summary>
     public static Dictionary<string, string[]> Validate(ChannelSettings current, ChannelConfigUpdate u, EnforcementMode mode)
     {
@@ -268,8 +298,9 @@ public static class ChannelMapper
         return errors;
     }
 
-    /// <summary>Apply a config write in place. Secrets are preserved when the incoming value is blank; the SMTP password
-    /// is removed only by <see cref="SmtpUpdate.ClearPassword"/>.</summary>
+    /// <summary>Apply a config write in place. Secrets are preserved when the incoming value is blank and removed only by
+    /// their clear flag: <see cref="SmtpUpdate.ClearPassword"/>, <see cref="SlackUpdate.ClearWebhookUrl"/>,
+    /// <see cref="TelegramUpdate.ClearBotToken"/>.</summary>
     public static void Apply(ChannelSettings s, ChannelConfigUpdate u)
     {
         if (u.Smtp is { } smtp)
@@ -279,6 +310,7 @@ public static class ChannelMapper
             s.Smtp.From = Trim(smtp.From);
             s.Smtp.To = Trim(smtp.To);
             s.Smtp.Username = Trim(smtp.Username);
+            s.Smtp.UseSsl = smtp.UseSsl;
             // A secret: blank keeps the stored password, ClearPassword removes it. Stored as typed, not trimmed, since
             // spaces at either end can be part of a password.
             if (smtp.ClearPassword)
@@ -289,13 +321,17 @@ public static class ChannelMapper
         if (u.Slack is { } slack)
         {
             s.Slack.Enabled = slack.Enabled;
-            if (!string.IsNullOrWhiteSpace(slack.WebhookUrl))
+            if (slack.ClearWebhookUrl)
+                s.Slack.WebhookUrl = null;
+            else if (!string.IsNullOrWhiteSpace(slack.WebhookUrl))
                 s.Slack.WebhookUrl = slack.WebhookUrl.Trim();
         }
         if (u.Telegram is { } tg)
         {
             s.Telegram.Enabled = tg.Enabled;
-            if (!string.IsNullOrWhiteSpace(tg.BotToken))
+            if (tg.ClearBotToken)
+                s.Telegram.BotToken = null;
+            else if (!string.IsNullOrWhiteSpace(tg.BotToken))
                 s.Telegram.BotToken = tg.BotToken.Trim();
             s.Telegram.ChatId = Trim(tg.ChatId);
         }

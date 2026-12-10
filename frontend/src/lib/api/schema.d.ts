@@ -1008,6 +1008,7 @@ export interface components {
             configured: boolean;
             fields: components["schemas"]["ChannelFieldView"][];
             lastTest: null | components["schemas"]["ChannelTestView"];
+            useSsl?: null | boolean;
         };
         ChannelFieldView: {
             key: string;
@@ -1676,6 +1677,8 @@ export interface components {
         SlackUpdate: {
             enabled: boolean;
             webhookUrl: null | string;
+            /** @default false */
+            clearWebhookUrl: boolean;
         };
         SmtpUpdate: {
             enabled: boolean;
@@ -1686,6 +1689,8 @@ export interface components {
             password?: null | string;
             /** @default false */
             clearPassword: boolean;
+            /** @default true */
+            useSsl: boolean;
         };
         SourceContextView: {
             /** Format: int32 */
@@ -1777,6 +1782,8 @@ export interface components {
             enabled: boolean;
             botToken: null | string;
             chatId: null | string;
+            /** @default false */
+            clearBotToken: boolean;
         };
         TraceSummary: {
             rootOperation: string;
