@@ -10,9 +10,11 @@ namespace Tamp.Observer.Storage.Postgres;
 public sealed record ReplayRetentionPolicy(TimeSpan Window, TimeSpan Interval, int BatchSize = ReplayRetention.DefaultBatchSize);
 
 /// <summary>What one replay retention pass removed. <see cref="MetadataBatches"/> counts the metadata deletes that
-/// removed anything and <see cref="OrphanBatches"/> the orphan checks, each at most one policy batch.</summary>
+/// removed anything and <see cref="OrphanBatches"/> the orphan checks, each at most one policy batch.
+/// <see cref="TriggersRemoved"/> counts the spent recording flags (TOBS-230).</summary>
 public sealed record ReplayRetentionResult(
-    long SessionsRemoved, long ChunksRemoved, long OrphanChunksRemoved, int MetadataBatches, int OrphanBatches);
+    long SessionsRemoved, long ChunksRemoved, long OrphanChunksRemoved, int MetadataBatches, int OrphanBatches,
+    long TriggersRemoved = 0);
 
 /// <summary>
 /// Replay retention (TOBS-126): removes replay sessions, metadata and blob, once their last chunk arrived longer ago
@@ -27,6 +29,10 @@ public sealed record ReplayRetentionResult(
 /// of at most <see cref="ReplayRetentionPolicy.BatchSize"/> sessions, so a large backlog never holds a long one.</para>
 /// <para>Runs in the API, which owns the blob store; the evaluator's <see cref="RetentionRunner"/> cannot reach the
 /// API's volume (ADR 0024 section 6).</para>
+/// <para>The same pass deletes spent recording flags (<see cref="ReplayCaptureTrigger.IsSpent"/>, TOBS-230) once the
+/// sessions are done: a flag that closed with no recording under it, and a flag whose recording's replay this pass (or
+/// an earlier one) removed. A flag whose recording is still kept stays, because the front door admits that session's
+/// chunks by it.</para>
 /// </summary>
 public static class ReplayRetention
 {
@@ -38,6 +44,7 @@ public static class ReplayRetention
 
     private const string Schema = ObserverStoreConfiguration.SchemaName;
     private const string Table = "mt_doc_replaysession";
+    private const string TriggerTable = "mt_doc_replaycapturetrigger";
 
     // The expression Marten indexes LastEventAtUtc by, so the selection below uses that index.
     private const string LastEventExpr = $"{Schema}.mt_immutable_timestamptz(data ->> 'LastEventAtUtc')";
@@ -94,6 +101,7 @@ public static class ReplayRetention
             LastSessionsRemoved = tally.Sessions,
             LastChunksRemoved = tally.Chunks,
             LastOrphanChunksRemoved = tally.OrphanChunks,
+            LastTriggersRemoved = tally.Triggers,
             LastError = error,
         };
         try
@@ -183,6 +191,62 @@ public static class ReplayRetention
         }
         if (page.Count > 0)
             await SweepOrphansAsync(connectionString, blobs, page, cutoff, tally, ct);
+
+        // 3. Spent recording flags (TOBS-230), after the sessions so a flag whose replay step 1 removed goes now.
+        while (true)
+        {
+            var removed = await DeleteSpentTriggersBatchAsync(connectionString, now, policy.BatchSize, ct);
+            tally.Triggers += removed;
+            if (removed < policy.BatchSize)
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Delete up to <paramref name="batchSize"/> spent recording flags (<see cref="ReplayCaptureTrigger.IsSpent"/>) in
+    /// one statement, and return how many. The rule in SQL: closed before <paramref name="now"/>, and either no
+    /// recording began under it or no replay metadata is kept for its session. Before any session was ever recorded
+    /// there is no session table, so no replay is kept for any flag.
+    /// </summary>
+    public static async Task<int> DeleteSpentTriggersBatchAsync(
+        string connectionString, DateTimeOffset now, int batchSize, CancellationToken ct = default)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        var (triggersExist, sessionsExist) = await TablesExistAsync(conn, ct);
+        if (!triggersExist)
+            return 0; // No flag recorded yet.
+        var replayKept = sessionsExist
+            ? $"""
+              EXISTS (SELECT 1 FROM {Schema}.{Table} s
+                      WHERE s.data ->> 'ProjectId' = t.data ->> 'ProjectId'
+                        AND s.data ->> 'SessionId' = t.data ->> 'SessionId')
+              """
+            : "false";
+        await using var cmd = new NpgsqlCommand(
+            $"""
+            DELETE FROM {Schema}.{TriggerTable}
+            WHERE id IN (
+                SELECT t.id FROM {Schema}.{TriggerTable} t
+                WHERE {Schema}.mt_immutable_timestamptz(t.data ->> 'ExpiresAtUtc') <= @now
+                  AND (t.data ->> 'RecordingStartedAtUtc' IS NULL OR NOT {replayKept})
+                LIMIT @batch
+                FOR UPDATE SKIP LOCKED)
+            """, conn);
+        cmd.Parameters.AddWithValue("now", now.ToUniversalTime());
+        cmd.Parameters.AddWithValue("batch", batchSize);
+        return await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    // Whether the flag table and the session metadata table exist yet (Marten creates them at startup, or on first use).
+    private static async Task<(bool Triggers, bool Sessions)> TablesExistAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("SELECT to_regclass(@t) IS NOT NULL, to_regclass(@s) IS NOT NULL", conn);
+        cmd.Parameters.AddWithValue("t", $"{Schema}.{TriggerTable}");
+        cmd.Parameters.AddWithValue("s", $"{Schema}.{Table}");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        return (reader.GetBoolean(0), reader.GetBoolean(1));
     }
 
     private static async Task SweepOrphansAsync(
@@ -230,7 +294,8 @@ public static class ReplayRetention
         public long OrphanChunks;
         public int MetadataBatches;
         public int OrphanBatches;
+        public long Triggers;
 
-        public ReplayRetentionResult Result() => new(Sessions, Chunks, OrphanChunks, MetadataBatches, OrphanBatches);
+        public ReplayRetentionResult Result() => new(Sessions, Chunks, OrphanChunks, MetadataBatches, OrphanBatches, Triggers);
     }
 }

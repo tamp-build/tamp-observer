@@ -57,10 +57,10 @@ public sealed class ReplayRetentionService(
                         connectionString, store, blobs, policy, DateTimeOffset.UtcNow, stoppingToken);
                     if (status.LastError is { } error)
                         log.LogWarning("Replay retention pass failed: {Error}", error);
-                    else if (status.LastSessionsRemoved + status.LastChunksRemoved > 0)
+                    else if (status.LastSessionsRemoved + status.LastChunksRemoved + status.LastTriggersRemoved > 0)
                         log.LogInformation(
-                            "Replay retention removed {Sessions} session(s) and {Chunks} blob chunk(s) ({Orphans} orphaned)",
-                            status.LastSessionsRemoved, status.LastChunksRemoved, status.LastOrphanChunksRemoved);
+                            "Replay retention removed {Sessions} session(s), {Chunks} blob chunk(s) ({Orphans} orphaned) and {Triggers} spent recording request(s)",
+                            status.LastSessionsRemoved, status.LastChunksRemoved, status.LastOrphanChunksRemoved, status.LastTriggersRemoved);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
