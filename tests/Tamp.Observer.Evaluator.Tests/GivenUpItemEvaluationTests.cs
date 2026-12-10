@@ -154,6 +154,7 @@ public sealed class GivenUpItemEvaluationTests(PostgresFixture pg) : IClassFixtu
 
     private sealed class FailingSink : IEventSink
     {
+        public bool WritesTelemetryTier => false;
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default) =>
             throw new InvalidOperationException("the telemetry store is down");
     }

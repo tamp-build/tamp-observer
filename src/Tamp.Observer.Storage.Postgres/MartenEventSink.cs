@@ -27,6 +27,9 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
     // And the admission ledger (TOBS-134), the first time a batch carries a receipt.
     private volatile bool _ledgerReady;
 
+    /// <summary>False: a single-tier sink, writing the telemetry in the same session as everything else (TOBS-211).</summary>
+    public bool WritesTelemetryTier => false;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
         // A redelivery whose system-of-record part already committed (TOBS-134): everything this sink writes is

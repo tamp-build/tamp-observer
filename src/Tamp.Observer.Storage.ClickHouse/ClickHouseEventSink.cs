@@ -72,6 +72,10 @@ public sealed class ClickHouseEventSink(string connectionString) : IEventSink
     /// <summary>True when a ClickHouse server error code says the write may succeed if simply retried.</summary>
     internal static bool IsTransientServerCode(int code) => TransientServerCodes.Contains(code);
 
+    /// <summary>False: this is the telemetry tier itself, written by <see cref="CompositeTieredEventSink"/> after the
+    /// system of record commits; on its own it has no system of record to follow (TOBS-211).</summary>
+    public bool WritesTelemetryTier => false;
+
     public async Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default)
     {
         try

@@ -384,6 +384,7 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
     // The telemetry tier refusing every write with an error that is not transient (the same every time).
     private sealed class RefusingTelemetrySink : IEventSink
     {
+        public bool WritesTelemetryTier => false;
         public Task WriteAsync(AdmittedBatch batch, CancellationToken ct = default) =>
             throw new InvalidOperationException("the telemetry tier refuses this write");
     }
@@ -406,6 +407,7 @@ public sealed class ReceiptIdempotencyTests(PostgresFixture pg, ValkeyFixture va
     // keeps every batch it accepted.
     private sealed class FlakyTelemetrySink(int failures) : IEventSink
     {
+        public bool WritesTelemetryTier => false;
         private int _failures = failures;
 
         public List<AdmittedBatch> Landed { get; } = [];
