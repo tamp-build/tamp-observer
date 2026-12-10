@@ -48,7 +48,8 @@ The connector sets the OTel resource from connector options:
   quarantines the event.
 * `service.name` / `service.namespace`: the logical project and area, mirroring tamp ADR 0018's
   `[BuildProject(Name=, Area=)]` mapping.
-* `service.version` from Version, `deployment.environment` from Environment (the discovered entity axes, ADR 0007).
+* `service.version` from `ServiceVersion`, `deployment.environment` from `DeploymentEnvironment` (the discovered
+  entity axes, ADR 0007). (First written here as options named Version and Environment.)
 
 ### 3. It subscribes to the tamp build sources (ADR 0018 alignment)
 
@@ -66,6 +67,19 @@ ourselves with our own stack before shipping the connector outward.
 
 The connector is wired only when a collector endpoint and project key are configured, so the floor (which may
 run no collector reachable from the API process, or none at all) is unaffected. No endpoint, no exporter.
+
+> **Note (TOBS-244, where this lives in the code today):**
+>
+> * The .NET connector is the `Tamp.Observer.Connector.AspNetCore` package, `src/Tamp.Observer.Connector.AspNetCore/`
+>   (usage in its `README.md`). Its entry point is `AddTampObserver` (`ServiceCollectionExtensions.cs`), which adds
+>   the `Tamp.Build*` sources and the `Tamp.Build` meter of section 3. Its options are `TampObserverConnectorOptions`
+>   (`TampObserverConnectorOptions.cs`): `ProjectKey`, `ServiceName`, `ServiceNamespace`, `ServiceVersion`,
+>   `ServiceInstanceId` and `DeploymentEnvironment`, each falling back to the standard `OTEL_*` environment.
+>   `ConnectorSettings.cs` decides whether it is on.
+> * The dogfood wiring of section 4 is in `src/Tamp.Observer.Api/Program.cs`, gated by `OBSERVER_SELF_OTLP`.
+> * The CI build's own telemetry does not go through the connector: `build/BuildTelemetry.cs` subscribes to the same
+>   `Tamp.Build*` sources and `Tamp.Build` meter with the OpenTelemetry SDK directly.
+> * The Blazor connector of TOBS-22 is `src/Tamp.Observer.Connector.Blazor/`.
 
 ## Consequences
 

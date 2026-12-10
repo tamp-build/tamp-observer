@@ -24,7 +24,8 @@ cross-origin request with a JSON body and a custom header is not a "simple" requ
 
 * the policy read fails, and `resolveMaskingLevel` (`frontend/src/lib/replay/masking.ts`) fails closed to strict;
 * every chunk post throws, and `recorder.ts` requeues the batch with no cap, so the buffer grows in the visitor's tab
-  for as long as the page records (ADR 0024 section 2 covers the cap);
+  for as long as the page records (ADR 0024 section 2 covers the cap; since TOBS-125 the recorder holds at most
+  `MAX_PENDING_CHUNKS` chunks and drops the oldest past that, `frontend/src/lib/replay/recorder.ts`);
 * the error sink's post throws and requeues, bounded at 100 events (`frontend/src/lib/connector/errors.ts`).
 
 So a cross-origin `IngestEndpoint` is documented as possible and does not work. This ADR is about what it would take
@@ -120,7 +121,7 @@ any script that has the key.
 | Control | Proposal | Notes |
 |---|---|---|
 | Rate limits | ASP.NET Core's built-in rate limiter, partitioned by key and by client address, token bucket, answering `429` with `Retry-After`. | Per process today (one replica). With several replicas, either accept per-replica limits or share counters (the Valkey tier exists). Client address behind a proxy needs forwarded-header handling with an explicit list of trusted proxies, or the limit is spoofable. |
-| Size caps | Per-request caps on both endpoints (`413`). For `/ingest/client`: a maximum event count per batch (the clients send at most 25, `MAX_BATCH` in `frontend/src/lib/sink.ts` and `frontend/src/lib/connector/errors.ts`, but the server checks none), and server-side truncation of message, stack and URL lengths (the connector truncates before sending; `ClientTelemetry` passes whatever arrives through unbounded). For replay: ADR 0024 section 3. | Truncate fields rather than refuse, as the identity rules already prefer dropping a bad value over failing a batch. |
+| Size caps | Per-request caps on both endpoints (`413`). For `/ingest/client`: a maximum event count per batch (the clients send at most 25, `MAX_BATCH` in `frontend/src/lib/sink.ts` and `frontend/src/lib/connector/errors.ts`, but the server checks none), and server-side truncation of message, stack and URL lengths (the connector truncates before sending; `ClientTelemetry` passes whatever arrives through unbounded). For replay: ADR 0024 section 3. (Since built, TOBS-125: the server now caps the batch body, the event count and each string field, `IngestLimits` in `src/Tamp.Observer.Api/IngestLimits.cs`, and the replay chunk body; ADR 0026 section 3 has the settings.) | Truncate fields rather than refuse, as the identity rules already prefer dropping a bad value over failing a batch. |
 | Per-project quotas | Daily ceilings on replay sessions and bytes, and on client events, configurable per project; `429` with a problem body once spent; usage shown on the Storage and health page. | A softer alternative is sampling: `/ingest/replay/policy` could return a sample rate the recorder applies, which fits ADR 0011/0012's capture policy. |
 | Issue and alert flood | Cap how many *new* Issues browser-sourced logs may open per project per hour; beyond it, events still land as logs but group into an overflow Issue. | Without this a public key can page a team. Detail belongs to ADR 0015/0016; named here because this door is where it starts. |
 | Session tampering | Covered by ADR 0024: chunks keyed by a segment UUID only the recording tab knows. | A stronger option, a per-session write token returned by the first chunk, is possible if the risk is judged higher. |
