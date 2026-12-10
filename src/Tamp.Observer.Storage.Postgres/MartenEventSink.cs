@@ -134,9 +134,10 @@ public sealed class MartenEventSink(IDocumentStore store) : IEventSink
         }
         catch (Exception ex) when (MartenWriteConflicts.IsWriteConflict(ex))
         {
-            // One transaction, so nothing in the batch landed: the caller re-projects on top of the newer Issue.
+            // One transaction, so nothing in the batch landed: the caller re-projects on top of the newer Issue, or, when
+            // another writer created a new Issue for the same fingerprint first (TOBS-238), on that Issue.
             throw new IssueWriteConflictException(
-                "An Issue changed after the evaluator read it; the batch was not written.", ex);
+                "An Issue changed, or was created by another writer, after the evaluator read it; the batch was not written.", ex);
         }
     }
 
