@@ -19,6 +19,8 @@
     <PackageReference Include="Npgsql" />
     <PackageReference Include="StackExchange.Redis" />
     <PackageReference Include="Microsoft.Extensions.ApiDescription.Server" PrivateAssets="all" />
+    <!-- Pinned for GHSA-jhxf-6qff-p2jg; JwtBearer's IdentityModel chain resolves the vulnerable 10.0.2 (TOBS-234). -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
   </ItemGroup>
 
   <ItemGroup>
