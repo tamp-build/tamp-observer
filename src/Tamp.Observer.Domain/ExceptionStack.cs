@@ -57,7 +57,8 @@ public sealed record ThrowSite(string Signature, string Function);
 /// <item>Python: <c>traceback.format_exception()</c>, <c>"  File \"/app/x.py\", line 12, in fn"</c>, most recent
 /// call last, chained blocks separated by "During handling of the above exception" or "The above exception was the
 /// direct cause".</item>
-/// <item>Go: a goroutine dump, a function line followed by a tab-indented <c>"/app/main.go:12 +0x1d"</c>.</item>
+/// <item>Go: a goroutine dump, a function line followed by a tab-indented <c>"/app/main.go:12 +0x1d"</c>, with the
+/// <c>gp=</c> header fields and <c>" fp=... sp=... pc=..."</c> location suffix of <c>GOTRACEBACK=system</c>.</item>
 /// </list>
 /// It never throws: anything unrecognized is skipped, and an unrecognized stack has no frames.
 /// </summary>
@@ -101,11 +102,16 @@ public static partial class ExceptionStack
     [GeneratedRegex(@"^[\s|]*File ""(?<file>[^""]+)"", line (?<line>\d+)(?:, in (?<fn>.+?))?\s*$", RegexOptions.None, matchTimeoutMilliseconds: MatchTimeoutMs)]
     private static partial Regex PythonFrame();
 
-    // Go:  "\t/app/main.go:12 +0x1d" (the location line under a function line)
-    [GeneratedRegex(@"^\s+(?<file>\S.*?\.go):(?<line>\d+)(?:\s+\+0x[0-9a-fA-F]+)?\s*$", RegexOptions.None, matchTimeoutMilliseconds: MatchTimeoutMs)]
+    // Go:  "\t/app/main.go:12 +0x1d" (the location line under a function line), and at GOTRACEBACK=system or in a
+    // runtime throw "\t/app/main.go:12 +0x1d fp=0xc000067f20 sp=0xc000067e70 pc=0x46d8e8" (runtime/traceback.go
+    // traceback2), the frame's addresses, which change from run to run and are not read (TOBS-248).
+    [GeneratedRegex(@"^\s+(?<file>\S.*?\.go):(?<line>\d+)(?:\s+\+0x[0-9a-fA-F]+)?(?:\s+fp=0x[0-9a-fA-F]+\s+sp=0x[0-9a-fA-F]+\s+pc=0x[0-9a-fA-F]+)?\s*$", RegexOptions.None, matchTimeoutMilliseconds: MatchTimeoutMs)]
     private static partial Regex GoLocation();
 
-    [GeneratedRegex(@"^goroutine \d+ \[", RegexOptions.None, matchTimeoutMilliseconds: MatchTimeoutMs)]
+    // "goroutine 1 [running]:", and at GOTRACEBACK=system or in a runtime throw
+    // "goroutine 1 gp=0xc000002380 m=0 mp=0x5c3a20 [running]:" or "... gp=0xc000003180 m=nil [...]:"
+    // (runtime/traceback.go goroutineheader, TOBS-248).
+    [GeneratedRegex(@"^goroutine \d+ (?:gp=0x[0-9a-fA-F]+ m=(?:\d+ mp=0x[0-9a-fA-F]+|nil) )?\[", RegexOptions.None, matchTimeoutMilliseconds: MatchTimeoutMs)]
     private static partial Regex GoGoroutine();
 
     // A Python standard library path: ".../lib/python3.12/..." (POSIX) or "...\Python312\Lib\..." (Windows).

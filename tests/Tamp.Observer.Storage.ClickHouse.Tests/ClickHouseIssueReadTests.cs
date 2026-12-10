@@ -165,6 +165,31 @@ public sealed class ClickHouseIssueReadTests(ClickHouseFixture fx)
         Assert.Null(await _reads.GetLatestExceptionAsync(project, "fp-unknown"));
     }
 
+    [Fact]
+    public async Task Latest_exception_reads_a_go_crash_dump_from_a_log_body_with_no_exception_attributes()
+    {
+        // TOBS-248: a Go program's crash collected from stderr is a log whose body is the runtime's dump; the detail's
+        // type, message and stack are the dump's, as on the floor. A recorded attribute, or a span, is read as stored.
+        var project = Guid.NewGuid();
+        var service = Guid.NewGuid();
+        var version = Guid.NewGuid();
+        const string body = "fatal error: all goroutines are asleep - deadlock!\n\n" +
+                            "goroutine 1 [chan receive]:\nmain.main()\n\t/src/cmd/importer/main.go:22 +0xdf\n";
+        await _sink.WriteAsync(new AdmittedBatch([], [], [],
+            [Span(project, service, version, "t2", "op", 3000, 5, 2, "fp-go-crash-span")],
+            [
+                Log(project, service, version, "t", body, 2000, 17, "fp-go-crash"),
+                Log(project, service, version, "t", body, 2000, 17, "fp-go-crash-attr", new Dictionary<string, string> { ["exception.message"] = "m" }),
+                Log(project, service, version, "t", body, 2000, 17, "fp-go-crash-span"),
+            ], []));
+
+        Assert.Equal(new ExceptionDetail("fatal error: deadlock", "all goroutines are asleep - deadlock!",
+                "goroutine 1 [chan receive]:\nmain.main()\n\t/src/cmd/importer/main.go:22 +0xdf\n", service, version),
+            await _reads.GetLatestExceptionAsync(project, "fp-go-crash"));
+        Assert.Equal(new ExceptionDetail(null, "m", null, service, version), await _reads.GetLatestExceptionAsync(project, "fp-go-crash-attr"));
+        Assert.Equal(new ExceptionDetail(null, null, null, service, version), await _reads.GetLatestExceptionAsync(project, "fp-go-crash-span"));
+    }
+
     /// <summary>End to end through the evaluator's accumulator: the per-Issue series is served from the issue
     /// rollup (TOBS-25 stage 5) at its 60s granularity, and sessions follow the last-seen-in-window semantics.</summary>
     [Fact]

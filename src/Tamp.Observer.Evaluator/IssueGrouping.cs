@@ -30,7 +30,8 @@ public readonly record struct IssueKey(string? ErrorType, string Title, string G
 /// which the SDK records with no <c>exception.type</c>, is typed by the class its stack trace's first line names
 /// (TOBS-245). The Issue's type and title keep the name as recorded.</para>
 /// <para>An error log with no <c>exception.*</c> attribute whose body is a Go runtime crash dump (<see cref="GoCrash"/>)
-/// is keyed as a Go exception of the type, message and stack the dump gives (TOBS-247).</para>
+/// is keyed as a Go exception of the type, message and stack the dump gives, a panic (TOBS-247) or a fatal error
+/// (TOBS-248).</para>
 /// </remarks>
 public static class IssueGrouping
 {
@@ -64,7 +65,8 @@ public static class IssueGrouping
         if (type is not null)
             return Typed(type, stack, GoErrorMessage(type, log.Attributes));
         // A Go program's crash collected from its stderr carries no exception.* attributes, only the runtime's
-        // "panic: ..." dump as its body, which is read for a type, message and stack (TOBS-247).
+        // "panic: ..." or "fatal error: ..." dump as its body, which is read for a type, message and stack (TOBS-247,
+        // TOBS-248).
         if (!HasExceptionAttributes(log.Attributes) && GoCrash.Parse(log.Body) is { } crash)
             return Typed(crash.Type, ExceptionStack.Parse(crash.Stacktrace), crash.GroupingMessage);
         // Group by error CLASS: the fingerprint is over the category + the literal-parameterized message, so repeated
@@ -96,7 +98,8 @@ public static class IssueGrouping
     /// </list>
     /// A type from a Java stack is keyed by <see cref="ExceptionTypeName.JavaGroupingName"/> (TOBS-245); the Issue's
     /// type and title keep <paramref name="type"/> as recorded. <paramref name="message"/> is the message the key
-    /// groups by, null for any exception but a Go error or a Go crash's <see cref="GoCrash.PanicType"/>.
+    /// groups by, null for any exception but a Go error or a Go crash's <see cref="GoCrash.PanicType"/> or
+    /// <see cref="GoCrash.FatalErrorType"/>.
     /// </summary>
     private static IssueKey Typed(string type, ParsedStack stack, string? message)
     {

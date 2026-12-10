@@ -956,15 +956,18 @@ GROUP BY fp, svc, sid";
     {
         await using var lease = await OpenAsync(ct);
         (ExceptionDetail Detail, long At)? latest = null;
-        // The newest occurrence's exception attributes; a span wins a tie, as on the floor.
+        // The newest occurrence's exception attributes, and a log's body for a Go crash dump (TOBS-248); a span wins a
+        // tie, as on the floor.
         foreach (var (table, timeField, _) in Signals)
         {
             var where = $"{PgProject} = {PgGuid(projectId)} AND data ->> 'Fingerprint' = {PgText(fingerprint)}";
-            var fields = PgFields(["ServiceId", "VersionId", timeField], ["exception.type", "exception.message", "exception.stacktrace"]);
+            string[] members = table == LogTable ? ["ServiceId", "VersionId", timeField, "Body"] : ["ServiceId", "VersionId", timeField];
+            var fields = PgFields(members, ["exception.type", "exception.message", "exception.stacktrace"]);
             var sql = $@"
 SELECT json_extract_string(data,'$.Attributes.""exception.type""') AS etype,
        json_extract_string(data,'$.Attributes.""exception.message""') AS emsg,
        json_extract_string(data,'$.Attributes.""exception.stacktrace""') AS estack,
+       json_extract_string(data,'$.Body') AS body,
        json_extract_string(data,'$.ServiceId') AS service_id,
        json_extract_string(data,'$.VersionId') AS version_id,
        CAST(json_extract_string(data,'$.{timeField}') AS BIGINT) AS at_nano
@@ -973,8 +976,8 @@ FROM {Remote(table, where, fields, $" ORDER BY {PgTime(timeField)} DESC LIMIT 1"
             {
                 var at = Convert.ToInt64(r["at_nano"]);
                 if (latest is null || at > latest.Value.At)
-                    latest = (new ExceptionDetail(
-                        r["etype"] as string, r["emsg"] as string, r["estack"] as string,
+                    latest = (ExceptionDetail.Of(
+                        r["etype"] as string, r["emsg"] as string, r["estack"] as string, r["body"] as string,
                         ParseGuid(r["service_id"] as string), ParseGuid(r["version_id"] as string)), at);
             }, ct);
         }

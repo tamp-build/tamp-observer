@@ -153,6 +153,46 @@ public sealed class NonDotnetExceptionIngestTests(PostgresFixture pg) : IClassFi
         Assert.Equal(bounds.Fingerprint, Assert.Single(await q.Query<IngestedSpan>().ToListAsync()).Fingerprint);
     }
 
+    // TOBS-248: a Go fatal error collected from stderr lands on an Issue of its class and site, a rerun with other
+    // frame addresses included; and the Issue's detail, read from the latest occurrence, is the type, message and
+    // stack its log body gives, a panic's (TOBS-247) as well.
+    [Fact]
+    public async Task Go_fatal_errors_in_log_bodies_land_on_issues_by_class_and_site_and_the_detail_reads_the_body()
+    {
+        await SeedProjectAsync("acme");
+        const string service = "orders-go";
+
+        LandCrashLog(service, NonDotnetExceptions.GoFatalStackOverflow());
+        LandCrashLog(service, NonDotnetExceptions.GoFatalStackOverflow(line: 21, sp: "0xc0201a7d28", fp: "0xc0201a7d38"));
+        LandCrashLog(service, NonDotnetExceptions.GoFatalDeadlock(goRun: true));
+        LandCrashLog(service, NonDotnetExceptions.GoCrashPanicString());
+
+        var evaluator = new IngestEvaluator(_store, new FileSpoolRawBucketReader(_spoolDir), new MartenEventSink(_store), NullLogger<IngestEvaluator>.Instance);
+        Assert.Equal(4, (await evaluator.DrainAsync()).Admitted);
+
+        await using var q = _store.QuerySession();
+        var issues = await q.Query<Issue>().ToListAsync();
+        Assert.Equal(3, issues.Count);
+        var overflow = Assert.Single(issues, i => i.ErrorType == "fatal error: stack overflow");
+        var deadlock = Assert.Single(issues, i => i.ErrorType == "fatal error: deadlock");
+        var panic = Assert.Single(issues, i => i.ErrorType == "panic");
+        Assert.Equal(2, overflow.Count);
+        Assert.Equal("fatal error: stack overflow in catalog.(*Node).depth", overflow.Title);
+        Assert.Equal("fatal error: deadlock in importer.(*Pipeline).Wait", deadlock.Title);
+
+        var reads = new MartenObservabilityStore(_store, _conn);
+        var detail = await reads.GetLatestExceptionAsync(overflow.ProjectId, overflow.Fingerprint);
+        Assert.Equal(("fatal error: stack overflow", "stack overflow"), (detail!.Type, detail.Message));
+        Assert.StartsWith("goroutine 1 gp=0xc0000021c0 m=0 mp=0x5c3a20 [running]:\n", detail.Stacktrace);
+        Assert.DoesNotContain(" fp=", detail.Stacktrace, StringComparison.Ordinal);
+
+        detail = await reads.GetLatestExceptionAsync(deadlock.ProjectId, deadlock.Fingerprint);
+        Assert.Equal(GoCrash.Parse(NonDotnetExceptions.GoFatalDeadlock()), new GoCrash(detail!.Type!, detail.Message!, detail.Stacktrace));
+
+        detail = await reads.GetLatestExceptionAsync(panic.ProjectId, panic.Fingerprint);
+        Assert.Equal(GoCrash.Parse(NonDotnetExceptions.GoCrashPanicString()), new GoCrash(detail!.Type!, detail.Message!, detail.Stacktrace));
+    }
+
     private void LandSpan(string service, ExceptionFixture exception)
     {
         var id = ++_spanId;
