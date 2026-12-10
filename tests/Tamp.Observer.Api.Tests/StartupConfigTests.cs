@@ -447,6 +447,48 @@ public sealed class StartupConfigTests
         Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is EmailVerificationOptOutGuard);
     }
 
+    [Fact]
+    public void The_credential_scan_is_off_by_default()
+    {
+        // TOBS-233: the API reads the evaluator's setting, and like the evaluator leaves the scan off when it is unset.
+        using var env = new EnvScope((CredentialScan.EnabledKey, null), (CredentialScan.MaxCharsKey, null));
+        using var app = new BareFactory();
+
+        var scan = app.Services.GetRequiredService<CredentialScan>();
+
+        Assert.False(scan.Enabled);
+        Assert.Equal(CredentialScan.DefaultMaxChars, scan.MaxChars);
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData(" On ")]
+    [InlineData("yes")]
+    public void The_credential_scan_reads_the_evaluators_variable(string enabled)
+    {
+        using var env = new EnvScope((CredentialScan.EnabledKey, enabled), (CredentialScan.MaxCharsKey, "4096"));
+        using var app = new BareFactory();
+
+        var scan = app.Services.GetRequiredService<CredentialScan>();
+
+        Assert.True(scan.Enabled);
+        Assert.Equal(4096, scan.MaxChars);
+    }
+
+    [Theory]
+    [InlineData(CredentialScan.EnabledKey, "enabled", "OBSERVER_CREDENTIAL_SCAN_ENABLED must be 1, true, on or yes")]
+    [InlineData(CredentialScan.MaxCharsKey, "lots", "OBSERVER_CREDENTIAL_SCAN_MAX_CHARS must be a whole number")]
+    public void A_credential_scan_setting_that_does_not_read_refuses_to_boot(string key, string value, string expected)
+    {
+        // The evaluator refuses these too: a typo must not leave the scan silently off on one host and on on the other.
+        using var env = new EnvScope((key, value));
+        using var app = new BareFactory();
+
+        var ex = Assert.ThrowsAny<Exception>(() => app.Services);
+
+        Assert.Contains(expected, Flatten(ex));
+    }
+
     private static string Flatten(Exception ex)
     {
         var messages = new List<string>();

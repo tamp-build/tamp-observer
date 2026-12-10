@@ -223,6 +223,10 @@ services:
       # window; OBSERVER_REPLAY_RETENTION_ENABLED=0 turns it off.
       OBSERVER_REPLAY_RETENTION_DAYS: "${OBSERVER_REPLAY_RETENTION_DAYS:-30}"
       OBSERVER_REPLAY_RETENTION_ENABLED: "${OBSERVER_REPLAY_RETENTION_ENABLED:-1}"
+      # Credential scan (TOBS-213, TOBS-233): the evaluator's setting, read the same way. On, the replay front door masks
+      # credentials in a session's start URL and user agent before storing them; the recorded events are never scanned.
+      OBSERVER_CREDENTIAL_SCAN_ENABLED: "${OBSERVER_CREDENTIAL_SCAN_ENABLED:-0}"
+      OBSERVER_CREDENTIAL_SCAN_MAX_CHARS: "${OBSERVER_CREDENTIAL_SCAN_MAX_CHARS:-1048576}"
       # Agent clocks (TOBS-156): the evaluator's values, for the reads that chart raw events (DuckDB tier).
       OBSERVER_CLOCK_SKEW_PAST_MINUTES: "${OBSERVER_CLOCK_SKEW_PAST_MINUTES:-1440}"
       OBSERVER_CLOCK_SKEW_FUTURE_MINUTES: "${OBSERVER_CLOCK_SKEW_FUTURE_MINUTES:-15}"

@@ -724,9 +724,11 @@ log body (`login failed with eyJhbGciOi...`) or a string attribute under an ordi
 (`db.url = postgres://app:s3cr3t@db/app`) is stored as sent. The credential scan (TOBS-213) closes that gap. It is
 **off by default**: it changes stored text and costs ingest time, so turning it on is the operator's decision.
 
-Set `OBSERVER_CREDENTIAL_SCAN_ENABLED=1` on the evaluator (`true`, `on` and `yes` work too; unset, blank, `0`,
-`false`, `off` and `no` leave it off; any other value fails startup, so a typo cannot leave it silently off). With the
-Helm chart, set it through `evaluator.extraEnv`. When it is on, the evaluator scans the free-text fields in the table
+Set `OBSERVER_CREDENTIAL_SCAN_ENABLED=1` on the evaluator and the API (`true`, `on` and `yes` work too; unset, blank,
+`0`, `false`, `off` and `no` leave it off; any other value fails startup on either host, so a typo cannot leave it
+silently off). Both read the same two variables the same way; set them to the same values on both. Compose passes them
+to both services; with the Helm chart, set them through `evaluator.extraEnv` and `api.extraEnv`. The API's part is the
+replay front door (see "The replay front door" below). When it is on, the evaluator scans the free-text fields in the table
 below, and replaces each credential-shaped substring with `[tamp:not-captured]`, keeping the text around it. A value
 under a key that is itself sensitive is not scanned: it is gated whole, as before.
 
@@ -801,6 +803,38 @@ unscanned. Measured on one core of a development workstation (Release build, eac
 | hostile: the trigger of every pattern repeated together | 26 ms |
 | hostile: `password=`, `-----BEGIN PRIVATE KEY-----`, `a://b:`, `eyJ` or `bearer ` repeated, or one unterminated match over the whole value | 0.7 to 10 ms |
 
+### The replay front door
+
+`POST /ingest/replay` does not go through the evaluator: its chunks go to the replay metadata and blob stores (ADR
+0009 section 2, ADR 0010). With the scan on, the API runs the same scan, with the same patterns and the same
+`OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` cap, over the two free-text fields a session stores about itself, before storing
+them:
+
+| Field | With the scan on | With it off (the default) |
+|-------|------------------|---------------------------|
+| `startUrl` (the page the recording started on) | masked: a URL `user:password`, the value of a query or fragment parameter under a sensitive key (`access_token=`, `id_token=`, `api_key=`, `password=`), a JWT, a bearer token | stored as sent |
+| `userAgent` | masked the same way | stored as sent |
+| `events` (the rrweb events) | **stored as sent** | stored as sent |
+| `attributes` | kept only for known keys with well-formed values, as before (`tamp.masking.level`, `service.name`, `browser.viewport` and the like); none of them can hold free text | the same |
+
+For example `https://app:s3cr3t@app.example/start?access_token=abc123&tab=2` is stored as
+`https://[tamp:not-captured]@app.example/start?access_token=[tamp:not-captured]&tab=2`. Only the chunk that starts a
+session sets these two fields, so only its values are scanned; a later chunk's are ignored, as before. Sessions stored
+before the scan was turned on are not rewritten, and a replay session carries no `tamp.redaction.masked` count: the
+masked text is the record.
+
+The server never scans or rewrites the recorded events. What they hold is decided in the browser, at record time, by
+the recorder's masking level (see "Replay masking and enforcement"): `strict` masks page text, inputs and every
+attribute value outside a layout allowlist and records the page URL with each path segment masked, `default` scrubs
+pattern-matched secrets on a best-effort basis, and `inputs` records page text as it is. An instance that needs a
+guarantee for the events enforces `strict` (ADR 0002); the credential scan covers the session's own fields only. The
+recorders in this repository (the SPA's and the Blazor connector's) already send the start URL without its query,
+fragment or user information, so the scan of `startUrl` matters for any other sender: the project key a recorder holds
+is public.
+
+`POST /ingest/client` needs no step of its own: it relays browser errors to the collector as OTLP logs (ADR 0026), so
+the evaluator's scan, set as above, covers their messages, stacks, URLs and user agent.
+
 ## Configuration dials (env)
 
 The overlays set these; you can also set them directly.
@@ -835,8 +869,8 @@ each row names its chart value where there is one; anything else goes in the wor
 | `OBSERVER_DB`       | both      | Npgsql conn string             | local dev  | The Postgres system of record. Helm: the Secret's `observer-db` key. |
 | `OBSERVER_CLOCK_SKEW_PAST_MINUTES` | both | minutes (0 to 5256000) | `1440` | How far before receipt an event may say it happened and still chart at its own time. Set the same on both. See "Agent clocks and the charts". Helm: `clockSkew.pastMinutes`. |
 | `OBSERVER_CLOCK_SKEW_FUTURE_MINUTES` | both | minutes (0 to 5256000) | `15` | How far after receipt an event may say it happened and still chart at its own time. Set the same on both. Helm: `clockSkew.futureMinutes`. |
-| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | evaluator | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies, span names and status messages, and string attribute values (resource identity keys excepted). Any other value fails startup. See "Masking credentials in free text". Helm: no value (`evaluator.extraEnv`). |
-| `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` | evaluator | characters (1024 to 16777216) | `1048576` | Most characters of one value the credential scan reads; the rest is kept as sent and counted in `tamp.redaction.unscanned.chars`. Helm: no value (`evaluator.extraEnv`). |
+| `OBSERVER_CREDENTIAL_SCAN_ENABLED` | both | `1` \| `0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | Mask credential-shaped text in log bodies, span names and status messages, and string attribute values (resource identity keys excepted), on the evaluator; and in a replay session's start URL and user agent, on the API. Set the same on both. Any other value fails startup. See "Masking credentials in free text". Helm: no value (`evaluator.extraEnv`, `api.extraEnv`). |
+| `OBSERVER_CREDENTIAL_SCAN_MAX_CHARS` | both | characters (1024 to 16777216) | `1048576` | Most characters of one value the credential scan reads; the rest is kept as sent (on the evaluator, counted in `tamp.redaction.unscanned.chars`). Helm: no value (`evaluator.extraEnv`, `api.extraEnv`). |
 | `OBSERVER_SCHEMA_APPLY` | api   | `1` \| `0`                     | `1`        | Create the Postgres schema at startup. Leave on; see below. Helm: no value (`api.extraEnv`). |
 | `OBSERVER_HEALTH_FRESHNESS_TARGET_SEC` | api | seconds (> 0)       | `10`       | Freshness p95 target on the Storage & health page. Helm: `api.health.freshnessTargetSec`. |
 | `OBSERVER_HEALTH_LAG_THRESHOLD_SEC`    | api | seconds (> 0)       | `30`       | Raw-bucket wait threshold on the Storage & health page. Helm: `api.health.lagThresholdSec`. |

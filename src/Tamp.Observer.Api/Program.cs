@@ -118,6 +118,13 @@ var symbolLimits = SymbolLimits.From(key => builder.Configuration[key]);
 builder.Services.AddSingleton(symbolLimits);
 builder.Services.AddSingleton(new Tamp.Observer.Symbolication.SourceMapCache(symbolLimits.CacheBytes));
 builder.Services.AddSingleton<ISymbolicator, Tamp.Observer.Symbolication.SourceMapSymbolicator>();
+// The credential scan (TOBS-213), the evaluator's own setting read the same way (TOBS-233): off unless
+// OBSERVER_CREDENTIAL_SCAN_ENABLED turns it on, at most OBSERVER_CREDENTIAL_SCAN_MAX_CHARS characters of a value, and a
+// value that does not read stops the API here rather than leaving the scan silently off. On, the replay front door
+// masks credentials in a session's start URL and user agent before storing them. Read through the configuration
+// (environment variables included) so a test host can set it.
+var credentialScan = CredentialScan.FromEnvironment(key => builder.Configuration[key]);
+builder.Services.AddSingleton(credentialScan);
 // Browser front-door caps (TOBS-125): the replay chunk body (OBSERVER_REPLAY_MAX_CHUNK_MB) and the browser-telemetry
 // batch (OBSERVER_CLIENT_MAX_BATCH_KB, OBSERVER_CLIENT_MAX_EVENTS, OBSERVER_CLIENT_MAX_FIELD_CHARS).
 builder.Services.AddSingleton(IngestLimits.From(key => builder.Configuration[key]));
@@ -331,6 +338,7 @@ app.MapPost("/ingest/replay", async (
         IReplayBlobStore blobs,
         IReplaySessionStore sessions,
         IngestLimits limits,
+        CredentialScan scan,
         CancellationToken ct) =>
     {
         // Read under the chunk cap (TOBS-125) before anything else: an oversize body is refused with 413, never held.
@@ -356,7 +364,8 @@ app.MapPost("/ingest/replay", async (
 
         try
         {
-            await ReplayIngest.AcceptAsync(front.Project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, ct);
+            // With the credential scan on, the start URL and user agent are masked; the events never are (TOBS-233).
+            await ReplayIngest.AcceptAsync(front.Project.Id, body, blobs, sessions, DateTimeOffset.UtcNow, scan, ct);
         }
         catch (ReplaySessionContendedException)
         {
